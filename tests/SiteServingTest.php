@@ -165,3 +165,11 @@ test('kernel 404s unknown api routes and unconfigured hosts', function () {
     expect($kernel->handle('GET', '/api/nonexistent', '', 'test.dev')->status)->toBe(404)
         ->and($kernel->handle('GET', '/', '', 'unknown.dev')->status)->toBe(404);
 });
+
+test('kernel answers CORS preflight requests', function () {
+    $kernel = testKernel();
+
+    $response = $kernel->handle('OPTIONS', '/api/page-config', '', 'test.dev');
+
+    expect($response->status)->toBe(204);
+});

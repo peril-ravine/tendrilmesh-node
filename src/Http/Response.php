@@ -38,6 +38,7 @@ final class Response
     {
         http_response_code($this->status);
         header("Content-Type: {$this->contentType}");
+        $this->sendCorsHeaders();
 
         if ($this->filePath !== null) {
             header('Content-Length: '.filesize($this->filePath));
@@ -47,5 +48,18 @@ final class Response
         }
 
         echo $this->body;
+    }
+
+    /**
+     * The WASM frontend may be served from a different origin (e.g. a
+     * preview proxy or a separate static host), so every response — including
+     * errors — carries permissive CORS headers.
+     */
+    private function sendCorsHeaders(): void
+    {
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-TOKEN, Accept');
+        header('Access-Control-Max-Age: 86400');
     }
 }

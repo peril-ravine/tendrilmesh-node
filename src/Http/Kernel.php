@@ -38,6 +38,11 @@ final class Kernel
     ): Response {
         $host = $host ?? 'localhost';
 
+        // CORS preflight — the WASM frontend calls the API cross-origin
+        if ($method === 'OPTIONS') {
+            return Response::json(['ok' => true], 204);
+        }
+
         // Inbound gossip
         if ($method === 'POST' && $path === '/api/p2p/gossip') {
             $message = json_decode($rawBody, true);
