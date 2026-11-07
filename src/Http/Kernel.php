@@ -7,6 +7,8 @@ namespace Trellis\Node\Http;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentMerger;
+use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Site\SiteConfigStore;
 
@@ -23,6 +25,8 @@ final class Kernel
         private readonly GossipClient $gossip,
         private readonly LoggerInterface $logger,
         private readonly SiteConfigStore $sites,
+        private readonly ?ContentMerger $content = null,
+        private readonly ?ContentStore $contentStore = null,
     ) {}
 
     /**
@@ -69,12 +73,26 @@ final class Kernel
             return Response::json(['status' => 'healthy', 'node' => $this->config->displayName]);
         }
 
+        // Public content API: /api/content/{collection}
+        if ($method === 'GET' && preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)$#', $path, $m)) {
+            if ($this->contentStore === null) {
+                return Response::json(['error' => 'Content store unavailable'], 404);
+            }
+
+            return Response::json(['items' => $this->contentStore->published($m[1])]);
+        }
+
         // Site configuration API consumed by the Dart WASM frontend.
         // objectForDomain preserves empty JSON objects ({}) — the assoc
         // decode used for shell rendering would emit them as [].
         if ($method === 'GET' && $path === '/api/site-config') {
             try {
-                return Response::json((array) $this->sites->objectForDomain($host));
+                $config = $this->sites->objectForDomain($host);
+                if ($this->content !== null) {
+                    $config = $this->content->merge($config);
+                }
+
+                return Response::json((array) $config);
             } catch (\Throwable $e) {
                 return Response::json(['error' => $e->getMessage()], 404);
             }
@@ -83,6 +101,9 @@ final class Kernel
         if ($method === 'GET' && $path === '/api/page-config') {
             try {
                 $config = $this->sites->objectForDomain($host);
+                if ($this->content !== null) {
+                    $config = $this->content->merge($config);
+                }
                 $route = $query['route'] ?? $this->pathFromReferer($referer);
                 $currentPage = $this->sites->pageObjectForRoute(
                     $config, is_string($route) ? $route : null

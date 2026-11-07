@@ -23,6 +23,7 @@ final class NodeConfig
         public readonly ?string $region,
         public readonly string $storagePath,
         public readonly ?string $defaultSite = null,
+        public readonly ?string $contentDbPath = null,
     ) {}
 
     public static function fromEnv(): self
@@ -44,6 +45,9 @@ final class NodeConfig
             region: $env('TRELLIS_NODE_REGION'),
             storagePath: (string) $env('TRELLIS_STORAGE_PATH', dirname(__DIR__, 2).'/storage'),
             defaultSite: $env('TRELLIS_SITE_DOMAIN'),
+            contentDbPath: $env('TRELLIS_CONTENT_DB')
+                ? (string) $env('TRELLIS_CONTENT_DB')
+                : null,
         );
     }
 }

@@ -10,6 +10,8 @@ use Monolog\Logger;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentMerger;
+use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
 use Trellis\Node\Reporting\ControlClient;
@@ -33,6 +35,8 @@ final class Bootstrap
 
     public SiteConfigStore $sites;
 
+    public ContentStore $content;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -48,6 +52,18 @@ final class Bootstrap
         $this->gossip = new GossipClient($this->config, $http, $this->logger);
         $this->control = new ControlClient($this->config, $http, $this->logger);
         $this->sites = new SiteConfigStore($this->config);
-        $this->kernel = new Kernel($this->config, $this->assets, $this->gossip, $this->logger, $this->sites);
+        $this->content = new ContentStore(
+            $this->config->contentDbPath
+                ?? rtrim($this->config->storagePath, '/').'/content.sqlite'
+        );
+        $this->kernel = new Kernel(
+            $this->config,
+            $this->assets,
+            $this->gossip,
+            $this->logger,
+            $this->sites,
+            new ContentMerger($this->content),
+            $this->content,
+        );
     }
 }
