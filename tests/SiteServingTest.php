@@ -1,0 +1,167 @@
+<?php
+
+declare(strict_types=1);
+
+use GuzzleHttp\Client;
+use Monolog\Handler\NullHandler;
+use Monolog\Logger;
+use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Gossip\GossipClient;
+use Trellis\Node\Http\Kernel;
+use Trellis\Node\Site\SiteConfigStore;
+
+function nodeTestConfig(?string $defaultSite = null): NodeConfig
+{
+    $storage = sys_get_temp_dir().'/trellis-node-site-test';
+
+    return new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'test-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://node.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: $storage,
+        defaultSite: $defaultSite,
+    );
+}
+
+function seedSiteDefinition(): void
+{
+    $dir = sys_get_temp_dir().'/trellis-node-site-test/site-definitions';
+    is_dir($dir) or mkdir($dir, 0755, true);
+
+    file_put_contents("{$dir}/test.dev.json", json_encode([
+        'site' => ['title' => 'Test Site', 'domain' => 'test.dev', 'description' => 'A test site'],
+        'pages' => [
+            ['id' => 'home', 'slug' => 'home', 'type' => 'page', 'route' => '/', 'title' => 'Home', 'sections' => []],
+            ['id' => 'blog', 'slug' => 'blog', 'type' => 'page', 'route' => '/blog', 'title' => 'Blog', 'sections' => []],
+        ],
+    ]));
+}
+
+function testKernel(?string $defaultSite = null): Kernel
+{
+    $config = nodeTestConfig($defaultSite);
+    $logger = new Logger('test', [new NullHandler]);
+
+    return new Kernel(
+        $config,
+        new AssetServer($config),
+        new GossipClient($config, new Client, $logger),
+        $logger,
+        new SiteConfigStore($config),
+    );
+}
+
+test('domainFor strips port and lowercases host', function () {
+    $store = new SiteConfigStore(nodeTestConfig());
+
+    expect($store->domainFor('LOCALHOST:3000'))->toBe('localhost')
+        ->and($store->domainFor('PerilRavine.com'))->toBe('perilravine.com');
+});
+
+test('defaultSite overrides the request host', function () {
+    $store = new SiteConfigStore(nodeTestConfig('test.dev'));
+
+    expect($store->domainFor('anything.example.com'))->toBe('test.dev');
+});
+
+test('forDomain loads the matching site definition', function () {
+    seedSiteDefinition();
+    $store = new SiteConfigStore(nodeTestConfig());
+
+    $config = $store->forDomain('test.dev:8080');
+
+    expect($config['site']['title'])->toBe('Test Site')
+        ->and($config['pages'])->toHaveCount(2);
+});
+
+test('forDomain throws when no definition exists', function () {
+    $store = new SiteConfigStore(nodeTestConfig());
+
+    expect(fn () => $store->forDomain('missing.example.com'))
+        ->toThrow(RuntimeException::class);
+});
+
+test('pageForRoute matches route and slug', function () {
+    seedSiteDefinition();
+    $store = new SiteConfigStore(nodeTestConfig());
+    $config = $store->forDomain('test.dev');
+
+    expect($store->pageForRoute($config, '/blog')['slug'])->toBe('blog')
+        ->and($store->pageForRoute($config, 'blog')['route'])->toBe('/blog')
+        ->and($store->pageForRoute($config, '/nope'))->toBeNull()
+        ->and($store->pageForRoute($config, null))->toBeNull();
+});
+
+test('domains lists available definitions', function () {
+    seedSiteDefinition();
+    $store = new SiteConfigStore(nodeTestConfig());
+
+    expect($store->domains())->toContain('test.dev');
+});
+
+test('kernel serves site-config for the request host', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/api/site-config', '', 'test.dev');
+
+    expect($response->status)->toBe(200)
+        ->and($response->contentType)->toBe('application/json')
+        ->and($response->body)->toContain('Test Site');
+});
+
+test('kernel serves page-config with currentPage resolution', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/api/page-config', '', 'test.dev', ['route' => '/blog']);
+    $body = json_decode($response->body, true);
+
+    expect($response->status)->toBe(200)
+        ->and($body['currentPage']['slug'])->toBe('blog')
+        ->and($body['pages'])->toHaveCount(2);
+});
+
+test('kernel page-config falls back to referer path', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/api/page-config', '', 'test.dev', [], 'http://test.dev/blog');
+    $body = json_decode($response->body, true);
+
+    expect($body['currentPage']['slug'])->toBe('blog');
+});
+
+test('kernel returns the frontend shell for page routes', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/blog', '', 'test.dev');
+
+    expect($response->status)->toBe(200)
+        ->and($response->contentType)->toContain('text/html')
+        ->and($response->body)->toContain('/wasm/frontend/main.mjs')
+        ->and($response->body)->toContain('api-url');
+});
+
+test('kernel returns the dashboard shell for /dashboard', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/dashboard', '', 'test.dev');
+
+    expect($response->body)->toContain('/wasm/dashboard/main.mjs');
+});
+
+test('kernel 404s unknown api routes and unconfigured hosts', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    expect($kernel->handle('GET', '/api/nonexistent', '', 'test.dev')->status)->toBe(404)
+        ->and($kernel->handle('GET', '/', '', 'unknown.dev')->status)->toBe(404);
+});

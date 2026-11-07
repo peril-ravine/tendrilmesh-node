@@ -1,0 +1,53 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node;
+
+use GuzzleHttp\Client;
+use Monolog\Handler\StreamHandler;
+use Monolog\Logger;
+use Psr\Log\LoggerInterface;
+use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Gossip\GossipClient;
+use Trellis\Node\Http\Kernel;
+use Trellis\Node\Reporting\ControlClient;
+use Trellis\Node\Site\SiteConfigStore;
+
+/**
+ * Wires the node's collaborators together. Deliberately tiny — no container,
+ * just explicit construction, matching the lightweight node goal.
+ */
+final class Bootstrap
+{
+    public NodeConfig $config;
+
+    public LoggerInterface $logger;
+
+    public AssetServer $assets;
+
+    public GossipClient $gossip;
+
+    public ControlClient $control;
+
+    public SiteConfigStore $sites;
+
+    public Kernel $kernel;
+
+    public function __construct()
+    {
+        $this->config = NodeConfig::fromEnv();
+
+        $this->logger = new Logger('trellis-node');
+        $this->logger->pushHandler(new StreamHandler('php://stderr'));
+
+        $http = new Client;
+
+        $this->assets = new AssetServer($this->config);
+        $this->gossip = new GossipClient($this->config, $http, $this->logger);
+        $this->control = new ControlClient($this->config, $http, $this->logger);
+        $this->sites = new SiteConfigStore($this->config);
+        $this->kernel = new Kernel($this->config, $this->assets, $this->gossip, $this->logger, $this->sites);
+    }
+}

@@ -1,0 +1,96 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Http;
+
+/**
+ * Renders the HTML shell that boots the Dart WASM apps.
+ *
+ * Mirrors trellis-control's app.blade.php / dashboard.blade.php, but with
+ * meta values resolved per-request (api-url, domain) and basic SEO fields
+ * pulled from the site definition.
+ */
+final class SiteShell
+{
+    /**
+     * @param  array<string, mixed>  $siteConfig
+     */
+    public static function frontend(array $siteConfig, string $schemeHost): string
+    {
+        return self::render('frontend', $siteConfig, $schemeHost, 'Trellis Site');
+    }
+
+    /**
+     * @param  array<string, mixed>  $siteConfig
+     */
+    public static function dashboard(array $siteConfig, string $schemeHost): string
+    {
+        return self::render('dashboard', $siteConfig, $schemeHost, 'Trellis Dashboard');
+    }
+
+    /**
+     * @param  array<string, mixed>  $siteConfig
+     */
+    private static function render(string $app, array $siteConfig, string $schemeHost, string $fallbackTitle): string
+    {
+        $site = $siteConfig['site'] ?? [];
+        $seo = $site['seo'] ?? [];
+
+        $title = self::e((string) ($seo['ogTitle'] ?? $site['title'] ?? $fallbackTitle));
+        $description = self::e((string) ($seo['ogDescription'] ?? $site['description'] ?? ''));
+        $host = self::e((string) (parse_url($schemeHost, PHP_URL_HOST) ?: $schemeHost));
+        $apiUrl = self::e($schemeHost.'/api');
+
+        $ogTitle = self::e((string) ($seo['ogTitle'] ?? $title));
+        $ogDescription = self::e((string) ($seo['ogDescription'] ?? $description));
+        $ogImage = self::e((string) ($seo['ogImage'] ?? ''));
+        $ogType = self::e((string) ($seo['ogType'] ?? 'website'));
+        $twitterCard = self::e((string) ($seo['twitterCard'] ?? 'summary_large_image'));
+        $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
+        $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
+
+        return <<<HTML
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>{$title}</title>
+            <meta name="description" content="{$description}">
+            <meta property="og:title" content="{$ogTitle}">
+            <meta property="og:description" content="{$ogDescription}">
+            <meta property="og:image" content="{$ogImage}">
+            <meta property="og:type" content="{$ogType}">
+            <meta name="twitter:card" content="{$twitterCard}">
+            <link rel="canonical" href="{$canonical}">
+            <meta name="robots" content="{$robots}">
+            <meta name="api-url" content="{$apiUrl}">
+            <meta name="ws-url" content="">
+            <meta name="domain" content="{$host}">
+            <link rel="stylesheet" href="/wasm/{$app}/styles.css">
+            <link rel="stylesheet" href="/wasm/{$app}/trellis.css">
+        </head>
+        <body>
+            <div id="app"></div>
+            <script type="module">
+                import { compileStreaming } from '/wasm/{$app}/main.mjs';
+
+                async function run() {
+                    const app = await compileStreaming(fetch('/wasm/{$app}/main.wasm'));
+                    const instantiatedApp = await app.instantiate();
+                    instantiatedApp.invokeMain();
+                }
+
+                run().catch(err => console.error('Failed to load WASM:', err));
+            </script>
+        </body>
+        </html>
+        HTML;
+    }
+
+    private static function e(string $value): string
+    {
+        return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+}
