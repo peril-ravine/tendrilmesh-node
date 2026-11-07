@@ -101,6 +101,30 @@ final class SiteConfigStore
     }
 
     /**
+     * Persist a mutated site-definition object tree back to its JSON file.
+     *
+     * Writes the stdClass tree so empty JSON objects ({}) survive the round
+     * trip — assoc arrays would re-encode them as []. Clears both caches.
+     *
+     * @throws \RuntimeException when no definition file exists for the domain
+     */
+    public function saveForDomain(string $host, object $config): void
+    {
+        $domain = $this->domainFor($host);
+        $path = $this->definitionPath($domain);
+        if ($path === null) {
+            throw new \RuntimeException("No site definition found for domain: {$domain}");
+        }
+
+        $json = json_encode($config, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false || file_put_contents($path, $json."\n") === false) {
+            throw new \RuntimeException("Failed to write site definition: {$path}");
+        }
+
+        unset($this->cache[$domain], $this->objectCache[$domain]);
+    }
+
+    /**
      * Find a page by route or slug on the object-preserving tree.
      */
     public function pageObjectForRoute(object $config, ?string $route): ?object

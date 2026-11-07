@@ -126,6 +126,21 @@ final class ContentStore
                 last_seen TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS section_contents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                page_slug TEXT NOT NULL,
+                section_id TEXT NOT NULL,
+                type TEXT NOT NULL DEFAULT 'text',
+                data TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'published',
+                share_scope TEXT NOT NULL DEFAULT 'public',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_section_contents_page ON section_contents (page_slug, section_id, status)');
     }
 
     /**
@@ -808,6 +823,126 @@ final class ContentStore
         $stmt->execute();
 
         return (int) $stmt->fetchColumn();
+    }
+
+    // ------------------------------------------------------------------
+    // Section contents (per-section editable content rows, dashboard CMS)
+    // ------------------------------------------------------------------
+
+    /**
+     * Content rows for a page (or all pages when null), newest first.
+     * `data` is decoded to an array for API consumers.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function sectionContents(?string $pageSlug = null): array
+    {
+        $sql = 'SELECT * FROM section_contents';
+        $params = [];
+        if ($pageSlug !== null) {
+            $sql .= ' WHERE page_slug = :page_slug';
+            $params['page_slug'] = $pageSlug;
+        }
+        $sql .= ' ORDER BY id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(
+            fn (array $row): array => $this->decodeSectionContentRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findSectionContent(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM section_contents WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeSectionContentRow($row);
+    }
+
+    /**
+     * Published content row for a page section, or null. Matches page_slug
+     * against either the page slug or route (callers pass whichever they have).
+     *
+     * @return array<string, mixed>|null
+     */
+    public function publishedSectionContent(string $pageSlug, string $sectionId): ?array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT * FROM section_contents
+             WHERE page_slug = :page_slug AND section_id = :section_id AND status = 'published'
+             ORDER BY id DESC LIMIT 1"
+        );
+        $stmt->execute(['page_slug' => $pageSlug, 'section_id' => $sectionId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeSectionContentRow($row);
+    }
+
+    /** @param array<string, mixed> $input @return int new row id */
+    public function createSectionContent(array $input): int
+    {
+        $this->db->prepare(
+            "INSERT INTO section_contents (page_slug, section_id, type, data, status, share_scope)
+             VALUES (:page_slug, :section_id, :type, :data, :status, :share_scope)"
+        )->execute([
+            'page_slug' => (string) ($input['page_slug'] ?? ''),
+            'section_id' => (string) ($input['section_id'] ?? ''),
+            'type' => (string) ($input['type'] ?? 'text'),
+            'data' => json_encode($input['data'] ?? new \stdClass, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            'status' => (string) ($input['status'] ?? 'published'),
+            'share_scope' => (string) ($input['share_scope'] ?? 'public'),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @param array<string, mixed> $updates */
+    public function updateSectionContent(int $id, array $updates): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['page_slug', 'section_id', 'type', 'status', 'share_scope'] as $col) {
+            if (array_key_exists($col, $updates)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = (string) $updates[$col];
+            }
+        }
+        if (array_key_exists('data', $updates)) {
+            $fields[] = 'data = :data';
+            $params['data'] = json_encode($updates['data'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        }
+        if ($fields === []) {
+            return $this->findSectionContent($id) !== null;
+        }
+
+        $stmt = $this->db->prepare(
+            'UPDATE section_contents SET '.implode(', ', $fields).", updated_at = datetime('now') WHERE id = :id"
+        );
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findSectionContent($id) !== null;
+    }
+
+    public function deleteSectionContent(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM section_contents WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @param array<string, mixed> $row @return array<string, mixed> */
+    private function decodeSectionContentRow(array $row): array
+    {
+        $row['id'] = (int) $row['id'];
+        $row['data'] = json_decode((string) $row['data'], true) ?: [];
+
+        return $row;
     }
 
     // ------------------------------------------------------------------

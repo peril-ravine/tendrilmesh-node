@@ -7,6 +7,7 @@ namespace Trellis\Node\Http;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -35,6 +36,7 @@ final class Kernel
         private readonly ?AuthService $authService = null,
         private readonly ?DashboardApi $dashboard = null,
         private readonly ?ObservabilityApi $observability = null,
+        private readonly ?SiteAdminApi $siteAdmin = null,
     ) {}
 
     /**
@@ -131,6 +133,20 @@ final class Kernel
             return Response::json(['status' => 'healthy', 'node' => $this->config->displayName]);
         }
 
+        // Section content CMS: /api/content (list/create) + /api/content/{id}
+        // (numeric id — distinct from /api/content/{collection}). GET requires
+        // any authenticated user; writes require admin (enforced in the API).
+        if ($this->siteAdmin !== null
+            && ($path === '/api/content' || preg_match('#^/api/content/\d+$#', $path) === 1)) {
+            $input = json_decode($rawBody, true);
+            $result = $this->siteAdmin->content(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->auth?->actor($authorization)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
         // Content API: /api/content/{collection}[/{slug}]
         // GET is public; writes require a bearer token.
         if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
@@ -158,10 +174,7 @@ final class Kernel
         // decode used for shell rendering would emit them as [].
         if ($method === 'GET' && $path === '/api/site-config') {
             try {
-                $config = $this->sites->objectForDomain($host);
-                if ($this->content !== null) {
-                    $config = $this->content->merge($config);
-                }
+                $config = $this->mergedConfig($host);
 
                 return Response::json((array) $config);
             } catch (\Throwable $e) {
@@ -171,10 +184,7 @@ final class Kernel
 
         if ($method === 'GET' && $path === '/api/page-config') {
             try {
-                $config = $this->sites->objectForDomain($host);
-                if ($this->content !== null) {
-                    $config = $this->content->merge($config);
-                }
+                $config = $this->mergedConfig($host);
                 $route = $query['route'] ?? $this->pathFromReferer($referer);
                 $currentPage = $this->sites->pageObjectForRoute(
                     $config, is_string($route) ? $route : null
@@ -198,6 +208,21 @@ final class Kernel
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
             $result = $this->observability->handle($method, $path, $query, $actor);
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Site admin API: /api/admin/{site-config,pages,design-tokens}
+        if ($this->siteAdmin !== null && str_starts_with($path, '/api/admin/')) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $result = $this->siteAdmin->admin(
+                $method, $path, $host, $query, is_array($input) ? $input : [], $actor
+            );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
             }
@@ -236,6 +261,19 @@ final class Kernel
         }
 
         return Response::json(['error' => 'Not found'], 404);
+    }
+
+    /**
+     * Site config with content merged in, on a deep copy so ContentMerger's
+     * in-place mutations never leak into the cached definition tree.
+     */
+    private function mergedConfig(string $host): object
+    {
+        $config = $this->sites->objectForDomain($host);
+        // Deep clone: merge() mutates sections in place.
+        $config = unserialize(serialize($config));
+
+        return $this->content !== null ? $this->content->merge($config) : $config;
     }
 
     private function authResponse(
