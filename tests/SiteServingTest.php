@@ -155,7 +155,22 @@ test('kernel returns the dashboard shell for /dashboard', function () {
 
     $response = $kernel->handle('GET', '/dashboard', '', 'test.dev');
 
-    expect($response->body)->toContain('/wasm/dashboard/main.mjs');
+    expect($response->body)->toContain('/wasm/dashboard/main.mjs')
+        ->and($response->body)->toContain('/wasm/dashboard/dashboard.css')
+        ->and($response->body)->toContain('/wasm/frontend/trellis.css')
+        ->and($response->body)->toContain('phosphor-icons')
+        ->and($response->body)->not->toContain('/wasm/dashboard/styles.css');
+});
+
+test('frontend shell links frontend stylesheets', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/', '', 'test.dev');
+
+    expect($response->body)->toContain('/wasm/frontend/styles.css')
+        ->and($response->body)->toContain('/wasm/frontend/trellis.css')
+        ->and($response->body)->not->toContain('phosphor-icons');
 });
 
 test('kernel 404s unknown api routes and unconfigured hosts', function () {

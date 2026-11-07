@@ -50,6 +50,26 @@ final class SiteShell
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
 
+        $stylesheets = $app === 'dashboard'
+            ? <<<'HTML'
+            <link
+              rel="stylesheet"
+              type="text/css"
+              href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/regular/style.css"
+            />
+            <link
+              rel="stylesheet"
+              type="text/css"
+              href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/fill/style.css"
+            />
+            <link rel="stylesheet" href="/wasm/frontend/trellis.css">
+            <link rel="stylesheet" href="/wasm/dashboard/dashboard.css">
+            HTML
+            : <<<HTML
+            <link rel="stylesheet" href="/wasm/frontend/styles.css">
+            <link rel="stylesheet" href="/wasm/frontend/trellis.css">
+            HTML;
+
         return <<<HTML
         <!DOCTYPE html>
         <html lang="en">
@@ -68,8 +88,7 @@ final class SiteShell
             <meta name="api-url" content="{$apiUrl}">
             <meta name="ws-url" content="">
             <meta name="domain" content="{$host}">
-            <link rel="stylesheet" href="/wasm/{$app}/styles.css">
-            <link rel="stylesheet" href="/wasm/{$app}/trellis.css">
+            {$stylesheets}
         </head>
         <body>
             <div id="app"></div>
