@@ -583,7 +583,7 @@ final class Kernel
      */
     private function broadcastContentUpdated(string $host, string $collection): void
     {
-        $domain = $this->sites->domainFor($host);
+        $domain = $this->channelDomain($host);
         $this->realtime?->broadcast('content.updated', ["content-updates.{$domain}"], [
             'collection' => $collection,
             'ts' => time(),
@@ -597,11 +597,27 @@ final class Kernel
      */
     private function broadcastConfigUpdated(string $host): void
     {
-        $domain = $this->sites->domainFor($host);
+        $domain = $this->channelDomain($host);
         $this->realtime?->broadcast('config-updated', ["site-updates.{$domain}"], [
             'domain' => $domain,
             'ts' => time(),
         ]);
+    }
+
+    /**
+     * Channel domain must match what clients subscribe to — the request
+     * host (port stripped), same value SiteShell puts in the domain meta.
+     * Using the site-definition domain would break single-site nodes
+     * running under TRELLIS_SITE_DOMAIN on a different host.
+     */
+    private function channelDomain(string $host): string
+    {
+        $host = strtolower($host);
+        if (str_contains($host, ':')) {
+            $host = explode(':', $host, 2)[0];
+        }
+
+        return $host;
     }
 
     private function pathFromReferer(?string $referer): ?string
