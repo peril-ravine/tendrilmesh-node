@@ -9,7 +9,9 @@ use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
@@ -52,6 +54,10 @@ final class Bootstrap
 
     public SiteAdminApi $siteAdmin;
 
+    public ReputationApi $reputation;
+
+    public DigitalCommonsApi $digitalCommons;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -76,6 +82,8 @@ final class Bootstrap
         $this->dashboard = new DashboardApi($this->content, $this->config);
         $this->observability = new ObservabilityApi($this->content, $this->config);
         $this->siteAdmin = new SiteAdminApi($this->sites, $this->content);
+        $this->reputation = new ReputationApi($this->content, $this->config);
+        $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -89,6 +97,8 @@ final class Bootstrap
             $this->dashboard,
             $this->observability,
             $this->siteAdmin,
+            $this->reputation,
+            $this->digitalCommons,
         );
     }
 }

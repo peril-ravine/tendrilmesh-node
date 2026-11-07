@@ -161,6 +161,81 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_website_requests_status ON website_requests (status, id)');
+
+        if (! in_array('reputation_score', $userColumns, true)) {
+            $this->db->exec('ALTER TABLE users ADD COLUMN reputation_score REAL NOT NULL DEFAULT 0');
+        }
+        if (! in_array('last_activity', $userColumns, true)) {
+            $this->db->exec("ALTER TABLE users ADD COLUMN last_activity TEXT");
+        }
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS reputation_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                score_change REAL NOT NULL,
+                previous_score REAL NOT NULL,
+                new_score REAL NOT NULL,
+                reason TEXT NOT NULL,
+                changed_by TEXT,
+                metadata TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_reputation_history_user ON reputation_history (user_id, id DESC)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS trust_relationships (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                peer1_id INTEGER NOT NULL,
+                peer2_id INTEGER NOT NULL,
+                trust_level REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                signature TEXT NOT NULL,
+                established_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_verified TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (peer1_id, peer2_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_trust_relationships_peer ON trust_relationships (peer1_id, peer2_id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS dc_resources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL DEFAULT 'file',
+                category TEXT,
+                description TEXT,
+                license TEXT,
+                permission_level TEXT NOT NULL DEFAULT 'public',
+                tags TEXT NOT NULL DEFAULT '[]',
+                rating_avg REAL NOT NULL DEFAULT 0,
+                rating_count INTEGER NOT NULL DEFAULT 0,
+                downloads INTEGER NOT NULL DEFAULT 0,
+                file_path TEXT,
+                original_name TEXT,
+                file_size INTEGER,
+                mime TEXT,
+                status TEXT NOT NULL DEFAULT 'published',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_dc_resources_type ON dc_resources (type, status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS dc_ratings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                rating INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (resource_id, user_id)
+            )
+        SQL);
     }
 
     /**
@@ -460,12 +535,16 @@ final class ContentStore
     public function findUser(int $id): ?array
     {
         $stmt = $this->db->prepare(
-            'SELECT id, name, email, role, avatar_path, created_at, updated_at FROM users WHERE id = :id'
+            'SELECT id, name, email, role, avatar_path, reputation_score, last_activity, created_at, updated_at FROM users WHERE id = :id'
         );
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['reputation_score'] = (float) ($row['reputation_score'] ?? 0.0);
 
-        return $row === false ? null : $row;
+        return $row;
     }
 
     /** @return array<string, mixed>|null */
@@ -1106,6 +1185,426 @@ final class ContentStore
         return $this->db->query(
             'SELECT peer_id, address, reputation_score, first_seen, last_seen FROM peers ORDER BY last_seen DESC'
         )->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // Reputation & trust (P2P widgets)
+    // ------------------------------------------------------------------
+
+    /**
+     * Apply a reputation delta to a user and record the history row.
+     * Score is clamped to [0, 100]. Returns the new score.
+     */
+    public function applyReputationDelta(
+        int $userId,
+        float $delta,
+        string $reason,
+        ?int $changedBy = null,
+        array $metadata = [],
+    ): float {
+        $user = $this->findUser($userId);
+        if ($user === null) {
+            throw new \RuntimeException("User {$userId} not found");
+        }
+
+        $previous = (float) ($user['reputation_score'] ?? 0.0);
+        $newScore = max(0.0, min(100.0, $previous + $delta));
+
+        $this->db->prepare(
+            "UPDATE users SET reputation_score = :score, last_activity = datetime('now'), updated_at = datetime('now') WHERE id = :id"
+        )->execute(['score' => $newScore, 'id' => $userId]);
+
+        $this->db->prepare(
+            'INSERT INTO reputation_history (user_id, score_change, previous_score, new_score, reason, changed_by, metadata)
+             VALUES (:user_id, :change, :prev, :new, :reason, :changed_by, :metadata)'
+        )->execute([
+            'user_id' => $userId,
+            'change' => round($delta, 2),
+            'prev' => round($previous, 2),
+            'new' => round($newScore, 2),
+            'reason' => $reason,
+            'changed_by' => $changedBy !== null ? (string) $changedBy : null,
+            'metadata' => $metadata !== [] ? json_encode($metadata) : null,
+        ]);
+
+        return $newScore;
+    }
+
+    /**
+     * Paginated reputation history for a user, newest first.
+     *
+     * @return array{data: array<int, array<string, mixed>>, total: int, per_page: int, current_page: int, last_page: int}
+     */
+    public function reputationHistoryPage(int $userId, int $perPage = 20, int $page = 1): array
+    {
+        $perPage = max(1, min(100, $perPage));
+        $page = max(1, $page);
+
+        $count = $this->db->prepare('SELECT COUNT(*) AS c FROM reputation_history WHERE user_id = :id');
+        $count->execute(['id' => $userId]);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $stmt = $this->db->prepare(
+            'SELECT id, user_id, score_change, previous_score, new_score, reason, changed_by, metadata, created_at
+             FROM reputation_history WHERE user_id = :id ORDER BY id DESC LIMIT :limit OFFSET :offset'
+        );
+        $stmt->bindValue('id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue('offset', ($page - 1) * $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['score_change'] = (float) $row['score_change'];
+            $row['previous_score'] = (float) $row['previous_score'];
+            $row['new_score'] = (float) $row['new_score'];
+            $row['metadata'] = $row['metadata'] !== null ? json_decode($row['metadata'], true) : null;
+        }
+
+        return [
+            'data' => $rows,
+            'total' => $total,
+            'per_page' => $perPage,
+            'current_page' => $page,
+            'last_page' => max(1, (int) ceil($total / $perPage)),
+        ];
+    }
+
+    /** @return array<string, mixed>|null Relationship between two users regardless of order/status. */
+    public function findTrustRelationship(int $userA, int $userB): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM trust_relationships
+             WHERE (peer1_id = :a AND peer2_id = :b) OR (peer1_id = :b2 AND peer2_id = :a2)
+             ORDER BY id DESC LIMIT 1'
+        );
+        $stmt->execute(['a' => $userA, 'b' => $userB, 'b2' => $userB, 'a2' => $userA]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeTrustRow($row);
+    }
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int, per_page: int, current_page: int, last_page: int} */
+    public function trustRelationshipsForUser(int $userId, string $status = 'active', int $perPage = 20, int $page = 1): array
+    {
+        $perPage = max(1, min(100, $perPage));
+        $page = max(1, $page);
+
+        $count = $this->db->prepare(
+            "SELECT COUNT(*) AS c FROM trust_relationships
+             WHERE (peer1_id = :id OR peer2_id = :id2) AND status = :status"
+        );
+        $count->execute(['id' => $userId, 'id2' => $userId, 'status' => $status]);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $stmt = $this->db->prepare(
+            "SELECT * FROM trust_relationships
+             WHERE (peer1_id = :id OR peer2_id = :id2) AND status = :status
+             ORDER BY established_at DESC LIMIT :limit OFFSET :offset"
+        );
+        $stmt->bindValue('id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue('id2', $userId, PDO::PARAM_INT);
+        $stmt->bindValue('status', $status, PDO::PARAM_STR);
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue('offset', ($page - 1) * $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $rows = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $rows[] = $this->decodeTrustRow($row, $userId);
+        }
+
+        return [
+            'data' => $rows,
+            'total' => $total,
+            'per_page' => $perPage,
+            'current_page' => $page,
+            'last_page' => max(1, (int) ceil($total / $perPage)),
+        ];
+    }
+
+    /** @return array<string, mixed>|null */
+    public function createTrustRelationship(int $peer1Id, int $peer2Id, float $trustLevel, string $signature): ?array
+    {
+        $this->db->prepare(
+            "INSERT INTO trust_relationships (peer1_id, peer2_id, trust_level, signature, established_at, last_verified)
+             VALUES (:p1, :p2, :level, :sig, datetime('now'), datetime('now'))"
+        )->execute(['p1' => $peer1Id, 'p2' => $peer2Id, 'level' => $trustLevel, 'sig' => $signature]);
+
+        return $this->findTrustRelationship($peer1Id, $peer2Id);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findTrustRelationshipById(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM trust_relationships WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeTrustRow($row);
+    }
+
+    public function touchTrustRelationship(int $id): void
+    {
+        $this->db->prepare("UPDATE trust_relationships SET last_verified = datetime('now'), updated_at = datetime('now') WHERE id = :id")
+            ->execute(['id' => $id]);
+    }
+
+    public function setTrustRelationshipStatus(int $id, string $status): void
+    {
+        $this->db->prepare("UPDATE trust_relationships SET status = :status, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['status' => $status, 'id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Digital commons resources
+    // ------------------------------------------------------------------
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int, per_page: int, current_page: int, last_page: int} */
+    public function dcResourcesPage(?string $type = null, ?string $category = null, int $perPage = 20, int $page = 1): array
+    {
+        $perPage = max(1, min(100, $perPage));
+        $page = max(1, $page);
+        $filter = $this->dcResourceFilter($type, $category);
+        $where = $filter['where'];
+        $params = $filter['params'];
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM dc_resources{$where}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $stmt = $this->db->prepare(
+            "SELECT * FROM dc_resources{$where} ORDER BY id DESC LIMIT :limit OFFSET :offset"
+        );
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue('offset', ($page - 1) * $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return [
+            'data' => array_map([$this, 'decodeDcResource'], $stmt->fetchAll(PDO::FETCH_ASSOC)),
+            'total' => $total,
+            'per_page' => $perPage,
+            'current_page' => $page,
+            'last_page' => max(1, (int) ceil($total / $perPage)),
+        ];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function dcSearch(array $filters): array
+    {
+        $where = ["status = 'published'"];
+        $params = [];
+
+        if (! empty($filters['q'])) {
+            $where[] = '(name LIKE :q OR description LIKE :q2)';
+            $params['q'] = '%'.$filters['q'].'%';
+            $params['q2'] = '%'.$filters['q'].'%';
+        }
+        if (! empty($filters['type'])) {
+            $where[] = 'type = :type';
+            $params['type'] = $filters['type'];
+        }
+        if (! empty($filters['tags'])) {
+            $where[] = 'tags LIKE :tags';
+            $params['tags'] = '%"'.str_replace('"', '', (string) $filters['tags']).'"%';
+        }
+        if (! empty($filters['license'])) {
+            $where[] = 'license = :license';
+            $params['license'] = $filters['license'];
+        }
+        if (isset($filters['min_rating'])) {
+            $where[] = 'rating_avg >= :min_rating';
+            $params['min_rating'] = (float) $filters['min_rating'];
+        }
+
+        $sql = 'SELECT * FROM dc_resources WHERE '.implode(' AND ', $where).' ORDER BY rating_avg DESC, downloads DESC LIMIT 50';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map([$this, 'decodeDcResource'], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function dcTrending(int $limit = 10): array
+    {
+        $stmt = $this->db->query(
+            "SELECT * FROM dc_resources WHERE status = 'published'
+             ORDER BY downloads DESC, rating_avg DESC LIMIT ".max(1, min(50, $limit))
+        );
+
+        return array_map([$this, 'decodeDcResource'], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<int, string> */
+    public function dcTags(): array
+    {
+        $tags = [];
+        foreach ($this->db->query("SELECT tags FROM dc_resources WHERE status = 'published'") as $row) {
+            foreach ((array) json_decode((string) $row['tags'], true) as $tag) {
+                $tags[$tag] = ($tags[$tag] ?? 0) + 1;
+            }
+        }
+        arsort($tags);
+
+        return array_map(static fn (string $tag, int $count): array => ['tag' => $tag, 'count' => $count],
+            array_keys($tags), $tags);
+    }
+
+    /** @return array<int, string> */
+    public function dcCategories(): array
+    {
+        $stmt = $this->db->query(
+            "SELECT DISTINCT category FROM dc_resources WHERE status = 'published' AND category IS NOT NULL AND category != '' ORDER BY category"
+        );
+
+        return array_map(static fn (array $row): string => (string) $row['category'], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findDcResource(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM dc_resources WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeDcResource($row);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createDcResource(array $input, ?int $ownerId): int
+    {
+        $this->db->prepare(
+            'INSERT INTO dc_resources (owner_id, name, type, category, description, license, permission_level, tags)
+             VALUES (:owner, :name, :type, :category, :description, :license, :perm, :tags)'
+        )->execute([
+            'owner' => $ownerId,
+            'name' => (string) ($input['name'] ?? 'Untitled'),
+            'type' => (string) ($input['type'] ?? 'file'),
+            'category' => $input['category'] ?? null,
+            'description' => $input['description'] ?? null,
+            'license' => $input['license'] ?? null,
+            'perm' => (string) ($input['permission_level'] ?? 'public'),
+            'tags' => json_encode(array_values(array_map('strval', (array) ($input['tags'] ?? [])))),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @param array<string, mixed> $updates */
+    public function updateDcResource(int $id, array $updates): bool
+    {
+        $allowed = ['name', 'type', 'category', 'description', 'license', 'permission_level', 'status'];
+        $sets = [];
+        $params = ['id' => $id];
+        foreach ($allowed as $col) {
+            if (array_key_exists($col, $updates)) {
+                $sets[] = "{$col} = :{$col}";
+                $params[$col] = $updates[$col];
+            }
+        }
+        if (isset($updates['tags'])) {
+            $sets[] = 'tags = :tags';
+            $params['tags'] = json_encode(array_values(array_map('strval', (array) $updates['tags'])));
+        }
+        if ($sets === []) {
+            return true;
+        }
+
+        $stmt = $this->db->prepare('UPDATE dc_resources SET '.implode(', ', $sets).", updated_at = datetime('now') WHERE id = :id");
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deleteDcResource(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM dc_resources WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function attachDcFile(int $id, string $path, string $originalName, int $size, string $mime): void
+    {
+        $this->db->prepare(
+            "UPDATE dc_resources SET file_path = :path, original_name = :name, file_size = :size, mime = :mime, updated_at = datetime('now') WHERE id = :id"
+        )->execute(['path' => $path, 'name' => $originalName, 'size' => $size, 'mime' => $mime, 'id' => $id]);
+    }
+
+    public function rateDcResource(int $id, int $userId, int $rating): void
+    {
+        $this->db->prepare(
+            'INSERT INTO dc_ratings (resource_id, user_id, rating) VALUES (:rid, :uid, :rating)
+             ON CONFLICT(resource_id, user_id) DO UPDATE SET rating = excluded.rating'
+        )->execute(['rid' => $id, 'uid' => $userId, 'rating' => $rating]);
+
+        $stmt = $this->db->prepare(
+            'SELECT AVG(rating) AS avg, COUNT(*) AS count FROM dc_ratings WHERE resource_id = :id'
+        );
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        $this->db->prepare('UPDATE dc_resources SET rating_avg = :avg, rating_count = :count WHERE id = :id')
+            ->execute(['avg' => round((float) $row['avg'], 2), 'count' => (int) $row['count'], 'id' => $id]);
+    }
+
+    public function incrementDcDownloads(int $id): void
+    {
+        $this->db->prepare('UPDATE dc_resources SET downloads = downloads + 1 WHERE id = :id')
+            ->execute(['id' => $id]);
+    }
+
+    /** @return array{where: string, params: array<string, mixed>} */
+    private function dcResourceFilter(?string $type, ?string $category): array
+    {
+        $where = " WHERE status = 'published'";
+        $params = [];
+        if ($type !== null && $type !== '') {
+            $where .= ' AND type = :type';
+            $params['type'] = $type;
+        }
+        if ($category !== null && $category !== '') {
+            $where .= ' AND category = :category';
+            $params['category'] = $category;
+        }
+
+        return ['where' => $where, 'params' => $params];
+    }
+
+    /** @param array<string, mixed> $row @return array<string, mixed> */
+    private function decodeDcResource(array $row): array
+    {
+        $row['id'] = (int) $row['id'];
+        $row['owner_id'] = $row['owner_id'] !== null ? (int) $row['owner_id'] : null;
+        $row['tags'] = json_decode((string) $row['tags'], true) ?: [];
+        $row['rating_avg'] = (float) $row['rating_avg'];
+        $row['rating_count'] = (int) $row['rating_count'];
+        $row['downloads'] = (int) $row['downloads'];
+        $row['file_size'] = $row['file_size'] !== null ? (int) $row['file_size'] : null;
+
+        return $row;
+    }
+
+    /** @param array<string, mixed> $row @return array<string, mixed> */
+    private function decodeTrustRow(array $row, ?int $viewerId = null): array
+    {
+        $row['id'] = (int) $row['id'];
+        $row['peer1_id'] = (int) $row['peer1_id'];
+        $row['peer2_id'] = (int) $row['peer2_id'];
+        $row['trust_level'] = (float) $row['trust_level'];
+
+        $peerId = $viewerId !== null && $row['peer1_id'] === $viewerId ? $row['peer2_id'] : $row['peer1_id'];
+        $peer = $this->findUser($peerId);
+        $row['peer'] = $peer === null ? null : [
+            'id' => (int) $peer['id'],
+            'name' => $peer['name'],
+            'reputation_score' => (float) ($peer['reputation_score'] ?? 0.0),
+        ];
+
+        return $row;
     }
 
     /** @param array<string, mixed> $item */

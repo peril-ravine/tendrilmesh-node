@@ -6,7 +6,9 @@ namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
@@ -37,6 +39,8 @@ final class Kernel
         private readonly ?DashboardApi $dashboard = null,
         private readonly ?ObservabilityApi $observability = null,
         private readonly ?SiteAdminApi $siteAdmin = null,
+        private readonly ?ReputationApi $reputation = null,
+        private readonly ?DigitalCommonsApi $digitalCommons = null,
     ) {}
 
     /**
@@ -169,6 +173,53 @@ final class Kernel
             $result = $this->siteAdmin->wizardSubmit(is_array($input) ? $input : [], $ip);
 
             return Response::json($result['body'], $result['status']);
+        }
+
+        // Digital commons file download (browser-opened URL; accepts
+        // ?token= since a plain navigation can't send Authorization).
+        if ($this->digitalCommons !== null
+            && $method === 'GET'
+            && preg_match('#^/api/digital-commons/resources/(\d+)/download$#', $path, $m)) {
+            $token = $query['token'] ?? null;
+            $authHeader = $authorization
+                ?? (is_string($token) && $token !== '' ? 'Bearer '.$token : null);
+            $actor = $this->auth?->actor($authHeader);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $file = $this->digitalCommons->downloadFile((int) $m[1]);
+            if ($file === null) {
+                return Response::json(['error' => 'Not found'], 404);
+            }
+
+            return Response::file($file['path'], $file['mime']);
+        }
+
+        // Digital commons API: /api/digital-commons/*
+        if ($this->digitalCommons !== null && str_starts_with($path, '/api/digital-commons/')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->digitalCommons->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->auth?->actor($authorization),
+                $files
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Reputation & trust API: /api/reputation/* + /api/trust/*
+        // (backs the reputation_trust dashboard widget; auth enforced inside)
+        if ($this->reputation !== null
+            && (str_starts_with($path, '/api/reputation/') || str_starts_with($path, '/api/trust/'))) {
+            $input = json_decode($rawBody, true);
+            $result = $this->reputation->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->auth?->actor($authorization)
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
         }
 
         // User auth API: /api/auth/{register,login,refresh,logout,me,profile}

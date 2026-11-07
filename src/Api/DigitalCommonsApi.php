@@ -1,0 +1,340 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentStore;
+
+/**
+ * Digital commons API backing the digital_commons dashboard widget.
+ *
+ * Covers the routes the widget actually calls: resource browse/search/
+ * CRUD, file upload/download, rating, share, and tag/category/trending
+ * listings. Access requires reputation >= 10 (admins and service tokens
+ * bypass), matching the trellis-control enforcement.
+ */
+final class DigitalCommonsApi
+{
+    private const MIN_REPUTATION = 10.0;
+
+    private const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+    public function __construct(
+        private readonly ContentStore $store,
+        private readonly NodeConfig $config,
+    ) {}
+
+    /**
+     * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
+     * @param  array<string, mixed>  $files
+     * @return array{status: int, body: mixed}|null  null when the path is not ours
+     */
+    public function handle(
+        string $method,
+        string $path,
+        array $query,
+        array $input,
+        ?array $actor,
+        array $files = [],
+    ): ?array {
+        if (! str_starts_with($path, '/api/digital-commons/')) {
+            return null;
+        }
+
+        $rest = substr($path, strlen('/api/digital-commons/'));
+
+        // Public-ish listings still require an actor with sufficient reputation.
+        $denied = $this->accessCheck($actor);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        return match (true) {
+            $rest === 'resources' && $method === 'GET' => $this->listResources($query),
+            $rest === 'resources' && $method === 'POST' => $this->createResource($input, $actor),
+            $rest === 'search' && $method === 'GET' => $this->search($query),
+            $rest === 'trending' && $method === 'GET' => $this->trending(),
+            $rest === 'tags' && $method === 'GET' => $this->tags(),
+            $rest === 'categories' && $method === 'GET' => $this->categories(),
+            $rest === 'groups' && $method === 'GET' => $this->groups(),
+            $rest === 'groups' && $method === 'POST' => $this->createGroup($input, $actor),
+            default => $this->resourceAction($method, $rest, $input, $actor, $files),
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Collections
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed} */
+    private function listResources(array $query): array
+    {
+        return ['status' => 200, 'body' => $this->store->dcResourcesPage(
+            isset($query['type']) ? (string) $query['type'] : null,
+            isset($query['category']) ? (string) $query['category'] : null,
+            (int) ($query['per_page'] ?? 20),
+            (int) ($query['page'] ?? 1),
+        )];
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function createResource(array $input, ?array $actor): array
+    {
+        if (($input['name'] ?? '') === '' || ($input['type'] ?? '') === '') {
+            return ['status' => 422, 'body' => ['error' => 'name and type are required']];
+        }
+
+        $id = $this->store->createDcResource($input, $actor['user_id'] ?? null);
+
+        return ['status' => 201, 'body' => $this->store->findDcResource($id)];
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function search(array $query): array
+    {
+        $filters = [];
+        foreach (['q', 'type', 'tags', 'license', 'min_rating'] as $key) {
+            if (isset($query[$key]) && $query[$key] !== '') {
+                $filters[$key] = $query[$key];
+            }
+        }
+
+        return ['status' => 200, 'body' => ['results' => $this->store->dcSearch($filters)]];
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function trending(): array
+    {
+        return ['status' => 200, 'body' => ['trending' => $this->store->dcTrending()]];
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function tags(): array
+    {
+        return ['status' => 200, 'body' => ['tags' => $this->store->dcTags()]];
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function categories(): array
+    {
+        return ['status' => 200, 'body' => ['categories' => $this->store->dcCategories()]];
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function groups(): array
+    {
+        return ['status' => 200, 'body' => ['groups' => []]];
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function createGroup(array $input, ?array $actor): array
+    {
+        if (($input['name'] ?? '') === '') {
+            return ['status' => 422, 'body' => ['error' => 'name is required']];
+        }
+
+        return ['status' => 501, 'body' => ['error' => 'Groups are not supported by this node yet']];
+    }
+
+    // ------------------------------------------------------------------
+    // Single resource actions: /resources/{id}[/upload|/download|/rate|/share|...]
+    // ------------------------------------------------------------------
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $files
+     * @return array{status: int, body: mixed}
+     */
+    private function resourceAction(string $method, string $rest, array $input, ?array $actor, array $files): array
+    {
+        if (! preg_match('#^resources/(\d+)(?:/([a-z-]+))?$#', $rest, $m)) {
+            return ['status' => 404, 'body' => ['error' => 'Not found']];
+        }
+
+        $id = (int) $m[1];
+        $action = $m[2] ?? '';
+        $resource = $this->store->findDcResource($id);
+
+        if ($resource === null) {
+            return ['status' => 404, 'body' => ['error' => 'Resource not found']];
+        }
+
+        return match (true) {
+            $action === '' && $method === 'GET' => ['status' => 200, 'body' => $resource],
+            $action === '' && $method === 'PUT' => $this->updateResource($id, $input, $actor, $resource),
+            $action === '' && $method === 'DELETE' => $this->deleteResource($id, $actor, $resource),
+            $action === 'upload' && $method === 'POST' => $this->upload($id, $files),
+            $action === 'rate' && $method === 'POST' => $this->rate($id, $input, $actor),
+            $action === 'share' && $method === 'POST' => $this->share($id, $resource),
+            $action === 'permissions' => ['status' => 200, 'body' => ['permissions' => $resource['permission_level']]],
+            default => ['status' => 404, 'body' => ['error' => 'Not found']],
+        };
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $resource
+     * @return array{status: int, body: mixed}
+     */
+    private function updateResource(int $id, array $input, ?array $actor, array $resource): array
+    {
+        if (! $this->canModify($actor, $resource)) {
+            return ['status' => 403, 'body' => ['error' => 'Forbidden']];
+        }
+
+        $this->store->updateDcResource($id, $input);
+
+        return ['status' => 200, 'body' => $this->store->findDcResource($id)];
+    }
+
+    /**
+     * @param  array<string, mixed>  $resource
+     * @return array{status: int, body: mixed}
+     */
+    private function deleteResource(int $id, ?array $actor, array $resource): array
+    {
+        if (! $this->canModify($actor, $resource)) {
+            return ['status' => 403, 'body' => ['error' => 'Forbidden']];
+        }
+
+        $this->store->deleteDcResource($id);
+
+        return ['status' => 200, 'body' => ['deleted' => true]];
+    }
+
+    /** @param array<string, mixed> $files @return array{status: int, body: mixed} */
+    private function upload(int $id, array $files): array
+    {
+        $file = $files['file'] ?? null;
+        if (! is_array($file) || empty($file['tmp_name']) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            return ['status' => 422, 'body' => ['error' => 'No file uploaded']];
+        }
+
+        $size = (int) ($file['size'] ?? 0);
+        if ($size > self::MAX_UPLOAD_BYTES) {
+            return ['status' => 422, 'body' => ['error' => 'File exceeds 50MB limit']];
+        }
+
+        $dir = rtrim($this->config->storagePath, '/').'/dc-files';
+        if (! is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+
+        $safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', basename((string) ($file['name'] ?? 'file')));
+        $storedName = $id.'-'.bin2hex(random_bytes(6)).'-'.$safeName;
+        $target = $dir.'/'.$storedName;
+
+        if (! move_uploaded_file((string) $file['tmp_name'], $target) && ! rename((string) $file['tmp_name'], $target)) {
+            return ['status' => 500, 'body' => ['error' => 'Failed to store file']];
+        }
+
+        $mime = (string) ($file['type'] ?? 'application/octet-stream');
+        $this->store->attachDcFile($id, $storedName, (string) ($file['name'] ?? $safeName), $size, $mime);
+
+        return ['status' => 200, 'body' => $this->store->findDcResource($id)];
+    }
+
+    /**
+     * Resolve a resource's stored file for download. Returns null when the
+     * resource has no file.
+     *
+     * @return array{path: string, mime: string, name: string}|null
+     */
+    public function downloadFile(int $id): ?array
+    {
+        $resource = $this->store->findDcResource($id);
+        if ($resource === null || empty($resource['file_path'])) {
+            return null;
+        }
+
+        $path = rtrim($this->config->storagePath, '/').'/dc-files/'.$resource['file_path'];
+        if (! is_file($path)) {
+            return null;
+        }
+
+        $this->store->incrementDcDownloads($id);
+
+        return [
+            'path' => $path,
+            'mime' => (string) ($resource['mime'] ?? 'application/octet-stream'),
+            'name' => (string) ($resource['original_name'] ?? basename($path)),
+        ];
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function rate(int $id, array $input, ?array $actor): array
+    {
+        $rating = $input['rating'] ?? null;
+        if (! is_int($rating) && ! (is_string($rating) && ctype_digit($rating))) {
+            return ['status' => 422, 'body' => ['error' => 'rating (1-5) is required']];
+        }
+        $rating = (int) $rating;
+        if ($rating < 1 || $rating > 5) {
+            return ['status' => 422, 'body' => ['error' => 'rating must be between 1 and 5']];
+        }
+
+        $this->store->rateDcResource($id, (int) ($actor['user_id'] ?? 0), $rating);
+
+        return ['status' => 200, 'body' => ['rated' => true, 'rating' => $rating]];
+    }
+
+    /** @param array<string, mixed> $resource @return array{status: int, body: mixed} */
+    private function share(int $id, array $resource): array
+    {
+        return ['status' => 200, 'body' => [
+            'resource' => $resource,
+            'share_url' => '/api/digital-commons/resources/'.$id,
+            'shared_at' => date('c'),
+        ]];
+    }
+
+    // ------------------------------------------------------------------
+    // Access control
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed}|null */
+    private function accessCheck(?array $actor): ?array
+    {
+        if ($actor === null) {
+            return ['status' => 401, 'body' => ['error' => 'Unauthenticated']];
+        }
+
+        if ($this->isPrivileged($actor)) {
+            return null;
+        }
+
+        $user = $actor['user_id'] !== null ? $this->store->findUser((int) $actor['user_id']) : null;
+        $score = (float) ($user['reputation_score'] ?? 0.0);
+        if ($score < self::MIN_REPUTATION) {
+            return ['status' => 403, 'body' => ['error' => 'Reputation score too low for digital commons access. Required: 10.0']];
+        }
+
+        return null;
+    }
+
+    /** @param array<string, mixed> $actor */
+    private function isPrivileged(array $actor): bool
+    {
+        return ($actor['role'] ?? '') === 'admin'
+            || ($actor['role'] ?? '') === 'superAdmin'
+            || ($actor['kind'] ?? '') === 'service';
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $actor
+     * @param  array<string, mixed>  $resource
+     */
+    private function canModify(?array $actor, array $resource): bool
+    {
+        if ($actor === null) {
+            return false;
+        }
+        if ($this->isPrivileged($actor)) {
+            return true;
+        }
+
+        return $actor['user_id'] !== null && (int) $resource['owner_id'] === (int) $actor['user_id'];
+    }
+}

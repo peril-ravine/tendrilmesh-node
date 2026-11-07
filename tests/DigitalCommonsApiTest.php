@@ -1,0 +1,184 @@
+<?php
+
+declare(strict_types=1);
+
+use GuzzleHttp\Client;
+use Monolog\Handler\NullHandler;
+use Monolog\Logger;
+use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\DigitalCommonsApi;
+use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ReputationApi;
+use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Auth\ApiAuth;
+use Trellis\Node\Auth\AuthService;
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentMerger;
+use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Gossip\GossipClient;
+use Trellis\Node\Http\Kernel;
+use Trellis\Node\Site\SiteConfigStore;
+
+function commonsKernel(): array
+{
+    $storage = sys_get_temp_dir().'/trellis-node-commons-test';
+    @unlink($storage.'/content.sqlite');
+    foreach (glob($storage.'/dc-files/*') ?: [] as $f) {
+        unlink($f);
+    }
+
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'test-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://node.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: $storage,
+    );
+    $store = new ContentStore($storage.'/content.sqlite');
+    $logger = new Logger('test', [new NullHandler]);
+    $auth = new ApiAuth($store);
+    $authService = new AuthService($store);
+
+    $kernel = new Kernel(
+        $config,
+        new AssetServer($config),
+        new GossipClient($config, new Client, $logger),
+        $logger,
+        new SiteConfigStore($config),
+        new ContentMerger($store),
+        $store,
+        $auth,
+        $authService,
+        new DashboardApi($store, $config),
+        new ObservabilityApi($store, $config),
+        null,
+        new ReputationApi($store, $config),
+        new DigitalCommonsApi($store, $config),
+    );
+
+    return [$kernel, $store];
+}
+
+/** Register a user, bump reputation, return [userId, bearerToken]. */
+function commonsUser(Kernel $kernel, ContentStore $store, string $name, string $email, float $score = 15.0): array
+{
+    $response = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => $name, 'email' => $email, 'password' => 'password123']), 'test.dev');
+    $body = json_decode($response->body, true);
+    $id = (int) $body['user']['id'];
+    if ($score > 0) {
+        $store->applyReputationDelta($id, $score, 'admin_adjustment', null, []);
+    }
+
+    return [$id, 'Bearer '.$body['token']];
+}
+
+test('digital commons requires authentication', function () {
+    [$kernel] = commonsKernel();
+
+    expect($kernel->handle('GET', '/api/digital-commons/resources', '', 'test.dev')->status)->toBe(401)
+        ->and($kernel->handle('GET', '/api/digital-commons/trending', '', 'test.dev')->status)->toBe(401);
+});
+
+test('digital commons rejects users below reputation threshold', function () {
+    [$kernel, $store] = commonsKernel();
+    commonsUser($kernel, $store, 'Admin', 'admin-commons@test.dev'); // first user = admin
+    [, $token] = commonsUser($kernel, $store, 'New', 'new@test.dev', 0.0);
+
+    $response = $kernel->handle('GET', '/api/digital-commons/resources', '', 'test.dev', [], null, $token);
+    expect($response->status)->toBe(403);
+});
+
+test('resource CRUD browse search rate and share', function () {
+    [$kernel, $store] = commonsKernel();
+    [$userId, $token] = commonsUser($kernel, $store, 'Member', 'member@test.dev');
+
+    // Create
+    $create = $kernel->handle('POST', '/api/digital-commons/resources',
+        json_encode(['name' => 'Mixtape', 'type' => 'audio', 'category' => 'music',
+            'description' => 'First tape', 'license' => 'CC-BY', 'tags' => ['music', 'tape']]),
+        'test.dev', [], null, $token);
+    $created = json_decode($create->body, true);
+    expect($create->status)->toBe(201)
+        ->and($created['name'])->toBe('Mixtape')
+        ->and($created['owner_id'])->toBe($userId)
+        ->and($created['tags'])->toBe(['music', 'tape']);
+
+    $id = $created['id'];
+
+    // List + filters
+    $list = $kernel->handle('GET', '/api/digital-commons/resources', '', 'test.dev',
+        ['type' => 'audio'], null, $token);
+    $listBody = json_decode($list->body, true);
+    expect($listBody['total'])->toBe(1);
+
+    // Search
+    $search = $kernel->handle('GET', '/api/digital-commons/search', '', 'test.dev',
+        ['q' => 'Mixtape'], null, $token);
+    expect(json_decode($search->body, true)['results'])->toHaveCount(1);
+
+    // Tags + categories + trending
+    $tags = $kernel->handle('GET', '/api/digital-commons/tags', '', 'test.dev', [], null, $token);
+    expect(json_decode($tags->body, true)['tags'])->toContain(['tag' => 'music', 'count' => 1]);
+    $cats = $kernel->handle('GET', '/api/digital-commons/categories', '', 'test.dev', [], null, $token);
+    expect(json_decode($cats->body, true)['categories'])->toContain('music');
+    $trending = $kernel->handle('GET', '/api/digital-commons/trending', '', 'test.dev', [], null, $token);
+    expect(json_decode($trending->body, true)['trending'])->toHaveCount(1);
+
+    // Rate twice (upsert) then check average
+    $kernel->handle('POST', "/api/digital-commons/resources/{$id}/rate", '{"rating":5}', 'test.dev', [], null, $token);
+    $kernel->handle('POST', "/api/digital-commons/resources/{$id}/rate", '{"rating":3}', 'test.dev', [], null, $token);
+    $resource = $kernel->handle('GET', "/api/digital-commons/resources/{$id}", '', 'test.dev', [], null, $token);
+    $resourceBody = json_decode($resource->body, true);
+    expect($resourceBody['rating_avg'])->toEqual(3.0)
+        ->and($resourceBody['rating_count'])->toBe(1);
+
+    // Share
+    $share = $kernel->handle('POST', "/api/digital-commons/resources/{$id}/share", '{}', 'test.dev', [], null, $token);
+    expect(json_decode($share->body, true)['share_url'])->toBe("/api/digital-commons/resources/{$id}");
+
+    // Another user cannot delete it; owner can
+    [, $otherToken] = commonsUser($kernel, $store, 'Other', 'other@test.dev');
+    $denied = $kernel->handle('DELETE', "/api/digital-commons/resources/{$id}", '', 'test.dev', [], null, $otherToken);
+    expect($denied->status)->toBe(403);
+
+    $deleted = $kernel->handle('DELETE', "/api/digital-commons/resources/{$id}", '', 'test.dev', [], null, $token);
+    expect($deleted->status)->toBe(200);
+});
+
+test('file upload stores the resource file and download serves it', function () {
+    [$kernel, $store] = commonsKernel();
+    [$userId, $token] = commonsUser($kernel, $store, 'Member', 'member2@test.dev');
+
+    $create = $kernel->handle('POST', '/api/digital-commons/resources',
+        json_encode(['name' => 'Demo', 'type' => 'document']), 'test.dev', [], null, $token);
+    $id = json_decode($create->body, true)['id'];
+
+    // Simulate an uploaded file: php -S tests can't use move_uploaded_file, so
+    // write the tmp file ourselves and pass a files array.
+    $tmp = tempnam(sys_get_temp_dir(), 'dc-upload');
+    file_put_contents($tmp, 'hello commons');
+    $files = ['file' => ['name' => 'demo.txt', 'type' => 'text/plain', 'tmp_name' => $tmp, 'size' => 13, 'error' => UPLOAD_ERR_OK]];
+
+    $response = $kernel->handle('POST', "/api/digital-commons/resources/{$id}/upload", '',
+        'test.dev', [], null, $token, $files);
+    $uploaded = json_decode($response->body, true);
+    expect($response->status)->toBe(200)
+        ->and($uploaded['original_name'])->toBe('demo.txt')
+        ->and($uploaded['file_size'])->toBe(13);
+
+    // Download requires auth; ?token= works for browser navigations
+    $denied = $kernel->handle('GET', "/api/digital-commons/resources/{$id}/download", '', 'test.dev');
+    expect($denied->status)->toBe(401);
+
+    $download = $kernel->handle('GET', "/api/digital-commons/resources/{$id}/download", '',
+        'test.dev', ['token' => substr($token, 7)]);
+    expect($download->status)->toBe(200);
+
+    // Downloads counter incremented
+    $resource = $store->findDcResource($id);
+    expect($resource['downloads'])->toBe(1);
+});
