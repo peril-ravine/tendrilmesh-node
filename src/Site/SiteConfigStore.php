@@ -20,6 +20,9 @@ final class SiteConfigStore
     /** @var array<string, array<string, mixed>> */
     private array $cache = [];
 
+    /** @var array<string, object> */
+    private array $objectCache = [];
+
     public function __construct(private readonly NodeConfig $config) {}
 
     /**
@@ -66,6 +69,56 @@ final class SiteConfigStore
         }
 
         return $this->cache[$domain] = $config;
+    }
+
+    /**
+     * Load the site definition preserving the JSON object/array distinction.
+     *
+     * json_decode(..., true) collapses empty objects ({}) into empty arrays,
+     * which re-encode as [] and break the Dart models (e.g. a section's
+     * "config": {}). This variant keeps stdClass objects so API responses
+     * round-trip the definition faithfully.
+     */
+    public function objectForDomain(string $host): object
+    {
+        $domain = $this->domainFor($host);
+
+        if (isset($this->objectCache[$domain])) {
+            return $this->objectCache[$domain];
+        }
+
+        $path = $this->definitionPath($domain);
+        if ($path === null) {
+            throw new \RuntimeException("No site definition found for domain: {$domain}");
+        }
+
+        $config = json_decode((string) file_get_contents($path));
+        if (! $config instanceof \stdClass) {
+            throw new \RuntimeException("Invalid JSON in site definition: {$path}");
+        }
+
+        return $this->objectCache[$domain] = $config;
+    }
+
+    /**
+     * Find a page by route or slug on the object-preserving tree.
+     */
+    public function pageObjectForRoute(object $config, ?string $route): ?object
+    {
+        if ($route === null) {
+            return null;
+        }
+
+        foreach ($config->pages ?? [] as $page) {
+            if (! $page instanceof \stdClass) {
+                continue;
+            }
+            if (($page->route ?? null) === $route || ($page->slug ?? null) === $route) {
+                return $page;
+            }
+        }
+
+        return null;
     }
 
     /**

@@ -69,10 +69,12 @@ final class Kernel
             return Response::json(['status' => 'healthy', 'node' => $this->config->displayName]);
         }
 
-        // Site configuration API consumed by the Dart WASM frontend
+        // Site configuration API consumed by the Dart WASM frontend.
+        // objectForDomain preserves empty JSON objects ({}) — the assoc
+        // decode used for shell rendering would emit them as [].
         if ($method === 'GET' && $path === '/api/site-config') {
             try {
-                return Response::json($this->sites->forDomain($host));
+                return Response::json((array) $this->sites->objectForDomain($host));
             } catch (\Throwable $e) {
                 return Response::json(['error' => $e->getMessage()], 404);
             }
@@ -80,14 +82,16 @@ final class Kernel
 
         if ($method === 'GET' && $path === '/api/page-config') {
             try {
-                $config = $this->sites->forDomain($host);
+                $config = $this->sites->objectForDomain($host);
                 $route = $query['route'] ?? $this->pathFromReferer($referer);
-                $currentPage = $this->sites->pageForRoute($config, is_string($route) ? $route : null);
+                $currentPage = $this->sites->pageObjectForRoute(
+                    $config, is_string($route) ? $route : null
+                );
 
                 return Response::json([
-                    'site' => $config['site'] ?? [],
+                    'site' => $config->site ?? [],
                     'currentPage' => $currentPage,
-                    'pages' => $config['pages'] ?? [],
+                    'pages' => $config->pages ?? [],
                 ]);
             } catch (\Throwable $e) {
                 return Response::json(['error' => $e->getMessage()], 404);

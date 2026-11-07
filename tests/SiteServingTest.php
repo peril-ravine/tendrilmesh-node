@@ -173,3 +173,23 @@ test('kernel answers CORS preflight requests', function () {
 
     expect($response->status)->toBe(204);
 });
+
+test('api responses preserve empty JSON objects', function () {
+    $dir = sys_get_temp_dir().'/trellis-node-site-test/site-definitions';
+    is_dir($dir) or mkdir($dir, 0755, true);
+    file_put_contents("{$dir}/emptyobj.dev.json", json_encode([
+        'site' => ['title' => 'EmptyObj', 'domain' => 'emptyobj.dev'],
+        'pages' => [[
+            'slug' => 'home', 'route' => '/', 'title' => 'Home',
+            'sections' => [[
+                'id' => 's1', 'type' => 'blogList', 'config' => new stdClass, 'content' => ['posts' => []],
+            ]],
+        ]],
+    ]));
+
+    $kernel = testKernel();
+    $body = $kernel->handle('GET', '/api/page-config', '', 'emptyobj.dev', ['route' => '/'])->body;
+
+    // "config": {} must survive as an object, not degrade to []
+    expect($body)->toContain('"config":{}');
+});
