@@ -20,5 +20,8 @@ $body = file_get_contents('php://input') ?: '';
 
 $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
 $referer = $_SERVER['HTTP_REFERER'] ?? null;
+$authorization = $_SERVER['HTTP_AUTHORIZATION']
+    ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
+    ?? null;
 
-$app->kernel->handle($method, $path, $body, $host, $_GET, $referer)->send();
+$app->kernel->handle($method, $path, $body, $host, $_GET, $referer, $authorization)->send();

@@ -9,6 +9,7 @@ use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
@@ -37,6 +38,8 @@ final class Bootstrap
 
     public ContentStore $content;
 
+    public ApiAuth $auth;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -56,6 +59,7 @@ final class Bootstrap
             $this->config->contentDbPath
                 ?? rtrim($this->config->storagePath, '/').'/content.sqlite'
         );
+        $this->auth = new ApiAuth($this->content, $this->config->adminToken);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -64,6 +68,7 @@ final class Bootstrap
             $this->sites,
             new ContentMerger($this->content),
             $this->content,
+            $this->auth,
         );
     }
 }

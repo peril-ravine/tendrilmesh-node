@@ -6,6 +6,7 @@ use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
 use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
@@ -18,8 +19,11 @@ function contentTestStore(): ContentStore
     return new ContentStore(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
 }
 
-function contentTestKernel(ContentStore $store, ?ContentMerger $merger = null): Kernel
-{
+function contentTestKernel(
+    ContentStore $store,
+    ?ContentMerger $merger = null,
+    ?ApiAuth $auth = null,
+): Kernel {
     $config = new NodeConfig(
         controlUrl: 'http://control.test',
         publicKey: 'test-pubkey',
@@ -41,6 +45,7 @@ function contentTestKernel(ContentStore $store, ?ContentMerger $merger = null): 
         new SiteConfigStore($config),
         $merger ?? new ContentMerger($store),
         $store,
+        $auth,
     );
 }
 
@@ -169,4 +174,93 @@ test('kernel page-config merges content into sections', function () {
     $sections = $body['currentPage']['sections'];
     $list = end($sections);
     expect($list['content']['posts'][0]['title'])->toBe('Merged Post');
+});
+
+test('api tokens validate and reject', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+
+    $token = $store->createToken('editor');
+
+    expect($store->validateToken($token))->toBe('editor')
+        ->and($store->validateToken('tr_bogus'))->toBeNull();
+});
+
+test('content writes require a bearer token', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+    $kernel = contentTestKernel($store, null, new ApiAuth($store));
+
+    $response = $kernel->handle(
+        'POST', '/api/content/blog', '{"title":"Nope"}', 'test.dev'
+    );
+
+    expect($response->status)->toBe(401);
+});
+
+test('content write api creates, reads, updates and deletes items', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+    $token = $store->createToken('editor');
+    $auth = new ApiAuth($store);
+    $kernel = contentTestKernel($store, null, $auth);
+    $bearer = 'Bearer '.$token;
+
+    // POST single item
+    $create = $kernel->handle(
+        'POST', '/api/content/blog', '{"title":"Hello World","excerpt":"Hi"}',
+        'test.dev', [], null, $bearer
+    );
+    expect($create->status)->toBe(201);
+
+    // GET single item (public)
+    $item = json_decode(
+        $kernel->handle('GET', '/api/content/blog/hello-world', '', 'test.dev')->body,
+        true
+    );
+    expect($item['title'])->toBe('Hello World');
+
+    // PUT update
+    $update = $kernel->handle(
+        'PUT', '/api/content/blog/hello-world', '{"title":"Hello Again","excerpt":"Yo"}',
+        'test.dev', [], null, $bearer
+    );
+    expect($update->status)->toBe(200)
+        ->and(json_decode($update->body, true)['title'])->toBe('Hello Again');
+
+    // DELETE
+    $delete = $kernel->handle(
+        'DELETE', '/api/content/blog/hello-world', '', 'test.dev', [], null, $bearer
+    );
+    expect($delete->status)->toBe(200)
+        ->and($kernel->handle('GET', '/api/content/blog/hello-world', '', 'test.dev')->status)->toBe(404);
+});
+
+test('content write api accepts batch posts', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+    $token = $store->createToken('editor');
+    $kernel = contentTestKernel($store, null, new ApiAuth($store));
+
+    $response = $kernel->handle(
+        'POST', '/api/content/events',
+        '{"items":[{"name":"Show A"},{"name":"Show B"}]}',
+        'test.dev', [], null, 'Bearer '.$token
+    );
+
+    expect($response->status)->toBe(201)
+        ->and($store->published('events'))->toHaveCount(2);
+});
+
+test('admin env token authenticates writes', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+    $kernel = contentTestKernel($store, null, new ApiAuth($store, 's3cret'));
+
+    $response = $kernel->handle(
+        'POST', '/api/content/blog', '{"title":"Via Admin"}',
+        'test.dev', [], null, 'Bearer s3cret'
+    );
+
+    expect($response->status)->toBe(201);
 });

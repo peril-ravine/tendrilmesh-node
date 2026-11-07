@@ -47,6 +47,15 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_content_collection ON content_items (collection, status, position)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_used_at TEXT
+            )
+        SQL);
     }
 
     /**
@@ -99,14 +108,17 @@ final class ContentStore
 
     /**
      * Insert or update one item. The slug defaults to a slugified title.
+     * Returns the resolved slug.
      *
      * @param  array<string, mixed>  $item
      */
-    public function upsert(string $collection, array $item): void
+    public function upsert(string $collection, array $item, ?string $slug = null): string
     {
-        $slug = $this->slugFor($item);
+        $slug = $slug ?? $this->slugFor($item);
         $status = (string) ($item['status'] ?? 'published');
         $position = (int) ($item['position'] ?? 0);
+
+        $item['slug'] = $slug;
 
         $this->db->prepare(
             'INSERT INTO content_items (collection, slug, status, position, data)
@@ -123,6 +135,8 @@ final class ContentStore
             'position' => $position,
             'data' => json_encode($item, JSON_THROW_ON_ERROR),
         ]);
+
+        return $slug;
     }
 
     /**
@@ -169,6 +183,72 @@ final class ContentStore
         }
 
         return $count;
+    }
+
+    /**
+     * Find one item by collection + slug (any status).
+     */
+    public function find(string $collection, string $slug): ?stdClass
+    {
+        $stmt = $this->db->prepare(
+            'SELECT data FROM content_items WHERE collection = :collection AND slug = :slug'
+        );
+        $stmt->execute(['collection' => $collection, 'slug' => $slug]);
+        $json = $stmt->fetchColumn();
+
+        if ($json === false) {
+            return null;
+        }
+
+        $decoded = json_decode((string) $json);
+
+        return $decoded instanceof stdClass ? $decoded : null;
+    }
+
+    /**
+     * Delete one item by collection + slug.
+     */
+    public function delete(string $collection, string $slug): bool
+    {
+        $stmt = $this->db->prepare(
+            'DELETE FROM content_items WHERE collection = :collection AND slug = :slug'
+        );
+        $stmt->execute(['collection' => $collection, 'slug' => $slug]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Issue a new API token. Returns the raw token — it is shown once and
+     * only its SHA-256 hash is stored.
+     */
+    public function createToken(string $name): string
+    {
+        $token = 'tr_'.bin2hex(random_bytes(24));
+        $this->db->prepare('INSERT INTO api_tokens (name, token_hash) VALUES (:name, :hash)')
+            ->execute(['name' => $name, 'hash' => hash('sha256', $token)]);
+
+        return $token;
+    }
+
+    /**
+     * Validate a raw bearer token against issued tokens. Returns the token
+     * name on success, null otherwise. Updates last_used_at.
+     */
+    public function validateToken(string $token): ?string
+    {
+        $stmt = $this->db->prepare('SELECT id, name FROM api_tokens WHERE token_hash = :hash');
+        $stmt->execute(['hash' => hash('sha256', $token)]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($row === false) {
+            return null;
+        }
+
+        $this->db->prepare('UPDATE api_tokens SET last_used_at = datetime(\'now\') WHERE id = :id')
+            ->execute(['id' => $row['id']]);
+
+        return (string) $row['name'];
     }
 
     /** @param array<string, mixed> $item */

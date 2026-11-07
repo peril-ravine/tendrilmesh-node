@@ -17,9 +17,9 @@ final class Response
     ) {}
 
     /**
-     * @param  array<string, mixed>  $data
+     * @param  mixed  $data  Any json_encode-able value (arrays, stdClass trees)
      */
-    public static function json(array $data, int $status = 200): self
+    public static function json(mixed $data, int $status = 200): self
     {
         return new self($status, 'application/json', json_encode($data, JSON_THROW_ON_ERROR), null);
     }

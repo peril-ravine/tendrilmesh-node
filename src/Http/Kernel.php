@@ -6,6 +6,7 @@ namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
@@ -27,6 +28,7 @@ final class Kernel
         private readonly SiteConfigStore $sites,
         private readonly ?ContentMerger $content = null,
         private readonly ?ContentStore $contentStore = null,
+        private readonly ?ApiAuth $auth = null,
     ) {}
 
     /**
@@ -39,6 +41,7 @@ final class Kernel
         ?string $host = null,
         array $query = [],
         ?string $referer = null,
+        ?string $authorization = null,
     ): Response {
         $host = $host ?? 'localhost';
 
@@ -73,13 +76,12 @@ final class Kernel
             return Response::json(['status' => 'healthy', 'node' => $this->config->displayName]);
         }
 
-        // Public content API: /api/content/{collection}
-        if ($method === 'GET' && preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)$#', $path, $m)) {
-            if ($this->contentStore === null) {
-                return Response::json(['error' => 'Content store unavailable'], 404);
-            }
-
-            return Response::json(['items' => $this->contentStore->published($m[1])]);
+        // Content API: /api/content/{collection}[/{slug}]
+        // GET is public; writes require a bearer token.
+        if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
+            return $this->contentResponse(
+                $method, $m[1], $m[2] ?? null, $rawBody, $authorization
+            );
         }
 
         // Site configuration API consumed by the Dart WASM frontend.
@@ -152,6 +154,78 @@ final class Kernel
         }
 
         return Response::json(['error' => 'Not found'], 404);
+    }
+
+    private function contentResponse(
+        string $method,
+        string $collection,
+        ?string $slug,
+        string $rawBody,
+        ?string $authorization,
+    ): Response {
+        if ($this->contentStore === null) {
+            return Response::json(['error' => 'Content store unavailable'], 404);
+        }
+
+        $store = $this->contentStore;
+
+        if ($method === 'GET') {
+            if ($slug !== null) {
+                $item = $store->find($collection, $slug);
+
+                return $item === null
+                    ? Response::json(['error' => 'Not found'], 404)
+                    : Response::json($item);
+            }
+
+            return Response::json(['items' => $store->published($collection)]);
+        }
+
+        // Writes require auth
+        $actor = $this->auth?->actor($authorization);
+        if ($actor === null) {
+            return Response::json(['error' => 'Unauthorized'], 401);
+        }
+
+        if ($method === 'POST' && $slug === null) {
+            $payload = json_decode($rawBody, true);
+            if (! is_array($payload)) {
+                return Response::json(['error' => 'Invalid JSON body'], 400);
+            }
+
+            // Batch: {"items": [...]} or single item object
+            $items = isset($payload['items']) && is_array($payload['items'])
+                ? $payload['items']
+                : [$payload];
+
+            $slugs = [];
+            foreach ($items as $item) {
+                if (! is_array($item)) {
+                    continue;
+                }
+                $slugs[] = $store->upsert($collection, $item);
+            }
+
+            return Response::json(['ok' => true, 'collection' => $collection, 'slugs' => $slugs], 201);
+        }
+
+        if ($method === 'PUT' && $slug !== null) {
+            $item = json_decode($rawBody, true);
+            if (! is_array($item)) {
+                return Response::json(['error' => 'Invalid JSON body'], 400);
+            }
+            $store->upsert($collection, $item, $slug);
+
+            return Response::json($store->find($collection, $slug) ?? ['slug' => $slug], 200);
+        }
+
+        if ($method === 'DELETE' && $slug !== null) {
+            return $store->delete($collection, $slug)
+                ? Response::json(['ok' => true])
+                : Response::json(['error' => 'Not found'], 404);
+        }
+
+        return Response::json(['error' => 'Method not allowed'], 405);
     }
 
     private function pathFromReferer(?string $referer): ?string
