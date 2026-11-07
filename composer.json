@@ -1,7 +1,7 @@
 {
     "name": "trellistechnologies/trellis-node",
     "description": "Lightweight Trellis mesh node — serves WASM frontends and content-addressed assets, participates in the P2P gossip mesh, and reports metrics to a control server. Plain PHP, deployable to LAMP/VPS/cloud.",
-    "type": "project",
+    "type": "library",
     "license": "proprietary",
     "authors": [
         {
