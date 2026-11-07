@@ -1,0 +1,75 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Response as ResponseFactory;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+use Trellis\Node\Bootstrap;
+use Trellis\Node\Http\Response as NodeResponse;
+
+/**
+ * Bridges Laravel HTTP requests into the Trellis node kernel.
+ *
+ * The node's domain logic (site definitions, content, auth, dashboard,
+ * gossip, observability APIs) lives in the framework-agnostic
+ * Trellis\Node\* services; this controller adapts Laravel requests to the
+ * kernel's signature and converts its Response back to a Symfony one.
+ * Laravel itself provides Reverb broadcasting, queues, and the artisan
+ * toolchain around it.
+ */
+final class NodeBridgeController
+{
+    public function __invoke(Request $request, ?string $any = null)
+    {
+        $kernel = app(Bootstrap::class)->kernel;
+
+        $path = '/'.ltrim($request->path(), '/');
+        if ($path === '/') {
+            $path = '/';
+        }
+
+        $authorization = $request->headers->get('authorization')
+            ?? ($request->bearerToken() ? 'Bearer '.$request->bearerToken() : null);
+
+        // Kernel expects $_FILES-shaped arrays; Symfony gives UploadedFile objects.
+        $files = [];
+        foreach ($request->files->all() as $key => $file) {
+            $files[$key] = [
+                'name' => $file->getClientOriginalName(),
+                'type' => $file->getClientMimeType(),
+                'tmp_name' => $file->getPathname(),
+                'size' => $file->getSize(),
+                'error' => $file->getError(),
+            ];
+        }
+
+        $response = $kernel->handle(
+            $request->method(),
+            $path,
+            $request->getContent(),
+            $request->headers->get('host'),
+            $request->query->all(),
+            $request->headers->get('referer'),
+            $authorization,
+            $files,
+            $request->ip(),
+        );
+
+        return $this->toSymfony($response);
+    }
+
+    private function toSymfony(NodeResponse $response): mixed
+    {
+        $headers = ['Content-Type' => $response->contentType];
+
+        if ($response->filePath !== null) {
+            return new BinaryFileResponse($response->filePath, $response->status, $headers);
+        }
+
+        return ResponseFactory::make($response->body ?? '', $response->status, $headers);
+    }
+}

@@ -1,29 +1,20 @@
 <?php
 
-declare(strict_types=1);
+use Illuminate\Foundation\Application;
+use Illuminate\Http\Request;
 
-use Dotenv\Dotenv;
-use Trellis\Node\Bootstrap;
+define('LARAVEL_START', microtime(true));
 
-require dirname(__DIR__).'/vendor/autoload.php';
-
-// Load .env if present (optional in containerized deployments)
-if (is_file(dirname(__DIR__).'/.env')) {
-    Dotenv::createImmutable(dirname(__DIR__))->safeLoad();
+// Determine if the application is in maintenance mode...
+if (file_exists($maintenance = __DIR__.'/../storage/framework/maintenance.php')) {
+    require $maintenance;
 }
 
-$app = new Bootstrap;
+// Register the Composer autoloader...
+require __DIR__.'/../vendor/autoload.php';
 
-$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-$path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
-$body = file_get_contents('php://input') ?: '';
+// Bootstrap Laravel and handle the request...
+/** @var Application $app */
+$app = require_once __DIR__.'/../bootstrap/app.php';
 
-$host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-$referer = $_SERVER['HTTP_REFERER'] ?? null;
-$authorization = $_SERVER['HTTP_AUTHORIZATION']
-    ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
-    ?? null;
-
-$ip = $_SERVER['REMOTE_ADDR'] ?? null;
-
-$app->kernel->handle($method, $path, $body, $host, $_GET, $referer, $authorization, $_FILES, $ip)->send();
+$app->handleRequest(Request::capture());

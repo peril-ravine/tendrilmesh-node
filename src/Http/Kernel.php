@@ -17,6 +17,7 @@ use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
+use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Site\SiteConfigStore;
 
 /**
@@ -41,6 +42,7 @@ final class Kernel
         private readonly ?SiteAdminApi $siteAdmin = null,
         private readonly ?ReputationApi $reputation = null,
         private readonly ?DigitalCommonsApi $digitalCommons = null,
+        private readonly ?ReverbBroadcaster $realtime = null,
     ) {}
 
     /**
@@ -74,6 +76,18 @@ final class Kernel
                 $ip,
                 $referer,
             );
+
+            // Surface request errors on the server-logs channel for the
+            // log viewer widget (INFO traffic stays in the DB only).
+            if ($response->status >= 400) {
+                $this->realtime?->broadcast('log-emitted', ['server-logs'], [
+                    'timestamp' => date('c'),
+                    'level' => $response->status >= 500 ? 'ERROR' : 'WARNING',
+                    'method' => $method,
+                    'path' => $path,
+                    'status' => $response->status,
+                ]);
+            }
         }
 
         return $response;
@@ -148,6 +162,9 @@ final class Kernel
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->auth?->actor($authorization)
             );
+            if ($method !== 'GET' && $result['status'] < 300) {
+                $this->broadcastConfigUpdated($host);
+            }
 
             return Response::json($result['body'], $result['status']);
         }
@@ -156,7 +173,7 @@ final class Kernel
         // GET is public; writes require a bearer token.
         if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
             return $this->contentResponse(
-                $method, $m[1], $m[2] ?? null, $rawBody, $authorization
+                $method, $m[1], $m[2] ?? null, $rawBody, $authorization, $host
             );
         }
 
@@ -284,6 +301,10 @@ final class Kernel
                 $method, $path, $host, $query, is_array($input) ? $input : [], $actor
             );
             if ($result !== null) {
+                if ($method !== 'GET' && $result['status'] < 300) {
+                    $this->broadcastConfigUpdated($host);
+                }
+
                 return Response::json($result['body'], $result['status']);
             }
         }
@@ -481,6 +502,7 @@ final class Kernel
         ?string $slug,
         string $rawBody,
         ?string $authorization,
+        string $host = 'localhost',
     ): Response {
         if ($this->contentStore === null) {
             return Response::json(['error' => 'Content store unavailable'], 404);
@@ -525,6 +547,8 @@ final class Kernel
                 $slugs[] = $store->upsert($collection, $item);
             }
 
+            $this->broadcastContentUpdated($host, $collection);
+
             return Response::json(['ok' => true, 'collection' => $collection, 'slugs' => $slugs], 201);
         }
 
@@ -534,17 +558,50 @@ final class Kernel
                 return Response::json(['error' => 'Invalid JSON body'], 400);
             }
             $store->upsert($collection, $item, $slug);
+            $this->broadcastContentUpdated($host, $collection);
 
             return Response::json($store->find($collection, $slug) ?? ['slug' => $slug], 200);
         }
 
         if ($method === 'DELETE' && $slug !== null) {
-            return $store->delete($collection, $slug)
+            $deleted = $store->delete($collection, $slug);
+            if ($deleted) {
+                $this->broadcastContentUpdated($host, $collection);
+            }
+
+            return $deleted
                 ? Response::json(['ok' => true])
                 : Response::json(['error' => 'Not found'], 404);
         }
 
         return Response::json(['error' => 'Method not allowed'], 405);
+    }
+
+    /**
+     * Broadcast a content mutation so subscribed frontends/dashboard can
+     * refresh. Channel/event names mirror trellis-control's broadcasts.
+     */
+    private function broadcastContentUpdated(string $host, string $collection): void
+    {
+        $domain = $this->sites->domainFor($host);
+        $this->realtime?->broadcast('content.updated', ["content-updates.{$domain}"], [
+            'collection' => $collection,
+            'ts' => time(),
+        ]);
+    }
+
+    /**
+     * Broadcast a site-config/page mutation (admin writes, section
+     * content) as `config-updated` — the event the dashboard's
+     * site configurator listens for.
+     */
+    private function broadcastConfigUpdated(string $host): void
+    {
+        $domain = $this->sites->domainFor($host);
+        $this->realtime?->broadcast('config-updated', ["site-updates.{$domain}"], [
+            'domain' => $domain,
+            'ts' => time(),
+        ]);
     }
 
     private function pathFromReferer(?string $referer): ?string

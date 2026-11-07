@@ -21,6 +21,7 @@ use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
+use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Reporting\ControlClient;
 use Trellis\Node\Site\SiteConfigStore;
 
@@ -99,6 +100,7 @@ final class Bootstrap
             $this->siteAdmin,
             $this->reputation,
             $this->digitalCommons,
+            ReverbBroadcaster::fromEnv($http, $this->logger),
         );
     }
 }

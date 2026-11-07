@@ -49,6 +49,7 @@ final class SiteShell
         $twitterCard = self::e((string) ($seo['twitterCard'] ?? 'summary_large_image'));
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
+        $wsUrl = self::e(self::reverbWsUrl());
 
         $stylesheets = $app === 'dashboard'
             ? <<<'HTML'
@@ -86,7 +87,7 @@ final class SiteShell
             <link rel="canonical" href="{$canonical}">
             <meta name="robots" content="{$robots}">
             <meta name="api-url" content="{$apiUrl}">
-            <meta name="ws-url" content="">
+            <meta name="ws-url" content="{$wsUrl}">
             <meta name="domain" content="{$host}">
             {$stylesheets}
         </head>
@@ -106,6 +107,27 @@ final class SiteShell
         </body>
         </html>
         HTML;
+    }
+
+    /**
+     * Pusher-protocol WebSocket URL for the configured Reverb server,
+     * matching trellis-control's blade templates. Empty when Reverb
+     * isn't configured — clients then fall back to REST polling.
+     */
+    private static function reverbWsUrl(): string
+    {
+        $env = static fn (string $key, ?string $default = null): ?string => $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key) ?: $default;
+
+        $key = (string) $env('REVERB_APP_KEY', '');
+        if ($key === '') {
+            return '';
+        }
+
+        $scheme = strtolower((string) $env('REVERB_SCHEME', 'http')) === 'https' ? 'wss' : 'ws';
+        $host = (string) $env('REVERB_HOST', 'localhost');
+        $port = (string) $env('REVERB_PORT', '8080');
+
+        return "{$scheme}://{$host}:{$port}/app/{$key}?protocol=7&client=js&version=8.4.0-rc2&flash=false";
     }
 
     private static function e(string $value): string
