@@ -125,6 +125,37 @@ final class SiteConfigStore
     }
 
     /**
+     * Write a brand-new site definition for a domain (e.g. provisioning an
+     * approved website request). Fails if the file already exists.
+     *
+     * @throws \RuntimeException on invalid domain, existing file, or write failure
+     */
+    public function createForDomain(string $domain, object $config): void
+    {
+        $domain = strtolower(trim($domain));
+        if (! preg_match('/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/', $domain)) {
+            throw new \RuntimeException("Invalid domain: {$domain}");
+        }
+
+        $dir = $this->definitionsDir();
+        if (! is_dir($dir) && ! mkdir($dir, 0755, true)) {
+            throw new \RuntimeException("Failed to create definitions dir: {$dir}");
+        }
+
+        $path = "{$dir}/{$domain}.json";
+        if (is_file($path)) {
+            throw new \RuntimeException("Site definition already exists for domain: {$domain}");
+        }
+
+        $json = json_encode($config, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false || file_put_contents($path, $json."\n") === false) {
+            throw new \RuntimeException("Failed to write site definition: {$path}");
+        }
+
+        unset($this->cache[$domain], $this->objectCache[$domain]);
+    }
+
+    /**
      * Find a page by route or slug on the object-preserving tree.
      */
     public function pageObjectForRoute(object $config, ?string $route): ?object

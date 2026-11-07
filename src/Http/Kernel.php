@@ -56,7 +56,7 @@ final class Kernel
     ): Response {
         $start = microtime(true);
         $response = $this->dispatch(
-            $method, $path, $rawBody, $host, $query, $referer, $authorization, $files
+            $method, $path, $rawBody, $host, $query, $referer, $authorization, $files, $ip
         );
 
         // Request log feeds the server-log viewer and traffic analytics.
@@ -88,6 +88,7 @@ final class Kernel
         ?string $referer = null,
         ?string $authorization = null,
         array $files = [],
+        ?string $ip = null,
     ): Response {
         $host = $host ?? 'localhost';
 
@@ -160,6 +161,14 @@ final class Kernel
             return $this->dashboardResponse(
                 $method, $m[1], $m[2] ?? '', $rawBody, $query, $authorization, $files
             );
+        }
+
+        // Public website-request wizard: /api/wizard/submit
+        if ($method === 'POST' && $path === '/api/wizard/submit' && $this->siteAdmin !== null) {
+            $input = json_decode($rawBody, true);
+            $result = $this->siteAdmin->wizardSubmit(is_array($input) ? $input : [], $ip);
+
+            return Response::json($result['body'], $result['status']);
         }
 
         // User auth API: /api/auth/{register,login,refresh,logout,me,profile}

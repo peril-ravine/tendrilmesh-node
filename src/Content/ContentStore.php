@@ -141,6 +141,26 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_section_contents_page ON section_contents (page_slug, section_id, status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS website_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token TEXT NOT NULL UNIQUE,
+                contact_name TEXT NOT NULL,
+                contact_email TEXT NOT NULL,
+                business_name TEXT NOT NULL,
+                website_type TEXT NOT NULL DEFAULT 'single',
+                requested_config TEXT NOT NULL DEFAULT '{}',
+                domain TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                notes TEXT,
+                reviewed_by INTEGER,
+                reviewed_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_website_requests_status ON website_requests (status, id)');
     }
 
     /**
@@ -934,6 +954,121 @@ final class ContentStore
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Website requests ("build a website" wizard + admin review queue)
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input @return array<string, mixed> created row */
+    public function createWebsiteRequest(array $input): array
+    {
+        $token = bin2hex(random_bytes(24));
+        $this->db->prepare(
+            "INSERT INTO website_requests
+                (token, contact_name, contact_email, business_name, website_type, requested_config)
+             VALUES (:token, :contact_name, :contact_email, :business_name, :website_type, :requested_config)"
+        )->execute([
+            'token' => $token,
+            'contact_name' => (string) ($input['contact_name'] ?? ''),
+            'contact_email' => (string) ($input['contact_email'] ?? ''),
+            'business_name' => (string) ($input['business_name'] ?? ''),
+            'website_type' => (string) ($input['website_type'] ?? 'single'),
+            'requested_config' => json_encode($input['requested_config'] ?? new \stdClass, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        return $this->findWebsiteRequest($id) ?? ['id' => $id, 'token' => $token];
+    }
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int, per_page: int, current_page: int, last_page: int} */
+    public function websiteRequestsPage(string $status = 'pending', int $perPage = 20, int $page = 1): array
+    {
+        $perPage = max(1, min($perPage, 100));
+        $page = max(1, $page);
+        $where = $status !== 'all' ? 'WHERE status = :status' : '';
+        $params = $status !== 'all' ? ['status' => $status] : [];
+
+        $countStmt = $this->db->prepare('SELECT COUNT(*) FROM website_requests '.$where);
+        $countStmt->execute($params);
+        $total = (int) $countStmt->fetchColumn();
+
+        $stmt = $this->db->prepare(
+            'SELECT * FROM website_requests '.$where.' ORDER BY id DESC LIMIT :limit OFFSET :offset'
+        );
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue('offset', ($page - 1) * $perPage, PDO::PARAM_INT);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->execute();
+
+        return [
+            'data' => array_map(
+                fn (array $row): array => $this->decodeWebsiteRequestRow($row),
+                $stmt->fetchAll(PDO::FETCH_ASSOC)
+            ),
+            'total' => $total,
+            'per_page' => $perPage,
+            'current_page' => $page,
+            'last_page' => $total > 0 ? (int) ceil($total / $perPage) : 0,
+        ];
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findWebsiteRequest(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM website_requests WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeWebsiteRequestRow($row);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function reviewWebsiteRequest(int $id, string $status, ?string $notes, ?int $reviewerId, ?string $domain = null): ?array
+    {
+        $this->db->prepare(
+            "UPDATE website_requests SET status = :status, notes = :notes,
+                reviewed_by = :reviewer, reviewed_at = datetime('now'),
+                domain = COALESCE(:domain, domain), updated_at = datetime('now')
+             WHERE id = :id"
+        )->execute([
+            'status' => $status,
+            'notes' => $notes,
+            'reviewer' => $reviewerId,
+            'domain' => $domain,
+            'id' => $id,
+        ]);
+
+        return $this->findWebsiteRequest($id);
+    }
+
+    /** Count requests matching method+path from an IP since a SQL interval. */
+    public function countRequestsSince(string $method, string $path, ?string $ip, string $since): int
+    {
+        $sql = "SELECT COUNT(*) FROM request_log
+                WHERE method = :method AND path = :path AND ts >= datetime('now', :since)";
+        $params = ['method' => $method, 'path' => $path, 'since' => $since];
+        if ($ip !== null) {
+            $sql .= ' AND ip = :ip';
+            $params['ip'] = $ip;
+        }
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @param array<string, mixed> $row @return array<string, mixed> */
+    private function decodeWebsiteRequestRow(array $row): array
+    {
+        $row['id'] = (int) $row['id'];
+        $row['reviewed_by'] = $row['reviewed_by'] !== null ? (int) $row['reviewed_by'] : null;
+        $decoded = json_decode((string) $row['requested_config'], true);
+        $row['requested_config'] = is_array($decoded) ? $decoded : [];
+
+        return $row;
     }
 
     /** @param array<string, mixed> $row @return array<string, mixed> */

@@ -77,6 +77,12 @@ final class SiteAdminApi
                     => $this->updatePage($host, rawurldecode($m[1]), $input),
                 $method === 'DELETE' && preg_match('#^/api/admin/pages/([^/]+)$#', $path, $m) === 1
                     => $this->destroyPage($host, rawurldecode($m[1])),
+                $method === 'GET' && $path === '/api/admin/website-requests'
+                    => $this->websiteRequests($query),
+                $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/approve$#', $path, $m) === 1
+                    => $this->approveRequest((int) $m[1], $input, $actor),
+                $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/reject$#', $path, $m) === 1
+                    => $this->rejectRequest((int) $m[1], $input, $actor),
                 default => null,
             };
         } catch (\RuntimeException $e) {
@@ -337,6 +343,222 @@ final class SiteAdminApi
             }
             $config->site->designTokens = $this->toObject($tokens);
         });
+    }
+
+    // ------------------------------------------------------------------
+    // Website requests (public wizard submit + admin review/provisioning)
+    // ------------------------------------------------------------------
+
+    /**
+     * POST /api/wizard/submit — public, rate-limited to 5/hour per IP
+     * (counted via the request log, mirroring trellis-control's limiter).
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: mixed}
+     */
+    public function wizardSubmit(array $input, ?string $ip): array
+    {
+        if ($this->store->countRequestsSince('POST', '/api/wizard/submit', $ip, '-1 hour') >= 5) {
+            return $this->error('Too many requests. Please try again later.', 429);
+        }
+
+        foreach (['contact_name', 'contact_email', 'business_name'] as $field) {
+            if (($input[$field] ?? '') === '') {
+                return $this->error("{$field} is required", 422);
+            }
+        }
+        if (! filter_var($input['contact_email'], FILTER_VALIDATE_EMAIL)) {
+            return $this->error('contact_email must be a valid email', 422);
+        }
+        $type = (string) ($input['website_type'] ?? 'single');
+        if (! in_array($type, ['single', 'cms', 'corporate'], true)) {
+            return $this->error('website_type must be single, cms or corporate', 422);
+        }
+
+        $request = $this->store->createWebsiteRequest($input);
+
+        return $this->ok([
+            'message' => 'Your request has been received. We will be in touch soon.',
+            'token' => $request['token'],
+        ], 201);
+    }
+
+    /** @param array<string, mixed> $query */
+    private function websiteRequests(array $query): array
+    {
+        $status = (string) ($query['status'] ?? 'pending');
+        $perPage = (int) ($query['per_page'] ?? 20);
+        $page = (int) ($query['page'] ?? 1);
+
+        return $this->ok($this->store->websiteRequestsPage($status, $perPage, $page));
+    }
+
+    /** @param array<string, mixed> $input @param array{name: string, user_id: int|null, role: string, kind: string} $actor */
+    private function approveRequest(int $id, array $input, array $actor): array
+    {
+        $request = $this->store->findWebsiteRequest($id);
+        if ($request === null) {
+            return $this->error('Not found', 404);
+        }
+        if (($request['status'] ?? '') !== 'pending') {
+            return $this->error('Request is not pending.', 422);
+        }
+
+        $domain = strtolower(trim((string) ($input['domain'] ?? '')));
+        if ($domain === '') {
+            return $this->error('domain is required', 422);
+        }
+
+        try {
+            $this->sites->createForDomain($domain, $this->siteDefinitionFor($request, $domain));
+        } catch (\RuntimeException $e) {
+            return $this->error($e->getMessage(), 422);
+        }
+
+        $updated = $this->store->reviewWebsiteRequest(
+            $id, 'approved', $input['notes'] ?? null, $actor['user_id'] ?? null, $domain
+        );
+
+        return $this->ok([
+            'request' => $updated,
+            'site' => ['domain' => $domain, 'config_path' => "site-definitions/{$domain}.json"],
+        ]);
+    }
+
+    /** @param array<string, mixed> $input @param array{name: string, user_id: int|null, role: string, kind: string} $actor */
+    private function rejectRequest(int $id, array $input, array $actor): array
+    {
+        $request = $this->store->findWebsiteRequest($id);
+        if ($request === null) {
+            return $this->error('Not found', 404);
+        }
+        if (($request['status'] ?? '') !== 'pending') {
+            return $this->error('Request is not pending.', 422);
+        }
+
+        return $this->ok($this->store->reviewWebsiteRequest(
+            $id, 'rejected', $input['notes'] ?? null, $actor['user_id'] ?? null
+        ));
+    }
+
+    /**
+     * Generate a minimal site definition for an approved request: header +
+     * hero + body + footer on the home page, plus a body page per requested
+     * page name. requested_config.colors feeds colorScheme/designTokens.
+     *
+     * @param  array<string, mixed>  $request
+     */
+    private function siteDefinitionFor(array $request, string $domain): stdClass
+    {
+        $cfg = is_array($request['requested_config'] ?? null) ? $request['requested_config'] : [];
+        $business = (string) $request['business_name'];
+        $colors = is_array($cfg['colors'] ?? null) ? $this->toObject($cfg['colors']) : new stdClass;
+
+        $site = new stdClass;
+        $site->title = $business;
+        $site->description = (string) ($cfg['description'] ?? '');
+        $site->domain = $domain;
+        $site->colorScheme = $colors;
+        $site->designTokens = new stdClass;
+        $site->seo = new stdClass;
+
+        $nav = [];
+        $pages = [];
+
+        $homeSections = $this->generatedSections($business, $cfg, true, $nav);
+        $pages[] = $this->generatedPage('home', 'Home', '/', $homeSections);
+
+        foreach ((array) ($cfg['pages'] ?? []) as $pageName) {
+            if (! is_string($pageName) || trim($pageName) === '') {
+                continue;
+            }
+            $slug = $this->slugify($pageName);
+            if ($slug === '' || $slug === 'home') {
+                continue;
+            }
+            $title = ucfirst($pageName);
+            $nav[] = ['text' => $title, 'link' => "/{$slug}"];
+            $pages[] = $this->generatedPage($slug, $title, "/{$slug}",
+                $this->generatedSections($title, $cfg, false, $nav));
+        }
+
+        // Rebuild header nav now that all pages are known
+        foreach ($pages as $page) {
+            foreach ($page->sections ?? [] as $section) {
+                if (($section->type ?? null) === 'header') {
+                    $section->content = $this->toObject(['navigation' => $nav]);
+                }
+            }
+        }
+
+        $config = new stdClass;
+        $config->site = $site;
+        $config->pages = $pages;
+
+        return $config;
+    }
+
+    /**
+     * @param  array<string, mixed>  $cfg
+     * @param  array<int, array{text: string, link: string}>  $nav
+     * @return array<int, stdClass>
+     */
+    private function generatedSections(string $title, array $cfg, bool $isHome, array &$nav): array
+    {
+        $nav[] = ['text' => $isHome ? 'Home' : $title, 'link' => $isHome ? '/' : '/'. $this->slugify($title)];
+
+        $header = new stdClass;
+        $header->id = 'header-main';
+        $header->type = 'header';
+        $header->config = new stdClass;
+        $header->content = new stdClass;
+
+        $hero = new stdClass;
+        $hero->id = 'hero-main';
+        $hero->type = 'hero';
+        $hero->config = new stdClass;
+        $heroContent = new stdClass;
+        $heroContent->heading = $title;
+        $heroContent->subheading = (string) ($cfg['tagline'] ?? '');
+        $hero->content = $heroContent;
+
+        $body = new stdClass;
+        $body->id = 'body-main';
+        $body->type = 'body';
+        $body->config = new stdClass;
+        $body->content = '<div style="max-width:800px;margin:2rem auto;padding:0 1rem">'
+            .'<h2>'.htmlspecialchars($title).'</h2>'
+            .'<p>'.htmlspecialchars((string) ($cfg['description'] ?? 'Content coming soon.')).'</p></div>';
+
+        $footer = new stdClass;
+        $footer->id = 'footer-main';
+        $footer->type = 'footer';
+        $footer->config = new stdClass;
+        $footerContent = new stdClass;
+        $footerContent->text = '© '.date('Y').' '.$title;
+        $footer->content = $footerContent;
+
+        return [$header, $hero, $body, $footer];
+    }
+
+    /** @param  array<int, stdClass>  $sections */
+    private function generatedPage(string $slug, string $title, string $route, array $sections): stdClass
+    {
+        $page = new stdClass;
+        $page->slug = $slug;
+        $page->title = $title;
+        $page->route = $route;
+        $page->sections = $sections;
+
+        return $page;
+    }
+
+    private function slugify(string $value): string
+    {
+        $slug = strtolower(trim($value));
+        $slug = preg_replace('/[^a-z0-9]+/', '-', $slug) ?? '';
+
+        return trim($slug, '-');
     }
 
     // ------------------------------------------------------------------

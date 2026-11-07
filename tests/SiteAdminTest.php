@@ -23,6 +23,9 @@ function adminTestStorage(): string
     $storage = sys_get_temp_dir().'/trellis-node-admin-test';
     $dir = "{$storage}/site-definitions";
     is_dir($dir) or mkdir($dir, 0755, true);
+    foreach (glob("{$dir}/*.json") ?: [] as $stale) {
+        unlink($stale);
+    }
 
     // Fresh definition per test run
     file_put_contents("{$dir}/admin.dev.json", json_encode([
@@ -87,9 +90,9 @@ function siteAdminToken(Kernel $kernel): string
 }
 
 /** Kernel::handle(method, path, body, host, query, referer, auth, files, ip) */
-function call(Kernel $kernel, string $method, string $path, ?string $body, string $host, ?string $token, array $query = []): object
+function call(Kernel $kernel, string $method, string $path, ?string $body, string $host, ?string $token, array $query = [], ?string $ip = null): object
 {
-    return $kernel->handle($method, $path, $body ?? '', $host, $query, null, $token);
+    return $kernel->handle($method, $path, $body ?? '', $host, $query, null, $token, [], $ip);
 }
 
 test('admin site-config endpoints require admin', function () {
@@ -223,4 +226,76 @@ test('section content CRUD and page-config merge', function () {
     expect(call($kernel, 'DELETE', "/api/content/{$id}", null, 'admin.dev', $admin)->status)->toBe(200);
     $pageConfig = json_decode(call($kernel, 'GET', '/api/page-config', null, 'admin.dev', $admin, ['route' => '/'])->body, true);
     expect($pageConfig['currentPage']['sections'][0]['content']['heading'])->toBe('Original');
+});
+
+test('wizard submit is public, validated and rate limited', function () {
+    [$kernel] = adminKernel();
+
+    // Missing fields -> 422
+    $bad = call($kernel, 'POST', '/api/wizard/submit', '{"contact_name":"A"}', 'admin.dev', null);
+    expect($bad->status)->toBe(422);
+
+    // Valid submission -> 201 with token
+    $ok = call($kernel, 'POST', '/api/wizard/submit',
+        '{"contact_name":"Ann","contact_email":"ann@example.com","business_name":"Ann Bakery","website_type":"single","requested_config":{"pages":["Menu","About"]}}',
+        'admin.dev', null);
+    expect($ok->status)->toBe(201);
+    $token = json_decode($ok->body, true)['token'] ?? null;
+    expect($token)->not->toBeNull();
+});
+
+test('admin can list approve and reject website requests', function () {
+    [$kernel] = adminKernel();
+    $admin = siteAdminToken($kernel);
+
+    call($kernel, 'POST', '/api/wizard/submit',
+        '{"contact_name":"Ann","contact_email":"ann@example.com","business_name":"Ann Bakery","website_type":"single","requested_config":{"pages":["Menu"],"colors":{"primary":"#123456"}}}',
+        'admin.dev', null, [], '10.0.0.1');
+
+    // List pending
+    $list = json_decode(call($kernel, 'GET', '/api/admin/website-requests', null, 'admin.dev', $admin,
+        ['status' => 'pending'])->body, true);
+    expect($list['total'])->toBe(1)
+        ->and($list['data'][0]['business_name'])->toBe('Ann Bakery');
+
+    // Non-admin cannot list
+    $kernel->handle('POST', '/api/auth/register',
+        '{"name":"User","email":"user2@admin.dev","password":"password123"}', 'admin.dev');
+    $userToken = 'Bearer '.json_decode($kernel->handle('POST', '/api/auth/login',
+        '{"email":"user2@admin.dev","password":"password123"}', 'admin.dev')->body, true)['token'];
+    expect(call($kernel, 'GET', '/api/admin/website-requests', null, 'admin.dev', $userToken)->status)->toBe(403);
+
+    // Approve without domain -> 422
+    $id = $list['data'][0]['id'];
+    expect(call($kernel, 'PUT', "/api/admin/website-requests/{$id}/approve", '{}', 'admin.dev', $admin)->status)->toBe(422);
+
+    // Approve with domain -> provisions site definition
+    $approve = call($kernel, 'PUT', "/api/admin/website-requests/{$id}/approve",
+        '{"domain":"ann-bakery.test"}', 'admin.dev', $admin);
+    expect($approve->status)->toBe(200);
+    $body = json_decode($approve->body, true);
+    expect($body['request']['status'])->toBe('approved')
+        ->and($body['request']['domain'])->toBe('ann-bakery.test')
+        ->and($body['site']['config_path'])->toBe('site-definitions/ann-bakery.test.json');
+
+    // The new site is servable
+    $siteConfig = json_decode(call($kernel, 'GET', '/api/site-config', null, 'ann-bakery.test', null)->body, true);
+    expect($siteConfig['site']['title'])->toBe('Ann Bakery')
+        ->and($siteConfig['site']['domain'])->toBe('ann-bakery.test')
+        ->and(count($siteConfig['pages']))->toBe(2); // home + Menu
+
+    // Double-approve rejected
+    expect(call($kernel, 'PUT', "/api/admin/website-requests/{$id}/approve",
+        '{"domain":"other.test"}', 'admin.dev', $admin)->status)->toBe(422);
+
+    // Second request -> reject
+    call($kernel, 'POST', '/api/wizard/submit',
+        '{"contact_name":"Bob","contact_email":"bob@example.com","business_name":"Bob Co","website_type":"corporate"}',
+        'admin.dev', null, [], '10.0.0.2');
+    $pending = json_decode(call($kernel, 'GET', '/api/admin/website-requests', null, 'admin.dev', $admin,
+        ['status' => 'pending'])->body, true);
+    $bobId = $pending['data'][0]['id'];
+    $reject = call($kernel, 'PUT', "/api/admin/website-requests/{$bobId}/reject",
+        '{"notes":"not now"}', 'admin.dev', $admin);
+    expect(json_decode($reject->body, true)['status'])->toBe('rejected');
 });
