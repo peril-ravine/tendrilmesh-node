@@ -1,0 +1,78 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Reporting;
+
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\GuzzleException;
+use Psr\Log\LoggerInterface;
+use Trellis\Node\Config\NodeConfig;
+
+/**
+ * Talks to the Trellis control server: node registration (hello), peer
+ * discovery, and reporting. Includes the single-use nonce required by the
+ * control server's replay protection.
+ */
+final class ControlClient
+{
+    public function __construct(
+        private readonly NodeConfig $config,
+        private readonly Client $http,
+        private readonly LoggerInterface $logger,
+    ) {}
+
+    /**
+     * Announce this node to the control server via POST /api/p2p/hello.
+     *
+     * @return array{ok: bool, peers: array<int, array<string, mixed>>, error: string|null}
+     */
+    public function hello(string $reputationToken): array
+    {
+        try {
+            $response = $this->http->post("{$this->config->controlUrl}/api/p2p/hello", [
+                'json' => [
+                    'public_key' => $this->config->publicKey,
+                    'address' => $this->config->address,
+                    'signed_timestamp' => time(),
+                    'nonce' => bin2hex(random_bytes(16)),
+                    'reputation_token' => $reputationToken,
+                    'display_name' => $this->config->displayName,
+                    'port' => $this->config->port,
+                    'geographic_region' => $this->config->region,
+                ],
+                'timeout' => 10,
+            ]);
+
+            $body = json_decode((string) $response->getBody(), true) ?: [];
+
+            return ['ok' => true, 'peers' => $body['peers'] ?? [], 'error' => null];
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Node hello failed', ['error' => $e->getMessage()]);
+
+            return ['ok' => false, 'peers' => [], 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Fetch the current peer list from the control server.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function fetchPeers(): array
+    {
+        try {
+            $response = $this->http->get("{$this->config->controlUrl}/api/p2p/peers", [
+                'query' => $this->config->region ? ['region' => $this->config->region] : [],
+                'timeout' => 10,
+            ]);
+            $body = json_decode((string) $response->getBody(), true) ?: [];
+
+            return $body['peers'] ?? [];
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Fetch peers failed', ['error' => $e->getMessage()]);
+
+            return [];
+        }
+    }
+}

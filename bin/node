@@ -1,0 +1,61 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Trellis Node CLI.
+ *
+ * Commands:
+ *   register       — announce this node to the control server (POST /p2p/hello)
+ *   gossip:tick    — fetch peers and fan a peer_discovery message (run on a timer)
+ *   peers          — print the current peer list from the control server
+ */
+
+use Dotenv\Dotenv;
+use Trellis\Core\Reputation\ReputationToken;
+use Trellis\Node\Bootstrap;
+
+require dirname(__DIR__).'/vendor/autoload.php';
+
+if (is_file(dirname(__DIR__).'/.env')) {
+    Dotenv::createImmutable(dirname(__DIR__))->safeLoad();
+}
+
+$app = new Bootstrap;
+$command = $argv[1] ?? 'help';
+
+// Nodes that are not yet linked to a user account present a bootstrap
+// reputation token. Bootstrap nodes are trusted at 50.0 per spec.
+$tokenSvc = new ReputationToken($app->config->signingKey);
+$reputationToken = $tokenSvc->generate($app->config->publicKey, 50.0);
+
+switch ($command) {
+    case 'register':
+        $result = $app->control->hello($reputationToken);
+        echo $result['ok']
+            ? "Registered. Known peers: ".count($result['peers'])."\n"
+            : "Registration failed: {$result['error']}\n";
+        exit($result['ok'] ? 0 : 1);
+
+    case 'gossip:tick':
+        $peers = $app->control->fetchPeers();
+        $peerUrls = array_column($peers, 'address');
+        $peerIds = array_map(static fn ($p) => (string) $p['id'], $peers);
+        $contacted = $app->gossip->announce($peerUrls, $peerIds, $reputationToken);
+        echo "Gossip tick: announced to {$contacted} peer(s).\n";
+        exit(0);
+
+    case 'peers':
+        foreach ($app->control->fetchPeers() as $peer) {
+            printf("%-40s rep=%.1f  %s\n", $peer['address'] ?? '?', $peer['reputation_score'] ?? 0, $peer['geographic_region'] ?? '');
+        }
+        exit(0);
+
+    default:
+        echo "Trellis Node CLI\n\nUsage: bin/node <command>\n\n";
+        echo "  register      Announce this node to the control server\n";
+        echo "  gossip:tick   Fetch peers and fan a discovery message\n";
+        echo "  peers         List known peers\n";
+        exit($command === 'help' ? 0 : 1);
+}

@@ -1,0 +1,67 @@
+<?php
+
+declare(strict_types=1);
+
+use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Config\NodeConfig;
+
+function testConfig(): NodeConfig
+{
+    return new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'test-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://node.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-test',
+    );
+}
+
+test('content-addressed path rejects non-sha256 input', function () {
+    $server = new AssetServer(testConfig());
+    expect($server->contentAddressedPath('not-a-hash'))->toBeNull()
+        ->and($server->contentAddressedPath('../etc/passwd'))->toBeNull();
+});
+
+test('content-addressed path returns a stored asset', function () {
+    $dir = sys_get_temp_dir().'/trellis-node-test/assets';
+    is_dir($dir) or mkdir($dir, 0755, true);
+    $content = 'hello world';
+    $hash = hash('sha256', $content);
+    file_put_contents("{$dir}/{$hash}", $content);
+
+    $server = new AssetServer(testConfig());
+    expect($server->contentAddressedPath($hash))->toBe("{$dir}/{$hash}");
+
+    unlink("{$dir}/{$hash}");
+});
+
+test('checksum verification detects tampering', function () {
+    $dir = sys_get_temp_dir().'/trellis-node-test/assets';
+    is_dir($dir) or mkdir($dir, 0755, true);
+    $path = "{$dir}/sample.bin";
+    file_put_contents($path, 'original');
+
+    $server = new AssetServer(testConfig());
+    expect($server->verifyChecksum($path, hash('sha256', 'original')))->toBeTrue()
+        ->and($server->verifyChecksum($path, hash('sha256', 'tampered')))->toBeFalse();
+
+    unlink($path);
+});
+
+test('mime type resolution', function () {
+    $server = new AssetServer(testConfig());
+    expect($server->mimeFor('/a/main.wasm'))->toBe('application/wasm')
+        ->and($server->mimeFor('/a/app.mjs'))->toBe('application/javascript')
+        ->and($server->mimeFor('/a/x.unknown'))->toBe('application/octet-stream');
+});
+
+test('config requires a signing key', function () {
+    // No TRELLIS_SIGNING_KEY in env
+    putenv('TRELLIS_SIGNING_KEY');
+    unset($_ENV['TRELLIS_SIGNING_KEY'], $_SERVER['TRELLIS_SIGNING_KEY']);
+
+    expect(fn () => NodeConfig::fromEnv())->toThrow(RuntimeException::class);
+});
