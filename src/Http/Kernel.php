@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
+use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -31,6 +32,7 @@ final class Kernel
         private readonly ?ContentStore $contentStore = null,
         private readonly ?ApiAuth $auth = null,
         private readonly ?AuthService $authService = null,
+        private readonly ?DashboardApi $dashboard = null,
     ) {}
 
     /**
@@ -44,6 +46,7 @@ final class Kernel
         array $query = [],
         ?string $referer = null,
         ?string $authorization = null,
+        array $files = [],
     ): Response {
         $host = $host ?? 'localhost';
 
@@ -83,6 +86,13 @@ final class Kernel
         if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
             return $this->contentResponse(
                 $method, $m[1], $m[2] ?? null, $rawBody, $authorization
+            );
+        }
+
+        // Dashboard API: /api/{profile,users,assets/user}
+        if (preg_match('#^/api/(profile|users|assets/user)(/.*)?$#', $path, $m)) {
+            return $this->dashboardResponse(
+                $method, $m[1], $m[2] ?? '', $rawBody, $query, $authorization, $files
             );
         }
 
@@ -217,6 +227,83 @@ final class Kernel
 
         return $this->authService?->updateProfile($actor, $input)
             ?? ['status' => 404, 'body' => ['error' => 'Not found']];
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @param  array<string, mixed>  $files
+     */
+    private function dashboardResponse(
+        string $method,
+        string $resource,
+        string $rest,
+        string $rawBody,
+        array $query,
+        ?string $authorization,
+        array $files,
+    ): Response {
+        if ($this->dashboard === null || $this->auth === null) {
+            return Response::json(['error' => 'Not found'], 404);
+        }
+
+        $actor = $this->auth->actor($authorization);
+        if ($actor === null) {
+            return Response::json(['error' => 'Unauthenticated'], 401);
+        }
+
+        $input = json_decode($rawBody, true);
+        $input = is_array($input) ? $input : [];
+        $d = $this->dashboard;
+
+        $result = match (true) {
+            $resource === 'profile' && $method === 'GET' && $rest === '' => $d->profile($actor),
+            $resource === 'profile' && $method === 'POST' && $rest === '/avatar'
+                => $d->avatarUpload($actor, $files['avatar'] ?? []),
+            $resource === 'profile' && $method === 'POST' && $rest === '/avatar/set'
+                => $d->avatarSet($actor, $input),
+            $resource === 'profile' && $method === 'DELETE' && $rest === '/avatar'
+                => $d->avatarDelete($actor),
+            $resource === 'assets/user' && $method === 'GET' && $rest === ''
+                => $d->userAssets($actor, isset($query['asset_type']) ? (string) $query['asset_type'] : null),
+            $resource === 'assets/user' && $method === 'DELETE'
+                && preg_match('#^/(\d+)$#', $rest, $am) === 1
+                => $d->deleteUserAsset($actor, (int) $am[1]),
+            $resource === 'users' && $method === 'GET' && $rest === ''
+                => $d->usersPage($actor, $query),
+            $resource === 'users' && $method === 'POST' && $rest === ''
+                => $d->createUser($actor, $input),
+            $resource === 'users' && $method === 'GET' && $rest === '/profile-schema'
+                => $d->profileSchema(),
+            $resource === 'users' && $rest !== ''
+                => $this->userAction($d, $actor, $method, $rest, $input),
+            default => ['status' => 404, 'body' => ['error' => 'Not found']],
+        };
+
+        return Response::json($result['body'], $result['status']);
+    }
+
+    /** @param array<string, mixed> $actor @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function userAction(
+        DashboardApi $d,
+        array $actor,
+        string $method,
+        string $rest,
+        array $input,
+    ): array {
+        if (preg_match('#^/(\d+)(?:/(role|permissions))?$#', $rest, $m) !== 1) {
+            return ['status' => 404, 'body' => ['error' => 'Not found']];
+        }
+        $id = (int) $m[1];
+        $sub = $m[2] ?? '';
+
+        return match (true) {
+            $method === 'GET' && $sub === 'permissions' => $d->userPermissions($actor, $id),
+            $method === 'PUT' && $sub === 'role' => $d->setUserRole($actor, $id, $input),
+            $method === 'PUT' && $sub === 'permissions' => $d->setUserPermissions($actor, $id, $input),
+            $method === 'PUT' && $sub === '' => $d->updateUser($actor, $id, $input),
+            $method === 'DELETE' && $sub === '' => $d->deleteUser($actor, $id),
+            default => ['status' => 405, 'body' => ['error' => 'Method not allowed']],
+        };
     }
 
     private function bearerToken(?string $authorization): ?string

@@ -24,4 +24,4 @@ $authorization = $_SERVER['HTTP_AUTHORIZATION']
     ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
     ?? null;
 
-$app->kernel->handle($method, $path, $body, $host, $_GET, $referer, $authorization)->send();
+$app->kernel->handle($method, $path, $body, $host, $_GET, $referer, $authorization, $_FILES)->send();

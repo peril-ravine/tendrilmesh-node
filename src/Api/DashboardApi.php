@@ -1,0 +1,332 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentStore;
+
+/**
+ * Dashboard-facing API: profile, user management, and user assets.
+ *
+ * Mirrors the endpoints the shared dashboard widgets call
+ * (/users, /profile, /assets/user, /profile/avatar*) so the WASM
+ * dashboard works against a standalone node. User-management routes
+ * require the admin role; profile/asset routes require any user actor.
+ */
+final class DashboardApi
+{
+    private const ALLOWED_ROLES = ['user', 'admin', 'superAdmin'];
+
+    private const AVATAR_MIMES = [
+        'image/jpeg' => 'jpg',
+        'image/png' => 'png',
+        'image/webp' => 'webp',
+        'image/gif' => 'gif',
+    ];
+
+    public function __construct(
+        private readonly ContentStore $store,
+        private readonly NodeConfig $config,
+    ) {}
+
+    /** @return array{status: int, body: mixed} */
+    private function ok(mixed $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+
+    private function isAdmin(array $actor): bool
+    {
+        return ($actor['role'] ?? '') === 'admin' || ($actor['role'] ?? '') === 'superAdmin';
+    }
+
+    // ------------------------------------------------------------------
+    // Profile
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed} */
+    public function profile(array $actor): array
+    {
+        $userId = $actor['user_id'] ?? null;
+        if ($userId === null) {
+            return $this->ok([
+                'id' => null,
+                'name' => $actor['name'],
+                'email' => null,
+                'role' => $actor['role'],
+            ]);
+        }
+
+        $user = $this->store->findUser((int) $userId);
+        if ($user === null) {
+            return $this->error('User not found.', 404);
+        }
+        $user['avatar_url'] = $user['avatar_path'] ?? null;
+        unset($user['avatar_path']);
+
+        return $this->ok($user);
+    }
+
+    /**
+     * @param  array<string, mixed>  $file  One entry of $_FILES
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function avatarUpload(array $actor, array $file): array
+    {
+        $userId = $actor['user_id'] ?? null;
+        if ($userId === null) {
+            return $this->error('Avatar upload requires a user account.', 403);
+        }
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
+            return $this->error('No file uploaded.');
+        }
+
+        $mime = (string) ($file['type'] ?? '');
+        $ext = self::AVATAR_MIMES[$mime] ?? null;
+        if ($ext === null || ! is_uploaded_file((string) $file['tmp_name'])) {
+            return $this->error('Avatar must be a JPG, PNG, WebP or GIF image.');
+        }
+
+        $dir = rtrim($this->config->storagePath, '/').'/wasm/user-assets';
+        is_dir($dir) or mkdir($dir, 0755, true);
+
+        $filename = "u{$userId}-".bin2hex(random_bytes(6)).".{$ext}";
+        $relPath = "user-assets/{$filename}";
+        move_uploaded_file((string) $file['tmp_name'], "{$dir}/{$filename}");
+
+        $name = (string) ($file['name'] ?? 'avatar');
+        $assetId = $this->store->addUserAsset((int) $userId, $name, $relPath, 'image');
+        $avatarUrl = '/wasm/'.$relPath;
+        $this->store->setAvatarPath((int) $userId, $avatarUrl);
+
+        return $this->ok(['avatar_url' => $avatarUrl, 'asset_id' => $assetId]);
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    public function avatarSet(array $actor, array $input): array
+    {
+        $userId = $actor['user_id'] ?? null;
+        $assetId = (int) ($input['asset_id'] ?? 0);
+        if ($userId === null || $assetId <= 0) {
+            return $this->error('A user account and asset_id are required.', 422);
+        }
+
+        $asset = $this->store->findUserAsset($assetId, (int) $userId);
+        if ($asset === null) {
+            return $this->error('Asset not found.', 404);
+        }
+
+        $avatarUrl = '/wasm/'.$asset['path'];
+        $this->store->setAvatarPath((int) $userId, $avatarUrl);
+
+        return $this->ok(['avatar_url' => $avatarUrl]);
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    public function avatarDelete(array $actor): array
+    {
+        $userId = $actor['user_id'] ?? null;
+        if ($userId === null) {
+            return $this->error('Requires a user account.', 403);
+        }
+        $this->store->setAvatarPath((int) $userId, null);
+
+        return $this->ok(['message' => 'Avatar deleted']);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    public function userAssets(array $actor, ?string $type): array
+    {
+        $userId = $actor['user_id'] ?? null;
+        if ($userId === null) {
+            return $this->error('Requires a user account.', 403);
+        }
+
+        return $this->ok($this->store->userAssets((int) $userId, $type));
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    public function deleteUserAsset(array $actor, int $assetId): array
+    {
+        $userId = $actor['user_id'] ?? null;
+        if ($userId === null) {
+            return $this->error('Requires a user account.', 403);
+        }
+
+        $asset = $this->store->findUserAsset($assetId, (int) $userId);
+        if ($asset === null) {
+            return $this->error('Asset not found.', 404);
+        }
+
+        $this->store->deleteUserAsset($assetId, (int) $userId);
+        $file = rtrim($this->config->storagePath, '/').'/wasm/'.$asset['path'];
+        if (is_file($file)) {
+            unlink($file);
+        }
+        // Clear avatar if it pointed at this asset
+        $user = $this->store->findUser((int) $userId);
+        if (($user['avatar_path'] ?? null) === '/wasm/'.$asset['path']) {
+            $this->store->setAvatarPath((int) $userId, null);
+        }
+
+        return $this->ok(['message' => 'Asset deleted']);
+    }
+
+    // ------------------------------------------------------------------
+    // User management (admin)
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $query @return array{status: int, body: mixed} */
+    public function usersPage(array $actor, array $query): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+
+        return $this->ok($this->store->usersPage(
+            isset($query['search']) ? (string) $query['search'] : null,
+            isset($query['role']) ? (string) $query['role'] : null,
+            (int) ($query['per_page'] ?? 20),
+            (int) ($query['page'] ?? 1),
+        ));
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: array<string, mixed>} */
+    public function createUser(array $actor, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+
+        $name = trim((string) ($input['name'] ?? ''));
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        $password = (string) ($input['password'] ?? '');
+        $role = (string) ($input['role'] ?? 'user');
+
+        if ($name === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return $this->error('Name and a valid email are required.');
+        }
+        if (strlen($password) < 8) {
+            return $this->error('Password must be at least 8 characters.');
+        }
+        if (! in_array($role, self::ALLOWED_ROLES, true)) {
+            return $this->error('Invalid role.');
+        }
+        if ($this->store->findUserByEmail($email) !== null) {
+            return $this->error('That email is already registered.', 422);
+        }
+
+        $id = $this->store->createUser($name, $email, password_hash($password, PASSWORD_DEFAULT), $role);
+
+        return $this->ok($this->store->findUser($id), 201);
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: array<string, mixed>} */
+    public function updateUser(array $actor, int $id, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $target = $this->store->findUser($id);
+        if ($target === null) {
+            return $this->error('User not found.', 404);
+        }
+
+        $updates = [];
+        if (isset($input['name']) && trim((string) $input['name']) !== '') {
+            $updates['name'] = trim((string) $input['name']);
+        }
+        if (isset($input['email'])) {
+            $email = strtolower(trim((string) $input['email']));
+            if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                return $this->error('A valid email is required.');
+            }
+            $existing = $this->store->findUserByEmail($email);
+            if ($existing !== null && (int) $existing['id'] !== $id) {
+                return $this->error('That email is already in use.', 422);
+            }
+            $updates['email'] = $email;
+        }
+        if ($updates !== []) {
+            $this->store->updateUser($id, $updates);
+        }
+
+        return $this->ok($this->store->findUser($id));
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    public function setUserRole(array $actor, int $id, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $role = (string) ($input['role'] ?? '');
+        if (! in_array($role, self::ALLOWED_ROLES, true)) {
+            return $this->error('Invalid role.');
+        }
+        if ($this->store->findUser($id) === null) {
+            return $this->error('User not found.', 404);
+        }
+        $this->store->setUserRole($id, $role);
+
+        return $this->ok($this->store->findUser($id));
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    public function deleteUser(array $actor, int $id): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        if (($actor['user_id'] ?? null) !== null && (int) $actor['user_id'] === $id) {
+            return $this->error('You cannot delete your own account.', 422);
+        }
+        if (! $this->store->deleteUser($id)) {
+            return $this->error('User not found.', 404);
+        }
+
+        return $this->ok(['message' => 'User deleted']);
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    public function userPermissions(array $actor, int $id): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $user = $this->store->findUser($id);
+        if ($user === null) {
+            return $this->error('User not found.', 404);
+        }
+
+        // Role-derived permissions; per-user overrides land here later
+        return $this->ok(['permissions' => [$user['role']]]);
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: array<string, mixed>} */
+    public function setUserPermissions(array $actor, int $id, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        if ($this->store->findUser($id) === null) {
+            return $this->error('User not found.', 404);
+        }
+
+        return $this->ok(['permissions' => $input['permissions'] ?? []]);
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    public function profileSchema(): array
+    {
+        return $this->ok(['profile_fields' => []]);
+    }
+}

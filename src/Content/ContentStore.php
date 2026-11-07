@@ -81,6 +81,26 @@ final class ContentStore
                 $this->db->exec("ALTER TABLE api_tokens ADD COLUMN {$col} {$type}");
             }
         }
+
+        $userColumns = array_column(
+            $this->db->query('PRAGMA table_info(users)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('avatar_path', $userColumns, true)) {
+            $this->db->exec("ALTER TABLE users ADD COLUMN avatar_path TEXT");
+        }
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS user_assets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                asset_type TEXT NOT NULL DEFAULT 'file',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_user_assets_user ON user_assets (user_id)');
     }
 
     /**
@@ -366,9 +386,9 @@ final class ContentStore
      * Create a user. The first registered user becomes admin; everyone
      * else starts as a regular user.
      */
-    public function createUser(string $name, string $email, string $passwordHash): int
+    public function createUser(string $name, string $email, string $passwordHash, ?string $role = null): int
     {
-        $role = $this->userCount() === 0 ? 'admin' : 'user';
+        $role ??= $this->userCount() === 0 ? 'admin' : 'user';
         $this->db->prepare(
             'INSERT INTO users (name, email, password_hash, role) VALUES (:name, :email, :hash, :role)'
         )->execute(['name' => $name, 'email' => $email, 'hash' => $passwordHash, 'role' => $role]);
@@ -380,7 +400,7 @@ final class ContentStore
     public function findUser(int $id): ?array
     {
         $stmt = $this->db->prepare(
-            'SELECT id, name, email, role, created_at, updated_at FROM users WHERE id = :id'
+            'SELECT id, name, email, role, avatar_path, created_at, updated_at FROM users WHERE id = :id'
         );
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -434,6 +454,160 @@ final class ContentStore
         $sets[] = "updated_at = datetime('now')";
         $this->db->prepare('UPDATE users SET '.implode(', ', $sets).' WHERE id = :id')
             ->execute($params);
+    }
+
+    /**
+     * Paginated user list for the admin API. Returns a Laravel-paginator-
+     * shaped array: {data: [...], total, per_page, current_page}.
+     *
+     * @return array{data: array<int, array<string, mixed>>, total: int, per_page: int, current_page: int}
+     */
+    public function usersPage(?string $search, ?string $role, int $perPage, int $page): array
+    {
+        $where = [];
+        $params = [];
+        if ($search !== null && $search !== '') {
+            $where[] = '(name LIKE :search OR email LIKE :search)';
+            $params['search'] = '%'.$search.'%';
+        }
+        if ($role !== null && $role !== '') {
+            $where[] = 'role = :role';
+            $params['role'] = $role;
+        }
+        $whereSql = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $countStmt = $this->db->prepare("SELECT COUNT(*) FROM users {$whereSql}");
+        $countStmt->execute($params);
+        $total = (int) $countStmt->fetchColumn();
+
+        $perPage = max(1, min(100, $perPage));
+        $page = max(1, $page);
+        $offset = ($page - 1) * $perPage;
+
+        $stmt = $this->db->prepare(
+            "SELECT id, name, email, role, avatar_path, created_at, updated_at
+             FROM users {$whereSql} ORDER BY id ASC LIMIT :limit OFFSET :offset"
+        );
+        foreach ($params as $k => $v) {
+            $stmt->bindValue(':'.$k, $v);
+        }
+        $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $data = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $row['avatar_url'] = $row['avatar_path'];
+            unset($row['avatar_path']);
+            $data[] = $row;
+        }
+
+        return [
+            'data' => $data,
+            'total' => $total,
+            'per_page' => $perPage,
+            'current_page' => $page,
+        ];
+    }
+
+    public function setUserRole(int $id, string $role): void
+    {
+        $this->db->prepare("UPDATE users SET role = :role, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['role' => $role, 'id' => $id]);
+    }
+
+    public function deleteUser(int $id): bool
+    {
+        $this->db->prepare('DELETE FROM user_assets WHERE user_id = :id')->execute(['id' => $id]);
+        $this->db->prepare('DELETE FROM api_tokens WHERE user_id = :id')->execute(['id' => $id]);
+        $stmt = $this->db->prepare('DELETE FROM users WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findUserByEmailFull(string $email): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT id, name, email, role, avatar_path, created_at, updated_at FROM users WHERE email = :email'
+        );
+        $stmt->execute(['email' => $email]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function setAvatarPath(int $userId, ?string $path): void
+    {
+        $this->db->prepare("UPDATE users SET avatar_path = :path, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['path' => $path, 'id' => $userId]);
+    }
+
+    /**
+     * Record an uploaded user asset.
+     *
+     * @return int new asset id
+     */
+    public function addUserAsset(int $userId, string $name, string $path, string $assetType = 'file'): int
+    {
+        $this->db->prepare(
+            'INSERT INTO user_assets (user_id, name, path, asset_type) VALUES (:uid, :name, :path, :type)'
+        )->execute(['uid' => $userId, 'name' => $name, 'path' => $path, 'type' => $assetType]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function userAssets(int $userId, ?string $assetType = null): array
+    {
+        $sql = 'SELECT id, name, path, asset_type, created_at FROM user_assets WHERE user_id = :uid';
+        $params = ['uid' => $userId];
+        if ($assetType !== null && $assetType !== '') {
+            $sql .= ' AND asset_type = :type';
+            $params['type'] = $assetType;
+        }
+        $sql .= ' ORDER BY id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        $assets = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $assets[] = [
+                'id' => (int) $row['id'],
+                'name' => $row['name'],
+                'url' => '/wasm/'.$row['path'],
+                'asset_type' => $row['asset_type'],
+                'created_at' => $row['created_at'],
+            ];
+        }
+
+        return $assets;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findUserAsset(int $assetId, int $userId): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT id, name, path, asset_type FROM user_assets WHERE id = :id AND user_id = :uid'
+        );
+        $stmt->execute(['id' => $assetId, 'uid' => $userId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function deleteUserAsset(int $assetId, int $userId): bool
+    {
+        $stmt = $this->db->prepare(
+            'DELETE FROM user_assets WHERE id = :id AND user_id = :uid'
+        );
+        $stmt->execute(['id' => $assetId, 'uid' => $userId]);
+
+        return $stmt->rowCount() > 0;
     }
 
     /** @param array<string, mixed> $item */
