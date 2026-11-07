@@ -83,6 +83,12 @@ final class SiteAdminApi
                     => $this->approveRequest((int) $m[1], $input, $actor),
                 $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/reject$#', $path, $m) === 1
                     => $this->rejectRequest((int) $m[1], $input, $actor),
+                $method === 'GET' && $path === '/api/admin/messages'
+                    => $this->ok($this->store->messagesPage((string) ($query['status'] ?? 'new'))),
+                $method === 'PUT' && preg_match('#^/api/admin/messages/(\d+)/status$#', $path, $m) === 1
+                    => $this->setMessageStatus((int) $m[1], $input),
+                $method === 'GET' && $path === '/api/admin/newsletter-subscribers'
+                    => $this->ok(['subscribers' => $this->store->newsletterSubscribers()]),
                 default => null,
             };
         } catch (\RuntimeException $e) {
@@ -448,6 +454,69 @@ final class SiteAdminApi
      *
      * @param  array<string, mixed>  $request
      */
+    // ------------------------------------------------------------------
+    // Public form endpoints: contact messages + newsletter signup
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input */
+    public function contactSubmit(array $input, ?string $ip): array
+    {
+        if ($this->store->countRequestsSince('POST', '/api/contact', $ip, '-1 hour') >= 10) {
+            return $this->error('Too many messages — please try again later', 429);
+        }
+
+        $name = trim((string) ($input['name'] ?? ''));
+        $email = trim((string) ($input['email'] ?? ''));
+        $body = trim((string) ($input['body'] ?? $input['message'] ?? ''));
+
+        if ($name === '' || $body === '') {
+            return $this->error('name and message are required', 422);
+        }
+        if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            return $this->error('Invalid email address', 422);
+        }
+
+        $id = $this->store->createMessage([
+            'name' => $name,
+            'email' => $email,
+            'subject' => $input['subject'] ?? null,
+            'body' => $body,
+        ]);
+
+        return $this->ok(['ok' => true, 'id' => $id], 201);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function newsletterSubscribe(array $input): array
+    {
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        if ($email === '' || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            return $this->error('A valid email is required', 422);
+        }
+
+        $added = $this->store->subscribeNewsletter([
+            'email' => $email,
+            'name' => $input['name'] ?? null,
+            'source' => $input['source'] ?? 'site',
+        ]);
+
+        return $this->ok(['ok' => true, 'subscribed' => $added]);
+    }
+
+    /** @param array<string, mixed> $input */
+    private function setMessageStatus(int $id, array $input): array
+    {
+        $status = (string) ($input['status'] ?? '');
+        if (! in_array($status, ['new', 'read', 'archived'], true)) {
+            return $this->error('status must be new, read or archived', 422);
+        }
+        if (! $this->store->setMessageStatus($id, $status)) {
+            return $this->error('Message not found', 404);
+        }
+
+        return $this->ok(['ok' => true]);
+    }
+
     private function siteDefinitionFor(array $request, string $domain): stdClass
     {
         $cfg = is_array($request['requested_config'] ?? null) ? $request['requested_config'] : [];

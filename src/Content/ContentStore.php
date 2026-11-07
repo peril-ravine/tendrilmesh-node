@@ -236,6 +236,29 @@ final class ContentStore
                 UNIQUE (resource_id, user_id)
             )
         SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                subject TEXT,
+                body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'new',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                name TEXT,
+                source TEXT NOT NULL DEFAULT 'site',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
     }
 
     /**
@@ -1586,6 +1609,77 @@ final class ContentStore
         $row['file_size'] = $row['file_size'] !== null ? (int) $row['file_size'] : null;
 
         return $row;
+    }
+
+    // ------------------------------------------------------------------
+    // Contact messages & newsletter subscribers
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input */
+    public function createMessage(array $input): int
+    {
+        $this->db->prepare(
+            'INSERT INTO messages (name, email, subject, body) VALUES (:name, :email, :subject, :body)'
+        )->execute([
+            'name' => (string) ($input['name'] ?? ''),
+            'email' => (string) ($input['email'] ?? ''),
+            'subject' => $input['subject'] ?? null,
+            'body' => (string) ($input['body'] ?? $input['message'] ?? ''),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int} */
+    public function messagesPage(string $status = 'new', int $perPage = 50): array
+    {
+        $count = $this->db->prepare('SELECT COUNT(*) AS c FROM messages WHERE status = :status');
+        $count->execute(['status' => $status]);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $stmt = $this->db->prepare(
+            'SELECT * FROM messages WHERE status = :status ORDER BY id DESC LIMIT :limit'
+        );
+        $stmt->bindValue('status', $status, PDO::PARAM_STR);
+        $stmt->bindValue('limit', max(1, min(200, $perPage)), PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    public function setMessageStatus(int $id, string $status): bool
+    {
+        $stmt = $this->db->prepare("UPDATE messages SET status = :status, updated_at = datetime('now') WHERE id = :id");
+        $stmt->execute(['status' => $status, 'id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Subscribe an email; returns false when already subscribed.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function subscribeNewsletter(array $input): bool
+    {
+        $stmt = $this->db->prepare(
+            'INSERT OR IGNORE INTO newsletter_subscribers (email, name, source) VALUES (:email, :name, :source)'
+        );
+        $stmt->execute([
+            'email' => strtolower(trim((string) ($input['email'] ?? ''))),
+            'name' => $input['name'] ?? null,
+            'source' => (string) ($input['source'] ?? 'site'),
+        ]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function newsletterSubscribers(int $limit = 500): array
+    {
+        $stmt = $this->db->query('SELECT * FROM newsletter_subscribers ORDER BY id DESC LIMIT '.max(1, min(1000, $limit)));
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @param array<string, mixed> $row @return array<string, mixed> */

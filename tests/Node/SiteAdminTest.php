@@ -299,3 +299,75 @@ test('admin can list approve and reject website requests', function () {
         '{"notes":"not now"}', 'admin.dev', $admin);
     expect(json_decode($reject->body, true)['status'])->toBe('rejected');
 });
+
+test('contact form submits publicly and admin can review messages', function () {
+    [$kernel] = adminKernel();
+    $admin = siteAdminToken($kernel);
+
+    // Validation: missing fields
+    $bad = call($kernel, 'POST', '/api/contact', '{"name":"A"}', 'admin.dev', null);
+    expect($bad->status)->toBe(422);
+
+    // Bad email rejected
+    $badEmail = call($kernel, 'POST', '/api/contact',
+        '{"name":"A","email":"not-an-email","message":"hi"}', 'admin.dev', null);
+    expect($badEmail->status)->toBe(422);
+
+    // Valid submit (message key accepted too)
+    $ok = call($kernel, 'POST', '/api/contact',
+        '{"name":"Fan","email":"fan@example.com","subject":"Booking","body":"Hello there"}',
+        'admin.dev', null);
+    expect($ok->status)->toBe(201);
+    $id = json_decode($ok->body, true)['id'];
+    expect($id)->toBeInt()->toBeGreaterThan(0);
+
+    // Admin list shows it as new
+    $list = call($kernel, 'GET', '/api/admin/messages', null, 'admin.dev', $admin);
+    expect($list->status)->toBe(200);
+    $body = json_decode($list->body, true);
+    expect($body['total'])->toBe(1);
+    expect($body['data'][0]['email'])->toBe('fan@example.com');
+
+    // Non-admin cannot list
+    expect(call($kernel, 'GET', '/api/admin/messages', null, 'admin.dev', null)->status)->toBeIn([401, 403]);
+
+    // Mark read
+    $upd = call($kernel, 'PUT', "/api/admin/messages/{$id}/status",
+        '{"status":"read"}', 'admin.dev', $admin);
+    expect($upd->status)->toBe(200);
+    expect(call($kernel, 'GET', '/api/admin/messages', null, 'admin.dev', $admin,
+        ['status' => 'read'])->status)->toBe(200);
+    $read = json_decode(call($kernel, 'GET', '/api/admin/messages', null, 'admin.dev', $admin,
+        ['status' => 'new'])->body, true);
+    expect($read['total'])->toBe(0);
+
+    // Invalid status rejected
+    expect(call($kernel, 'PUT', "/api/admin/messages/{$id}/status",
+        '{"status":"bogus"}', 'admin.dev', $admin)->status)->toBe(422);
+});
+
+test('newsletter subscribe dedupes and admin can list subscribers', function () {
+    [$kernel] = adminKernel();
+    $admin = siteAdminToken($kernel);
+
+    // Invalid email
+    expect(call($kernel, 'POST', '/api/newsletter/subscribe',
+        '{"email":"nope"}', 'admin.dev', null)->status)->toBe(422);
+
+    // First subscribe
+    $first = call($kernel, 'POST', '/api/newsletter/subscribe',
+        '{"email":"Fan@Example.com","name":"Fan"}', 'admin.dev', null);
+    expect($first->status)->toBe(200);
+    expect(json_decode($first->body, true)['subscribed'])->toBeTrue();
+
+    // Duplicate (case-insensitive) reports not subscribed
+    $dup = call($kernel, 'POST', '/api/newsletter/subscribe',
+        '{"email":"fan@example.com"}', 'admin.dev', null);
+    expect(json_decode($dup->body, true)['subscribed'])->toBeFalse();
+
+    // Admin list
+    $list = call($kernel, 'GET', '/api/admin/newsletter-subscribers', null, 'admin.dev', $admin);
+    $subs = json_decode($list->body, true)['subscribers'];
+    expect(count($subs))->toBe(1);
+    expect($subs[0]['email'])->toBe('fan@example.com');
+});

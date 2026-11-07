@@ -192,6 +192,22 @@ final class Kernel
             return Response::json($result['body'], $result['status']);
         }
 
+        // Public form endpoints: contact messages + newsletter signup
+        if ($this->siteAdmin !== null) {
+            if ($method === 'POST' && $path === '/api/contact') {
+                $input = json_decode($rawBody, true);
+                $result = $this->siteAdmin->contactSubmit(is_array($input) ? $input : [], $ip);
+
+                return Response::json($result['body'], $result['status']);
+            }
+            if ($method === 'POST' && $path === '/api/newsletter/subscribe') {
+                $input = json_decode($rawBody, true);
+                $result = $this->siteAdmin->newsletterSubscribe(is_array($input) ? $input : []);
+
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
         // Digital commons file download (browser-opened URL; accepts
         // ?token= since a plain navigation can't send Authorization).
         if ($this->digitalCommons !== null
