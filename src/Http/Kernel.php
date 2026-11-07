@@ -6,6 +6,7 @@ namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -33,12 +34,50 @@ final class Kernel
         private readonly ?ApiAuth $auth = null,
         private readonly ?AuthService $authService = null,
         private readonly ?DashboardApi $dashboard = null,
+        private readonly ?ObservabilityApi $observability = null,
     ) {}
 
     /**
      * @param  array<string, mixed>  $query  Query-string parameters ($_GET)
+     * @param  array<string, mixed>  $files  Uploaded files ($_FILES)
      */
     public function handle(
+        string $method,
+        string $path,
+        string $rawBody,
+        ?string $host = null,
+        array $query = [],
+        ?string $referer = null,
+        ?string $authorization = null,
+        array $files = [],
+        ?string $ip = null,
+    ): Response {
+        $start = microtime(true);
+        $response = $this->dispatch(
+            $method, $path, $rawBody, $host, $query, $referer, $authorization, $files
+        );
+
+        // Request log feeds the server-log viewer and traffic analytics.
+        // Static WASM assets are excluded — they're noise, not traffic.
+        if ($this->contentStore !== null && ! str_starts_with($path, '/wasm/')) {
+            $this->contentStore->logRequest(
+                $method,
+                $path,
+                $response->status,
+                (int) round((microtime(true) - $start) * 1000),
+                $ip,
+                $referer,
+            );
+        }
+
+        return $response;
+    }
+
+    /**
+     * @param  array<string, mixed>  $query  Query-string parameters ($_GET)
+     * @param  array<string, mixed>  $files  Uploaded files ($_FILES)
+     */
+    private function dispatch(
         string $method,
         string $path,
         string $rawBody,
@@ -62,6 +101,17 @@ final class Kernel
                 return Response::json(['error' => 'Invalid JSON'], 400);
             }
             $result = $this->gossip->receive($message);
+
+            if ($result['accepted'] && $this->contentStore !== null) {
+                $peerId = $message['from_peer_id'] ?? null;
+                if (is_string($peerId) && $peerId !== '') {
+                    $location = $message['payload']['location'] ?? null;
+                    $this->contentStore->upsertPeer(
+                        $peerId,
+                        is_string($location) ? $location : null
+                    );
+                }
+            }
 
             return Response::json($result, $result['accepted'] ? 200 : 200);
         }
@@ -137,6 +187,19 @@ final class Kernel
                 ]);
             } catch (\Throwable $e) {
                 return Response::json(['error' => $e->getMessage()], 404);
+            }
+        }
+
+        // Observability API: /api/dashboard/logs + /api/admin/* (admin only)
+        if ($this->observability !== null
+            && ($path === '/api/dashboard/logs' || str_starts_with($path, '/api/admin/'))) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $result = $this->observability->handle($method, $path, $query, $actor);
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
             }
         }
 

@@ -101,6 +101,31 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_user_assets_user ON user_assets (user_id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS request_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL DEFAULT (datetime('now')),
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                status INTEGER NOT NULL,
+                level TEXT NOT NULL DEFAULT 'INFO',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                ip TEXT,
+                referrer TEXT
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_request_log_ts ON request_log (ts)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS peers (
+                peer_id TEXT PRIMARY KEY,
+                address TEXT,
+                reputation_score REAL NOT NULL DEFAULT 0,
+                first_seen TEXT NOT NULL DEFAULT (datetime('now')),
+                last_seen TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
     }
 
     /**
@@ -608,6 +633,209 @@ final class ContentStore
         $stmt->execute(['id' => $assetId, 'uid' => $userId]);
 
         return $stmt->rowCount() > 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Request log (observability: server log viewer + traffic analytics)
+    // ------------------------------------------------------------------
+
+    public function logRequest(
+        string $method,
+        string $path,
+        int $status,
+        int $durationMs,
+        ?string $ip = null,
+        ?string $referrer = null,
+    ): void {
+        $level = $status >= 500 ? 'ERROR' : ($status >= 400 ? 'WARNING' : 'INFO');
+        $this->db->prepare(
+            'INSERT INTO request_log (method, path, status, level, duration_ms, ip, referrer)
+             VALUES (:method, :path, :status, :level, :duration_ms, :ip, :referrer)'
+        )->execute([
+            'method' => $method,
+            'path' => $path,
+            'status' => $status,
+            'level' => $level,
+            'duration_ms' => $durationMs,
+            'ip' => $ip,
+            'referrer' => $referrer,
+        ]);
+    }
+
+    /**
+     * Most-recent-first log rows for the server log viewer.
+     *
+     * @return array{logs: array<int, array<string, mixed>>, total: int, page: int, limit: int, pages: int}
+     */
+    public function recentRequestLogs(int $limit = 200, ?string $level = null, int $page = 1): array
+    {
+        $limit = max(1, min($limit, 1000));
+        $page = max(1, $page);
+        $where = '';
+        $params = [];
+        if ($level !== null && $level !== '') {
+            $where = 'WHERE level = :level';
+            $params['level'] = strtoupper($level);
+        }
+
+        $countStmt = $this->db->prepare(
+            'SELECT COUNT(*) FROM request_log '.($level !== null && $level !== '' ? 'WHERE level = :level' : '')
+        );
+        if ($level !== null && $level !== '') {
+            $countStmt->bindValue('level', strtoupper($level));
+        }
+        $countStmt->execute();
+        $total = (int) $countStmt->fetchColumn();
+
+        $stmt = $this->db->prepare(
+            "SELECT ts AS timestamp, level, method, path, status, duration_ms
+             FROM request_log {$where}
+             ORDER BY id DESC LIMIT :limit OFFSET :offset"
+        );
+        $stmt->bindValue('limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue('offset', ($page - 1) * $limit, PDO::PARAM_INT);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->execute();
+
+        return [
+            'logs' => $stmt->fetchAll(PDO::FETCH_ASSOC),
+            'total' => $total,
+            'page' => $page,
+            'limit' => $limit,
+            'pages' => $total > 0 ? (int) ceil($total / $limit) : 0,
+        ];
+    }
+
+    /**
+     * Traffic analytics over the request log. A "pageview" is a GET request
+     * for a non-API, non-asset path; "unique sessions" approximates distinct
+     * client IPs in the window.
+     *
+     * @return array{pageviews: int, unique_sessions: int, top_pages: array<int, array{page_slug: string, views: int}>}
+     */
+    public function analyticsSummary(int $days = 7): array
+    {
+        $days = max(1, min($days, 365));
+        $stmt = $this->db->prepare(
+            "SELECT COUNT(*) AS pageviews, COUNT(DISTINCT ip) AS unique_sessions
+             FROM request_log
+             WHERE method = 'GET' AND status < 400
+               AND path NOT LIKE '/api/%' AND path NOT LIKE '/wasm/%'
+               AND ts >= datetime('now', :since)"
+        );
+        $stmt->execute(['since' => "-{$days} days"]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        return [
+            'pageviews' => (int) ($row['pageviews'] ?? 0),
+            'unique_sessions' => (int) ($row['unique_sessions'] ?? 0),
+            'top_pages' => $this->analyticsPages($days, 5),
+        ];
+    }
+
+    /**
+     * @return array<int, array{page_slug: string, views: int}>
+     */
+    public function analyticsPages(int $days = 30, int $limit = 0): array
+    {
+        $days = max(1, min($days, 365));
+        $sql = "SELECT path AS page_slug, COUNT(*) AS views
+                FROM request_log
+                WHERE method = 'GET' AND status < 400
+                  AND path NOT LIKE '/api/%' AND path NOT LIKE '/wasm/%'
+                  AND ts >= datetime('now', :since)
+                GROUP BY path ORDER BY views DESC";
+        if ($limit > 0) {
+            $sql .= ' LIMIT '.(int) $limit;
+        }
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['since' => "-{$days} days"]);
+
+        return array_map(
+            fn (array $r): array => ['page_slug' => $r['page_slug'], 'views' => (int) $r['views']],
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /**
+     * @return array<int, array{referrer: string, count: int}>
+     */
+    public function analyticsReferrers(int $days = 30): array
+    {
+        $days = max(1, min($days, 365));
+        $stmt = $this->db->prepare(
+            "SELECT referrer, COUNT(*) AS count
+             FROM request_log
+             WHERE referrer IS NOT NULL AND referrer != ''
+               AND ts >= datetime('now', :since)
+             GROUP BY referrer ORDER BY count DESC LIMIT 20"
+        );
+        $stmt->execute(['since' => "-{$days} days"]);
+
+        return array_map(
+            fn (array $r): array => ['referrer' => $r['referrer'], 'count' => (int) $r['count']],
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** Unix timestamp of the oldest logged request, or null when empty. */
+    public function oldestRequestAt(): ?int
+    {
+        $row = $this->db->query('SELECT ts FROM request_log ORDER BY id ASC LIMIT 1')->fetchColumn();
+        $parsed = $row ? strtotime((string) $row) : false;
+
+        return $parsed !== false ? $parsed : null;
+    }
+
+    public function requestCount(): int
+    {
+        return (int) $this->db->query('SELECT COUNT(*) FROM request_log')->fetchColumn();
+    }
+
+    public function requestCountSince(string $since, ?int $minStatus = 200): int
+    {
+        $sql = 'SELECT COUNT(*) FROM request_log WHERE ts >= datetime(\'now\', :since)';
+        if ($minStatus !== null) {
+            $sql .= ' AND status >= :min_status';
+        }
+        $stmt = $this->db->prepare($sql);
+        $stmt->bindValue('since', $since);
+        if ($minStatus !== null) {
+            $stmt->bindValue('min_status', $minStatus, PDO::PARAM_INT);
+        }
+        $stmt->execute();
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    // ------------------------------------------------------------------
+    // Peers (gossip-discovered nodes, for the node monitor widget)
+    // ------------------------------------------------------------------
+
+    public function upsertPeer(string $peerId, ?string $address = null, float $reputationScore = 0.0): void
+    {
+        $this->db->prepare(
+            "INSERT INTO peers (peer_id, address, reputation_score, last_seen)
+             VALUES (:peer_id, :address, :reputation, datetime('now'))
+             ON CONFLICT(peer_id) DO UPDATE SET
+                address = COALESCE(excluded.address, peers.address),
+                reputation_score = MAX(peers.reputation_score, excluded.reputation_score),
+                last_seen = datetime('now')"
+        )->execute([
+            'peer_id' => $peerId,
+            'address' => $address,
+            'reputation' => $reputationScore,
+        ]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function peers(): array
+    {
+        return $this->db->query(
+            'SELECT peer_id, address, reputation_score, first_seen, last_seen FROM peers ORDER BY last_seen DESC'
+        )->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @param array<string, mixed> $item */

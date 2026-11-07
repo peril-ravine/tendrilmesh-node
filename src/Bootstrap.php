@@ -9,6 +9,7 @@ use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -46,6 +47,8 @@ final class Bootstrap
 
     public DashboardApi $dashboard;
 
+    public ObservabilityApi $observability;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -68,6 +71,7 @@ final class Bootstrap
         $this->auth = new ApiAuth($this->content, $this->config->adminToken);
         $this->authService = new AuthService($this->content);
         $this->dashboard = new DashboardApi($this->content, $this->config);
+        $this->observability = new ObservabilityApi($this->content, $this->config);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -79,6 +83,7 @@ final class Bootstrap
             $this->auth,
             $this->authService,
             $this->dashboard,
+            $this->observability,
         );
     }
 }
