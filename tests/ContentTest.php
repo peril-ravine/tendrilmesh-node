@@ -7,6 +7,7 @@ use Monolog\Handler\NullHandler;
 use Monolog\Logger;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
+use Trellis\Node\Auth\AuthService;
 use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
@@ -23,6 +24,7 @@ function contentTestKernel(
     ContentStore $store,
     ?ContentMerger $merger = null,
     ?ApiAuth $auth = null,
+    ?AuthService $authService = null,
 ): Kernel {
     $config = new NodeConfig(
         controlUrl: 'http://control.test',
@@ -46,6 +48,7 @@ function contentTestKernel(
         $merger ?? new ContentMerger($store),
         $store,
         $auth,
+        $authService,
     );
 }
 
@@ -182,7 +185,7 @@ test('api tokens validate and reject', function () {
 
     $token = $store->createToken('editor');
 
-    expect($store->validateToken($token))->toBe('editor')
+    expect($store->validateToken($token)['name'])->toBe('editor')
         ->and($store->validateToken('tr_bogus'))->toBeNull();
 });
 
@@ -263,4 +266,86 @@ test('admin env token authenticates writes', function () {
     );
 
     expect($response->status)->toBe(201);
+});
+
+test('auth register login me refresh logout flow', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+    $kernel = contentTestKernel($store, null, new ApiAuth($store), new AuthService($store));
+
+    // Register — first user becomes admin
+    $reg = $kernel->handle('POST', '/api/auth/register',
+        '{"name":"Ada","email":"ada@test.dev","password":"password123","password_confirmation":"password123"}',
+        'test.dev');
+    $regBody = json_decode($reg->body, true);
+    expect($reg->status)->toBe(201)
+        ->and($regBody['user']['role'])->toBe('admin')
+        ->and($regBody['token'])->toStartWith('tr_')
+        ->and($regBody['refresh_token'])->toStartWith('tr_');
+
+    $access = 'Bearer '.$regBody['token'];
+    $refresh = 'Bearer '.$regBody['refresh_token'];
+
+    // /auth/me with access token
+    $me = json_decode($kernel->handle('GET', '/api/auth/me', '', 'test.dev', [], null, $access)->body, true);
+    expect($me['email'])->toBe('ada@test.dev')->and($me['role'])->toBe('admin');
+
+    // Login again (rotates tokens — the register-issued pair is revoked)
+    $login = json_decode($kernel->handle('POST', '/api/auth/login',
+        '{"email":"ada@test.dev","password":"password123"}', 'test.dev')->body, true);
+    expect($login['user']['name'])->toBe('Ada');
+
+    // The register-issued refresh token is dead after re-login
+    $staleRefresh = $kernel->handle('POST', '/api/auth/refresh', '', 'test.dev', [], null, $refresh);
+    expect($staleRefresh->status)->toBe(401);
+
+    // Refresh rotates the login-issued pair
+    $loginRefresh = 'Bearer '.$login['refresh_token'];
+    $ref = json_decode($kernel->handle('POST', '/api/auth/refresh', '', 'test.dev', [], null, $loginRefresh)->body, true);
+    expect($ref['token'])->not->toBe($login['token']);
+
+    // Old refresh token is now dead
+    $reused = $kernel->handle('POST', '/api/auth/refresh', '', 'test.dev', [], null, $loginRefresh);
+    expect($reused->status)->toBe(401);
+
+    // Logout revokes the access token
+    $newAccess = 'Bearer '.$ref['token'];
+    $kernel->handle('POST', '/api/auth/logout', '', 'test.dev', [], null, $newAccess);
+    expect($kernel->handle('GET', '/api/auth/me', '', 'test.dev', [], null, $newAccess)->status)->toBe(401);
+});
+
+test('auth rejects bad credentials and duplicate emails', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+    $kernel = contentTestKernel($store, null, new ApiAuth($store), new AuthService($store));
+
+    $kernel->handle('POST', '/api/auth/register',
+        '{"name":"Bo","email":"bo@test.dev","password":"password123"}', 'test.dev');
+
+    $dup = $kernel->handle('POST', '/api/auth/register',
+        '{"name":"Bo2","email":"bo@test.dev","password":"password123"}', 'test.dev');
+    expect($dup->status)->toBe(422);
+
+    $bad = $kernel->handle('POST', '/api/auth/login',
+        '{"email":"bo@test.dev","password":"wrong"}', 'test.dev');
+    expect($bad->status)->toBe(401);
+
+    $short = $kernel->handle('POST', '/api/auth/register',
+        '{"name":"Cy","email":"cy@test.dev","password":"short"}', 'test.dev');
+    expect($short->status)->toBe(400);
+});
+
+test('user access token can write content', function () {
+    @unlink(sys_get_temp_dir().'/trellis-node-content-test.sqlite');
+    $store = contentTestStore();
+    $kernel = contentTestKernel($store, null, new ApiAuth($store), new AuthService($store));
+
+    $reg = json_decode($kernel->handle('POST', '/api/auth/register',
+        '{"name":"Ed","email":"ed@test.dev","password":"password123"}', 'test.dev')->body, true);
+
+    $create = $kernel->handle('POST', '/api/content/blog', '{"title":"User Post"}',
+        'test.dev', [], null, 'Bearer '.$reg['token']);
+
+    expect($create->status)->toBe(201)
+        ->and($store->published('blog'))->toHaveCount(1);
 });

@@ -7,13 +7,15 @@ namespace Trellis\Node\Auth;
 use Trellis\Node\Content\ContentStore;
 
 /**
- * Bearer-token auth for the node's write APIs.
+ * Bearer-token auth for the node's APIs.
  *
  * Two token sources, checked in order:
  *  1. TRELLIS_ADMIN_TOKEN env var — a break-glass admin credential,
  *     compared in constant time.
- *  2. api_tokens table in the content DB — named tokens issued via
- *     `bin/node token:create <name>` for CMS users/services.
+ *  2. api_tokens table in the content DB — service tokens issued via
+ *     `bin/node token:create` and user access tokens from /api/auth/*.
+ *
+ * actor() returns ['name','user_id','role','kind'] or null.
  */
 final class ApiAuth
 {
@@ -23,10 +25,12 @@ final class ApiAuth
     ) {}
 
     /**
-     * Resolve an Authorization header to an actor name, or null.
+     * Resolve an Authorization header to an actor, or null.
      * Accepts "Bearer <token>" (case-insensitive scheme).
+     *
+     * @return array{name: string, user_id: int|null, role: string, kind: string}|null
      */
-    public function actor(?string $authorization): ?string
+    public function actor(?string $authorization): ?array
     {
         if ($authorization === null || $authorization === '') {
             return null;
@@ -40,7 +44,7 @@ final class ApiAuth
 
         if ($this->adminToken !== null && $this->adminToken !== ''
             && hash_equals($this->adminToken, $token)) {
-            return 'admin';
+            return ['name' => 'admin', 'user_id' => null, 'role' => 'admin', 'kind' => 'env'];
         }
 
         return $this->store->validateToken($token);

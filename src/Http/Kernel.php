@@ -7,6 +7,7 @@ namespace Trellis\Node\Http;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
+use Trellis\Node\Auth\AuthService;
 use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
@@ -29,6 +30,7 @@ final class Kernel
         private readonly ?ContentMerger $content = null,
         private readonly ?ContentStore $contentStore = null,
         private readonly ?ApiAuth $auth = null,
+        private readonly ?AuthService $authService = null,
     ) {}
 
     /**
@@ -81,6 +83,13 @@ final class Kernel
         if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
             return $this->contentResponse(
                 $method, $m[1], $m[2] ?? null, $rawBody, $authorization
+            );
+        }
+
+        // User auth API: /api/auth/{register,login,refresh,logout,me,profile}
+        if (str_starts_with($path, '/api/auth/')) {
+            return $this->authResponse(
+                $method, substr($path, strlen('/api/auth/')), $rawBody, $authorization
             );
         }
 
@@ -154,6 +163,68 @@ final class Kernel
         }
 
         return Response::json(['error' => 'Not found'], 404);
+    }
+
+    private function authResponse(
+        string $method,
+        string $action,
+        string $rawBody,
+        ?string $authorization,
+    ): Response {
+        if ($this->authService === null || $this->auth === null
+            || $this->contentStore === null) {
+            return Response::json(['error' => 'Auth unavailable'], 404);
+        }
+
+        $input = json_decode($rawBody, true);
+        $input = is_array($input) ? $input : [];
+
+        $result = match (true) {
+            $method === 'POST' && $action === 'register' => $this->authService->register($input),
+            $method === 'POST' && $action === 'login' => $this->authService->login($input),
+            $method === 'POST' && $action === 'refresh' => $this->authService->refresh(
+                $this->bearerToken($authorization) ?? ''
+            ),
+            $method === 'POST' && $action === 'logout' => $this->logout($authorization),
+            $method === 'GET' && $action === 'me' => $this->authService->me($authorization, $this->auth),
+            $method === 'PUT' && $action === 'profile' => $this->updateProfile($input, $authorization),
+            default => ['status' => 404, 'body' => ['error' => 'Not found']],
+        };
+
+        return Response::json($result['body'], $result['status']);
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function logout(?string $authorization): array
+    {
+        $actor = $this->auth?->actor($authorization);
+        $token = $this->bearerToken($authorization);
+        if ($actor === null || $token === null) {
+            return ['status' => 401, 'body' => ['error' => 'Unauthenticated']];
+        }
+        $this->contentStore?->revokeToken($token);
+
+        return ['status' => 200, 'body' => ['message' => 'Logged out successfully']];
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: array<string, mixed>} */
+    private function updateProfile(array $input, ?string $authorization): array
+    {
+        $actor = $this->auth?->actor($authorization);
+        if ($actor === null) {
+            return ['status' => 401, 'body' => ['error' => 'Unauthenticated']];
+        }
+
+        return $this->authService?->updateProfile($actor, $input)
+            ?? ['status' => 404, 'body' => ['error' => 'Not found']];
+    }
+
+    private function bearerToken(?string $authorization): ?string
+    {
+        return $authorization !== null
+            && preg_match('/^Bearer\s+(\S+)\s*$/i', $authorization, $m) === 1
+            ? $m[1]
+            : null;
     }
 
     private function contentResponse(
