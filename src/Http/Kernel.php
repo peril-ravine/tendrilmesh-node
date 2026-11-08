@@ -189,7 +189,7 @@ final class Kernel
         // GET is public; writes require a bearer token.
         if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
             return $this->contentResponse(
-                $method, $m[1], $m[2] ?? null, $rawBody, $authorization, $host
+                $method, $m[1], $m[2] ?? null, $rawBody, $authorization, $host, $query
             );
         }
 
@@ -810,6 +810,7 @@ final class Kernel
         string $rawBody,
         ?string $authorization,
         string $host = 'localhost',
+        array $query = [],
     ): Response {
         if ($this->contentStore === null) {
             return Response::json(['error' => 'Content store unavailable'], 404);
@@ -824,6 +825,17 @@ final class Kernel
                 return $item === null
                     ? Response::json(['error' => 'Not found'], 404)
                     : Response::json($item);
+            }
+
+            // ?all=1 returns every status (admin content management); still
+            // requires auth so drafts never leak to anonymous visitors.
+            if (($query['all'] ?? null) === '1') {
+                $actor = $this->auth?->actor($authorization);
+                if ($actor === null) {
+                    return Response::json(['error' => 'Unauthorized'], 401);
+                }
+
+                return Response::json(['items' => $store->all($collection)]);
             }
 
             return Response::json(['items' => $store->published($collection)]);
