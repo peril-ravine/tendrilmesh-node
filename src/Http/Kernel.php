@@ -611,6 +611,88 @@ final class Kernel
             }
         }
 
+        // Support tickets: /api/support/tickets (any authenticated user may
+        // submit; admins see all tickets + triage fields, users see their own)
+        if ($path === '/api/support/tickets') {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $isAdmin = in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+            $input = json_decode($rawBody, true);
+            $input = is_array($input) ? $input : [];
+
+            if ($method === 'POST') {
+                $subject = trim((string) ($input['subject'] ?? ''));
+                $body = trim((string) ($input['body'] ?? ''));
+                if ($subject === '' || $body === '') {
+                    return Response::json(['error' => 'subject and body are required'], 422);
+                }
+                $ticket = $this->contentStore->createSupportTicket([
+                    'subject' => $subject,
+                    'body' => $body,
+                    'category' => $input['category'] ?? 'general',
+                    'priority' => $input['priority'] ?? 'normal',
+                    'submitter_user_id' => $actor['user_id'] ?? null,
+                    'submitter_name' => $actor['name'] ?? $actor['email'] ?? null,
+                    'submitter_email' => $actor['email'] ?? null,
+                    'node_domain' => $host,
+                ]);
+                // Forward to trellis-control so admins there can triage.
+                $this->control?->submitTicket([
+                    'subject' => $subject,
+                    'body' => $body,
+                    'category' => $input['category'] ?? 'general',
+                    'priority' => $input['priority'] ?? 'normal',
+                    'node_domain' => $host,
+                    'submitter_name' => $actor['name'] ?? $actor['email'] ?? null,
+                    'submitter_email' => $actor['email'] ?? null,
+                    'submitter_user_id' => $actor['user_id'] ?? null,
+                    'context' => [
+                        'local_ticket_id' => $ticket['id'] ?? null,
+                        'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
+                    ],
+                ]);
+
+                return Response::json(['ticket' => $ticket], 201);
+            }
+
+            if ($method === 'GET') {
+                if ($isAdmin) {
+                    $summary = $this->contentStore->supportTicketSummary();
+
+                    return Response::json([
+                        'data' => $this->contentStore->supportTickets($query),
+                        'summary' => $summary,
+                        'open' => $summary['open'],
+                        'total' => $summary['total'],
+                    ]);
+                }
+
+                return Response::json([
+                    'data' => $this->contentStore->supportTickets($query, (int) ($actor['user_id'] ?? 0)),
+                ]);
+            }
+
+        }
+
+        // Support ticket updates (admin): /api/support/tickets/{id}
+        if ($method === 'PUT' && str_starts_with($path, '/api/support/tickets/')) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            if (! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+                return Response::json(['error' => 'Forbidden'], 403);
+            }
+            $id = (int) basename($path);
+            $input = json_decode($rawBody, true);
+            $input = is_array($input) ? $input : [];
+            $this->contentStore->updateSupportTicket($id, $input);
+
+            return Response::json(['ticket' => $this->contentStore->supportTicket($id)]);
+        }
+
         // Community admin API: /api/admin/{fans,comments,fan-groups}
         if ($this->community !== null
             && (str_starts_with($path, '/api/admin/fans')

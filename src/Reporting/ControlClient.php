@@ -55,6 +55,28 @@ final class ControlClient
     }
 
     /**
+     * Forward a support ticket to the control server's public submit
+     * endpoint. Best-effort — failures are logged, never thrown.
+     *
+     * @param  array<string, mixed>  $payload
+     */
+    public function submitTicket(array $payload): bool
+    {
+        try {
+            $this->http->post("{$this->config->controlUrl}/api/support/tickets", [
+                'json' => $payload,
+                'timeout' => 10,
+            ]);
+
+            return true;
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Support ticket forward failed', ['error' => $e->getMessage()]);
+
+            return false;
+        }
+    }
+
+    /**
      * Fetch the current peer list from the control server.
      *
      * @return array<int, array<string, mixed>>

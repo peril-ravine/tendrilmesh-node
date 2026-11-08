@@ -619,6 +619,27 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_timeline_start ON timeline_entries (start_date)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'general',
+                priority TEXT NOT NULL DEFAULT 'normal',
+                status TEXT NOT NULL DEFAULT 'open',
+                submitter_user_id INTEGER,
+                submitter_name TEXT,
+                submitter_email TEXT,
+                node_domain TEXT,
+                admin_notes TEXT,
+                assignee TEXT,
+                resolved_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status)');
     }
 
     /**
@@ -3867,6 +3888,153 @@ final class ContentStore
             'name' => $peer['name'],
             'reputation_score' => (float) ($peer['reputation_score'] ?? 0.0),
         ];
+
+        return $row;
+    }
+
+    // ------------------------------------------------------------------
+    // Support tickets
+    // ------------------------------------------------------------------
+
+    public const SUPPORT_STATUSES = ['open', 'in_progress', 'resolved', 'closed'];
+
+    public const SUPPORT_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+
+    public const SUPPORT_CATEGORIES = ['general', 'bug', 'feature', 'performance', 'security', 'other'];
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    public function createSupportTicket(array $input): array
+    {
+        $stmt = $this->db->prepare(
+            'INSERT INTO support_tickets
+                (subject, body, category, priority, status, submitter_user_id,
+                 submitter_name, submitter_email, node_domain)
+             VALUES (:subject, :body, :category, :priority, :status,
+                     :submitter_user_id, :submitter_name, :submitter_email, :node_domain)'
+        );
+        $stmt->execute([
+            'subject' => (string) ($input['subject'] ?? ''),
+            'body' => (string) ($input['body'] ?? ''),
+            'category' => in_array($input['category'] ?? '', self::SUPPORT_CATEGORIES, true) ? $input['category'] : 'general',
+            'priority' => in_array($input['priority'] ?? '', self::SUPPORT_PRIORITIES, true) ? $input['priority'] : 'normal',
+            'status' => 'open',
+            'submitter_user_id' => $input['submitter_user_id'] ?? null,
+            'submitter_name' => $input['submitter_name'] ?? null,
+            'submitter_email' => $input['submitter_email'] ?? null,
+            'node_domain' => $input['node_domain'] ?? null,
+        ]);
+
+        return $this->supportTicket((int) $this->db->lastInsertId()) ?? [];
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function supportTickets(array $query, ?int $submitterUserId = null): array
+    {
+        $sql = 'SELECT * FROM support_tickets';
+        $params = [];
+        $where = [];
+
+        if ($submitterUserId !== null) {
+            $where[] = 'submitter_user_id = :uid';
+            $params['uid'] = $submitterUserId;
+        }
+        $status = $query['status'] ?? '';
+        if ($status !== '' && $status !== 'all') {
+            $where[] = 'status = :status';
+            $params['status'] = $status;
+        }
+        $node = $query['node_domain'] ?? '';
+        if ($node !== '') {
+            $where[] = 'node_domain = :node';
+            $params['node'] = $node;
+        }
+        if ($where !== []) {
+            $sql .= ' WHERE '.implode(' AND ', $where);
+        }
+        $sql .= ' ORDER BY id DESC LIMIT '.min(200, max(1, (int) ($query['per_page'] ?? 50)));
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(fn (array $row) => $this->formatSupportTicket($row), $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * @return array{open:int,in_progress:int,resolved:int,closed:int,total:int}
+     */
+    public function supportTicketSummary(): array
+    {
+        $rows = $this->db
+            ->query('SELECT status, COUNT(*) AS c FROM support_tickets GROUP BY status')
+            ->fetchAll(PDO::FETCH_KEY_PAIR);
+
+        $out = ['open' => 0, 'in_progress' => 0, 'resolved' => 0, 'closed' => 0];
+        foreach ($rows as $status => $count) {
+            if (isset($out[$status])) {
+                $out[$status] = (int) $count;
+            }
+        }
+        $out['total'] = array_sum($out);
+
+        return $out;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function supportTicket(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM support_tickets WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($row) ? $this->formatSupportTicket($row) : null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     */
+    public function updateSupportTicket(int $id, array $input): bool
+    {
+        $sets = [];
+        $params = ['id' => $id];
+        foreach (['status', 'priority', 'admin_notes', 'assignee'] as $field) {
+            if (array_key_exists($field, $input)) {
+                $sets[] = "$field = :$field";
+                $params[$field] = $input[$field];
+            }
+        }
+        if ($sets === []) {
+            return false;
+        }
+        if (isset($input['status']) && in_array($input['status'], ['resolved', 'closed'], true)) {
+            $sets[] = "resolved_at = COALESCE(resolved_at, datetime('now'))";
+        } elseif (isset($input['status']) && ! in_array($input['status'], ['resolved', 'closed'], true)) {
+            $sets[] = 'resolved_at = NULL';
+        }
+        $sets[] = "updated_at = datetime('now')";
+
+        $stmt = $this->db->prepare('UPDATE support_tickets SET '.implode(', ', $sets).' WHERE id = :id');
+
+        return $stmt->execute($params) && $stmt->rowCount() > 0;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @return array<string, mixed>
+     */
+    private function formatSupportTicket(array $row): array
+    {
+        foreach (['id', 'submitter_user_id'] as $int) {
+            if (isset($row[$int])) {
+                $row[$int] = (int) $row[$int];
+            }
+        }
 
         return $row;
     }
