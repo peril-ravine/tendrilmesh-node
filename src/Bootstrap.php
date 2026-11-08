@@ -13,6 +13,7 @@ use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
+use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
@@ -62,6 +63,8 @@ final class Bootstrap
 
     public CommunityApi $community;
 
+    public SeriesApi $series;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -89,6 +92,7 @@ final class Bootstrap
         $this->reputation = new ReputationApi($this->content, $this->config);
         $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config);
         $this->community = new CommunityApi($this->content);
+        $this->series = new SeriesApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -105,6 +109,7 @@ final class Bootstrap
             $this->reputation,
             $this->digitalCommons,
             $this->community,
+            $this->series,
             ReverbBroadcaster::fromEnv($http, $this->logger),
         );
     }

@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
+use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\CommunityApi;
+use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
@@ -44,6 +45,7 @@ final class Kernel
         private readonly ?ReputationApi $reputation = null,
         private readonly ?DigitalCommonsApi $digitalCommons = null,
         private readonly ?CommunityApi $community = null,
+        private readonly ?SeriesApi $series = null,
         private readonly ?ReverbBroadcaster $realtime = null,
     ) {}
 
@@ -234,6 +236,18 @@ final class Kernel
             }
         }
 
+        // Public series endpoints: ordered collections of content items
+        if ($this->series !== null) {
+            if ($method === 'GET' && $path === '/api/series') {
+                return Response::json($this->series->list($query)['body'], 200);
+            }
+            if ($method === 'GET' && preg_match('#^/api/series/([a-z0-9][a-z0-9-]*)$#', $path, $m) === 1) {
+                $result = $this->series->detail($m[1]);
+
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
         // Digital commons file download (browser-opened URL; accepts
         // ?token= since a plain navigation can't send Authorization).
         if ($this->digitalCommons !== null
@@ -360,6 +374,24 @@ final class Kernel
             }
             $input = json_decode($rawBody, true);
             $result = $this->community->admin(
+                $method, $path, $query, is_array($input) ? $input : [], $actor
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Series admin API: /api/admin/{series,series-sections,series-items}
+        if ($this->series !== null
+            && (str_starts_with($path, '/api/admin/series')
+                || str_starts_with($path, '/api/admin/series-sections')
+                || str_starts_with($path, '/api/admin/series-items'))) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $result = $this->series->admin(
                 $method, $path, $query, is_array($input) ? $input : [], $actor
             );
             if ($result !== null) {
@@ -497,25 +529,16 @@ final class Kernel
 
         $result = match (true) {
             $resource === 'profile' && $method === 'GET' && $rest === '' => $d->profile($actor),
-            $resource === 'profile' && $method === 'POST' && $rest === '/avatar'
-                => $d->avatarUpload($actor, $files['avatar'] ?? []),
-            $resource === 'profile' && $method === 'POST' && $rest === '/avatar/set'
-                => $d->avatarSet($actor, $input),
-            $resource === 'profile' && $method === 'DELETE' && $rest === '/avatar'
-                => $d->avatarDelete($actor),
-            $resource === 'assets/user' && $method === 'GET' && $rest === ''
-                => $d->userAssets($actor, isset($query['asset_type']) ? (string) $query['asset_type'] : null),
+            $resource === 'profile' && $method === 'POST' && $rest === '/avatar' => $d->avatarUpload($actor, $files['avatar'] ?? []),
+            $resource === 'profile' && $method === 'POST' && $rest === '/avatar/set' => $d->avatarSet($actor, $input),
+            $resource === 'profile' && $method === 'DELETE' && $rest === '/avatar' => $d->avatarDelete($actor),
+            $resource === 'assets/user' && $method === 'GET' && $rest === '' => $d->userAssets($actor, isset($query['asset_type']) ? (string) $query['asset_type'] : null),
             $resource === 'assets/user' && $method === 'DELETE'
-                && preg_match('#^/(\d+)$#', $rest, $am) === 1
-                => $d->deleteUserAsset($actor, (int) $am[1]),
-            $resource === 'users' && $method === 'GET' && $rest === ''
-                => $d->usersPage($actor, $query),
-            $resource === 'users' && $method === 'POST' && $rest === ''
-                => $d->createUser($actor, $input),
-            $resource === 'users' && $method === 'GET' && $rest === '/profile-schema'
-                => $d->profileSchema(),
-            $resource === 'users' && $rest !== ''
-                => $this->userAction($d, $actor, $method, $rest, $input),
+                && preg_match('#^/(\d+)$#', $rest, $am) === 1 => $d->deleteUserAsset($actor, (int) $am[1]),
+            $resource === 'users' && $method === 'GET' && $rest === '' => $d->usersPage($actor, $query),
+            $resource === 'users' && $method === 'POST' && $rest === '' => $d->createUser($actor, $input),
+            $resource === 'users' && $method === 'GET' && $rest === '/profile-schema' => $d->profileSchema(),
+            $resource === 'users' && $rest !== '' => $this->userAction($d, $actor, $method, $rest, $input),
             default => ['status' => 404, 'body' => ['error' => 'Not found']],
         };
 

@@ -87,7 +87,7 @@ final class ContentStore
             'name'
         );
         if (! in_array('avatar_path', $userColumns, true)) {
-            $this->db->exec("ALTER TABLE users ADD COLUMN avatar_path TEXT");
+            $this->db->exec('ALTER TABLE users ADD COLUMN avatar_path TEXT');
         }
 
         $this->db->exec(<<<'SQL'
@@ -166,10 +166,10 @@ final class ContentStore
             $this->db->exec('ALTER TABLE users ADD COLUMN reputation_score REAL NOT NULL DEFAULT 0');
         }
         if (! in_array('last_activity', $userColumns, true)) {
-            $this->db->exec("ALTER TABLE users ADD COLUMN last_activity TEXT");
+            $this->db->exec('ALTER TABLE users ADD COLUMN last_activity TEXT');
         }
         if (! in_array('preferences', $userColumns, true)) {
-            $this->db->exec("ALTER TABLE users ADD COLUMN preferences TEXT");
+            $this->db->exec('ALTER TABLE users ADD COLUMN preferences TEXT');
         }
 
         $this->db->exec(<<<'SQL'
@@ -292,6 +292,51 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_comments_target ON comments (collection, slug, status)');
+
+        // Series: ordered, sectioned collections of content items —
+        // the PerilRavine organizing concept (galleries, events, music).
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS series (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'general',
+                description TEXT,
+                owner_id INTEGER,
+                featured_image TEXT,
+                status TEXT NOT NULL DEFAULT 'published',
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_status ON series (status, kind, position)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS series_sections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                series_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_sections_series ON series_sections (series_id, position)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS series_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                series_id INTEGER NOT NULL,
+                section_id INTEGER,
+                collection TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (series_id, collection, slug)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_items_series ON series_items (series_id, position)');
     }
 
     /**
@@ -1058,13 +1103,13 @@ final class ContentStore
     public function createSectionContent(array $input): int
     {
         $this->db->prepare(
-            "INSERT INTO section_contents (page_slug, section_id, type, data, status, share_scope)
-             VALUES (:page_slug, :section_id, :type, :data, :status, :share_scope)"
+            'INSERT INTO section_contents (page_slug, section_id, type, data, status, share_scope)
+             VALUES (:page_slug, :section_id, :type, :data, :status, :share_scope)'
         )->execute([
             'page_slug' => (string) ($input['page_slug'] ?? ''),
             'section_id' => (string) ($input['section_id'] ?? ''),
             'type' => (string) ($input['type'] ?? 'text'),
-            'data' => json_encode($input['data'] ?? new \stdClass, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            'data' => json_encode($input['data'] ?? new stdClass, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
             'status' => (string) ($input['status'] ?? 'published'),
             'share_scope' => (string) ($input['share_scope'] ?? 'public'),
         ]);
@@ -1116,16 +1161,16 @@ final class ContentStore
     {
         $token = bin2hex(random_bytes(24));
         $this->db->prepare(
-            "INSERT INTO website_requests
+            'INSERT INTO website_requests
                 (token, contact_name, contact_email, business_name, website_type, requested_config)
-             VALUES (:token, :contact_name, :contact_email, :business_name, :website_type, :requested_config)"
+             VALUES (:token, :contact_name, :contact_email, :business_name, :website_type, :requested_config)'
         )->execute([
             'token' => $token,
             'contact_name' => (string) ($input['contact_name'] ?? ''),
             'contact_email' => (string) ($input['contact_email'] ?? ''),
             'business_name' => (string) ($input['business_name'] ?? ''),
             'website_type' => (string) ($input['website_type'] ?? 'single'),
-            'requested_config' => json_encode($input['requested_config'] ?? new \stdClass, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            'requested_config' => json_encode($input['requested_config'] ?? new stdClass, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
         ]);
         $id = (int) $this->db->lastInsertId();
 
@@ -1363,16 +1408,16 @@ final class ContentStore
         $page = max(1, $page);
 
         $count = $this->db->prepare(
-            "SELECT COUNT(*) AS c FROM trust_relationships
-             WHERE (peer1_id = :id OR peer2_id = :id2) AND status = :status"
+            'SELECT COUNT(*) AS c FROM trust_relationships
+             WHERE (peer1_id = :id OR peer2_id = :id2) AND status = :status'
         );
         $count->execute(['id' => $userId, 'id2' => $userId, 'status' => $status]);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $stmt = $this->db->prepare(
-            "SELECT * FROM trust_relationships
+            'SELECT * FROM trust_relationships
              WHERE (peer1_id = :id OR peer2_id = :id2) AND status = :status
-             ORDER BY established_at DESC LIMIT :limit OFFSET :offset"
+             ORDER BY established_at DESC LIMIT :limit OFFSET :offset'
         );
         $stmt->bindValue('id', $userId, PDO::PARAM_INT);
         $stmt->bindValue('id2', $userId, PDO::PARAM_INT);
@@ -1932,6 +1977,248 @@ final class ContentStore
     public function deleteComment(int $id): bool
     {
         $stmt = $this->db->prepare('DELETE FROM comments WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Series: ordered, sectioned collections of content items
+    // ------------------------------------------------------------------
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int} */
+    public function seriesPage(array $query, bool $publishedOnly = false): array
+    {
+        $where = [];
+        $params = [];
+        if ($publishedOnly) {
+            $where[] = "status = 'published'";
+        } elseif (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        }
+        if (! empty($query['kind'])) {
+            $where[] = 'kind = :kind';
+            $params['kind'] = $query['kind'];
+        }
+        if (! empty($query['search'])) {
+            $where[] = '(title LIKE :search OR description LIKE :search)';
+            $params['search'] = '%'.$query['search'].'%';
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM series {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare("SELECT * FROM series {$clause} ORDER BY position ASC, id ASC LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    public function findSeries(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM series WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function findSeriesBySlug(string $slug): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM series WHERE slug = :slug');
+        $stmt->execute(['slug' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createSeries(array $input): array
+    {
+        $title = trim((string) ($input['title'] ?? ''));
+        $slug = trim((string) ($input['slug'] ?? ''));
+        if ($slug === '') {
+            $slug = $this->slugFor(['title' => $title]);
+        }
+
+        $this->db->prepare(
+            'INSERT INTO series (slug, title, kind, description, owner_id, featured_image, status, position)
+             VALUES (:slug, :title, :kind, :description, :owner_id, :featured_image, :status, :position)'
+        )->execute([
+            'slug' => $slug,
+            'title' => $title,
+            'kind' => (string) ($input['kind'] ?? 'general'),
+            'description' => $input['description'] ?? null,
+            'owner_id' => $input['owner_id'] ?? null,
+            'featured_image' => $input['featured_image'] ?? null,
+            'status' => (string) ($input['status'] ?? 'published'),
+            'position' => (int) ($input['position'] ?? 0),
+        ]);
+
+        return $this->findSeries((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateSeries(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['title', 'kind', 'description', 'owner_id', 'featured_image', 'status', 'position', 'slug'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return $this->findSeries($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE series SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findSeries($id) !== null;
+    }
+
+    public function deleteSeries(int $id): bool
+    {
+        $this->db->prepare('DELETE FROM series_items WHERE series_id = :id')->execute(['id' => $id]);
+        $this->db->prepare('DELETE FROM series_sections WHERE series_id = :id')->execute(['id' => $id]);
+        $stmt = $this->db->prepare('DELETE FROM series WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function seriesSections(int $seriesId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM series_sections WHERE series_id = :id ORDER BY position ASC, id ASC');
+        $stmt->execute(['id' => $seriesId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createSeriesSection(int $seriesId, array $input): array
+    {
+        $title = trim((string) ($input['title'] ?? ''));
+        $this->db->prepare(
+            'INSERT INTO series_sections (series_id, title, position) VALUES (:series_id, :title, :position)'
+        )->execute([
+            'series_id' => $seriesId,
+            'title' => $title,
+            'position' => (int) ($input['position'] ?? 0),
+        ]);
+        $id = (int) $this->db->lastInsertId();
+        $stmt = $this->db->prepare('SELECT * FROM series_sections WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateSeriesSection(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['title', 'position'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return true;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE series_sections SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deleteSeriesSection(int $id): bool
+    {
+        $this->db->prepare('UPDATE series_items SET section_id = NULL WHERE section_id = :id')->execute(['id' => $id]);
+        $stmt = $this->db->prepare('DELETE FROM series_sections WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function seriesItems(int $seriesId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM series_items WHERE series_id = :id ORDER BY position ASC, id ASC');
+        $stmt->execute(['id' => $seriesId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Add (or reposition) an item in a series. Items reference content
+     * store entries by collection + slug.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    public function addSeriesItem(int $seriesId, array $input): array
+    {
+        $collection = trim((string) ($input['collection'] ?? ''));
+        $slug = trim((string) ($input['slug'] ?? ''));
+
+        $this->db->prepare(
+            'INSERT INTO series_items (series_id, section_id, collection, slug, position)
+             VALUES (:series_id, :section_id, :collection, :slug, :position)
+             ON CONFLICT (series_id, collection, slug)
+             DO UPDATE SET section_id = excluded.section_id, position = excluded.position'
+        )->execute([
+            'series_id' => $seriesId,
+            'section_id' => $input['section_id'] ?? null,
+            'collection' => $collection,
+            'slug' => $slug,
+            'position' => (int) ($input['position'] ?? 0),
+        ]);
+
+        $stmt = $this->db->prepare(
+            'SELECT * FROM series_items WHERE series_id = :series_id AND collection = :collection AND slug = :slug'
+        );
+        $stmt->execute(['series_id' => $seriesId, 'collection' => $collection, 'slug' => $slug]);
+
+        return $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateSeriesItem(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['section_id', 'position'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return true;
+        }
+        $stmt = $this->db->prepare('UPDATE series_items SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deleteSeriesItem(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM series_items WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
