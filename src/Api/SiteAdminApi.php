@@ -84,7 +84,10 @@ final class SiteAdminApi
                 $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/reject$#', $path, $m) === 1
                     => $this->rejectRequest((int) $m[1], $input, $actor),
                 $method === 'GET' && $path === '/api/admin/messages'
-                    => $this->ok($this->store->messagesPage((string) ($query['status'] ?? 'new'))),
+                    => $this->ok($this->store->messagesPage(
+                        (string) ($query['status'] ?? 'new'),
+                        (int) ($query['per_page'] ?? 50),
+                    )),
                 $method === 'PUT' && preg_match('#^/api/admin/messages/(\d+)/status$#', $path, $m) === 1
                     => $this->setMessageStatus((int) $m[1], $input),
                 $method === 'GET' && $path === '/api/admin/newsletter-subscribers'
