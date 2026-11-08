@@ -9,6 +9,7 @@ use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
+use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
@@ -50,6 +51,7 @@ final class Kernel
         private readonly ?SeriesApi $series = null,
         private readonly ?EventsApi $events = null,
         private readonly ?MusicApi $music = null,
+        private readonly ?MessagingApi $messaging = null,
         private readonly ?ReverbBroadcaster $realtime = null,
     ) {}
 
@@ -480,6 +482,24 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->music->admin(
                 $method, $path, $query, is_array($input) ? $input : [], $actor
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Messaging & notifications: /api/{conversations,notifications,
+        // notification-preferences} + /api/admin/conversations
+        // (auth enforced inside the API)
+        if ($this->messaging !== null
+            && (str_starts_with($path, '/api/conversations')
+                || str_starts_with($path, '/api/notifications')
+                || str_starts_with($path, '/api/notification-preferences')
+                || str_starts_with($path, '/api/admin/conversations'))) {
+            $input = json_decode($rawBody, true);
+            $result = $this->messaging->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->auth?->actor($authorization)
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);

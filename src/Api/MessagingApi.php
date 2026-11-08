@@ -1,0 +1,388 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Content\ContentStore;
+
+/**
+ * Messaging & notifications API — ported from PerilRavine's
+ * Conversation/Message/Notification/NotificationPreference models.
+ *
+ * User surface (authenticated, actor user_id required):
+ *   GET  /api/conversations[?status]
+ *   POST /api/conversations              {type?, subject?, participant_ids?[]}
+ *   GET  /api/conversations/{id}
+ *   POST /api/conversations/{id}/messages {body, message_type?}
+ *   POST /api/conversations/{id}/read
+ *   GET  /api/notifications[?unread=1]
+ *   GET  /api/notifications/unread-count
+ *   POST /api/notifications/{id}/read
+ *   POST /api/notifications/read-all
+ *   GET  /api/notification-preferences
+ *   PUT  /api/notification-preferences
+ *
+ * Admin surface (role admin|superAdmin):
+ *   GET  /api/admin/conversations[?status&type&per_page]
+ *   POST /api/admin/conversations/{id}/messages {body}
+ */
+final class MessagingApi
+{
+    private const CONVERSATION_TYPES = ['direct', 'support', 'group'];
+
+    private const MESSAGE_TYPES = ['text', 'audio', 'video', 'system'];
+
+    public function __construct(
+        private readonly ContentStore $store,
+    ) {}
+
+    private function isAdmin(array $actor): bool
+    {
+        return ($actor['role'] ?? '') === 'admin' || ($actor['role'] ?? '') === 'superAdmin';
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function ok(mixed $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: mixed}|null
+     */
+    public function handle(string $method, string $path, array $query, array $input, ?array $actor): ?array
+    {
+        if (str_starts_with($path, '/api/admin/conversations')) {
+            return $this->admin($method, $path, $query, $input, $actor);
+        }
+
+        $userId = $actor['user_id'] ?? null;
+        if ($userId === null) {
+            return str_starts_with($path, '/api/conversations')
+                || str_starts_with($path, '/api/notifications')
+                || str_starts_with($path, '/api/notification-preferences')
+                ? $this->error('Unauthenticated', 401)
+                : null;
+        }
+        $userId = (int) $userId;
+
+        return match (true) {
+            $method === 'GET' && $path === '/api/conversations' => $this->conversationList($userId, $query),
+            $method === 'POST' && $path === '/api/conversations' => $this->conversationCreate($input, $userId),
+            $method === 'GET' && preg_match('#^/api/conversations/(\d+)$#', $path, $m) === 1 => $this->conversationDetail((int) $m[1], $userId),
+            $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages$#', $path, $m) === 1 => $this->messageCreate((int) $m[1], $input, $userId, $path),
+            $method === 'POST' && preg_match('#^/api/conversations/(\d+)/read$#', $path, $m) === 1 => $this->conversationRead((int) $m[1], $userId),
+            $method === 'GET' && $path === '/api/notifications' => $this->notificationList($userId, $query),
+            $method === 'GET' && $path === '/api/notifications/unread-count' => $this->ok([
+                'unread' => $this->store->unreadNotificationCount($userId),
+            ]),
+            $method === 'POST' && $path === '/api/notifications/read-all' => $this->ok([
+                'marked' => $this->store->markAllNotificationsRead($userId),
+            ]),
+            $method === 'POST' && preg_match('#^/api/notifications/(\d+)/read$#', $path, $m) === 1 => $this->notificationRead((int) $m[1], $userId),
+            $method === 'GET' && $path === '/api/notification-preferences' => $this->ok([
+                'preferences' => $this->publicPreferences($this->store->notificationPreferences($userId)),
+            ]),
+            $method === 'PUT' && $path === '/api/notification-preferences' => $this->ok([
+                'preferences' => $this->publicPreferences(
+                    $this->store->upsertNotificationPreferences($userId, $input)
+                ),
+            ]),
+            default => null,
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Conversations
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $query */
+    private function conversationList(int $userId, array $query): array
+    {
+        $status = isset($query['status']) ? (string) $query['status'] : 'active';
+        $rows = $this->store->conversationsForUser($userId, $status === 'all' ? null : $status);
+
+        return $this->ok(['data' => array_map(fn (array $c) => $this->publicConversation($c), $rows)]);
+    }
+
+    /** @param array<string, mixed> $input */
+    private function conversationCreate(array $input, int $userId): array
+    {
+        $type = (string) ($input['type'] ?? 'direct');
+        if (! in_array($type, self::CONVERSATION_TYPES, true)) {
+            return $this->error('type must be one of: '.implode(', ', self::CONVERSATION_TYPES), 422);
+        }
+
+        $participantIds = array_values(array_unique(array_map('intval', (array) ($input['participant_ids'] ?? []))));
+        $participantIds = array_values(array_filter($participantIds, fn (int $id) => $id !== $userId && $id > 0));
+        if ($type !== 'support' && $participantIds === []) {
+            return $this->error('participant_ids is required', 422);
+        }
+
+        $conversation = $this->store->createConversation([
+            'subject' => $input['subject'] ?? null,
+            'type' => $type,
+            'created_by' => $userId,
+        ]);
+        $id = (int) $conversation['id'];
+        $this->store->addParticipant($id, $userId);
+        foreach ($participantIds as $pid) {
+            if ($this->store->findUser($pid) !== null) {
+                $this->store->addParticipant($id, $pid);
+            }
+        }
+
+        return $this->ok(['ok' => true, 'conversation' => $this->publicConversationDetail($id)], 201);
+    }
+
+    private function conversationDetail(int $id, int $userId): array
+    {
+        $conversation = $this->store->findConversation($id);
+        if ($conversation === null || ! $this->store->isParticipant($id, $userId)) {
+            return $this->error('Conversation not found', 404);
+        }
+
+        return $this->ok($this->publicConversationDetail($id));
+    }
+
+    /** @param array<string, mixed> $input */
+    private function messageCreate(int $conversationId, array $input, int $userId, string $path): array
+    {
+        $conversation = $this->store->findConversation($conversationId);
+        if ($conversation === null || ! $this->store->isParticipant($conversationId, $userId)) {
+            return $this->error('Conversation not found', 404);
+        }
+        if (($conversation['status'] ?? 'active') !== 'active') {
+            return $this->error('Conversation is closed', 422);
+        }
+        if ($this->store->countRequestsSince('POST', $path, null, '-1 hour') >= 300) {
+            return $this->error('Too many messages — please try again later', 429);
+        }
+
+        $body = trim((string) ($input['body'] ?? ''));
+        $type = (string) ($input['message_type'] ?? 'text');
+        if (! in_array($type, self::MESSAGE_TYPES, true)) {
+            return $this->error('message_type must be one of: '.implode(', ', self::MESSAGE_TYPES), 422);
+        }
+        if ($type !== 'system' && $body === '') {
+            return $this->error('body is required', 422);
+        }
+        if (mb_strlen($body) > 10000) {
+            return $this->error('Message is too long', 422);
+        }
+
+        $message = $this->store->createConversationMessage([
+            'conversation_id' => $conversationId,
+            'sender_id' => $userId,
+            'body' => $body !== '' ? $body : null,
+            'message_type' => $type,
+            'media_id' => $input['media_id'] ?? null,
+        ]);
+
+        $this->notifyParticipants($conversationId, $userId, $body);
+
+        return $this->ok(['ok' => true, 'message' => $this->publicMessage($message)], 201);
+    }
+
+    private function conversationRead(int $conversationId, int $userId): array
+    {
+        if (! $this->store->isParticipant($conversationId, $userId)) {
+            return $this->error('Conversation not found', 404);
+        }
+        $this->store->markConversationRead($conversationId, $userId);
+
+        return $this->ok(['ok' => true]);
+    }
+
+    // ------------------------------------------------------------------
+    // Notifications & preferences
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $query */
+    private function notificationList(int $userId, array $query): array
+    {
+        $unreadOnly = ! empty($query['unread']);
+        $rows = $this->store->notificationsForUser($userId, $unreadOnly);
+
+        return $this->ok([
+            'data' => array_map(fn (array $n) => $this->publicNotification($n), $rows),
+            'unread' => $this->store->unreadNotificationCount($userId),
+        ]);
+    }
+
+    private function notificationRead(int $id, int $userId): array
+    {
+        if (! $this->store->markNotificationRead($id, $userId)) {
+            return $this->error('Notification not found', 404);
+        }
+
+        return $this->ok(['ok' => true]);
+    }
+
+    // ------------------------------------------------------------------
+    // Admin
+    // ------------------------------------------------------------------
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: mixed}|null
+     */
+    private function admin(string $method, string $path, array $query, array $input, ?array $actor): ?array
+    {
+        if ($actor === null || ! $this->isAdmin($actor)) {
+            return $this->error('Admin access required', 403);
+        }
+
+        if ($method === 'GET' && $path === '/api/admin/conversations') {
+            return $this->ok($this->store->conversationsPage($query));
+        }
+
+        if ($method === 'POST' && preg_match('#^/api/admin/conversations/(\d+)/messages$#', $path, $m) === 1) {
+            return $this->adminMessage((int) $m[1], $input, $actor);
+        }
+
+        return null;
+    }
+
+    /** @param array<string, mixed> $input */
+    private function adminMessage(int $conversationId, array $input, array $actor): array
+    {
+        $conversation = $this->store->findConversation($conversationId);
+        if ($conversation === null) {
+            return $this->error('Conversation not found', 404);
+        }
+        $body = trim((string) ($input['body'] ?? ''));
+        if ($body === '') {
+            return $this->error('body is required', 422);
+        }
+
+        // Admin replies use the admin's user_id when they have one;
+        // env-token admins post as system (sender_id 0).
+        $senderId = (int) ($actor['user_id'] ?? 0);
+        $message = $this->store->createConversationMessage([
+            'conversation_id' => $conversationId,
+            'sender_id' => $senderId,
+            'body' => $body,
+            'message_type' => 'text',
+        ]);
+        $this->notifyParticipants($conversationId, $senderId, $body);
+
+        return $this->ok(['ok' => true, 'message' => $this->publicMessage($message)], 201);
+    }
+
+    /**
+     * Notify conversation participants (except the sender) about a new
+     * message, respecting their notification preferences.
+     */
+    private function notifyParticipants(int $conversationId, int $senderId, string $body): void
+    {
+        $sender = $senderId > 0 ? $this->store->findUser($senderId) : null;
+        foreach ($this->store->conversationParticipants($conversationId) as $p) {
+            $pid = (int) $p['user_id'];
+            if ($pid === $senderId) {
+                continue;
+            }
+            $prefs = $this->store->notificationPreferences($pid);
+            if (empty($prefs['in_app_enabled']) || empty($prefs['messages_enabled'])) {
+                continue;
+            }
+            $this->store->createNotification($pid, 'message.new', [
+                'conversation_id' => $conversationId,
+                'sender_name' => $sender['name'] ?? 'The team',
+                'preview' => mb_substr($body, 0, 140),
+            ]);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Serialization
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $c */
+    private function publicConversation(array $c): array
+    {
+        return [
+            'id' => (int) $c['id'],
+            'subject' => $c['subject'],
+            'type' => $c['type'],
+            'status' => $c['status'],
+            'created_by' => (int) $c['created_by'],
+            'last_message' => $c['last_message'] ?? null,
+            'last_message_at' => $c['last_message_at'] ?? null,
+            'unread_count' => isset($c['unread_count']) ? (int) $c['unread_count'] : null,
+            'participant_count' => isset($c['participant_count']) ? (int) $c['participant_count'] : null,
+            'created_at' => $c['created_at'],
+        ];
+    }
+
+    private function publicConversationDetail(int $id): array
+    {
+        $conversation = $this->store->findConversation($id);
+        $detail = $this->publicConversation($conversation);
+        $detail['participants'] = array_map(
+            fn (array $p) => [
+                'user_id' => (int) $p['user_id'],
+                'name' => $p['name'],
+                'joined_at' => $p['joined_at'],
+                'last_read_at' => $p['last_read_at'],
+            ],
+            $this->store->conversationParticipants($id)
+        );
+        $detail['messages'] = array_map(
+            fn (array $m) => $this->publicMessage($m),
+            $this->store->messagesForConversation($id)
+        );
+
+        return $detail;
+    }
+
+    /** @param array<string, mixed> $m */
+    private function publicMessage(array $m): array
+    {
+        return [
+            'id' => (int) $m['id'],
+            'conversation_id' => (int) $m['conversation_id'],
+            'sender_id' => (int) $m['sender_id'],
+            'sender_name' => $m['sender_name'] ?? null,
+            'body' => $m['body'],
+            'message_type' => $m['message_type'],
+            'media_id' => $m['media_id'] !== null ? (int) $m['media_id'] : null,
+            'created_at' => $m['created_at'],
+        ];
+    }
+
+    /** @param array<string, mixed> $n */
+    private function publicNotification(array $n): array
+    {
+        return [
+            'id' => (int) $n['id'],
+            'type' => $n['type'],
+            'data' => isset($n['data']) ? json_decode((string) $n['data'], true) : null,
+            'read_at' => $n['read_at'],
+            'created_at' => $n['created_at'],
+        ];
+    }
+
+    /** @param array<string, mixed> $p */
+    private function publicPreferences(array $p): array
+    {
+        return [
+            'in_app_enabled' => (bool) ($p['in_app_enabled'] ?? true),
+            'email_enabled' => (bool) ($p['email_enabled'] ?? true),
+            'push_enabled' => (bool) ($p['push_enabled'] ?? false),
+            'comments_enabled' => (bool) ($p['comments_enabled'] ?? true),
+            'contacts_enabled' => (bool) ($p['contacts_enabled'] ?? true),
+            'messages_enabled' => (bool) ($p['messages_enabled'] ?? true),
+        ];
+    }
+}

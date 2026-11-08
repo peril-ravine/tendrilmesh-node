@@ -264,6 +264,22 @@ final class CommunityApi
             return $this->error('Comment not found', 404);
         }
 
+        // Notify the commenter (when they were logged in) of the decision.
+        if ($status === 'approved') {
+            $comment = $this->store->findComment($id);
+            $commenterId = $comment !== null ? (int) ($comment['user_id'] ?? 0) : 0;
+            if ($commenterId > 0) {
+                $prefs = $this->store->notificationPreferences($commenterId);
+                if (! empty($prefs['in_app_enabled']) && ! empty($prefs['comments_enabled'])) {
+                    $this->store->createNotification($commenterId, 'comment.approved', [
+                        'comment_id' => $id,
+                        'collection' => $comment['collection'] ?? null,
+                        'slug' => $comment['slug'] ?? null,
+                    ]);
+                }
+            }
+        }
+
         return $this->ok(['ok' => true]);
     }
 

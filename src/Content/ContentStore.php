@@ -374,6 +374,81 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_song_projects_project ON song_projects (project_slug)');
 
+        // Messaging & notifications — ported from PerilRavine's
+        // conversations/messages/participants + notifications tables.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT,
+                type TEXT NOT NULL DEFAULT 'direct',
+                created_by INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                last_message_at TEXT,
+                tags TEXT,
+                archived_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations (status, type)');
+
+        // NOTE: named conversation_messages — `messages` is already the
+        // contact-form inbox table.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL,
+                sender_id INTEGER NOT NULL,
+                body TEXT,
+                message_type TEXT NOT NULL DEFAULT 'text',
+                media_id INTEGER,
+                read_at TEXT,
+                pinned_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_conv_messages ON conversation_messages (conversation_id, id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS conversation_participants (
+                conversation_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_read_at TEXT,
+                PRIMARY KEY (conversation_id, user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_cp_user ON conversation_participants (user_id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                data TEXT,
+                read_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, read_at)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS notification_preferences (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL UNIQUE,
+                in_app_enabled INTEGER NOT NULL DEFAULT 1,
+                email_enabled INTEGER NOT NULL DEFAULT 1,
+                push_enabled INTEGER NOT NULL DEFAULT 0,
+                comments_enabled INTEGER NOT NULL DEFAULT 1,
+                contacts_enabled INTEGER NOT NULL DEFAULT 1,
+                messages_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
         // Series: ordered, sectioned collections of content items —
         // the PerilRavine organizing concept (galleries, events, music).
         $this->db->exec(<<<'SQL'
@@ -2434,6 +2509,327 @@ final class ContentStore
         $stmt->execute(['slug' => $songSlug]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // Messaging: conversations, messages, notifications
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input */
+    public function createConversation(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO conversations (subject, type, created_by, status)
+             VALUES (:subject, :type, :created_by, :status)'
+        )->execute([
+            'subject' => $input['subject'] ?? null,
+            'type' => (string) ($input['type'] ?? 'direct'),
+            'created_by' => (int) ($input['created_by'] ?? 0),
+            'status' => (string) ($input['status'] ?? 'active'),
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        return $this->findConversation($id);
+    }
+
+    public function findConversation(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM conversations WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateConversation(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['subject', 'type', 'status', 'tags', 'archived_at', 'last_message_at'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return $this->findConversation($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE conversations SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findConversation($id) !== null;
+    }
+
+    /**
+     * Conversations a user participates in, with last-message preview
+     * and unread count (messages after the participant's last_read_at
+     * that they didn't send).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function conversationsForUser(int $userId, ?string $status = null): array
+    {
+        $where = 'p.user_id = :user_id';
+        $params = ['user_id' => $userId];
+        if ($status !== null) {
+            $where .= ' AND c.status = :status';
+            $params['status'] = $status;
+        }
+        $stmt = $this->db->prepare(
+            "SELECT c.*,
+                (SELECT m.body FROM conversation_messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message,
+                (SELECT m.created_at FROM conversation_messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
+                (SELECT COUNT(*) FROM conversation_messages m
+                  WHERE m.conversation_id = c.id AND m.sender_id != :user_id
+                    AND (p.last_read_at IS NULL OR m.created_at > p.last_read_at)) AS unread_count
+             FROM conversations c
+             JOIN conversation_participants p ON p.conversation_id = c.id
+             WHERE {$where}
+             ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC, c.id DESC"
+        );
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * All conversations (admin view).
+     *
+     * @param  array<string, mixed>  $query
+     * @return array{data: array<int, array<string, mixed>>, total: int}
+     */
+    public function conversationsPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['status'])) {
+            $where[] = 'c.status = :status';
+            $params['status'] = $query['status'];
+        }
+        if (! empty($query['type'])) {
+            $where[] = 'c.type = :type';
+            $params['type'] = $query['type'];
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM conversations c {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare(
+            "SELECT c.*, COUNT(DISTINCT p.user_id) AS participant_count
+             FROM conversations c LEFT JOIN conversation_participants p ON p.conversation_id = c.id
+             {$clause} GROUP BY c.id ORDER BY c.updated_at DESC LIMIT :limit"
+        );
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function conversationParticipants(int $conversationId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT p.user_id, p.joined_at, p.last_read_at, u.name, u.email
+             FROM conversation_participants p LEFT JOIN users u ON u.id = p.user_id
+             WHERE p.conversation_id = :id ORDER BY p.joined_at ASC'
+        );
+        $stmt->execute(['id' => $conversationId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function isParticipant(int $conversationId, int $userId): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT 1 FROM conversation_participants WHERE conversation_id = :cid AND user_id = :uid'
+        );
+        $stmt->execute(['cid' => $conversationId, 'uid' => $userId]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    public function addParticipant(int $conversationId, int $userId): void
+    {
+        $this->db->prepare(
+            'INSERT INTO conversation_participants (conversation_id, user_id) VALUES (:cid, :uid)
+             ON CONFLICT (conversation_id, user_id) DO NOTHING'
+        )->execute(['cid' => $conversationId, 'uid' => $userId]);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createConversationMessage(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO conversation_messages (conversation_id, sender_id, body, message_type, media_id)
+             VALUES (:cid, :sender, :body, :type, :media)'
+        )->execute([
+            'cid' => (int) ($input['conversation_id'] ?? 0),
+            'sender' => (int) ($input['sender_id'] ?? 0),
+            'body' => $input['body'] ?? null,
+            'type' => (string) ($input['message_type'] ?? 'text'),
+            'media' => $input['media_id'] ?? null,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+        $this->updateConversation((int) $input['conversation_id'], [
+            'last_message_at' => date('Y-m-d H:i:s'),
+        ]);
+        $stmt = $this->db->prepare('SELECT * FROM conversation_messages WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function messagesForConversation(int $conversationId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT m.*, u.name AS sender_name FROM conversation_messages m
+             LEFT JOIN users u ON u.id = m.sender_id
+             WHERE m.conversation_id = :id ORDER BY m.id ASC'
+        );
+        $stmt->execute(['id' => $conversationId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function markConversationRead(int $conversationId, int $userId): void
+    {
+        $this->db->prepare(
+            "UPDATE conversation_participants SET last_read_at = datetime('now')
+             WHERE conversation_id = :cid AND user_id = :uid"
+        )->execute(['cid' => $conversationId, 'uid' => $userId]);
+    }
+
+    public function createNotification(int $userId, string $type, ?array $data = null): int
+    {
+        $this->db->prepare(
+            'INSERT INTO notifications (user_id, type, data) VALUES (:uid, :type, :data)'
+        )->execute([
+            'uid' => $userId,
+            'type' => $type,
+            'data' => $data === null ? null : json_encode($data),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function notificationsForUser(int $userId, bool $unreadOnly = false): array
+    {
+        $where = $unreadOnly ? 'AND read_at IS NULL' : '';
+        $stmt = $this->db->prepare(
+            "SELECT * FROM notifications WHERE user_id = :uid {$where} ORDER BY id DESC LIMIT 100"
+        );
+        $stmt->execute(['uid' => $userId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function unreadNotificationCount(int $userId): int
+    {
+        $stmt = $this->db->prepare(
+            'SELECT COUNT(*) FROM notifications WHERE user_id = :uid AND read_at IS NULL'
+        );
+        $stmt->execute(['uid' => $userId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    public function markNotificationRead(int $id, int $userId): bool
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE notifications SET read_at = datetime('now') WHERE id = :id AND user_id = :uid AND read_at IS NULL"
+        );
+        $stmt->execute(['id' => $id, 'uid' => $userId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function markAllNotificationsRead(int $userId): int
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE notifications SET read_at = datetime('now') WHERE user_id = :uid AND read_at IS NULL"
+        );
+        $stmt->execute(['uid' => $userId]);
+
+        return $stmt->rowCount();
+    }
+
+    /**
+     * Notification preferences for a user; returns defaults when unset.
+     *
+     * @return array<string, mixed>
+     */
+    public function notificationPreferences(int $userId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM notification_preferences WHERE user_id = :uid');
+        $stmt->execute(['uid' => $userId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return [
+                'user_id' => $userId,
+                'in_app_enabled' => 1,
+                'email_enabled' => 1,
+                'push_enabled' => 0,
+                'comments_enabled' => 1,
+                'contacts_enabled' => 1,
+                'messages_enabled' => 1,
+            ];
+        }
+
+        return $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function upsertNotificationPreferences(int $userId, array $input): array
+    {
+        $cols = ['in_app_enabled', 'email_enabled', 'push_enabled', 'comments_enabled', 'contacts_enabled', 'messages_enabled'];
+        $values = [];
+        foreach ($cols as $col) {
+            if (array_key_exists($col, $input)) {
+                $values[$col] = ! empty($input[$col]) ? 1 : 0;
+            }
+        }
+        if ($values === []) {
+            return $this->notificationPreferences($userId);
+        }
+
+        $existing = $this->db->prepare('SELECT id FROM notification_preferences WHERE user_id = :uid');
+        $existing->execute(['uid' => $userId]);
+        $id = $existing->fetchColumn();
+
+        if ($id === false) {
+            $values['user_id'] = $userId;
+            $colsSql = implode(', ', array_keys($values));
+            $placeholders = implode(', ', array_map(fn ($k) => ":{$k}", array_keys($values)));
+            $this->db->prepare(
+                "INSERT INTO notification_preferences ({$colsSql}) VALUES ({$placeholders})"
+            )->execute($values);
+        } else {
+            $sets = implode(', ', array_map(fn ($k) => "{$k} = :{$k}", array_keys($values)));
+            $this->db->prepare(
+                "UPDATE notification_preferences SET {$sets}, updated_at = datetime('now') WHERE id = :id"
+            )->execute($values + ['id' => (int) $id]);
+        }
+
+        return $this->notificationPreferences($userId);
+    }
+
+    public function findComment(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM comments WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
     }
 
     /** @param array<string, mixed> $input */
