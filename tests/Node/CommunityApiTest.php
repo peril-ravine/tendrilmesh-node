@@ -188,3 +188,71 @@ test('admin can search fans and moderate comments', function () {
     expect(communityCall($kernel, 'DELETE', "/api/admin/fans/{$aliceId}", null, $admin)->status)->toBe(200);
     expect($store->findFan($aliceId))->toBeNull();
 });
+
+test('fan groups CRUD, membership, and public visibility', function () {
+    [$kernel, $store] = communityKernel();
+    $admin = communityAdminToken($kernel);
+
+    // Create fans to group
+    communityCall($kernel, 'POST', '/api/fans', '{"name":"Alice","email":"alice@example.com"}', null);
+    communityCall($kernel, 'POST', '/api/fans', '{"name":"Bob","email":"bob@example.com"}', null);
+
+    // Admin gates
+    expect(communityCall($kernel, 'GET', '/api/admin/fan-groups', null, null)->status)->toBe(401);
+    expect(communityCall($kernel, 'POST', '/api/admin/fan-groups', '{"name":"X"}', null)->status)->toBe(401);
+
+    // Create group
+    $create = communityCall($kernel, 'POST', '/api/admin/fan-groups',
+        '{"name":"Front Row Club","description":"VIP fans","criteria":{"city":"Portland"}}', $admin);
+    expect($create->status)->toBe(201);
+    $group = json_decode($create->body, true)['group'];
+    expect($group['slug'])->toBe('front-row-club')
+        ->and($group['criteria']['city'])->toBe('Portland');
+
+    // Name required
+    expect(communityCall($kernel, 'POST', '/api/admin/fan-groups', '{}', $admin)->status)->toBe(422);
+
+    // Add members (both fans)
+    $fans = $store->fansPage([])['data'];
+    foreach ($fans as $fan) {
+        expect(communityCall($kernel, 'POST', "/api/admin/fan-groups/{$group['id']}/members",
+            json_encode(['fan_id' => $fan['id']]), $admin)->status)->toBe(201);
+    }
+    // Duplicate add is idempotent
+    expect(communityCall($kernel, 'POST', "/api/admin/fan-groups/{$group['id']}/members",
+        json_encode(['fan_id' => $fans[0]['id']]), $admin)->status)->toBe(201);
+    // Missing fan → 404
+    expect(communityCall($kernel, 'POST', "/api/admin/fan-groups/{$group['id']}/members",
+        '{"fan_id":9999}', $admin)->status)->toBe(404);
+
+    // Public list shows member_count
+    $list = communityCall($kernel, 'GET', '/api/fan-groups', null, null);
+    $groups = json_decode($list->body, true)['data'];
+    expect($groups)->toHaveCount(1)
+        ->and($groups[0]['member_count'])->toBe(2)
+        ->and($groups[0]['slug'])->toBe('front-row-club');
+
+    // Public detail shows members (names only, no emails)
+    $detail = communityCall($kernel, 'GET', '/api/fan-groups/front-row-club', null, null);
+    $body = json_decode($detail->body, true);
+    expect($body['group']['name'])->toBe('Front Row Club')
+        ->and($body['members'])->toHaveCount(2)
+        ->and($body['members'][0])->not->toHaveKey('email');
+
+    // Unknown slug → 404
+    expect(communityCall($kernel, 'GET', '/api/fan-groups/nope', null, null)->status)->toBe(404);
+
+    // Update + archive hides from public
+    expect(communityCall($kernel, 'PUT', "/api/admin/fan-groups/{$group['id']}",
+        '{"description":"Updated"}', $admin)->status)->toBe(200);
+    expect(communityCall($kernel, 'PUT', "/api/admin/fan-groups/{$group['id']}",
+        '{"status":"archived"}', $admin)->status)->toBe(200);
+    expect(communityCall($kernel, 'GET', '/api/fan-groups/front-row-club', null, null)->status)->toBe(404);
+
+    // Remove member, then delete group
+    expect(communityCall($kernel, 'DELETE',
+        "/api/admin/fan-groups/{$group['id']}/members/{$fans[0]['id']}", null, $admin)->status)->toBe(200);
+    expect($store->fanGroupMembers($group['id']))->toHaveCount(1);
+    expect(communityCall($kernel, 'DELETE', "/api/admin/fan-groups/{$group['id']}", null, $admin)->status)->toBe(200);
+    expect($store->findFanGroup($group['id']))->toBeNull();
+});

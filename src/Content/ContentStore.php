@@ -293,6 +293,33 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_comments_target ON comments (collection, slug, status)');
 
+        // Fan groups: named communities of fans with optional dynamic-
+        // membership criteria (ported from PerilRavine FanGroup).
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS fan_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                slug TEXT NOT NULL UNIQUE,
+                description TEXT,
+                criteria TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_fan_groups_status ON fan_groups (status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS fan_group_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fan_group_id INTEGER NOT NULL,
+                fan_id INTEGER NOT NULL,
+                joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(fan_group_id, fan_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_fgm_fan ON fan_group_members (fan_id)');
+
         // Series: ordered, sectioned collections of content items —
         // the PerilRavine organizing concept (galleries, events, music).
         $this->db->exec(<<<'SQL'
@@ -1922,10 +1949,168 @@ final class ContentStore
 
     public function deleteFan(int $id): bool
     {
+        $this->db->prepare('DELETE FROM fan_group_members WHERE fan_id = :id')->execute(['id' => $id]);
         $stmt = $this->db->prepare('DELETE FROM fans WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Fan groups
+    // ------------------------------------------------------------------
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int} */
+    public function fanGroupsPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['search'])) {
+            $where[] = '(g.name LIKE :search OR g.description LIKE :search)';
+            $params['search'] = '%'.$query['search'].'%';
+        }
+        if (! empty($query['status'])) {
+            $where[] = 'g.status = :status';
+            $params['status'] = $query['status'];
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM fan_groups g {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare(
+            "SELECT g.*, (SELECT COUNT(*) FROM fan_group_members m WHERE m.fan_group_id = g.id) AS member_count
+             FROM fan_groups g {$clause} ORDER BY g.name LIMIT :limit"
+        );
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    public function findFanGroup(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM fan_groups WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function findFanGroupBySlug(string $slug): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM fan_groups WHERE slug = :slug');
+        $stmt->execute(['slug' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createFanGroup(array $input): array
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        $slug = trim((string) ($input['slug'] ?? ''));
+        if ($slug === '') {
+            $slug = $this->uniqueFanGroupSlug($this->slugFor(['title' => $name]));
+        }
+
+        $this->db->prepare(
+            'INSERT INTO fan_groups (name, slug, description, criteria, status)
+             VALUES (:name, :slug, :description, :criteria, :status)'
+        )->execute([
+            'name' => $name,
+            'slug' => $slug,
+            'description' => $input['description'] ?? null,
+            'criteria' => isset($input['criteria']) ? json_encode($input['criteria']) : null,
+            'status' => (string) ($input['status'] ?? 'active'),
+        ]);
+
+        return $this->findFanGroup((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateFanGroup(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['name', 'slug', 'description', 'status'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if (array_key_exists('criteria', $input)) {
+            $fields[] = 'criteria = :criteria';
+            $params['criteria'] = $input['criteria'] === null ? null : json_encode($input['criteria']);
+        }
+        if ($fields === []) {
+            return $this->findFanGroup($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE fan_groups SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findFanGroup($id) !== null;
+    }
+
+    public function deleteFanGroup(int $id): bool
+    {
+        $this->db->prepare('DELETE FROM fan_group_members WHERE fan_group_id = :id')->execute(['id' => $id]);
+        $stmt = $this->db->prepare('DELETE FROM fan_groups WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function addFanGroupMember(int $groupId, int $fanId): bool
+    {
+        $this->db->prepare(
+            "INSERT INTO fan_group_members (fan_group_id, fan_id) VALUES (:group_id, :fan_id)
+             ON CONFLICT(fan_group_id, fan_id) DO UPDATE SET joined_at = datetime('now')"
+        )->execute(['group_id' => $groupId, 'fan_id' => $fanId]);
+
+        return true;
+    }
+
+    public function removeFanGroupMember(int $groupId, int $fanId): bool
+    {
+        $stmt = $this->db->prepare(
+            'DELETE FROM fan_group_members WHERE fan_group_id = :group_id AND fan_id = :fan_id'
+        );
+        $stmt->execute(['group_id' => $groupId, 'fan_id' => $fanId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function fanGroupMembers(int $groupId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT f.id, f.name, f.email, f.city, m.joined_at
+             FROM fan_group_members m JOIN fans f ON f.id = m.fan_id
+             WHERE m.fan_group_id = :id ORDER BY m.joined_at ASC'
+        );
+        $stmt->execute(['id' => $groupId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    private function uniqueFanGroupSlug(string $slug): string
+    {
+        $base = $slug;
+        $i = 2;
+        while ($this->findFanGroupBySlug($slug) !== null) {
+            $slug = "{$base}-{$i}";
+            $i++;
+        }
+
+        return $slug;
     }
 
     /** @param array<string, mixed> $input */

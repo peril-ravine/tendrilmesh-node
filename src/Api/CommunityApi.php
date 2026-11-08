@@ -14,6 +14,8 @@ use Trellis\Node\Content\ContentStore;
  *   POST /api/fans                     — join/update a fan profile
  *   GET  /api/comments?collection&slug — approved comments for a target
  *   POST /api/comments                 — submit a comment (pending review)
+ *   GET  /api/fan-groups[?search]      — list active fan groups
+ *   GET  /api/fan-groups/{slug}        — group detail + members
  *
  * Admin surface (role admin|superAdmin):
  *   GET    /api/admin/fans[?search&city&subscribed_only&per_page]
@@ -22,6 +24,12 @@ use Trellis\Node\Content\ContentStore;
  *   GET    /api/admin/comments[?status&collection&slug&per_page]
  *   PUT    /api/admin/comments/{id}/status
  *   DELETE /api/admin/comments/{id}
+ *   GET    /api/admin/fan-groups[?search&status&per_page]
+ *   POST   /api/admin/fan-groups
+ *   PUT    /api/admin/fan-groups/{id}
+ *   DELETE /api/admin/fan-groups/{id}
+ *   POST   /api/admin/fan-groups/{id}/members        {fan_id}
+ *   DELETE /api/admin/fan-groups/{id}/members/{fanId}
  */
 final class CommunityApi
 {
@@ -142,6 +150,45 @@ final class CommunityApi
         return $this->ok(['ok' => true, 'id' => $id, 'status' => 'pending'], 201);
     }
 
+    /**
+     * @param  array<string, mixed>  $query
+     * @return array{status: int, body: mixed}
+     */
+    public function fanGroupsList(array $query): array
+    {
+        $page = $this->store->fanGroupsPage([
+            'search' => $query['search'] ?? null,
+            'status' => 'active',
+            'per_page' => $query['per_page'] ?? 100,
+        ]);
+
+        return $this->ok([
+            'data' => array_map(fn (array $g) => $this->publicFanGroup($g), $page['data']),
+            'total' => $page['total'],
+        ]);
+    }
+
+    public function fanGroupDetail(string $slug): array
+    {
+        $group = $this->store->findFanGroupBySlug($slug);
+        if ($group === null || ($group['status'] ?? '') !== 'active') {
+            return $this->error('Fan group not found', 404);
+        }
+
+        return $this->ok([
+            'group' => $this->publicFanGroup($group),
+            'members' => array_map(
+                fn (array $m) => [
+                    'id' => (int) $m['id'],
+                    'name' => $m['name'],
+                    'city' => $m['city'],
+                    'joined_at' => $m['joined_at'],
+                ],
+                $this->store->fanGroupMembers((int) $group['id'])
+            ),
+        ]);
+    }
+
     // ------------------------------------------------------------------
     // Admin endpoints
     // ------------------------------------------------------------------
@@ -159,18 +206,18 @@ final class CommunityApi
 
         try {
             return match (true) {
-                $method === 'GET' && $path === '/api/admin/fans'
-                    => $this->ok($this->store->fansPage($query)),
-                $method === 'PUT' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1
-                    => $this->updateFan((int) $m[1], $input),
-                $method === 'DELETE' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1
-                    => $this->deleteFan((int) $m[1]),
-                $method === 'GET' && $path === '/api/admin/comments'
-                    => $this->ok($this->store->commentsPage($query)),
-                $method === 'PUT' && preg_match('#^/api/admin/comments/(\d+)/status$#', $path, $m) === 1
-                    => $this->setCommentStatus((int) $m[1], $input),
-                $method === 'DELETE' && preg_match('#^/api/admin/comments/(\d+)$#', $path, $m) === 1
-                    => $this->deleteComment((int) $m[1]),
+                $method === 'GET' && $path === '/api/admin/fans' => $this->ok($this->store->fansPage($query)),
+                $method === 'PUT' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1 => $this->updateFan((int) $m[1], $input),
+                $method === 'DELETE' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1 => $this->deleteFan((int) $m[1]),
+                $method === 'GET' && $path === '/api/admin/comments' => $this->ok($this->store->commentsPage($query)),
+                $method === 'PUT' && preg_match('#^/api/admin/comments/(\d+)/status$#', $path, $m) === 1 => $this->setCommentStatus((int) $m[1], $input),
+                $method === 'DELETE' && preg_match('#^/api/admin/comments/(\d+)$#', $path, $m) === 1 => $this->deleteComment((int) $m[1]),
+                $method === 'GET' && $path === '/api/admin/fan-groups' => $this->ok($this->store->fanGroupsPage($query)),
+                $method === 'POST' && $path === '/api/admin/fan-groups' => $this->createFanGroup($input),
+                $method === 'PUT' && preg_match('#^/api/admin/fan-groups/(\d+)$#', $path, $m) === 1 => $this->updateFanGroup((int) $m[1], $input),
+                $method === 'DELETE' && preg_match('#^/api/admin/fan-groups/(\d+)$#', $path, $m) === 1 => $this->deleteFanGroup((int) $m[1]),
+                $method === 'POST' && preg_match('#^/api/admin/fan-groups/(\d+)/members$#', $path, $m) === 1 => $this->addGroupMember((int) $m[1], $input),
+                $method === 'DELETE' && preg_match('#^/api/admin/fan-groups/(\d+)/members/(\d+)$#', $path, $m) === 1 => $this->removeGroupMember((int) $m[1], (int) $m[2]),
                 default => null,
             };
         } catch (\RuntimeException $e) {
@@ -229,6 +276,62 @@ final class CommunityApi
         return $this->ok(['ok' => true]);
     }
 
+    /** @param array<string, mixed> $input */
+    private function createFanGroup(array $input): array
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        if ($name === '') {
+            return $this->error('name is required', 422);
+        }
+        $group = $this->store->createFanGroup($input);
+
+        return $this->ok(['ok' => true, 'group' => $this->publicFanGroup($group)], 201);
+    }
+
+    /** @param array<string, mixed> $input */
+    private function updateFanGroup(int $id, array $input): array
+    {
+        if ($this->store->findFanGroup($id) === null) {
+            return $this->error('Fan group not found', 404);
+        }
+        $this->store->updateFanGroup($id, $input);
+
+        return $this->ok(['ok' => true, 'group' => $this->publicFanGroup($this->store->findFanGroup($id))]);
+    }
+
+    private function deleteFanGroup(int $id): array
+    {
+        if (! $this->store->deleteFanGroup($id)) {
+            return $this->error('Fan group not found', 404);
+        }
+
+        return $this->ok(['ok' => true]);
+    }
+
+    /** @param array<string, mixed> $input */
+    private function addGroupMember(int $groupId, array $input): array
+    {
+        if ($this->store->findFanGroup($groupId) === null) {
+            return $this->error('Fan group not found', 404);
+        }
+        $fanId = (int) ($input['fan_id'] ?? 0);
+        if ($this->store->findFan($fanId) === null) {
+            return $this->error('Fan not found', 404);
+        }
+        $this->store->addFanGroupMember($groupId, $fanId);
+
+        return $this->ok(['ok' => true], 201);
+    }
+
+    private function removeGroupMember(int $groupId, int $fanId): array
+    {
+        if (! $this->store->removeFanGroupMember($groupId, $fanId)) {
+            return $this->error('Membership not found', 404);
+        }
+
+        return $this->ok(['ok' => true]);
+    }
+
     /** @param array<string, mixed> $fan */
     private function publicFan(array $fan): array
     {
@@ -239,6 +342,20 @@ final class CommunityApi
             'city' => $fan['city'],
             'is_subscribed' => (bool) $fan['is_subscribed'],
             'join_date' => $fan['join_date'],
+        ];
+    }
+
+    /** @param array<string, mixed> $g */
+    private function publicFanGroup(array $g): array
+    {
+        return [
+            'id' => (int) $g['id'],
+            'name' => $g['name'],
+            'slug' => $g['slug'],
+            'description' => $g['description'],
+            'criteria' => isset($g['criteria']) ? json_decode((string) $g['criteria'], true) : null,
+            'member_count' => isset($g['member_count']) ? (int) $g['member_count'] : null,
+            'status' => $g['status'],
         ];
     }
 

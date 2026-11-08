@@ -236,6 +236,16 @@ final class Kernel
 
                 return Response::json($result['body'], $result['status']);
             }
+            if ($method === 'GET' && $path === '/api/fan-groups') {
+                $result = $this->community->fanGroupsList($query);
+
+                return Response::json($result['body'], $result['status']);
+            }
+            if ($method === 'GET' && preg_match('#^/api/fan-groups/([a-z0-9][a-z0-9-]*)$#', $path, $m) === 1) {
+                $result = $this->community->fanGroupDetail($m[1]);
+
+                return Response::json($result['body'], $result['status']);
+            }
         }
 
         // Public series endpoints: ordered collections of content items
@@ -387,9 +397,11 @@ final class Kernel
             }
         }
 
-        // Community admin API: /api/admin/{fans,comments}
+        // Community admin API: /api/admin/{fans,comments,fan-groups}
         if ($this->community !== null
-            && (str_starts_with($path, '/api/admin/fans') || str_starts_with($path, '/api/admin/comments'))) {
+            && (str_starts_with($path, '/api/admin/fans')
+                || str_starts_with($path, '/api/admin/comments')
+                || str_starts_with($path, '/api/admin/fan-groups'))) {
             $actor = $this->auth?->actor($authorization);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
