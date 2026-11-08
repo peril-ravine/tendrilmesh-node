@@ -23,7 +23,22 @@ final class AssetServer
         'jpg' => 'image/jpeg',
         'jpeg' => 'image/jpeg',
         'svg' => 'image/svg+xml',
+        'webp' => 'image/webp',
+        'gif' => 'image/gif',
+        'avif' => 'image/avif',
+        'ico' => 'image/x-icon',
+        'woff' => 'font/woff',
         'woff2' => 'font/woff2',
+        'ttf' => 'font/ttf',
+        'otf' => 'font/otf',
+        'mp3' => 'audio/mpeg',
+        'wav' => 'audio/wav',
+        'ogg' => 'audio/ogg',
+        'flac' => 'audio/flac',
+        'pdf' => 'application/pdf',
+        'txt' => 'text/plain',
+        'xml' => 'application/xml',
+        'webmanifest' => 'application/manifest+json',
     ];
 
     public function __construct(private readonly NodeConfig $config) {}
@@ -44,6 +59,29 @@ final class AssetServer
         }
 
         return is_file($real) ? $real : null;
+    }
+
+    /**
+     * Resolve a file under the site's public/ directory (brand assets,
+     * favicons, uploaded media) for a request path, or null if absent.
+     */
+    public function publicPath(string $requestPath): ?string
+    {
+        $base = $this->config->publicPath ?? $this->config->storagePath.'/../public';
+        $real = realpath($base);
+        if ($real === false) {
+            return null;
+        }
+
+        $rel = ltrim($requestPath, '/');
+        $candidate = $rel === '' ? '' : "{$real}/{$rel}";
+        $file = realpath($candidate);
+
+        if ($file === false || ! str_starts_with($file, $real) || ! is_file($file)) {
+            return null;
+        }
+
+        return $file;
     }
 
     /**

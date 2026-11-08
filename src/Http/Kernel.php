@@ -597,6 +597,14 @@ final class Kernel
                 return Response::file($file, $this->assets->mimeFor($file));
             }
 
+            // Site public assets (brand images, favicon, uploads) — anything
+            // that exists as a real file under public/ wins over the SPA
+            // fallback.
+            $publicFile = $this->assets->publicPath($path);
+            if ($publicFile !== null) {
+                return Response::file($publicFile, $this->assets->mimeFor($publicFile));
+            }
+
             // HTML shells — dashboard gets its own app, everything else is the
             // public frontend (SPA fallback).
             try {

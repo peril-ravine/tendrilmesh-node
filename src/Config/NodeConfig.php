@@ -25,6 +25,7 @@ final class NodeConfig
         public readonly ?string $defaultSite = null,
         public readonly ?string $contentDbPath = null,
         public readonly ?string $adminToken = null,
+        public readonly ?string $publicPath = null,
     ) {}
 
     public static function fromEnv(): self
@@ -50,6 +51,7 @@ final class NodeConfig
                 ? (string) $env('TRELLIS_CONTENT_DB')
                 : null,
             adminToken: $env('TRELLIS_ADMIN_TOKEN'),
+            publicPath: (string) $env('TRELLIS_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
         );
     }
 }

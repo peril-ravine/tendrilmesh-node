@@ -11,7 +11,7 @@ use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
 use Trellis\Node\Site\SiteConfigStore;
 
-function nodeTestConfig(?string $defaultSite = null): NodeConfig
+function nodeTestConfig(?string $defaultSite = null, ?string $publicPath = null): NodeConfig
 {
     $storage = sys_get_temp_dir().'/trellis-node-site-test';
 
@@ -25,6 +25,7 @@ function nodeTestConfig(?string $defaultSite = null): NodeConfig
         region: 'us-east',
         storagePath: $storage,
         defaultSite: $defaultSite,
+        publicPath: $publicPath,
     );
 }
 
@@ -42,9 +43,9 @@ function seedSiteDefinition(): void
     ]));
 }
 
-function testKernel(?string $defaultSite = null): Kernel
+function testKernel(?string $defaultSite = null, ?string $publicPath = null): Kernel
 {
-    $config = nodeTestConfig($defaultSite);
+    $config = nodeTestConfig($defaultSite, $publicPath);
     $logger = new Logger('test', [new NullHandler]);
 
     return new Kernel(
@@ -207,4 +208,36 @@ test('api responses preserve empty JSON objects', function () {
 
     // "config": {} must survive as an object, not degrade to []
     expect($body)->toContain('"config":{}');
+});
+
+test('kernel serves real files from the public directory', function () {
+    seedSiteDefinition();
+    $public = sys_get_temp_dir().'/trellis-node-public-test';
+    is_dir("{$public}/brand") or mkdir("{$public}/brand", 0755, true);
+    file_put_contents("{$public}/brand/logo.png", 'fake-png-bytes');
+    file_put_contents("{$public}/favicon.ico", 'fake-ico');
+
+    $kernel = testKernel(publicPath: $public);
+
+    $logo = $kernel->handle('GET', '/brand/logo.png', '', 'test.dev');
+    expect($logo->status)->toBe(200)
+        ->and($logo->contentType)->toBe('image/png')
+        ->and($logo->filePath)->not->toBeNull()
+        ->and(file_get_contents($logo->filePath))->toBe('fake-png-bytes');
+
+    $favicon = $kernel->handle('GET', '/favicon.ico', '', 'test.dev');
+    expect($favicon->status)->toBe(200)
+        ->and($favicon->contentType)->toBe('image/x-icon');
+});
+
+test('kernel falls back to the SPA shell for missing public paths', function () {
+    seedSiteDefinition();
+    $public = sys_get_temp_dir().'/trellis-node-public-test';
+    is_dir($public) or mkdir($public, 0755, true);
+
+    $kernel = testKernel(publicPath: $public);
+
+    $response = $kernel->handle('GET', '/brand/missing.png', '', 'test.dev');
+    expect($response->status)->toBe(200)
+        ->and($response->contentType)->toContain('text/html');
 });
