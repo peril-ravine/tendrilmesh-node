@@ -16,6 +16,7 @@ use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
+use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -54,6 +55,7 @@ final class Kernel
         private readonly ?MusicApi $music = null,
         private readonly ?MessagingApi $messaging = null,
         private readonly ?CommerceApi $commerce = null,
+        private readonly ?TimelineApi $timeline = null,
         private readonly ?ReverbBroadcaster $realtime = null,
     ) {}
 
@@ -304,6 +306,18 @@ final class Kernel
             }
         }
 
+        // Public timeline endpoints
+        if ($this->timeline !== null) {
+            if ($method === 'GET' && $path === '/api/timeline') {
+                return Response::json($this->timeline->index($query)['body'], 200);
+            }
+            if ($method === 'GET' && preg_match('#^/api/timeline/([a-z0-9][a-z0-9-]*)$#', $path, $m) === 1) {
+                $result = $this->timeline->show($m[1]);
+
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
         // Digital commons file download (browser-opened URL; accepts
         // ?token= since a plain navigation can't send Authorization).
         if ($this->digitalCommons !== null
@@ -483,6 +497,21 @@ final class Kernel
             }
             $input = json_decode($rawBody, true);
             $result = $this->music->admin(
+                $method, $path, $query, is_array($input) ? $input : [], $actor
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Timeline admin API: /api/admin/timeline-entries
+        if ($this->timeline !== null && str_starts_with($path, '/api/admin/timeline-entries')) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $result = $this->timeline->admin(
                 $method, $path, $query, is_array($input) ? $input : [], $actor
             );
             if ($result !== null) {

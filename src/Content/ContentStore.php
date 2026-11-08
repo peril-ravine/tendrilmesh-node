@@ -568,6 +568,32 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_venues_name ON venues (name)');
+
+        // Timeline entries: portfolio/work-history feed ported from
+        // PerilRavine's TimelineEntry + storage/timeline/events.json.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS timeline_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                company_or_project TEXT,
+                role TEXT,
+                era TEXT,
+                tagline TEXT,
+                description TEXT,
+                tech_stack TEXT,
+                tags TEXT,
+                featured_image TEXT,
+                featured INTEGER NOT NULL DEFAULT 0,
+                start_date TEXT,
+                end_date TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'published',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_timeline_start ON timeline_entries (start_date)');
     }
 
     /**
@@ -3553,6 +3579,155 @@ final class ContentStore
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
+    }
+
+    /** @param array<string, mixed> $query */
+    public function timelineEntries(array $query = []): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        } elseif (($query['include_unpublished'] ?? false) !== true) {
+            $where[] = "status != 'archived'";
+        }
+        if (! empty($query['era'])) {
+            $where[] = 'era = :era';
+            $params['era'] = $query['era'];
+        }
+        if (! empty($query['featured'])) {
+            $where[] = 'featured = 1';
+        }
+        if (! empty($query['search'])) {
+            $where[] = '(title LIKE :search OR company_or_project LIKE :search OR tagline LIKE :search)';
+            $params['search'] = '%'.$query['search'].'%';
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $stmt = $this->db->prepare(
+            "SELECT * FROM timeline_entries {$clause} ORDER BY sort_order ASC, start_date DESC, id DESC"
+        );
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->execute();
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        return array_map(fn (array $r) => $this->decodeTimelineRow($r), $rows);
+    }
+
+    public function findTimelineEntry(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM timeline_entries WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeTimelineRow($row);
+    }
+
+    public function findTimelineEntryBySlug(string $slug): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM timeline_entries WHERE slug = :slug');
+        $stmt->execute(['slug' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeTimelineRow($row);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createTimelineEntry(array $input): array
+    {
+        $title = trim((string) ($input['title'] ?? ''));
+        $slug = trim((string) ($input['slug'] ?? ''));
+        if ($slug === '') {
+            $slug = $this->slugFor(['title' => $title]);
+        }
+
+        $this->db->prepare(
+            'INSERT INTO timeline_entries
+             (slug, title, company_or_project, role, era, tagline, description, tech_stack, tags,
+              featured_image, featured, start_date, end_date, sort_order, status)
+             VALUES
+             (:slug, :title, :company_or_project, :role, :era, :tagline, :description, :tech_stack, :tags,
+              :featured_image, :featured, :start_date, :end_date, :sort_order, :status)'
+        )->execute([
+            'slug' => $slug,
+            'title' => $title,
+            'company_or_project' => $input['company_or_project'] ?? $input['client_or_company'] ?? null,
+            'role' => $input['role'] ?? null,
+            'era' => $input['era'] ?? null,
+            'tagline' => $input['tagline'] ?? null,
+            'description' => $input['description'] ?? null,
+            'tech_stack' => isset($input['tech_stack']) ? json_encode($input['tech_stack']) : null,
+            'tags' => isset($input['tags']) ? json_encode($input['tags']) : null,
+            'featured_image' => $input['featured_image'] ?? ($input['metadata']['image'] ?? null),
+            'featured' => ! empty($input['featured']) ? 1 : 0,
+            'start_date' => $input['start_date'] ?? null,
+            'end_date' => $input['end_date'] ?? null,
+            'sort_order' => (int) ($input['sort_order'] ?? 0),
+            'status' => (string) ($input['status'] ?? 'published'),
+        ]);
+
+        return $this->findTimelineEntry((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateTimelineEntry(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['slug', 'title', 'company_or_project', 'role', 'era', 'tagline', 'description',
+            'featured_image', 'featured', 'start_date', 'end_date', 'sort_order', 'status'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $col === 'featured' ? (! empty($input[$col]) ? 1 : 0) : $input[$col];
+            }
+        }
+        if (array_key_exists('tech_stack', $input)) {
+            $fields[] = 'tech_stack = :tech_stack';
+            $params['tech_stack'] = $input['tech_stack'] === null ? null : json_encode($input['tech_stack']);
+        }
+        if (array_key_exists('tags', $input)) {
+            $fields[] = 'tags = :tags';
+            $params['tags'] = $input['tags'] === null ? null : json_encode($input['tags']);
+        }
+        if (isset($input['client_or_company']) && ! array_key_exists('company_or_project', $input)) {
+            $fields[] = 'company_or_project = :company_or_project';
+            $params['company_or_project'] = $input['client_or_company'];
+        }
+        if ($fields === []) {
+            return $this->findTimelineEntry($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE timeline_entries SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findTimelineEntry($id) !== null;
+    }
+
+    public function deleteTimelineEntry(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM timeline_entries WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @param array<string, mixed> $row @return array<string, mixed> */
+    private function decodeTimelineRow(array $row): array
+    {
+        foreach (['tech_stack', 'tags'] as $col) {
+            if (isset($row[$col]) && is_string($row[$col])) {
+                $decoded = json_decode($row[$col], true);
+                $row[$col] = is_array($decoded) ? $decoded : [];
+            } else {
+                $row[$col] = [];
+            }
+        }
+        $row['featured'] = (bool) ($row['featured'] ?? false);
+
+        return $row;
     }
 
     /** @param array<string, mixed> $row @return array<string, mixed> */

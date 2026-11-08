@@ -19,6 +19,7 @@ use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
+use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -73,6 +74,8 @@ final class Bootstrap
 
     public MusicApi $music;
 
+    public TimelineApi $timeline;
+
     public MessagingApi $messaging;
 
     public CommerceApi $commerce;
@@ -107,6 +110,7 @@ final class Bootstrap
         $this->series = new SeriesApi($this->content);
         $this->events = new EventsApi($this->content);
         $this->music = new MusicApi($this->content);
+        $this->timeline = new TimelineApi($this->content);
         $this->messaging = new MessagingApi($this->content);
         $this->commerce = new CommerceApi($this->content);
         $this->kernel = new Kernel(
@@ -130,6 +134,7 @@ final class Bootstrap
             $this->music,
             $this->messaging,
             $this->commerce,
+            $this->timeline,
             ReverbBroadcaster::fromEnv($http, $this->logger),
         );
     }
