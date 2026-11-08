@@ -155,6 +155,15 @@ final class AuthService
             }
             $updates['password_hash'] = password_hash((string) $input['password'], PASSWORD_DEFAULT);
         }
+        if (isset($input['preferences']) && is_array($input['preferences'])) {
+            // Merge over the stored preferences so partial updates don't
+            // clobber keys owned by other features.
+            $existing = $this->store->findUser((int) $userId);
+            $current = is_array($existing['preferences'] ?? null)
+                ? $existing['preferences']
+                : [];
+            $updates['preferences'] = json_encode(array_merge($current, $input['preferences']));
+        }
 
         if ($updates !== []) {
             $this->store->updateUser((int) $userId, $updates);

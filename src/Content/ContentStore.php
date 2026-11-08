@@ -168,6 +168,9 @@ final class ContentStore
         if (! in_array('last_activity', $userColumns, true)) {
             $this->db->exec("ALTER TABLE users ADD COLUMN last_activity TEXT");
         }
+        if (! in_array('preferences', $userColumns, true)) {
+            $this->db->exec("ALTER TABLE users ADD COLUMN preferences TEXT");
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS reputation_history (
@@ -588,7 +591,7 @@ final class ContentStore
     public function findUser(int $id): ?array
     {
         $stmt = $this->db->prepare(
-            'SELECT id, name, email, role, avatar_path, reputation_score, last_activity, created_at, updated_at FROM users WHERE id = :id'
+            'SELECT id, name, email, role, avatar_path, reputation_score, last_activity, preferences, created_at, updated_at FROM users WHERE id = :id'
         );
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -596,8 +599,24 @@ final class ContentStore
             return null;
         }
         $row['reputation_score'] = (float) ($row['reputation_score'] ?? 0.0);
+        $row['preferences'] = $this->decodePreferences($row['preferences'] ?? null);
 
         return $row;
+    }
+
+    /**
+     * Decode the users.preferences JSON column into an array.
+     *
+     * @return array<string, mixed>
+     */
+    private function decodePreferences(mixed $raw): array
+    {
+        if (! is_string($raw) || $raw === '') {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? $decoded : [];
     }
 
     /** @return array<string, mixed>|null */
@@ -631,7 +650,7 @@ final class ContentStore
      */
     public function updateUser(int $id, array $updates): void
     {
-        $allowed = ['name', 'email', 'password_hash'];
+        $allowed = ['name', 'email', 'password_hash', 'preferences'];
         $sets = [];
         $params = ['id' => $id];
         foreach ($allowed as $col) {

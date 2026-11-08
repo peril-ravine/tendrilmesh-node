@@ -150,6 +150,33 @@ test('user cannot delete own account', function () {
     expect($response->status)->toBe(422);
 });
 
+test('profile preferences round-trip and merge', function () {
+    [$kernel] = dashboardKernel();
+    $reg = registerUser($kernel, 'prefs@test.dev');
+    $token = 'Bearer '.$reg['token'];
+
+    // Write a preference
+    $put = $kernel->handle('PUT', '/api/auth/profile',
+        '{"preferences":{"dashboard_layout":"cockpit","theme":"dark"}}',
+        'test.dev', [], null, $token);
+    $body = json_decode($put->body, true);
+    expect($put->status)->toBe(200)
+        ->and($body['preferences']['dashboard_layout'])->toBe('cockpit')
+        ->and($body['preferences']['theme'])->toBe('dark');
+
+    // Partial update merges instead of replacing
+    $put2 = $kernel->handle('PUT', '/api/auth/profile',
+        '{"preferences":{"dashboard_layout":"div2d"}}',
+        'test.dev', [], null, $token);
+    $body2 = json_decode($put2->body, true);
+    expect($body2['preferences']['dashboard_layout'])->toBe('div2d')
+        ->and($body2['preferences']['theme'])->toBe('dark');
+
+    // GET /api/profile exposes them too
+    $me = json_decode($kernel->handle('GET', '/api/profile', '', 'test.dev', [], null, $token)->body, true);
+    expect($me['preferences']['dashboard_layout'])->toBe('div2d');
+});
+
 test('user assets list is empty then reflects uploads', function () {
     [$kernel, $store] = dashboardKernel();
     $user = registerUser($kernel, 'assets@test.dev');
