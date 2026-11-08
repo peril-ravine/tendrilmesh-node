@@ -129,10 +129,28 @@ final class ContentStore
                 peer_id TEXT PRIMARY KEY,
                 address TEXT,
                 reputation_score REAL NOT NULL DEFAULT 0,
+                trust_level REAL NOT NULL DEFAULT 0,
+                trust_source TEXT,
+                trusted_at TEXT,
                 first_seen TEXT NOT NULL DEFAULT (datetime('now')),
                 last_seen TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+
+        // Migrate peers tables created before node-level trust existed.
+        $peerColumns = array_column(
+            $this->db->query('PRAGMA table_info(peers)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        foreach ([
+            'trust_level' => 'REAL NOT NULL DEFAULT 0',
+            'trust_source' => 'TEXT',
+            'trusted_at' => 'TEXT',
+        ] as $col => $type) {
+            if (! in_array($col, $peerColumns, true)) {
+                $this->db->exec("ALTER TABLE peers ADD COLUMN {$col} {$type}");
+            }
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS section_contents (
@@ -1568,6 +1586,12 @@ final class ContentStore
     // Peers (gossip-discovered nodes, for the node monitor widget)
     // ------------------------------------------------------------------
 
+    /**
+     * Reputation score at or above which a peer is automatically trusted
+     * (a trust relationship scoped to this node↔peer pair).
+     */
+    public const PEER_TRUST_THRESHOLD = 5.0;
+
     public function upsertPeer(string $peerId, ?string $address = null, float $reputationScore = 0.0): void
     {
         $this->db->prepare(
@@ -1582,13 +1606,47 @@ final class ContentStore
             'address' => $address,
             'reputation' => $reputationScore,
         ]);
+
+        $this->evaluatePeerTrust($peerId);
+    }
+
+    /**
+     * Bootstrap trust: used for the control plane, which every node
+     * trusts by default. Not subject to the automatic threshold rule.
+     */
+    public function bootstrapTrustedPeer(string $peerId, string $address, float $trustLevel = 100.0): void
+    {
+        $this->upsertPeer($peerId, $address, $trustLevel);
+        $this->db->prepare(
+            "UPDATE peers SET trust_level = :level, trust_source = 'bootstrap',
+                trusted_at = COALESCE(trusted_at, datetime('now'))
+             WHERE peer_id = :peer_id"
+        )->execute(['peer_id' => $peerId, 'level' => $trustLevel]);
+    }
+
+    /**
+     * Automatic trust: once this node's estimation of a peer (the
+     * per-relationship reputation_score) exceeds PEER_TRUST_THRESHOLD,
+     * record a trust relationship. Never downgrades a bootstrap trust.
+     */
+    private function evaluatePeerTrust(string $peerId): void
+    {
+        $this->db->prepare(
+            "UPDATE peers SET
+                trust_level = reputation_score,
+                trust_source = 'auto',
+                trusted_at = COALESCE(trusted_at, datetime('now'))
+             WHERE peer_id = :peer_id
+               AND reputation_score > :threshold
+               AND (trust_source IS NULL OR trust_source = 'auto')"
+        )->execute(['peer_id' => $peerId, 'threshold' => self::PEER_TRUST_THRESHOLD]);
     }
 
     /** @return array<int, array<string, mixed>> */
     public function peers(): array
     {
         return $this->db->query(
-            'SELECT peer_id, address, reputation_score, first_seen, last_seen FROM peers ORDER BY last_seen DESC'
+            'SELECT peer_id, address, reputation_score, trust_level, trust_source, trusted_at, first_seen, last_seen FROM peers ORDER BY last_seen DESC'
         )->fetchAll(PDO::FETCH_ASSOC);
     }
 

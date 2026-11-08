@@ -39,9 +39,12 @@ final class GossipClient
      *
      * @param  array<int, string>  $peerUrls
      * @param  array<int, string>  $knownPeerIds
-     * @return int  peers successfully contacted
+     * @param  float  $reputationScore  self-reported mesh reputation —
+     *                                  receivers use it as the per-relationship "estimation" that
+     *                                  drives automatic trust
+     * @return int peers successfully contacted
      */
-    public function announce(array $peerUrls, array $knownPeerIds, string $reputationToken): int
+    public function announce(array $peerUrls, array $knownPeerIds, string $reputationToken, float $reputationScore = 0.0): int
     {
         $timestamp = time();
         $id = GossipMessage::generateId(
@@ -54,7 +57,9 @@ final class GossipClient
         $message = GossipMessage::create(
             GossipMessage::TYPE_PEER_DISCOVERY,
             $this->config->publicKey,
-            ['location' => $this->config->address, 'known_peers' => $knownPeerIds],
+            ['location' => $this->config->address,
+                'known_peers' => $knownPeerIds,
+                'reputation_score' => $reputationScore],
             $timestamp,
             $id,
             $reputationToken

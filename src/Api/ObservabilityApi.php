@@ -25,7 +25,7 @@ final class ObservabilityApi
      * Handle an observability route.
      *
      * @param  array{name: string, user_id: int|null, role: string, kind: string}  $actor
-     * @return array{status: int, body: mixed}|null  null when the path is not ours
+     * @return array{status: int, body: mixed}|null null when the path is not ours
      */
     public function handle(string $method, string $path, array $query, array $actor): ?array
     {
@@ -125,6 +125,9 @@ final class ObservabilityApi
                 'port' => $addr['port'] ?? 0,
                 'access_level' => 'standard',
                 'reputation_score' => (float) $peer['reputation_score'],
+                'trust_level' => (float) ($peer['trust_level'] ?? 0),
+                'trust_source' => $peer['trust_source'] ?? null,
+                'trusted_at' => $peer['trusted_at'] ?? null,
                 'geographic_region' => 'unknown',
                 'status' => (time() - $lastSeen) < 300 ? 'active' : 'stale',
             ];
@@ -146,6 +149,7 @@ final class ObservabilityApi
         $nodes = $this->store->peers();
         $active = 0;
         $recent = 0;
+        $trusted = 0;
         $distribution = ['standard' => 1];
         foreach ($nodes as $peer) {
             $lastSeen = strtotime((string) $peer['last_seen']) ?: 0;
@@ -154,6 +158,9 @@ final class ObservabilityApi
             }
             if ((time() - $lastSeen) < 86400) {
                 $recent++;
+            }
+            if ((float) ($peer['trust_level'] ?? 0) > 0) {
+                $trusted++;
             }
             $score = (float) $peer['reputation_score'];
             $tier = $score >= 50 ? 'trusted' : 'standard';
@@ -166,7 +173,7 @@ final class ObservabilityApi
                 'active' => $active + 1,
                 'recently_seen_24h' => $recent + 1,
             ],
-            'trust_relationships' => ['active' => 0, 'total' => 0],
+            'trust_relationships' => ['active' => $trusted, 'total' => count($nodes)],
             'reputation_distribution' => $distribution,
         ];
     }
@@ -185,15 +192,17 @@ final class ObservabilityApi
         $edges = [];
         $i = 2;
         foreach ($this->store->peers() as $peer) {
+            $trust = (float) ($peer['trust_level'] ?? 0);
             $nodes[] = [
                 'id' => $i,
                 'label' => $this->shortId((string) $peer['peer_id']),
-                'tier' => ((float) $peer['reputation_score']) >= 50 ? 'trusted' : 'standard',
+                'tier' => $trust > 0 ? 'trusted' : 'standard',
                 'reputation' => (float) $peer['reputation_score'],
                 'region' => 'unknown',
             ];
-            // Star topology: every discovered peer links back to this node.
-            $edges[] = ['from' => 1, 'to' => $i, 'weight' => 1];
+            // Star topology: every discovered peer links back to this node;
+            // edge weight is the trust level (0 = untrusted link).
+            $edges[] = ['from' => 1, 'to' => $i, 'weight' => $trust];
             $i++;
         }
 
@@ -240,6 +249,8 @@ final class ObservabilityApi
             return [
                 'id' => $peer['peer_id'],
                 'reputation_score' => (float) $peer['reputation_score'],
+                'trust_level' => (float) ($peer['trust_level'] ?? 0),
+                'trust_source' => $peer['trust_source'] ?? null,
                 'last_seen' => $peer['last_seen'],
                 'address' => $peer['address'],
             ];

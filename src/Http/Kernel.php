@@ -156,10 +156,27 @@ final class Kernel
             $this->contentStore->kvSet('p2p_last_heartbeat', (string) time());
 
             $token = (string) ($this->contentStore->kvGet('p2p_reputation_token') ?? '');
-            $this->gossip->announce($peerUrls, $knownPeerIds, $token);
+            $this->gossip->announce($peerUrls, $knownPeerIds, $token, $this->tokenScore($token));
         } catch (\Throwable) {
             // Heartbeats are best-effort — never break request handling.
         }
+    }
+
+    /**
+     * Extract the self-reported reputation score embedded in a
+     * reputation token (base64 json {score, ...}) for gossip payloads.
+     * Returns 0.0 for missing/malformed tokens — peers treat it as a
+     * hint, not proof.
+     */
+    private function tokenScore(string $token): float
+    {
+        if ($token === '') {
+            return 0.0;
+        }
+        $decoded = json_decode((string) base64_decode($token, true), true);
+        $score = is_array($decoded) ? ($decoded['score'] ?? null) : null;
+
+        return is_numeric($score) ? (float) $score : 0.0;
     }
 
     /**
@@ -196,9 +213,11 @@ final class Kernel
                 $peerId = $message['from_peer_id'] ?? null;
                 if (is_string($peerId) && $peerId !== '') {
                     $location = $message['payload']['location'] ?? null;
+                    $score = $message['payload']['reputation_score'] ?? null;
                     $this->contentStore->upsertPeer(
                         $peerId,
-                        is_string($location) ? $location : null
+                        is_string($location) ? $location : null,
+                        is_numeric($score) ? (float) $score : 0.0
                     );
                 }
             }
@@ -229,6 +248,14 @@ final class Kernel
             $this->contentStore?->kvSet('p2p_reputation_token', $token);
 
             $result = $this->control->hello($token);
+
+            // Every node trusts the control plane by default — record a
+            // bootstrap trust relationship so it shows up in the mesh view
+            // and survives the automatic-threshold rule.
+            if ($result['ok'] && $this->contentStore !== null) {
+                $this->contentStore->bootstrapTrustedPeer('control', $this->config->controlUrl);
+            }
+
             $announced = 0;
             $peerCount = count($result['peers']);
 
@@ -246,7 +273,9 @@ final class Kernel
                         $knownPeerIds[] = (string) $peer['id'];
                     }
                 }
-                $announced = $this->gossip->announce($peerUrls, $knownPeerIds, $token);
+                $announced = $this->gossip->announce(
+                    $peerUrls, $knownPeerIds, $token, $this->tokenScore($token)
+                );
             }
 
             return Response::json([
@@ -294,7 +323,7 @@ final class Kernel
         // GET is public; writes require a bearer token.
         if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
             return $this->contentResponse(
-                $method, $m[1], $m[2] ?? null, $rawBody, $authorization, $host, $query
+                $method, $m[1], $m[2] ?? null, $rawBody, $query, $authorization, $host
             );
         }
 
@@ -913,9 +942,9 @@ final class Kernel
         string $collection,
         ?string $slug,
         string $rawBody,
+        array $query,
         ?string $authorization,
         string $host = 'localhost',
-        array $query = [],
     ): Response {
         if ($this->contentStore === null) {
             return Response::json(['error' => 'Content store unavailable'], 404);
