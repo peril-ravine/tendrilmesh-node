@@ -8,6 +8,7 @@ use GuzzleHttp\Client;
 use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
+use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\ObservabilityApi;
@@ -59,6 +60,8 @@ final class Bootstrap
 
     public DigitalCommonsApi $digitalCommons;
 
+    public CommunityApi $community;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -85,6 +88,7 @@ final class Bootstrap
         $this->siteAdmin = new SiteAdminApi($this->sites, $this->content);
         $this->reputation = new ReputationApi($this->content, $this->config);
         $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config);
+        $this->community = new CommunityApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -100,6 +104,7 @@ final class Bootstrap
             $this->siteAdmin,
             $this->reputation,
             $this->digitalCommons,
+            $this->community,
             ReverbBroadcaster::fromEnv($http, $this->logger),
         );
     }

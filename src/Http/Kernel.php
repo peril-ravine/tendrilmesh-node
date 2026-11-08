@@ -9,6 +9,7 @@ use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
+use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
@@ -42,6 +43,7 @@ final class Kernel
         private readonly ?SiteAdminApi $siteAdmin = null,
         private readonly ?ReputationApi $reputation = null,
         private readonly ?DigitalCommonsApi $digitalCommons = null,
+        private readonly ?CommunityApi $community = null,
         private readonly ?ReverbBroadcaster $realtime = null,
     ) {}
 
@@ -208,6 +210,30 @@ final class Kernel
             }
         }
 
+        // Public community endpoints: fan registration + comments
+        if ($this->community !== null) {
+            if ($method === 'POST' && $path === '/api/fans') {
+                $input = json_decode($rawBody, true);
+                $result = $this->community->fanJoin(is_array($input) ? $input : []);
+
+                return Response::json($result['body'], $result['status']);
+            }
+            if ($method === 'GET' && $path === '/api/comments') {
+                $result = $this->community->commentsList($query);
+
+                return Response::json($result['body'], $result['status']);
+            }
+            if ($method === 'POST' && $path === '/api/comments') {
+                $input = json_decode($rawBody, true);
+                $actor = $this->auth?->actor($authorization);
+                $result = $this->community->commentCreate(
+                    is_array($input) ? $input : [], $ip, $actor['user_id'] ?? null
+                );
+
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
         // Digital commons file download (browser-opened URL; accepts
         // ?token= since a plain navigation can't send Authorization).
         if ($this->digitalCommons !== null
@@ -321,6 +347,22 @@ final class Kernel
                     $this->broadcastConfigUpdated($host);
                 }
 
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Community admin API: /api/admin/{fans,comments}
+        if ($this->community !== null
+            && (str_starts_with($path, '/api/admin/fans') || str_starts_with($path, '/api/admin/comments'))) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $result = $this->community->admin(
+                $method, $path, $query, is_array($input) ? $input : [], $actor
+            );
+            if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
             }
         }

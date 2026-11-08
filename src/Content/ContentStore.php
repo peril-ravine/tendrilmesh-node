@@ -259,6 +259,36 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS fans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                city TEXT,
+                phone TEXT,
+                is_subscribed INTEGER NOT NULL DEFAULT 1,
+                join_date TEXT NOT NULL DEFAULT (datetime('now')),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_email TEXT,
+                user_id INTEGER,
+                body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_comments_target ON comments (collection, slug, status)');
     }
 
     /**
@@ -1680,6 +1710,212 @@ final class ContentStore
         $stmt = $this->db->query('SELECT * FROM newsletter_subscribers ORDER BY id DESC LIMIT '.max(1, min(1000, $limit)));
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // Fans & comments (community / fan tools)
+    // ------------------------------------------------------------------
+
+    /**
+     * Create or update a fan by email. Returns the fan row.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    public function upsertFan(array $input): array
+    {
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        $name = trim((string) ($input['name'] ?? ''));
+
+        $existing = $this->db->prepare('SELECT * FROM fans WHERE email = :email');
+        $existing->execute(['email' => $email]);
+        $row = $existing->fetch(PDO::FETCH_ASSOC);
+
+        if ($row !== false) {
+            $this->db->prepare(
+                "UPDATE fans SET name = :name, city = :city, phone = :phone,
+                 is_subscribed = :sub, updated_at = datetime('now') WHERE id = :id"
+            )->execute([
+                'name' => $name !== '' ? $name : $row['name'],
+                'city' => $input['city'] ?? $row['city'],
+                'phone' => $input['phone'] ?? $row['phone'],
+                'sub' => array_key_exists('is_subscribed', $input)
+                    ? (! empty($input['is_subscribed']) ? 1 : 0)
+                    : (int) $row['is_subscribed'],
+                'id' => $row['id'],
+            ]);
+            $existing->execute(['email' => $email]);
+
+            return $existing->fetch(PDO::FETCH_ASSOC);
+        }
+
+        $this->db->prepare(
+            'INSERT INTO fans (name, email, city, phone, is_subscribed) VALUES (:name, :email, :city, :phone, :sub)'
+        )->execute([
+            'name' => $name,
+            'email' => $email,
+            'city' => $input['city'] ?? null,
+            'phone' => $input['phone'] ?? null,
+            'sub' => ! empty($input['is_subscribed']) ? 1 : 0,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+        $stmt = $this->db->prepare('SELECT * FROM fans WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int} */
+    public function fansPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['search'])) {
+            $where[] = '(name LIKE :search OR email LIKE :search)';
+            $params['search'] = '%'.$query['search'].'%';
+        }
+        if (! empty($query['city'])) {
+            $where[] = 'city = :city';
+            $params['city'] = $query['city'];
+        }
+        if (! empty($query['subscribed_only'])) {
+            $where[] = 'is_subscribed = 1';
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM fans {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare("SELECT * FROM fans {$clause} ORDER BY name LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    public function findFan(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM fans WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function updateFan(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['name', 'city', 'phone'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if (array_key_exists('email', $input)) {
+            $fields[] = 'email = :email';
+            $params['email'] = strtolower(trim((string) $input['email']));
+        }
+        if (array_key_exists('is_subscribed', $input)) {
+            $fields[] = 'is_subscribed = :sub';
+            $params['sub'] = ! empty($input['is_subscribed']) ? 1 : 0;
+        }
+        if ($fields === []) {
+            return $this->findFan($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE fans SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findFan($id) !== null;
+    }
+
+    public function deleteFan(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM fans WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createComment(array $input): int
+    {
+        $this->db->prepare(
+            'INSERT INTO comments (collection, slug, author_name, author_email, user_id, body, status)
+             VALUES (:collection, :slug, :name, :email, :user_id, :body, :status)'
+        )->execute([
+            'collection' => (string) ($input['collection'] ?? ''),
+            'slug' => (string) ($input['slug'] ?? ''),
+            'name' => (string) ($input['author_name'] ?? $input['name'] ?? ''),
+            'email' => $input['author_email'] ?? $input['email'] ?? null,
+            'user_id' => $input['user_id'] ?? null,
+            'body' => (string) ($input['body'] ?? $input['message'] ?? ''),
+            'status' => (string) ($input['status'] ?? 'pending'),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @return array{data: array<int, array<string, mixed>>, total: int}
+     */
+    public function commentsPage(array $query, bool $approvedOnly = false): array
+    {
+        $where = [];
+        $params = [];
+        if ($approvedOnly) {
+            $where[] = "status = 'approved'";
+        } elseif (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        }
+        if (! empty($query['collection'])) {
+            $where[] = 'collection = :collection';
+            $params['collection'] = $query['collection'];
+        }
+        if (! empty($query['slug'])) {
+            $where[] = 'slug = :slug';
+            $params['slug'] = $query['slug'];
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM comments {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $order = $approvedOnly ? 'ASC' : 'DESC';
+        $stmt = $this->db->prepare("SELECT * FROM comments {$clause} ORDER BY id {$order} LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    public function setCommentStatus(int $id, string $status): bool
+    {
+        $stmt = $this->db->prepare("UPDATE comments SET status = :status, updated_at = datetime('now') WHERE id = :id");
+        $stmt->execute(['status' => $status, 'id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deleteComment(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM comments WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
     }
 
     /** @param array<string, mixed> $row @return array<string, mixed> */
