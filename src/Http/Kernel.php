@@ -137,6 +137,7 @@ final class Kernel
             if (time() - $last < self::GOSSIP_HEARTBEAT_SECONDS) {
                 return;
             }
+            $this->ensureControlTrust();
             $peerUrls = [];
             $knownPeerIds = [];
             foreach ($this->contentStore->peers() as $peer) {
@@ -160,6 +161,26 @@ final class Kernel
         } catch (\Throwable) {
             // Heartbeats are best-effort — never break request handling.
         }
+    }
+
+    /**
+     * Every node trusts the control plane by default. The bootstrap
+     * relationship is recorded here (not only on /api/p2p/join) so nodes
+     * that never completed a mesh join still recognize control — and
+     * heartbeats have a peer address to reach it at.
+     */
+    private function ensureControlTrust(): void
+    {
+        $controlUrl = rtrim((string) ($this->config->controlUrl ?? ''), '/');
+        if ($controlUrl === '') {
+            return;
+        }
+        foreach ($this->contentStore->peers() as $peer) {
+            if (($peer['peer_id'] ?? '') === 'control') {
+                return;
+            }
+        }
+        $this->contentStore->bootstrapTrustedPeer('control', $controlUrl);
     }
 
     /**
