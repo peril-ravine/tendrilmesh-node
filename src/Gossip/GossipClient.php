@@ -44,7 +44,7 @@ final class GossipClient
      *                                  drives automatic trust
      * @return int peers successfully contacted
      */
-    public function announce(array $peerUrls, array $knownPeerIds, string $reputationToken, float $reputationScore = 0.0): int
+    public function announce(array $peerUrls, array $knownPeerIds, string $reputationToken, float $reputationScore = 0.0, array $trustedPeers = []): int
     {
         $timestamp = time();
         $id = GossipMessage::generateId(
@@ -59,7 +59,8 @@ final class GossipClient
             $this->config->publicKey,
             ['location' => $this->config->address,
                 'known_peers' => $knownPeerIds,
-                'reputation_score' => $reputationScore],
+                'reputation_score' => $reputationScore,
+                'trusted_peers' => $trustedPeers],
             $timestamp,
             $id,
             $reputationToken

@@ -157,7 +157,18 @@ final class Kernel
             $this->contentStore->kvSet('p2p_last_heartbeat', (string) time());
 
             $token = (string) ($this->contentStore->kvGet('p2p_reputation_token') ?? '');
-            $this->gossip->announce($peerUrls, $knownPeerIds, $token, $this->tokenScore($token));
+            $trustedPeers = [];
+            foreach ($this->contentStore->peers() as $p) {
+                if (((float) ($p['trust_level'] ?? 0)) > 0) {
+                    $trustedPeers[] = [
+                        'peer_id' => $p['peer_id'],
+                        'address' => $p['address'],
+                        'trust_level' => (float) $p['trust_level'],
+                        'trust_source' => $p['trust_source'],
+                    ];
+                }
+            }
+            $this->gossip->announce($peerUrls, $knownPeerIds, $token, $this->tokenScore($token), $trustedPeers);
         } catch (\Throwable) {
             // Heartbeats are best-effort — never break request handling.
         }
@@ -586,6 +597,28 @@ final class Kernel
             } catch (\Throwable $e) {
                 return Response::json(['error' => $e->getMessage()], 404);
             }
+        }
+
+        // Mesh peer trust toggle (admin): PUT /api/admin/peers/{peerId}/trust
+        // {"trusted": bool, "level"?: float} — manual trust relationships.
+        if ($method === 'PUT' && preg_match('#^/api/admin/peers/([^/]+)/trust$#', $path, $m)) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            if (! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+                return Response::json(['error' => 'Forbidden'], 403);
+            }
+            $input = json_decode($rawBody, true);
+            $input = is_array($input) ? $input : [];
+            $peerId = urldecode($m[1]);
+            $this->contentStore?->setPeerTrust(
+                $peerId,
+                (bool) ($input['trusted'] ?? false),
+                isset($input['level']) ? (float) $input['level'] : null
+            );
+
+            return Response::json(['ok' => true]);
         }
 
         // Diagnostics API: /api/admin/diagnostics (admin only)

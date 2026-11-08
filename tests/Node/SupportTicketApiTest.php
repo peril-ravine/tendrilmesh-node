@@ -126,3 +126,33 @@ test('admin sees all tickets and can update status', function () {
     expect(supportCall($kernel, 'PUT', "/api/support/tickets/{$id}",
         '{"status":"open"}', $user)->status)->toBe(403);
 });
+
+test('admin can toggle mesh peer trust', function () {
+    [$kernel, $store] = supportKernel();
+    $admin = supportToken($kernel, 'root2@support.dev');
+    $user = supportToken($kernel, 'fan2@support.dev');
+
+    // Seed a peer directly
+    $store->upsertPeer('peer-1', 'http://peer1.test:3000', 42.0);
+
+    // Non-admin forbidden
+    expect(supportCall($kernel, 'PUT', '/api/admin/peers/peer-1/trust',
+        '{"trusted":true}', $user)->status)->toBe(403);
+
+    // Unauthenticated
+    expect(supportCall($kernel, 'PUT', '/api/admin/peers/peer-1/trust',
+        '{"trusted":true}', null)->status)->toBe(401);
+
+    // Admin trusts
+    expect(supportCall($kernel, 'PUT', '/api/admin/peers/peer-1/trust',
+        '{"trusted":true,"level":80}', $admin)->status)->toBe(200);
+    $peer = collect($store->peers())->firstWhere('peer_id', 'peer-1');
+    expect((float) $peer['trust_level'])->toBe(80.0);
+    expect($peer['trust_source'])->toBe('manual');
+
+    // Admin revokes
+    supportCall($kernel, 'PUT', '/api/admin/peers/peer-1/trust',
+        '{"trusted":false}', $admin);
+    $peer = collect($store->peers())->firstWhere('peer_id', 'peer-1');
+    expect((float) $peer['trust_level'])->toBe(0.0);
+});

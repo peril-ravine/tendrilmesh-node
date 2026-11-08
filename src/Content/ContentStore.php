@@ -4025,6 +4025,33 @@ final class ContentStore
     }
 
     /**
+     * Manual trust toggle (admin action): set or clear a peer's trust
+     * relationship. Manual trust uses source 'manual' so the automatic
+     * threshold rule won't silently overwrite the operator's choice —
+     * except bootstrap rows which are still protected.
+     */
+    public function setPeerTrust(string $peerId, bool $trusted, ?float $level = null): bool
+    {
+        if (! $trusted) {
+            $this->db->prepare(
+                "UPDATE peers SET trust_level = 0, trust_source = NULL, trusted_at = NULL
+                 WHERE peer_id = :peer_id AND COALESCE(trust_source, '') != 'bootstrap'"
+            )->execute(['peer_id' => $peerId]);
+
+            return true;
+        }
+
+        $level = $level !== null ? max(0.0, min(100.0, $level)) : 50.0;
+        $this->db->prepare(
+            "UPDATE peers SET trust_level = :level, trust_source = 'manual',
+                trusted_at = COALESCE(trusted_at, datetime('now'))
+             WHERE peer_id = :peer_id"
+        )->execute(['peer_id' => $peerId, 'level' => $level]);
+
+        return true;
+    }
+
+    /**
      * @param  array<string, mixed>  $row
      * @return array<string, mixed>
      */
