@@ -114,6 +114,17 @@ test('song detail resolves tracks, projects, and series', function () {
     expect(musicCall($kernel, 'POST', '/api/admin/song-projects',
         '{"song_slug":"static-electricity","project_slug":"neon-album","role":"single"}', $token)->status)->toBe(201);
 
+    // GET without song_slug lists every link; with slug filters to one song
+    $all = musicCall($kernel, 'GET', '/api/admin/song-projects', null, $token);
+    $allRows = json_decode($all->body, true)['data'];
+    expect($all->status)->toBe(200)
+        ->and($allRows)->toHaveCount(1)
+        ->and($allRows[0]['song_slug'])->toBe('static-electricity')
+        ->and($allRows[0]['project_slug'])->toBe('neon-album');
+    $one = musicCall($kernel, 'GET', '/api/admin/song-projects', null, $token,
+        ['song_slug' => 'static-electricity']);
+    expect(json_decode($one->body, true)['data'])->toHaveCount(1);
+
     // Milestones on the project
     $ms = musicCall($kernel, 'POST', '/api/admin/milestones',
         '{"project_slug":"neon-album","title":"Mix final","due_date":"2027-01-15","status":"in_progress"}', $token);

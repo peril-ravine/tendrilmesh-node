@@ -2609,6 +2609,16 @@ final class ContentStore
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
+    /** @return array<int, array<string, mixed>> */
+    public function allSongProjects(): array
+    {
+        $stmt = $this->db->query(
+            'SELECT * FROM song_projects ORDER BY song_slug ASC, sort_order ASC, id ASC'
+        );
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
     // ------------------------------------------------------------------
     // Messaging: conversations, messages, notifications
     // ------------------------------------------------------------------

@@ -29,7 +29,7 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/admin/milestones
  *   PUT    /api/admin/milestones/{id}
  *   DELETE /api/admin/milestones/{id}
- *   GET    /api/admin/song-projects?song_slug=
+ *   GET    /api/admin/song-projects[?song_slug=] — omit slug to list all links
  *   POST   /api/admin/song-projects        {song_slug, project_slug, role?, sort_order?}
  *   DELETE /api/admin/song-projects?song_slug=&project_slug=
  */
@@ -261,8 +261,15 @@ final class MusicApi
     private function songProjectsList(array $query): array
     {
         $songSlug = trim((string) ($query['song_slug'] ?? ''));
+
         if ($songSlug === '') {
-            return $this->error('song_slug is required', 422);
+            // No slug → list every link (dashboard widget overview).
+            $links = [];
+            foreach ($this->store->allSongProjects() as $link) {
+                $links[] = $this->songProjectRow($link);
+            }
+
+            return $this->ok(['data' => $links]);
         }
 
         return $this->ok(['data' => $this->songProjects($songSlug)]);
@@ -307,19 +314,28 @@ final class MusicApi
      */
     private function songProjects(string $songSlug): array
     {
-        $links = [];
-        foreach ($this->store->songProjectsForSong($songSlug) as $link) {
-            $project = $this->store->find('projects', (string) $link['project_slug']);
-            $payload = $project === null ? null : json_decode(json_encode($project), true);
-            $links[] = [
-                'project_slug' => $link['project_slug'],
-                'role' => $link['role'],
-                'sort_order' => (int) $link['sort_order'],
-                'project' => is_array($payload) ? $payload : null,
-            ];
-        }
+        return array_map(
+            fn (array $link) => $this->songProjectRow($link),
+            $this->store->songProjectsForSong($songSlug)
+        );
+    }
 
-        return $links;
+    /**
+     * @param  array<string, mixed>  $link  Raw song_projects row.
+     * @return array<string, mixed>
+     */
+    private function songProjectRow(array $link): array
+    {
+        $project = $this->store->find('projects', (string) $link['project_slug']);
+        $payload = $project === null ? null : json_decode(json_encode($project), true);
+
+        return [
+            'song_slug' => $link['song_slug'],
+            'project_slug' => $link['project_slug'],
+            'role' => $link['role'],
+            'sort_order' => (int) $link['sort_order'],
+            'project' => is_array($payload) ? $payload : null,
+        ];
     }
 
     /** @param array<string, mixed> $t */
