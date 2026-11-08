@@ -877,15 +877,16 @@ final class Kernel
                     : Response::json($item);
             }
 
-            // ?all=1 returns every status (admin content management); still
-            // requires auth so drafts never leak to anonymous visitors.
-            if (($query['all'] ?? null) === '1') {
+            // ?all=1 returns every status (drafts included) — admin only,
+            // used by dashboard content widgets. Everyone else gets the
+            // published list as before.
+            $all = ($query['all'] ?? '') === '1' || ($query['all'] ?? '') === 'true';
+            if ($all) {
                 $actor = $this->auth?->actor($authorization);
-                if ($actor === null) {
-                    return Response::json(['error' => 'Unauthorized'], 401);
+                $role = $actor['role'] ?? '';
+                if ($role === 'admin' || $role === 'superAdmin') {
+                    return Response::json(['items' => $store->all($collection)]);
                 }
-
-                return Response::json(['items' => $store->all($collection)]);
             }
 
             return Response::json(['items' => $store->published($collection)]);

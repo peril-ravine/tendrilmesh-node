@@ -629,14 +629,20 @@ final class ContentStore
     public function all(string $collection): array
     {
         $stmt = $this->db->prepare(
-            'SELECT data FROM content_items WHERE collection = :collection ORDER BY position ASC, id ASC'
+            'SELECT data, status, position FROM content_items WHERE collection = :collection ORDER BY position ASC, id ASC'
         );
         $stmt->execute(['collection' => $collection]);
 
         $items = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $json) {
-            $decoded = json_decode((string) $json);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $decoded = json_decode((string) $row['data']);
             if ($decoded instanceof stdClass) {
+                // The status/position columns are authoritative — the data
+                // payload doesn't necessarily carry them.
+                $decoded->status = $row['status'];
+                if (! isset($decoded->position)) {
+                    $decoded->position = (int) $row['position'];
+                }
                 $items[] = $decoded;
             }
         }
