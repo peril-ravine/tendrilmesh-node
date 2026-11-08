@@ -337,6 +337,27 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_items_series ON series_items (series_id, position)');
+
+        // Venues: first-class lookup domain ported from PerilRavine.
+        // Events remain content_items; their payload may carry
+        // `venue_slug` which the events API resolves to a venue row.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS venues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                location TEXT,
+                address TEXT,
+                notes TEXT,
+                rating INTEGER,
+                setup_notes TEXT,
+                accessibility_notes TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_venues_name ON venues (name)');
     }
 
     /**
@@ -2219,6 +2240,116 @@ final class ContentStore
     public function deleteSeriesItem(int $id): bool
     {
         $stmt = $this->db->prepare('DELETE FROM series_items WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Venues
+    // ------------------------------------------------------------------
+
+    /** @return array{data: array<int, array<string, mixed>>, total: int} */
+    public function venuesPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        } else {
+            $where[] = "status != 'archived'";
+        }
+        if (! empty($query['search'])) {
+            $where[] = '(name LIKE :search OR location LIKE :search OR address LIKE :search)';
+            $params['search'] = '%'.$query['search'].'%';
+        }
+        $clause = 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM venues {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare("SELECT * FROM venues {$clause} ORDER BY name LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    public function findVenue(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM venues WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function findVenueBySlug(string $slug): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM venues WHERE slug = :slug');
+        $stmt->execute(['slug' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createVenue(array $input): array
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        $slug = trim((string) ($input['slug'] ?? ''));
+        if ($slug === '') {
+            $slug = $this->slugFor(['name' => $name]);
+        }
+
+        $this->db->prepare(
+            'INSERT INTO venues (slug, name, location, address, notes, rating, setup_notes, accessibility_notes, status)
+             VALUES (:slug, :name, :location, :address, :notes, :rating, :setup_notes, :accessibility_notes, :status)'
+        )->execute([
+            'slug' => $slug,
+            'name' => $name,
+            'location' => $input['location'] ?? null,
+            'address' => $input['address'] ?? null,
+            'notes' => $input['notes'] ?? null,
+            'rating' => $input['rating'] ?? null,
+            'setup_notes' => $input['setup_notes'] ?? null,
+            'accessibility_notes' => $input['accessibility_notes'] ?? null,
+            'status' => (string) ($input['status'] ?? 'active'),
+        ]);
+
+        return $this->findVenue((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateVenue(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['name', 'slug', 'location', 'address', 'notes', 'rating', 'setup_notes', 'accessibility_notes', 'status'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return $this->findVenue($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE venues SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findVenue($id) !== null;
+    }
+
+    public function deleteVenue(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM venues WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;

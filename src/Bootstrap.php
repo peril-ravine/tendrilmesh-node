@@ -11,6 +11,7 @@ use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
+use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
@@ -65,6 +66,8 @@ final class Bootstrap
 
     public SeriesApi $series;
 
+    public EventsApi $events;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -93,6 +96,7 @@ final class Bootstrap
         $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config);
         $this->community = new CommunityApi($this->content);
         $this->series = new SeriesApi($this->content);
+        $this->events = new EventsApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -110,6 +114,7 @@ final class Bootstrap
             $this->digitalCommons,
             $this->community,
             $this->series,
+            $this->events,
             ReverbBroadcaster::fromEnv($http, $this->logger),
         );
     }

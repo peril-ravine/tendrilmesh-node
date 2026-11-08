@@ -8,6 +8,7 @@ use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
+use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
@@ -46,6 +47,7 @@ final class Kernel
         private readonly ?DigitalCommonsApi $digitalCommons = null,
         private readonly ?CommunityApi $community = null,
         private readonly ?SeriesApi $series = null,
+        private readonly ?EventsApi $events = null,
         private readonly ?ReverbBroadcaster $realtime = null,
     ) {}
 
@@ -248,6 +250,26 @@ final class Kernel
             }
         }
 
+        // Public events & venues endpoints
+        if ($this->events !== null) {
+            if ($method === 'GET' && $path === '/api/venues') {
+                return Response::json($this->events->venues($query)['body'], 200);
+            }
+            if ($method === 'GET' && preg_match('#^/api/venues/([a-z0-9][a-z0-9-]*)$#', $path, $m) === 1) {
+                $result = $this->events->venue($m[1]);
+
+                return Response::json($result['body'], $result['status']);
+            }
+            if ($method === 'GET' && $path === '/api/events') {
+                return Response::json($this->events->events($query)['body'], 200);
+            }
+            if ($method === 'GET' && preg_match('#^/api/events/([a-z0-9][a-z0-9-]*)$#', $path, $m) === 1) {
+                $result = $this->events->event($m[1]);
+
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
         // Digital commons file download (browser-opened URL; accepts
         // ?token= since a plain navigation can't send Authorization).
         if ($this->digitalCommons !== null
@@ -392,6 +414,21 @@ final class Kernel
             }
             $input = json_decode($rawBody, true);
             $result = $this->series->admin(
+                $method, $path, $query, is_array($input) ? $input : [], $actor
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Venues admin API: /api/admin/venues
+        if ($this->events !== null && str_starts_with($path, '/api/admin/venues')) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $result = $this->events->admin(
                 $method, $path, $query, is_array($input) ? $input : [], $actor
             );
             if ($result !== null) {
