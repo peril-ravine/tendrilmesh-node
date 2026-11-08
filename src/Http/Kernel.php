@@ -8,6 +8,7 @@ use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\MessagingApi;
@@ -57,6 +58,7 @@ final class Kernel
         private readonly ?CommerceApi $commerce = null,
         private readonly ?TimelineApi $timeline = null,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?DiagnosticsApi $diagnostics = null,
     ) {}
 
     /**
@@ -405,6 +407,18 @@ final class Kernel
                 ]);
             } catch (\Throwable $e) {
                 return Response::json(['error' => $e->getMessage()], 404);
+            }
+        }
+
+        // Diagnostics API: /api/admin/diagnostics (admin only)
+        if ($this->diagnostics !== null && $path === '/api/admin/diagnostics') {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $result = $this->diagnostics->handle($method, $path, $query, $actor);
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
             }
         }
 

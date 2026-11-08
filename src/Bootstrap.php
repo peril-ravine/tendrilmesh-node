@@ -11,6 +11,7 @@ use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\MessagingApi;
@@ -60,6 +61,8 @@ final class Bootstrap
 
     public ObservabilityApi $observability;
 
+    public DiagnosticsApi $diagnostics;
+
     public SiteAdminApi $siteAdmin;
 
     public ReputationApi $reputation;
@@ -103,6 +106,7 @@ final class Bootstrap
         $this->authService = new AuthService($this->content);
         $this->dashboard = new DashboardApi($this->content, $this->config);
         $this->observability = new ObservabilityApi($this->content, $this->config);
+        $this->diagnostics = new DiagnosticsApi($this->content, $this->config, $this->assets, $this->sites);
         $this->siteAdmin = new SiteAdminApi($this->sites, $this->content);
         $this->reputation = new ReputationApi($this->content, $this->config);
         $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config);
@@ -136,6 +140,7 @@ final class Bootstrap
             $this->commerce,
             $this->timeline,
             ReverbBroadcaster::fromEnv($http, $this->logger),
+            $this->diagnostics,
         );
     }
 }
