@@ -179,3 +179,17 @@ test('node monitor endpoints report self and gossip peers', function () {
         [], null, $token)->body, true);
     expect($metrics)->toHaveKeys(['display_name', 'requests_total', 'uptime_seconds']);
 });
+
+test('public stats endpoint returns request log aggregates', function () {
+    [$kernel] = observabilityKernel();
+
+    // Requests are logged after dispatch, so seed one first.
+    $kernel->handle('GET', '/api/comments', '', 'test.dev');
+
+    $response = $kernel->handle('GET', '/api/stats', '', 'test.dev');
+    $data = json_decode($response->body, true);
+
+    expect($response->status)->toBe(200)
+        ->and($data)->toHaveKeys(['total_hits', 'unique_nodes', 'active_connections'])
+        ->and($data['total_hits'])->toBeGreaterThanOrEqual(1);
+});

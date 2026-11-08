@@ -1308,6 +1308,24 @@ final class ContentStore
      *
      * @return array<int, array<string, mixed>>
      */
+
+    // / Public telemetry summary for the LiveStats feed widget — mirrors
+    // / PerilRavine's /api/stats shape. active_connections approximates live
+    // / traffic as requests in the last 60 seconds.
+    public function statsSummary(): array
+    {
+        $totalHits = (int) $this->db->query('SELECT COUNT(*) FROM request_log')->fetchColumn();
+        $uniqueNodes = (int) $this->db->query(
+            "SELECT COUNT(DISTINCT ip) FROM request_log WHERE ip IS NOT NULL AND ip != ''"
+        )->fetchColumn();
+
+        return [
+            'total_hits' => $totalHits,
+            'unique_nodes' => $uniqueNodes,
+            'active_connections' => $this->requestCountSince('-60 seconds', 200),
+        ];
+    }
+
     public function sectionContents(?string $pageSlug = null): array
     {
         $sql = 'SELECT * FROM section_contents';

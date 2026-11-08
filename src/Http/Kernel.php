@@ -318,6 +318,11 @@ final class Kernel
             }
         }
 
+        // Public telemetry stats for the LiveStats feed widget.
+        if ($method === 'GET' && $path === '/api/stats' && $this->contentStore !== null) {
+            return Response::json($this->contentStore->statsSummary());
+        }
+
         // Digital commons file download (browser-opened URL; accepts
         // ?token= since a plain navigation can't send Authorization).
         if ($this->digitalCommons !== null
