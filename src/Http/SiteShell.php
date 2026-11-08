@@ -45,6 +45,8 @@ final class SiteShell
         $ogTitle = self::e((string) ($seo['ogTitle'] ?? $title));
         $ogDescription = self::e((string) ($seo['ogDescription'] ?? $description));
         $ogImage = self::e((string) ($seo['ogImage'] ?? ''));
+        $favicon = self::e((string) ($seo['favicon'] ?? '/favicon.ico'));
+        $appleIcon = self::e((string) ($seo['appleTouchIcon'] ?? $favicon));
         $ogType = self::e((string) ($seo['ogType'] ?? 'website'));
         $twitterCard = self::e((string) ($seo['twitterCard'] ?? 'summary_large_image'));
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
@@ -66,7 +68,7 @@ final class SiteShell
             <link rel="stylesheet" href="/wasm/frontend/trellis.css">
             <link rel="stylesheet" href="/wasm/dashboard/dashboard.css">
             HTML
-            : <<<HTML
+            : <<<'HTML'
             <link rel="stylesheet" href="/wasm/frontend/styles.css">
             <link rel="stylesheet" href="/wasm/frontend/trellis.css">
             HTML;
@@ -84,6 +86,8 @@ final class SiteShell
             <meta property="og:image" content="{$ogImage}">
             <meta property="og:type" content="{$ogType}">
             <meta name="twitter:card" content="{$twitterCard}">
+            <link rel="icon" href="{$favicon}">
+            <link rel="apple-touch-icon" href="{$appleIcon}">
             <link rel="canonical" href="{$canonical}">
             <meta name="robots" content="{$robots}">
             <meta name="api-url" content="{$apiUrl}">
