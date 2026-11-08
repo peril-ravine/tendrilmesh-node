@@ -26,6 +26,7 @@ use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Realtime\ReverbBroadcaster;
+use Trellis\Node\Reporting\ControlClient;
 use Trellis\Node\Site\SiteConfigStore;
 
 /**
@@ -59,6 +60,7 @@ final class Kernel
         private readonly ?TimelineApi $timeline = null,
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?DiagnosticsApi $diagnostics = null,
+        private readonly ?ControlClient $control = null,
     ) {}
 
     /**
@@ -151,6 +153,54 @@ final class Kernel
             }
 
             return Response::json($result, $result['accepted'] ? 200 : 200);
+        }
+
+        // Mesh join: announce this node to the control server (hello),
+        // receive the peer list, then gossip peer_discovery to peers.
+        // Admin-only — joining the mesh is an operator action.
+        if ($method === 'POST' && $path === '/api/p2p/join') {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null
+                || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $token = is_array($input) ? ($input['reputation_token'] ?? null) : null;
+            if (! is_string($token) || $token === '') {
+                return Response::json(['error' => 'reputation_token is required'], 422);
+            }
+            if ($this->control === null) {
+                return Response::json(['error' => 'Control client not configured'], 503);
+            }
+
+            $result = $this->control->hello($token);
+            $announced = 0;
+            $peerCount = count($result['peers']);
+
+            // Gossip our discovery to returned peers (skip when announce=false
+            // or the hello itself failed).
+            if ($result['ok'] && ($input['announce'] ?? true) !== false && $peerCount > 0) {
+                $peerUrls = [];
+                $knownPeerIds = [];
+                foreach ($result['peers'] as $peer) {
+                    $address = $peer['address'] ?? null;
+                    if (is_string($address) && $address !== '') {
+                        $peerUrls[] = rtrim($address, '/');
+                    }
+                    if (isset($peer['id'])) {
+                        $knownPeerIds[] = (string) $peer['id'];
+                    }
+                }
+                $announced = $this->gossip->announce($peerUrls, $knownPeerIds, $token);
+            }
+
+            return Response::json([
+                'ok' => $result['ok'],
+                'peers' => $result['peers'],
+                'peer_count' => $peerCount,
+                'gossip_announced' => $announced,
+                'error' => $result['error'],
+            ], $result['ok'] ? 200 : 502);
         }
 
         // Content-addressed asset: /api/p2p/resource/{sha256}

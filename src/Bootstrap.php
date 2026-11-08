@@ -141,6 +141,7 @@ final class Bootstrap
             $this->timeline,
             ReverbBroadcaster::fromEnv($http, $this->logger),
             $this->diagnostics,
+            $this->control,
         );
     }
 }
