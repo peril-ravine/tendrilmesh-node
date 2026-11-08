@@ -50,7 +50,12 @@ final class AssetServer
     {
         $base = $this->config->storagePath.'/wasm';
         $rel = ltrim($requestPath, '/');
-        $candidate = $rel === '' ? "{$base}/frontend/index.html" : "{$base}/{$rel}";
+        // Empty paths must not resolve to a static index.html — HTML
+        // shells are rendered by SiteShell so meta/config stay dynamic.
+        if ($rel === '') {
+            return null;
+        }
+        $candidate = "{$base}/{$rel}";
 
         // Prevent path traversal
         $real = realpath($candidate);
