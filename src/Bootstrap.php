@@ -8,6 +8,7 @@ use GuzzleHttp\Client;
 use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
+use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
@@ -74,6 +75,8 @@ final class Bootstrap
 
     public MessagingApi $messaging;
 
+    public CommerceApi $commerce;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -105,6 +108,7 @@ final class Bootstrap
         $this->events = new EventsApi($this->content);
         $this->music = new MusicApi($this->content);
         $this->messaging = new MessagingApi($this->content);
+        $this->commerce = new CommerceApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -125,6 +129,7 @@ final class Bootstrap
             $this->events,
             $this->music,
             $this->messaging,
+            $this->commerce,
             ReverbBroadcaster::fromEnv($http, $this->logger),
         );
     }

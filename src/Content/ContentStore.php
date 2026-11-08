@@ -449,6 +449,60 @@ final class ContentStore
             )
         SQL);
 
+        // Commerce (light model): no payment processing — sales and
+        // donations are recorded locally and settled via external
+        // checkout links (bandcamp/cdbaby/paypal/etc.). Ported from
+        // PerilRavine's merch_sales/donations/payment_settings.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS merch_sales (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                merch_slug TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                total REAL NOT NULL DEFAULT 0,
+                tax_amount REAL,
+                platform TEXT,
+                external_order_id TEXT,
+                customer_info TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                fulfillment_status TEXT NOT NULL DEFAULT 'unfulfilled',
+                shipping_tracking TEXT,
+                sale_date TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_merch_sales_slug ON merch_sales (merch_slug)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_merch_sales_status ON merch_sales (status, fulfillment_status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS donations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                amount REAL NOT NULL,
+                donor_info TEXT,
+                message TEXT,
+                payment_method TEXT,
+                transaction_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                acknowledged_at TEXT,
+                donation_date TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_donations_status ON donations (status, acknowledged)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS payment_settings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL UNIQUE,
+                config TEXT,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
         // Series: ordered, sectioned collections of content items —
         // the PerilRavine organizing concept (galleries, events, music).
         $this->db->exec(<<<'SQL'
@@ -2821,6 +2875,230 @@ final class ContentStore
         }
 
         return $this->notificationPreferences($userId);
+    }
+
+    // ------------------------------------------------------------------
+    // Commerce: merch sales, donations, payment settings (light model —
+    // external checkout links, no payment processing)
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input */
+    public function createMerchSale(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO merch_sales (merch_slug, quantity, total, tax_amount, platform,
+                external_order_id, customer_info, status, fulfillment_status, shipping_tracking, sale_date)
+             VALUES (:slug, :qty, :total, :tax, :platform, :ext_order, :customer, :status, :fulfillment, :tracking, :sale_date)'
+        )->execute([
+            'slug' => (string) ($input['merch_slug'] ?? ''),
+            'qty' => max(1, (int) ($input['quantity'] ?? 1)),
+            'total' => (float) ($input['total'] ?? 0),
+            'tax' => $input['tax_amount'] ?? null,
+            'platform' => $input['platform'] ?? null,
+            'ext_order' => $input['external_order_id'] ?? null,
+            'customer' => isset($input['customer_info']) ? json_encode($input['customer_info']) : null,
+            'status' => (string) ($input['status'] ?? 'pending'),
+            'fulfillment' => (string) ($input['fulfillment_status'] ?? 'unfulfilled'),
+            'tracking' => $input['shipping_tracking'] ?? null,
+            'sale_date' => $input['sale_date'] ?? date('Y-m-d H:i:s'),
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        return $this->findMerchSale($id);
+    }
+
+    public function findMerchSale(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM merch_sales WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateMerchSale(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['quantity', 'total', 'tax_amount', 'platform', 'external_order_id',
+            'status', 'fulfillment_status', 'shipping_tracking', 'sale_date'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if (array_key_exists('customer_info', $input)) {
+            $fields[] = 'customer_info = :customer_info';
+            $params['customer_info'] = $input['customer_info'] === null ? null : json_encode($input['customer_info']);
+        }
+        if ($fields === []) {
+            return $this->findMerchSale($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE merch_sales SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findMerchSale($id) !== null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @return array{data: array<int, array<string, mixed>>, total: int}
+     */
+    public function merchSalesPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        }
+        if (! empty($query['fulfillment_status'])) {
+            $where[] = 'fulfillment_status = :fulfillment';
+            $params['fulfillment'] = $query['fulfillment_status'];
+        }
+        if (! empty($query['merch_slug'])) {
+            $where[] = 'merch_slug = :slug';
+            $params['slug'] = $query['merch_slug'];
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM merch_sales {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare("SELECT * FROM merch_sales {$clause} ORDER BY id DESC LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createDonation(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO donations (amount, donor_info, message, payment_method, transaction_id, status, donation_date)
+             VALUES (:amount, :donor, :message, :method, :txn, :status, :date)'
+        )->execute([
+            'amount' => (float) ($input['amount'] ?? 0),
+            'donor' => isset($input['donor_info']) ? json_encode($input['donor_info']) : null,
+            'message' => $input['message'] ?? null,
+            'method' => $input['payment_method'] ?? null,
+            'txn' => $input['transaction_id'] ?? null,
+            'status' => (string) ($input['status'] ?? 'pending'),
+            'date' => $input['donation_date'] ?? date('Y-m-d H:i:s'),
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        return $this->findDonation($id);
+    }
+
+    public function findDonation(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM donations WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateDonation(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['amount', 'message', 'payment_method', 'transaction_id', 'status', 'acknowledged', 'acknowledged_at', 'donation_date'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if (array_key_exists('donor_info', $input)) {
+            $fields[] = 'donor_info = :donor_info';
+            $params['donor_info'] = $input['donor_info'] === null ? null : json_encode($input['donor_info']);
+        }
+        if ($fields === []) {
+            return $this->findDonation($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE donations SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findDonation($id) !== null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @return array{data: array<int, array<string, mixed>>, total: int}
+     */
+    public function donationsPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        }
+        if (! empty($query['acknowledged'])) {
+            $where[] = 'acknowledged = :ack';
+            $params['ack'] = ! empty($query['acknowledged']) ? 1 : 0;
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM donations {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare("SELECT * FROM donations {$clause} ORDER BY id DESC LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function paymentSettings(bool $activeOnly = false): array
+    {
+        $where = $activeOnly ? 'WHERE is_active = 1' : '';
+        $stmt = $this->db->prepare("SELECT * FROM payment_settings {$where} ORDER BY platform");
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function findPaymentSetting(string $platform): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM payment_settings WHERE platform = :platform');
+        $stmt->execute(['platform' => $platform]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function upsertPaymentSetting(array $input): array
+    {
+        $platform = (string) ($input['platform'] ?? '');
+        $config = isset($input['config']) ? json_encode($input['config']) : null;
+        $active = ! empty($input['is_active']) ? 1 : 0;
+
+        $this->db->prepare(
+            'INSERT INTO payment_settings (platform, config, is_active) VALUES (:platform, :config, :active)
+             ON CONFLICT (platform) DO UPDATE SET config = excluded.config, is_active = excluded.is_active,
+                updated_at = datetime(\'now\')'
+        )->execute(['platform' => $platform, 'config' => $config, 'active' => $active]);
+
+        return $this->findPaymentSetting($platform);
     }
 
     public function findComment(int $id): ?array

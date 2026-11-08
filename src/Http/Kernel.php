@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
+use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
@@ -52,6 +53,7 @@ final class Kernel
         private readonly ?EventsApi $events = null,
         private readonly ?MusicApi $music = null,
         private readonly ?MessagingApi $messaging = null,
+        private readonly ?CommerceApi $commerce = null,
         private readonly ?ReverbBroadcaster $realtime = null,
     ) {}
 
@@ -488,6 +490,24 @@ final class Kernel
             }
         }
 
+        // Commerce admin API: /api/admin/{merch-sales,donations,payment-settings}
+        if ($this->commerce !== null
+            && (str_starts_with($path, '/api/admin/merch-sales')
+                || str_starts_with($path, '/api/admin/donations')
+                || str_starts_with($path, '/api/admin/payment-settings'))) {
+            $actor = $this->auth?->actor($authorization);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $result = $this->commerce->admin(
+                $method, $path, $query, is_array($input) ? $input : [], $actor
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
         // Messaging & notifications: /api/{conversations,notifications,
         // notification-preferences} + /api/admin/conversations
         // (auth enforced inside the API)
@@ -502,6 +522,26 @@ final class Kernel
                 $this->auth?->actor($authorization)
             );
             if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Public commerce endpoints: payment settings, merch checkout,
+        // donations (light model — external checkout links)
+        if ($this->commerce !== null) {
+            if ($method === 'GET' && $path === '/api/payment-settings') {
+                return Response::json($this->commerce->paymentSettings()['body'], 200);
+            }
+            if ($method === 'POST' && $path === '/api/commerce/checkout') {
+                $input = json_decode($rawBody, true);
+                $result = $this->commerce->checkout(is_array($input) ? $input : []);
+
+                return Response::json($result['body'], $result['status']);
+            }
+            if ($method === 'POST' && $path === '/api/donations') {
+                $input = json_decode($rawBody, true);
+                $result = $this->commerce->donate(is_array($input) ? $input : []);
+
                 return Response::json($result['body'], $result['status']);
             }
         }
