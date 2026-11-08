@@ -12,6 +12,7 @@ use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
+use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
@@ -68,6 +69,8 @@ final class Bootstrap
 
     public EventsApi $events;
 
+    public MusicApi $music;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -97,6 +100,7 @@ final class Bootstrap
         $this->community = new CommunityApi($this->content);
         $this->series = new SeriesApi($this->content);
         $this->events = new EventsApi($this->content);
+        $this->music = new MusicApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -115,6 +119,7 @@ final class Bootstrap
             $this->community,
             $this->series,
             $this->events,
+            $this->music,
             ReverbBroadcaster::fromEnv($http, $this->logger),
         );
     }

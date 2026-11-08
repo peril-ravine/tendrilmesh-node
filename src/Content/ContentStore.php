@@ -320,6 +320,60 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_fgm_fan ON fan_group_members (fan_id)');
 
+        // Music: songs stay in content_items; these tables add the
+        // PerilRavine SongTrack / project milestone / song-project link
+        // structure on top (references are content slugs, not FKs, so
+        // static site-definition content works too).
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS song_tracks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                song_slug TEXT NOT NULL,
+                track_type TEXT NOT NULL DEFAULT 'master',
+                title TEXT,
+                file_path TEXT NOT NULL,
+                duration INTEGER,
+                bpm INTEGER,
+                musical_key TEXT,
+                time_signature TEXT,
+                sample_rate INTEGER,
+                bit_depth INTEGER,
+                waveform_data TEXT,
+                position INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_song_tracks_song ON song_tracks (song_slug, status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS milestones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                due_date TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones (project_slug, status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS song_projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                song_slug TEXT NOT NULL,
+                project_slug TEXT NOT NULL,
+                role TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(song_slug, project_slug)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_song_projects_project ON song_projects (project_slug)');
+
         // Series: ordered, sectioned collections of content items —
         // the PerilRavine organizing concept (galleries, events, music).
         $this->db->exec(<<<'SQL'
@@ -2113,6 +2167,275 @@ final class ContentStore
         return $slug;
     }
 
+    // ------------------------------------------------------------------
+    // Music: song tracks, milestones, song↔project links
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input */
+    public function createSongTrack(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO song_tracks (song_slug, track_type, title, file_path, duration, bpm,
+                musical_key, time_signature, sample_rate, bit_depth, waveform_data, position, status)
+             VALUES (:song_slug, :track_type, :title, :file_path, :duration, :bpm,
+                :key, :time_sig, :sample_rate, :bit_depth, :waveform, :position, :status)'
+        )->execute([
+            'song_slug' => (string) ($input['song_slug'] ?? ''),
+            'track_type' => (string) ($input['track_type'] ?? 'master'),
+            'title' => $input['title'] ?? null,
+            'file_path' => (string) ($input['file_path'] ?? $input['url'] ?? ''),
+            'duration' => $input['duration'] ?? null,
+            'bpm' => $input['bpm'] ?? null,
+            'key' => $input['musical_key'] ?? $input['key'] ?? null,
+            'time_sig' => $input['time_signature'] ?? null,
+            'sample_rate' => $input['sample_rate'] ?? null,
+            'bit_depth' => $input['bit_depth'] ?? null,
+            'waveform' => isset($input['waveform_data']) ? json_encode($input['waveform_data']) : null,
+            'position' => (int) ($input['position'] ?? 0),
+            'status' => (string) ($input['status'] ?? 'active'),
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        return $this->findSongTrack($id);
+    }
+
+    public function findSongTrack(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM song_tracks WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateSongTrack(int $id, array $input): bool
+    {
+        $map = [
+            'song_slug' => 'song_slug', 'track_type' => 'track_type', 'title' => 'title',
+            'file_path' => 'file_path', 'duration' => 'duration', 'bpm' => 'bpm',
+            'musical_key' => 'musical_key', 'key' => 'musical_key',
+            'time_signature' => 'time_signature', 'sample_rate' => 'sample_rate',
+            'bit_depth' => 'bit_depth', 'position' => 'position', 'status' => 'status',
+        ];
+        $fields = [];
+        $params = ['id' => $id];
+        foreach ($map as $inputKey => $col) {
+            if (array_key_exists($inputKey, $input)) {
+                $fields[$col] = $input[$inputKey];
+            }
+        }
+        if (array_key_exists('url', $input) && ! array_key_exists('file_path', $input)) {
+            $fields['file_path'] = $input['url'];
+        }
+        if (array_key_exists('waveform_data', $input)) {
+            $fields['waveform_data'] = $input['waveform_data'] === null ? null : json_encode($input['waveform_data']);
+        }
+        if ($fields === []) {
+            return $this->findSongTrack($id) !== null;
+        }
+        $sets = [];
+        foreach ($fields as $col => $value) {
+            $sets[] = "{$col} = :{$col}";
+            $params[$col] = $value;
+        }
+        $sets[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE song_tracks SET '.implode(', ', $sets).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findSongTrack($id) !== null;
+    }
+
+    public function deleteSongTrack(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM song_tracks WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function songTracksForSong(string $songSlug, bool $activeOnly = true): array
+    {
+        $where = $activeOnly ? "WHERE song_slug = :slug AND status != 'archived'" : 'WHERE song_slug = :slug';
+        $stmt = $this->db->prepare(
+            "SELECT * FROM song_tracks {$where} ORDER BY position ASC, track_type ASC, id ASC"
+        );
+        $stmt->execute(['slug' => $songSlug]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @return array{data: array<int, array<string, mixed>>, total: int}
+     */
+    public function songTracksPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['song_slug'])) {
+            $where[] = 'song_slug = :song_slug';
+            $params['song_slug'] = $query['song_slug'];
+        }
+        if (! empty($query['track_type'])) {
+            $where[] = 'track_type = :track_type';
+            $params['track_type'] = $query['track_type'];
+        }
+        if (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM song_tracks {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare("SELECT * FROM song_tracks {$clause} ORDER BY song_slug, position LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createMilestone(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO milestones (project_slug, title, description, due_date, status, position)
+             VALUES (:project_slug, :title, :description, :due_date, :status, :position)'
+        )->execute([
+            'project_slug' => (string) ($input['project_slug'] ?? ''),
+            'title' => trim((string) ($input['title'] ?? '')),
+            'description' => $input['description'] ?? null,
+            'due_date' => $input['due_date'] ?? null,
+            'status' => (string) ($input['status'] ?? 'pending'),
+            'position' => (int) ($input['position'] ?? 0),
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        return $this->findMilestone($id);
+    }
+
+    public function findMilestone(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM milestones WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateMilestone(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['project_slug', 'title', 'description', 'due_date', 'status', 'position'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return $this->findMilestone($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE milestones SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findMilestone($id) !== null;
+    }
+
+    public function deleteMilestone(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM milestones WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function milestonesForProject(string $projectSlug): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM milestones WHERE project_slug = :slug ORDER BY position ASC, due_date ASC, id ASC'
+        );
+        $stmt->execute(['slug' => $projectSlug]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @return array{data: array<int, array<string, mixed>>, total: int}
+     */
+    public function milestonesPage(array $query): array
+    {
+        $where = [];
+        $params = [];
+        if (! empty($query['project_slug'])) {
+            $where[] = 'project_slug = :project_slug';
+            $params['project_slug'] = $query['project_slug'];
+        }
+        if (! empty($query['status'])) {
+            $where[] = 'status = :status';
+            $params['status'] = $query['status'];
+        }
+        $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
+
+        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM milestones {$clause}");
+        $count->execute($params);
+        $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
+
+        $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
+        $stmt = $this->db->prepare("SELECT * FROM milestones {$clause} ORDER BY project_slug, position LIMIT :limit");
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return ['data' => $stmt->fetchAll(PDO::FETCH_ASSOC), 'total' => $total];
+    }
+
+    /** @param array<string, mixed> $input */
+    public function linkSongProject(string $songSlug, string $projectSlug, ?string $role = null, int $sortOrder = 0): bool
+    {
+        $this->db->prepare(
+            'INSERT INTO song_projects (song_slug, project_slug, role, sort_order) VALUES (:song, :project, :role, :order)
+             ON CONFLICT(song_slug, project_slug) DO UPDATE SET role = :role, sort_order = :order'
+        )->execute(['song' => $songSlug, 'project' => $projectSlug, 'role' => $role, 'order' => $sortOrder]);
+
+        return true;
+    }
+
+    public function unlinkSongProject(string $songSlug, string $projectSlug): bool
+    {
+        $stmt = $this->db->prepare(
+            'DELETE FROM song_projects WHERE song_slug = :song AND project_slug = :project'
+        );
+        $stmt->execute(['song' => $songSlug, 'project' => $projectSlug]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function songProjectsForSong(string $songSlug): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM song_projects WHERE song_slug = :slug ORDER BY sort_order ASC, id ASC'
+        );
+        $stmt->execute(['slug' => $songSlug]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
     /** @param array<string, mixed> $input */
     public function createComment(array $input): int
     {
@@ -2358,6 +2681,24 @@ final class ContentStore
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Published series that contain a given content item.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function seriesForContentItem(string $collection, string $slug): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT s.id, s.slug, s.title, s.kind, si.position AS item_position
+             FROM series_items si JOIN series s ON s.id = si.series_id
+             WHERE si.collection = :collection AND si.slug = :slug AND s.status = 'published'
+             ORDER BY s.position ASC, s.title ASC"
+        );
+        $stmt->execute(['collection' => $collection, 'slug' => $slug]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @return array<int, array<string, mixed>> */
