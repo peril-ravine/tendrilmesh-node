@@ -392,6 +392,29 @@ final class Kernel
             }
         }
 
+        // Rendering config — control-server parity endpoint. Returns the
+        // merged page + sections for a route; the data is identical to what
+        // page-config exposes publicly, so no auth is required.
+        if ($method === 'GET' && $path === '/api/rendering-config') {
+            try {
+                $config = $this->mergedConfig($host);
+                $route = $query['route'] ?? $this->pathFromReferer($referer);
+                $page = $this->sites->pageObjectForRoute(
+                    $config, is_string($route) ? $route : null
+                );
+                if ($page === null) {
+                    return Response::json(['error' => 'Page not found'], 404);
+                }
+
+                return Response::json([
+                    'page' => $page,
+                    'sections' => $page->sections ?? [],
+                ]);
+            } catch (\Throwable $e) {
+                return Response::json(['error' => $e->getMessage()], 404);
+            }
+        }
+
         if ($method === 'GET' && $path === '/api/page-config') {
             try {
                 $config = $this->mergedConfig($host);

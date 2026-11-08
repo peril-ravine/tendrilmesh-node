@@ -160,6 +160,17 @@ test('smoke: content collections serve items', function () {
     }
 });
 
+test('smoke: rendering-config returns merged sections for a route', function () {
+    $kernel = smokeKernel();
+    $r = $kernel->handle('GET', '/api/rendering-config', '', 'smoke.dev', ['route' => '/']);
+    $body = json_decode($r->body, true);
+    expect($r->status)->toBe(200)
+        ->and($body['sections'])->not->toBeEmpty()
+        ->and($body['page']['route'])->toBe('/');
+
+    expect($kernel->handle('GET', '/api/rendering-config', '', 'smoke.dev', ['route' => '/nope'])->status)->toBe(404);
+});
+
 test('smoke: stats endpoint returns totals', function () {
     $r = smokeKernel()->handle('GET', '/api/stats', '', 'smoke.dev');
     $body = json_decode($r->body, true);
