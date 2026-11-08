@@ -108,7 +108,58 @@ final class Kernel
             }
         }
 
+        // Keep the mesh warm: peers only refresh last_seen when they
+        // receive gossip, and gossip was previously only sent on join —
+        // so every node went "stale" ~5 minutes after joining. Send a
+        // peer_discovery heartbeat at most every HEARTBEAT_SECONDS,
+        // driven opportunistically by incoming API traffic.
+        if (str_starts_with($path, '/api/')) {
+            $this->maybeGossipHeartbeat();
+        }
+
         return $response;
+    }
+
+    private const GOSSIP_HEARTBEAT_SECONDS = 240;
+
+    /**
+     * Fan a peer_discovery heartbeat out to all known peers when the last
+     * one is older than GOSSIP_HEARTBEAT_SECONDS. Timestamp lives in
+     * node_kv because php -S rebuilds the app per request.
+     */
+    private function maybeGossipHeartbeat(): void
+    {
+        if ($this->contentStore === null) {
+            return;
+        }
+        try {
+            $last = (int) ($this->contentStore->kvGet('p2p_last_heartbeat') ?? '0');
+            if (time() - $last < self::GOSSIP_HEARTBEAT_SECONDS) {
+                return;
+            }
+            $peerUrls = [];
+            $knownPeerIds = [];
+            foreach ($this->contentStore->peers() as $peer) {
+                $address = $peer['address'] ?? null;
+                if (is_string($address) && $address !== '') {
+                    $peerUrls[] = rtrim($address, '/');
+                }
+                if (isset($peer['peer_id'])) {
+                    $knownPeerIds[] = (string) $peer['peer_id'];
+                }
+            }
+            if ($peerUrls === []) {
+                return;
+            }
+            // Stamp before fan-out so a slow peer can't trigger a retry
+            // storm on the next request.
+            $this->contentStore->kvSet('p2p_last_heartbeat', (string) time());
+
+            $token = (string) ($this->contentStore->kvGet('p2p_reputation_token') ?? '');
+            $this->gossip->announce($peerUrls, $knownPeerIds, $token);
+        } catch (\Throwable) {
+            // Heartbeats are best-effort — never break request handling.
+        }
     }
 
     /**
@@ -172,6 +223,10 @@ final class Kernel
             if ($this->control === null) {
                 return Response::json(['error' => 'Control client not configured'], 503);
             }
+
+            // Persist the token so periodic heartbeats can keep the mesh
+            // warm without requiring the operator to re-join.
+            $this->contentStore?->kvSet('p2p_reputation_token', $token);
 
             $result = $this->control->hello($token);
             $announced = 0;

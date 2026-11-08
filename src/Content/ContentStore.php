@@ -118,6 +118,13 @@ final class ContentStore
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_request_log_ts ON request_log (ts)');
 
         $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS node_kv (
+                `key` TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS peers (
                 peer_id TEXT PRIMARY KEY,
                 address TEXT,
@@ -1583,6 +1590,29 @@ final class ContentStore
         return $this->db->query(
             'SELECT peer_id, address, reputation_score, first_seen, last_seen FROM peers ORDER BY last_seen DESC'
         )->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Tiny KV store for node-local state that must survive across
+     * requests (php -S bootstraps the app per request, so in-memory
+     * state does not persist). Used for the gossip heartbeat timestamp
+     * and the cached reputation token.
+     */
+    public function kvGet(string $key): ?string
+    {
+        $stmt = $this->db->prepare('SELECT value FROM node_kv WHERE `key` = :key');
+        $stmt->execute(['key' => $key]);
+        $value = $stmt->fetchColumn();
+
+        return $value === false ? null : (string) $value;
+    }
+
+    public function kvSet(string $key, string $value): void
+    {
+        $this->db->prepare(
+            'INSERT INTO node_kv (`key`, value) VALUES (:key, :value)
+             ON CONFLICT(`key`) DO UPDATE SET value = excluded.value'
+        )->execute(['key' => $key, 'value' => $value]);
     }
 
     // ------------------------------------------------------------------
