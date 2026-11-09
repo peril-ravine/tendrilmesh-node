@@ -1,0 +1,272 @@
+<?php
+
+declare(strict_types=1);
+
+use GuzzleHttp\Client;
+use Monolog\Handler\NullHandler;
+use Monolog\Logger;
+use Trellis\Node\Api\CommunityApi;
+use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\DigitalCommonsApi;
+use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ReputationApi;
+use Trellis\Node\Api\SiteAdminApi;
+use Trellis\Node\Api\VillageApi;
+use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Auth\ApiAuth;
+use Trellis\Node\Auth\AuthService;
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentMerger;
+use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Gossip\GossipClient;
+use Trellis\Node\Http\Kernel;
+use Trellis\Node\Site\SiteConfigStore;
+
+function villageKernel(): array
+{
+    @unlink(sys_get_temp_dir().'/trellis-node-village-sqlite.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-village-test';
+    is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
+    file_put_contents("{$storage}/site-definitions/thevillage.test.json", json_encode([
+        'site' => ['title' => 'The Village', 'domain' => 'thevillage.test'],
+        'pages' => [['slug' => 'home', 'route' => '/', 'title' => 'Home', 'sections' => []]],
+    ]));
+
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: $storage,
+        defaultSite: 'thevillage.test',
+    );
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-village-sqlite.sqlite');
+    // First registered user becomes admin — seed one so test registrations
+    // are ordinary 'user' role and actually pass through role gates.
+    $store->createUser('System', 'system@thevillage.test', 'x', 'admin');
+    $logger = new Logger('test', [new NullHandler]);
+    $auth = new ApiAuth($store);
+    $sites = new SiteConfigStore($config);
+
+    $kernel = new Kernel(
+        $config,
+        new AssetServer($config),
+        new GossipClient($config, new Client, $logger),
+        $logger,
+        $sites,
+        new ContentMerger($store),
+        $store,
+        $auth,
+        new AuthService($store),
+        new DashboardApi($store, $config),
+        new ObservabilityApi($store, $config),
+        new SiteAdminApi($sites, $store),
+        new ReputationApi($store, $config),
+        new DigitalCommonsApi($store, $config),
+        new CommunityApi($store),
+        null, null, null, null, null, null, null, null, null,
+        new VillageApi($store, $config),
+    );
+
+    return [$kernel, $store];
+}
+
+function villageCall(Kernel $kernel, string $method, string $path, ?string $body, ?string $token, array $query = []): object
+{
+    return $kernel->handle($method, $path, $body ?? '', 'thevillage.test', $query, null, $token);
+}
+
+function villageRegister(Kernel $kernel, string $name, string $email): array
+{
+    $response = villageCall($kernel, 'POST', '/api/auth/register',
+        json_encode(['name' => $name, 'email' => $email, 'password' => 'password123']), null);
+    $data = json_decode($response->body, true);
+
+    return ['token' => 'Bearer '.$data['token'], 'user' => $data['user']];
+}
+
+function villageBody(object $response): array
+{
+    return json_decode($response->body, true);
+}
+
+test('village info auto-provisions the home village', function () {
+    [$kernel] = villageKernel();
+
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+
+    expect($info['village']['slug'])->toBe('thevillage-test')
+        ->and($info['village']['name'])->toBe('The Village')
+        ->and($info['spaces'])->toBe(['bulletin_board', 'hall', 'commons', 'guild_hall'])
+        ->and($info['member_count'])->toBe(0);
+});
+
+test('unknown village slug returns 404', function () {
+    [$kernel] = villageKernel();
+
+    $response = villageCall($kernel, 'GET', '/api/village/info', null, null, ['village' => 'nowhere']);
+    expect($response->status)->toBe(404);
+});
+
+test('join creates stranger membership; strangers cannot post', function () {
+    [$kernel] = villageKernel();
+    $user = villageRegister($kernel, 'Newcomer', 'new@example.com');
+
+    $join = villageCall($kernel, 'POST', '/api/village/join', '{}', $user['token']);
+    expect($join->status)->toBe(201);
+    expect(villageBody($join)['member']['role'])->toBe('stranger');
+
+    $post = villageCall($kernel, 'POST', '/api/village/posts',
+        '{"title":"Hi","body":"Hello village"}', $user['token']);
+    expect($post->status)->toBe(403);
+});
+
+test('vouch flow: denizen stakes rep, stranger becomes sojourner', function () {
+    [$kernel, $store] = villageKernel();
+    $voucher = villageRegister($kernel, 'Denizen', 'den@example.com');
+    $target = villageRegister($kernel, 'Stranger', 'str@example.com');
+
+    // Set up: voucher is a denizen with 30 village rep; target joins as stranger.
+    villageCall($kernel, 'GET', '/api/village/info', null, null); // provision
+    $village = $store->villageBySlug('thevillage-test');
+    $vId = (int) $village['id'];
+    $voucherMembership = $store->joinVillage($vId, (int) $voucher['user']['id']);
+    $store->setMembershipRole((int) $voucherMembership['id'], 'denizen');
+    $store->adjustMembershipReputation((int) $voucherMembership['id'], 30.0);
+    $store->joinVillage($vId, (int) $target['user']['id']);
+
+    $before = $store->villageMembership($vId, (int) $voucher['user']['id']);
+
+    // Stranger cannot vouch (not denizen)
+    $deny = villageCall($kernel, 'POST', '/api/village/vouch',
+        '{"user_id":'.$voucher['user']['id'].'}', $target['token']);
+    expect($deny->status)->toBe(403);
+
+    // Denizen vouches for the stranger — default stake 5
+    $vouch = villageCall($kernel, 'POST', '/api/village/vouch',
+        '{"user_id":'.$target['user']['id'].'}', $voucher['token']);
+    expect($vouch->status)->toBe(201);
+    $v = villageBody($vouch)['vouch'];
+    expect((float) $v['amount'])->toBe(5.0)->and($v['status'])->toBe('pending');
+
+    // Stake deducted from voucher's contextual reputation
+    $after = $store->villageMembership($vId, (int) $voucher['user']['id']);
+    expect($after['reputation'])->toBe((float) $before['reputation'] - 5.0);
+
+    // Target lifted to sojourner
+    $targetMembership = $store->villageMembership($vId, (int) $target['user']['id']);
+    expect($targetMembership['role'])->toBe('sojourner');
+
+    // Sojourner can now post
+    $post = villageCall($kernel, 'POST', '/api/village/posts',
+        '{"title":"First post","body":"Hello!"}', $target['token']);
+    expect($post->status)->toBe(201);
+});
+
+test('fulfilled vouch returns stake with 20 percent bonus', function () {
+    [$kernel, $store] = villageKernel();
+    $voucher = villageRegister($kernel, 'Backer', 'backer@example.com');
+    $target = villageRegister($kernel, 'Newcomer', 'new2@example.com');
+
+    villageCall($kernel, 'GET', '/api/village/info', null, null); // provision
+    $village = $store->villageBySlug('thevillage-test');
+    $vId = (int) $village['id'];
+
+    $vm = $store->joinVillage($vId, (int) $voucher['user']['id']);
+    $store->setMembershipRole((int) $vm['id'], 'denizen');
+    $store->adjustMembershipReputation((int) $vm['id'], 30.0);
+    $store->joinVillage($vId, (int) $target['user']['id']);
+
+    villageCall($kernel, 'POST', '/api/village/vouch',
+        '{"user_id":'.$target['user']['id'].',"amount":10}', $voucher['token']);
+
+    // Voucher rep now 20. Resolve as fulfilled → +12 back (10 * 1.2)
+    $vouches = $store->vouchesForVillage($vId, 'pending');
+    $vid = (int) $vouches[0]['id'];
+    $resolved = villageCall($kernel, 'POST', "/api/village/vouches/{$vid}/resolve",
+        '{"status":"fulfilled"}', $voucher['token']);
+    expect($resolved->status)->toBe(200);
+
+    $after = $store->villageMembership($vId, (int) $voucher['user']['id']);
+    expect($after['reputation'])->toBe(32.0);
+});
+
+test('betrayed vouch loses stake plus penalty', function () {
+    [$kernel, $store] = villageKernel();
+    $voucher = villageRegister($kernel, 'Truster', 'trust@example.com');
+    $target = villageRegister($kernel, 'Betrayer', 'betray@example.com');
+
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $village = $store->villageBySlug('thevillage-test');
+    $vId = (int) $village['id'];
+
+    $vm = $store->joinVillage($vId, (int) $voucher['user']['id']);
+    $store->setMembershipRole((int) $vm['id'], 'denizen');
+    $store->adjustMembershipReputation((int) $vm['id'], 30.0);
+    $store->joinVillage($vId, (int) $target['user']['id']);
+
+    villageCall($kernel, 'POST', '/api/village/vouch',
+        '{"user_id":'.$target['user']['id'].',"amount":10}', $voucher['token']);
+
+    $vouches = $store->vouchesForVillage($vId, 'pending');
+    $vid = (int) $vouches[0]['id'];
+    villageCall($kernel, 'POST', "/api/village/vouches/{$vid}/resolve",
+        '{"status":"betrayed"}', $voucher['token']);
+
+    // 30 - 10 stake - 10 betrayal penalty = 10
+    $after = $store->villageMembership($vId, (int) $voucher['user']['id']);
+    expect($after['reputation'])->toBe(10.0);
+});
+
+test('guild hall requires denizen; events require steward', function () {
+    [$kernel, $store] = villageKernel();
+    $user = villageRegister($kernel, 'Sojourner', 'soj@example.com');
+
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $village = $store->villageBySlug('thevillage-test');
+    $vId = (int) $village['id'];
+    $m = $store->joinVillage($vId, (int) $user['user']['id']);
+    $store->setMembershipRole((int) $m['id'], 'sojourner');
+
+    expect(villageCall($kernel, 'POST', '/api/village/guild',
+        '{"title":"My craft"}', $user['token'])->status)->toBe(403);
+    expect(villageCall($kernel, 'POST', '/api/village/events',
+        '{"title":"Meetup"}', $user['token'])->status)->toBe(403);
+
+    // Promote to denizen → guild allowed, events still gated
+    $store->setMembershipRole((int) $m['id'], 'denizen');
+    expect(villageCall($kernel, 'POST', '/api/village/guild',
+        '{"title":"My craft","kind":"trade"}', $user['token'])->status)->toBe(201);
+    expect(villageCall($kernel, 'POST', '/api/village/events',
+        '{"title":"Meetup"}', $user['token'])->status)->toBe(403);
+
+    $store->setMembershipRole((int) $m['id'], 'steward');
+    expect(villageCall($kernel, 'POST', '/api/village/events',
+        '{"title":"Meetup","location":"The Hall"}', $user['token'])->status)->toBe(201);
+});
+
+test('presence reports and prunes stale entries', function () {
+    [$kernel, $store] = villageKernel();
+    $user = villageRegister($kernel, 'Walker', 'walk@example.com');
+
+    $post = villageCall($kernel, 'POST', '/api/village/presence',
+        '{"x":1.5,"y":0,"z":2.0,"ry":1.57}', $user['token']);
+    expect($post->status)->toBe(200);
+
+    $get = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, null));
+    expect($get['presence'])->toHaveCount(1);
+    expect($get['presence'][array_key_first($get['presence'])]['name'])->toBe('Walker');
+
+    // Backdate the entry beyond TTL → pruned on next read
+    $raw = json_decode($store->kvGet('village_presence'), true);
+    foreach ($raw['thevillage-test'] as $k => $e) {
+        $raw['thevillage-test'][$k]['ts'] = time() - 120;
+    }
+    $store->kvSet('village_presence', json_encode($raw));
+
+    $get2 = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, null));
+    expect($get2['presence'])->toHaveCount(0);
+});

@@ -18,6 +18,7 @@ use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\TimelineApi;
+use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -61,6 +62,7 @@ final class Kernel
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?DiagnosticsApi $diagnostics = null,
         private readonly ?ControlClient $control = null,
+        private readonly ?VillageApi $village = null,
     ) {}
 
     /**
@@ -535,6 +537,18 @@ final class Kernel
             && (str_starts_with($path, '/api/reputation/') || str_starts_with($path, '/api/trust/'))) {
             $input = json_decode($rawBody, true);
             $result = $this->reputation->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->auth?->actor($authorization)
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // The Village API: /api/village/* (community, vouching, presence)
+        if ($this->village !== null && str_starts_with($path, '/api/village/')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->village->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->auth?->actor($authorization)
             );

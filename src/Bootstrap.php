@@ -21,6 +21,7 @@ use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\TimelineApi;
+use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -83,6 +84,8 @@ final class Bootstrap
 
     public CommerceApi $commerce;
 
+    public VillageApi $village;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -117,6 +120,8 @@ final class Bootstrap
         $this->timeline = new TimelineApi($this->content);
         $this->messaging = new MessagingApi($this->content);
         $this->commerce = new CommerceApi($this->content);
+        $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
+        $this->village = new VillageApi($this->content, $this->config, $realtime);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -139,9 +144,10 @@ final class Bootstrap
             $this->messaging,
             $this->commerce,
             $this->timeline,
-            ReverbBroadcaster::fromEnv($http, $this->logger),
+            $realtime,
             $this->diagnostics,
             $this->control,
+            $this->village,
         );
     }
 }

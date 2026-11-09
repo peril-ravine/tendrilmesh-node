@@ -1,0 +1,825 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Realtime\ReverbBroadcaster;
+
+/**
+ * The Village API — trust-based community domain.
+ *
+ * Implements the role/vouch/reputation model from
+ * docs/planning/TheVillage.md: strangers are vouched into sojourners by
+ * denizens, earn contextual village reputation through participation, and
+ * rise through denizen → steward → elder → reeve.
+ *
+ * Reputation here is *contextual* — it lives on the membership row, not
+ * the global users.reputation_score (which remains the integrity baseline
+ * used by reputation tokens and the mesh).
+ */
+final class VillageApi
+{
+    /** Role ordering — higher rank implies the lower roles' privileges. */
+    private const ROLE_RANK = [
+        'stranger' => 0,
+        'sojourner' => 1,
+        'denizen' => 2,
+        'steward' => 3,
+        'elder' => 4,
+        'reeve' => 5,
+    ];
+
+    /** Contextual village reputation needed for each auto role. */
+    private const DENIZEN_REP = 25.0;
+
+    private const STEWARD_REP = 50.0;
+
+    /** Vouch economics: stake is deducted on creation; fulfilled pays +20%. */
+    private const VOUCH_DEFAULT_AMOUNT = 5.0;
+
+    private const VOUCH_MAX_AMOUNT = 20.0;
+
+    private const VOUCH_BONUS = 0.20;
+
+    /** Betrayal penalty applied to the voucher's village reputation. */
+    private const BETRAYAL_PENALTY = 10.0;
+
+    /** Reputation awarded for community participation. */
+    private const REP_POST = 2.0;
+
+    private const REP_RESOURCE = 3.0;
+
+    private const REP_GUILD = 3.0;
+
+    /** Presence entries older than this are pruned. */
+    private const PRESENCE_TTL_SECONDS = 45;
+
+    private const VOUCH_STATUSES = ['pending', 'fulfilled', 'failed', 'breached', 'betrayed'];
+
+    public function __construct(
+        private readonly ContentStore $store,
+        private readonly NodeConfig $config,
+        private readonly ?ReverbBroadcaster $realtime = null,
+    ) {}
+
+    /**
+     * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
+     * @return array{status: int, body: mixed}|null null when the path is not ours
+     */
+    public function handle(
+        string $method,
+        string $path,
+        array $query,
+        array $input,
+        ?array $actor,
+    ): ?array {
+        $rest = substr($path, strlen('/api/village/'));
+
+        return match (true) {
+            $rest === 'info' => $this->info($method, $query),
+            $rest === 'members' => $this->members($method, $query),
+            $rest === 'me' => $this->me($method, $query, $actor),
+            $rest === 'join' => $this->join($method, $input, $actor),
+            $rest === 'posts' => $this->posts($method, $query, $input, $actor),
+            $rest === 'events' => $this->events($method, $query, $input, $actor),
+            $rest === 'resources' => $this->resources($method, $query, $input, $actor),
+            $rest === 'guild' => $this->guild($method, $query, $input, $actor),
+            $rest === 'vouches' || $rest === 'vouch' => $this->vouches($method, $rest, $query, $input, $actor),
+            $rest === 'presence' => $this->presence($method, $query, $input, $actor),
+            preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
+            preg_match('#^role/(\d+)$#', $rest, $m) === 1 => $this->setRole($method, (int) $m[1], $input, $actor),
+            default => ['status' => 404, 'body' => ['error' => 'Not found']],
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Villages & membership
+    // ------------------------------------------------------------------
+
+    /** Resolve ?village=slug or default to this node's home village. */
+    private function village(array $query): ?array
+    {
+        $slug = isset($query['village']) && is_string($query['village']) && $query['village'] !== ''
+            ? $query['village']
+            : $this->defaultSlug();
+
+        $village = $this->store->villageBySlug($slug);
+        if ($village === null) {
+            // First touch auto-provisions the home village so a fresh node
+            // is usable without a seed step.
+            if ($slug === $this->defaultSlug()) {
+                $this->store->createVillage(
+                    $slug,
+                    'The Village',
+                    'A trust-based community built on reputation and neighborly vouching.',
+                    "Be honest. Honor your word. Uplift your neighbors.\nBad faith is remembered; trust is earned."
+                );
+                $village = $this->store->villageBySlug($slug);
+                assert($village !== null);
+
+                return $village;
+            }
+
+            return null;
+        }
+
+        return $village;
+    }
+
+    private function defaultSlug(): string
+    {
+        // thevillage.com → the-village; fall back to a stable slug.
+        $domain = (string) ($this->config->defaultSite ?? '');
+        $slug = preg_replace('/[^a-z0-9]+/', '-', strtolower($domain)) ?? '';
+        $slug = trim($slug, '-');
+
+        return $slug !== '' ? $slug : 'the-village';
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function info(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+
+        $members = $this->store->villageMembers((int) $village['id']);
+        $counts = ['stranger' => 0, 'sojourner' => 0, 'denizen' => 0, 'steward' => 0, 'elder' => 0, 'reeve' => 0];
+        foreach ($members as $m) {
+            $role = (string) $m['role'];
+            $counts[$role] = ($counts[$role] ?? 0) + 1;
+        }
+
+        return $this->ok([
+            'village' => $village,
+            'member_count' => count($members),
+            'roles' => $counts,
+            'spaces' => ['bulletin_board', 'hall', 'commons', 'guild_hall'],
+        ]);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function members(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+
+        return $this->ok([
+            'village' => $village['slug'],
+            'members' => $this->store->villageMembers((int) $village['id']),
+        ]);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function me(string $method, array $query, ?array $actor): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+
+        $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id']);
+
+        return $this->ok([
+            'village' => $village['slug'],
+            'member' => $membership,
+            'role_rank' => $membership !== null ? self::ROLE_RANK[$membership['role']] ?? 0 : 0,
+        ]);
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function join(string $method, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        $query = ['village' => $input['village'] ?? null];
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+
+        $membership = $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
+        $this->broadcastVillageUpdate('membership', [
+            'village' => $village['slug'],
+            'user_id' => $actor['user_id'],
+            'role' => $membership['role'],
+        ]);
+
+        return $this->ok(['member' => $membership], 201);
+    }
+
+    // ------------------------------------------------------------------
+    // Spaces: bulletin board, hall, commons, guild hall
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed} */
+    private function posts(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+
+        if ($method === 'GET') {
+            return $this->ok([
+                'village' => $village['slug'],
+                'posts' => $this->store->villagePosts($villageId, $this->isAdmin($actor) ? null : 'published'),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $gate = $this->requireRole($actor, $villageId, 'sojourner', 'Only sojourners and denizens may post to the bulletin board.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $title = trim((string) ($input['title'] ?? ''));
+        $body = trim((string) ($input['body'] ?? ''));
+        if ($title === '' || $body === '') {
+            return $this->error('title and body are required', 422);
+        }
+
+        $post = $this->store->createVillagePost($villageId, (int) $actor['user_id'], $title, $body);
+        $this->awardRep($villageId, (int) $actor['user_id'], self::REP_POST);
+        $this->broadcastVillageUpdate('post', ['village' => $village['slug'], 'post' => $post]);
+
+        return $this->ok(['post' => $post], 201);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function events(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+
+        if ($method === 'GET') {
+            return $this->ok([
+                'village' => $village['slug'],
+                'events' => $this->store->villageEvents($villageId, $this->isAdmin($actor) ? null : 'published'),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $gate = $this->requireRole($actor, $villageId, 'steward', 'Only stewards and elders may announce village events.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->error('title is required', 422);
+        }
+
+        $event = $this->store->createVillageEvent(
+            $villageId,
+            $actor['user_id'] !== null ? (int) $actor['user_id'] : null,
+            $title,
+            isset($input['body']) ? (string) $input['body'] : null,
+            isset($input['location']) ? (string) $input['location'] : null,
+            isset($input['starts_at']) ? (string) $input['starts_at'] : null,
+        );
+        $this->broadcastVillageUpdate('event', ['village' => $village['slug'], 'event' => $event]);
+
+        return $this->ok(['event' => $event], 201);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function resources(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        $villageId = $village !== null ? (int) $village['id'] : null;
+
+        if ($method === 'GET') {
+            return $this->ok([
+                'village' => $village['slug'] ?? null,
+                'resources' => $this->store->villageResources($villageId, $this->isAdmin($actor) ? null : 'published'),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->error('title is required', 422);
+        }
+
+        // Commons entries may be village-scoped or global (village_id null).
+        $resourceVillageId = $villageId;
+        if (isset($input['scope']) && $input['scope'] === 'global') {
+            $resourceVillageId = null;
+        } elseif ($villageId !== null) {
+            $gate = $this->requireRole($actor, $villageId, 'sojourner', 'Only sojourners and denizens may share commons resources.');
+            if ($gate !== null) {
+                return $gate;
+            }
+        }
+
+        $kind = trim((string) ($input['kind'] ?? 'link'));
+        $resource = $this->store->createVillageResource(
+            $resourceVillageId,
+            (int) $actor['user_id'],
+            $title,
+            isset($input['description']) ? (string) $input['description'] : null,
+            $kind !== '' ? $kind : 'link',
+            isset($input['url']) ? (string) $input['url'] : null,
+        );
+        if ($resourceVillageId !== null) {
+            $this->awardRep($resourceVillageId, (int) $actor['user_id'], self::REP_RESOURCE);
+        }
+        $this->broadcastVillageUpdate('resource', ['resource' => $resource]);
+
+        return $this->ok(['resource' => $resource], 201);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function guild(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+
+        if ($method === 'GET') {
+            return $this->ok([
+                'village' => $village['slug'],
+                'listings' => $this->store->guildListings($villageId, $this->isAdmin($actor) ? null : 'published'),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $gate = $this->requireRole($actor, $villageId, 'denizen', 'The guild hall is for denizens and above.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->error('title is required', 422);
+        }
+
+        $listing = $this->store->createGuildListing(
+            $villageId,
+            (int) $actor['user_id'],
+            $title,
+            isset($input['description']) ? (string) $input['description'] : null,
+            trim((string) ($input['kind'] ?? 'showcase')) ?: 'showcase',
+        );
+        $this->awardRep($villageId, (int) $actor['user_id'], self::REP_GUILD);
+        $this->broadcastVillageUpdate('guild', ['village' => $village['slug'], 'listing' => $listing]);
+
+        return $this->ok(['listing' => $listing], 201);
+    }
+
+    // ------------------------------------------------------------------
+    // Vouching
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed} */
+    private function vouches(string $method, string $rest, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+
+        if ($method === 'GET' && $rest === 'vouches') {
+            return $this->ok([
+                'village' => $village['slug'],
+                'vouches' => $this->store->vouchesForVillage($villageId, isset($query['status']) ? (string) $query['status'] : null),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        $gate = $this->requireRole($actor, $villageId, 'denizen', 'Only denizens and above may vouch for others.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $targetId = $input['user_id'] ?? null;
+        if (! is_numeric($targetId)) {
+            return $this->error('user_id is required', 422);
+        }
+        $targetId = (int) $targetId;
+        if ($targetId === (int) $actor['user_id']) {
+            return $this->error('Cannot vouch for yourself.', 422);
+        }
+        if ($this->store->findUser($targetId) === null) {
+            return $this->error('User not found.', 404);
+        }
+
+        $voucherMembership = $this->store->villageMembership($villageId, (int) $actor['user_id']);
+        $amount = isset($input['amount']) && is_numeric($input['amount'])
+            ? (float) $input['amount']
+            : self::VOUCH_DEFAULT_AMOUNT;
+        $amount = max(1.0, min(self::VOUCH_MAX_AMOUNT, $amount));
+
+        if ((float) $voucherMembership['reputation'] < $amount) {
+            return $this->error('Insufficient village reputation to stake that amount.', 422);
+        }
+
+        // Stake: deduct from the voucher's contextual reputation up front.
+        $this->store->adjustMembershipReputation((int) $voucherMembership['id'], -$amount);
+
+        // Ensure the target has a membership row, then lift strangers to
+        // sojourners — a vouch is what makes a stranger a sojourner.
+        $targetMembership = $this->store->joinVillage($villageId, $targetId);
+        if (self::ROLE_RANK[$targetMembership['role']] < self::ROLE_RANK['sojourner']) {
+            $this->store->setMembershipRole((int) $targetMembership['id'], 'sojourner');
+            $targetMembership = $this->store->villageMembership($villageId, $targetId);
+        }
+
+        $vouch = $this->store->createVouch($villageId, (int) $actor['user_id'], $targetId, $amount);
+        $this->store->touchMembershipActivity((int) $voucherMembership['id']);
+        $this->broadcastVillageUpdate('vouch', [
+            'village' => $village['slug'],
+            'vouch' => $vouch,
+        ]);
+
+        return $this->ok(['vouch' => $vouch], 201);
+    }
+
+    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function resolveVouch(string $method, int $id, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        $vouch = $this->store->findVouch($id);
+        if ($vouch === null) {
+            return $this->error('Vouch not found', 404);
+        }
+        if (! in_array($vouch['status'], ['pending', 'failed'], true)) {
+            return $this->error('Vouch already resolved.', 409);
+        }
+
+        $status = (string) ($input['status'] ?? '');
+        if (! in_array($status, ['fulfilled', 'failed', 'breached', 'betrayed'], true)) {
+            return $this->error('status must be one of: fulfilled, failed, breached, betrayed', 422);
+        }
+
+        $isVoucher = $vouch['voucher_user_id'] === (int) $actor['user_id'];
+        if (! $isVoucher && ! $this->isAdmin($actor)) {
+            // Stewards+ of the same village may also resolve.
+            $steward = $this->store->villageMembership((int) $vouch['village_id'], (int) $actor['user_id']);
+            if ($steward === null || self::ROLE_RANK[$steward['role']] < self::ROLE_RANK['steward']) {
+                return $this->error('Forbidden.', 403);
+            }
+        }
+
+        $this->store->resolveVouch($id, $status);
+
+        $voucherMembership = $this->store->villageMembership((int) $vouch['village_id'], (int) $vouch['voucher_user_id']);
+        if ($voucherMembership !== null) {
+            $amount = (float) $vouch['amount'];
+            switch ($status) {
+                case 'fulfilled':
+                    // Baseline integrity reached — stake returns with bonus.
+                    $this->store->adjustMembershipReputation((int) $voucherMembership['id'], $amount * (1 + self::VOUCH_BONUS));
+                    break;
+                case 'failed':
+                    // No bonus, stake returned.
+                    $this->store->adjustMembershipReputation((int) $voucherMembership['id'], $amount);
+                    break;
+                case 'betrayed':
+                    // Stake lost plus a flat betrayal penalty.
+                    $this->store->adjustMembershipReputation((int) $voucherMembership['id'], -self::BETRAYAL_PENALTY);
+                    break;
+                    // 'breached': stake stays lost, no extra penalty.
+            }
+            $this->reevaluateRole((int) $voucherMembership['id']);
+        }
+
+        $this->broadcastVillageUpdate('vouch_resolved', ['vouch_id' => $id, 'status' => $status]);
+
+        return $this->ok(['vouch' => $this->store->findVouch($id)]);
+    }
+
+    /**
+     * Admin/elder role override — needed for elder and reeve grants, which
+     * are not purely reputation-derived.
+     *
+     * @param  array<string, mixed>  $input  @return array{status: int, body: mixed}
+     */
+    private function setRole(string $method, int $userId, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $village = $this->village(['village' => $input['village'] ?? null]);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+
+        $role = (string) ($input['role'] ?? '');
+        if (! isset(self::ROLE_RANK[$role])) {
+            return $this->error('role must be one of: '.implode(', ', array_keys(self::ROLE_RANK)), 422);
+        }
+
+        // Elders+ may grant up to elder; reeve requires a node admin.
+        $grantRank = self::ROLE_RANK[$role];
+        if ($grantRank >= self::ROLE_RANK['reeve'] && ! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may grant the reeve role.', 403);
+        }
+        if (! $this->isAdmin($actor)) {
+            $membership = $this->store->villageMembership((int) $village['id'], (int) ($actor['user_id'] ?? 0));
+            $actorRank = $membership !== null ? (self::ROLE_RANK[$membership['role']] ?? 0) : 0;
+            if ($actorRank < self::ROLE_RANK['elder']) {
+                return $this->error('Only elders and admins may set village roles.', 403);
+            }
+            if ($grantRank > $actorRank) {
+                return $this->error('Cannot grant a role above your own.', 403);
+            }
+        }
+
+        $target = $this->store->joinVillage((int) $village['id'], $userId);
+        $this->store->setMembershipRole((int) $target['id'], $role);
+        $this->broadcastVillageUpdate('role', [
+            'village' => $village['slug'],
+            'user_id' => $userId,
+            'role' => $role,
+        ]);
+
+        return $this->ok(['member' => $this->store->villageMembership((int) $village['id'], $userId)]);
+    }
+
+    // ------------------------------------------------------------------
+    // Presence (ephemeral, node_kv-backed for php -S per-request boot)
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function presence(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+
+        if ($method === 'GET') {
+            return $this->ok(['village' => $slug, 'presence' => $this->readPresence($slug)]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $key = $actor !== null && $actor['user_id'] !== null
+            ? 'u'.$actor['user_id']
+            : 'guest-'.substr(md5((string) ($input['guest_id'] ?? 'anon')), 0, 12);
+
+        $name = 'Visitor';
+        if ($actor !== null && $actor['user_id'] !== null) {
+            $user = $this->store->findUser((int) $actor['user_id']);
+            $name = (string) ($user['name'] ?? $actor['name']);
+        } elseif ($actor !== null && $actor['name'] !== '') {
+            $name = (string) $actor['name'];
+        } else {
+            $name = (string) ($input['name'] ?? 'Visitor');
+        }
+
+        $entry = [
+            'key' => $key,
+            'name' => $name,
+            'user_id' => $actor['user_id'] ?? null,
+            'x' => (float) ($input['x'] ?? 0),
+            'y' => (float) ($input['y'] ?? 0),
+            'z' => (float) ($input['z'] ?? 0),
+            'ry' => (float) ($input['ry'] ?? 0),
+            'ts' => time(),
+        ];
+
+        $presence = $this->readPresence($slug);
+        $presence[$key] = $entry;
+        $this->writePresence($slug, $presence);
+
+        $this->realtime?->broadcast('village-presence', [$this->presenceChannel()], [
+            'village' => $slug,
+            'presence' => array_values($presence),
+        ]);
+
+        return $this->ok(['presence' => $entry]);
+    }
+
+    /** @return array<string, array<string, mixed>> */
+    private function readPresence(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_presence');
+        $all = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $entries = $all[$slug] ?? [];
+        $now = time();
+
+        return array_filter(
+            $entries,
+            static fn (array $e) => ($now - (int) ($e['ts'] ?? 0)) < self::PRESENCE_TTL_SECONDS
+        );
+    }
+
+    /** @param array<string, array<string, mixed>> $entries */
+    private function writePresence(string $slug, array $entries): void
+    {
+        $raw = $this->store->kvGet('village_presence');
+        $all = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $all[$slug] = $entries;
+        $this->store->kvSet('village_presence', json_encode($all));
+    }
+
+    // ------------------------------------------------------------------
+    // Reputation & roles
+    // ------------------------------------------------------------------
+
+    /**
+     * Award contextual village reputation and re-evaluate the member's
+     * role. Auto-eval can raise roles up to steward; elder/reeve are
+     * manual grants via setRole.
+     */
+    private function awardRep(int $villageId, int $userId, float $delta): void
+    {
+        $membership = $this->store->villageMembership($villageId, $userId);
+        if ($membership === null) {
+            return;
+        }
+
+        $this->store->adjustMembershipReputation((int) $membership['id'], $delta);
+        $this->reevaluateRole((int) $membership['id']);
+        $this->fulfillEligibleVouches($villageId, $userId);
+    }
+
+    private function reevaluateRole(int $membershipId): void
+    {
+        $membership = $this->store->membershipById($membershipId);
+        if ($membership === null) {
+            return;
+        }
+
+        $current = self::ROLE_RANK[$membership['role']] ?? 0;
+        // Elder and reeve are manual grants — reputation never auto-assigns
+        // or auto-revokes them.
+        if ($current >= self::ROLE_RANK['elder']) {
+            return;
+        }
+
+        $rep = (float) $membership['reputation'];
+        $eligible = 'stranger';
+        if ($rep >= self::STEWARD_REP) {
+            $eligible = 'steward';
+        } elseif ($rep >= self::DENIZEN_REP) {
+            $eligible = 'denizen';
+        }
+
+        // Only ever raise the auto-evaluated role — vouches, manual grants,
+        // and prior promotions are never revoked by this path.
+        if (self::ROLE_RANK[$eligible] > $current) {
+            $this->store->setMembershipRole($membershipId, $eligible);
+        }
+    }
+
+    /**
+     * Fulfill pending vouches for a user who reached denizen-level
+     * reputation — the staked integrity is returned with a 20% bonus.
+     */
+    private function fulfillEligibleVouches(int $villageId, int $userId): void
+    {
+        $membership = $this->store->villageMembership($villageId, $userId);
+        if ($membership === null || (float) $membership['reputation'] < self::DENIZEN_REP) {
+            return;
+        }
+
+        foreach ($this->store->pendingVouchesForUser($villageId, $userId) as $vouch) {
+            $this->store->resolveVouch((int) $vouch['id'], 'fulfilled');
+
+            $voucher = $this->store->villageMembership($villageId, (int) $vouch['voucher_user_id']);
+            if ($voucher !== null) {
+                $amount = (float) $vouch['amount'];
+                $this->store->adjustMembershipReputation((int) $voucher['id'], $amount * (1 + self::VOUCH_BONUS));
+                $this->reevaluateRole((int) $voucher['id']);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed}|null null when the gate passes */
+    private function requireRole(?array $actor, int $villageId, string $minRole, string $message): ?array
+    {
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        // Role bypass requires a real user account — env-token admins have
+        // no user_id and cannot author village content.
+        if ($this->isAdmin($actor) && $actor['user_id'] !== null) {
+            return null;
+        }
+
+        $membership = $this->store->villageMembership($villageId, (int) $actor['user_id']);
+        $rank = $membership !== null ? (self::ROLE_RANK[$membership['role']] ?? 0) : 0;
+
+        if ($rank < self::ROLE_RANK[$minRole]) {
+            return $this->error($message, 403);
+        }
+
+        return null;
+    }
+
+    private function isAdmin(?array $actor): bool
+    {
+        return $actor !== null
+            && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    private function presenceChannel(): string
+    {
+        $domain = (string) ($this->config->defaultSite ?? 'village');
+
+        return 'village-presence.'.$domain;
+    }
+
+    private function updatesChannel(): string
+    {
+        $domain = (string) ($this->config->defaultSite ?? 'village');
+
+        return 'village-updates.'.$domain;
+    }
+
+    /** @param array<string, mixed> $data */
+    private function broadcastVillageUpdate(string $kind, array $data): void
+    {
+        $this->realtime?->broadcast('village-updated', [$this->updatesChannel()], [
+            'kind' => $kind,
+            'data' => $data,
+        ]);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function ok(mixed $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    /** @return array{status: int, body: array<string, string>} */
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+}

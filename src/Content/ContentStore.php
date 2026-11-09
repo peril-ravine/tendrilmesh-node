@@ -640,6 +640,106 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status)');
+
+        // --- The Village domain ---
+        // A node may host villages: named communities with role-gated
+        // membership, staked vouching, and space content (bulletin board,
+        // hall, commons, guild hall). See docs/planning/TheVillage.md.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS villages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                description TEXT,
+                guidelines TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_memberships (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'stranger',
+                reputation REAL NOT NULL DEFAULT 0,
+                last_activity TEXT,
+                joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (village_id, user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_memberships_village ON village_memberships (village_id, role)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS vouches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                voucher_user_id INTEGER NOT NULL,
+                vouched_user_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                resolved_at TEXT
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vouches_village ON vouches (village_id, status)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                author_user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'published',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_posts_village ON village_posts (village_id, status, id)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                author_user_id INTEGER,
+                title TEXT NOT NULL,
+                body TEXT,
+                location TEXT,
+                starts_at TEXT,
+                status TEXT NOT NULL DEFAULT 'published',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_events_village ON village_events (village_id, status)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_resources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER,
+                author_user_id INTEGER,
+                title TEXT NOT NULL,
+                description TEXT,
+                kind TEXT NOT NULL DEFAULT 'link',
+                url TEXT,
+                status TEXT NOT NULL DEFAULT 'published',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_resources ON village_resources (village_id, status)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS guild_listings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                author_user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                kind TEXT NOT NULL DEFAULT 'showcase',
+                status TEXT NOT NULL DEFAULT 'published',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_guild_listings_village ON guild_listings (village_id, status)');
     }
 
     /**
@@ -4064,6 +4164,459 @@ final class ContentStore
     private function formatSupportTicket(array $row): array
     {
         foreach (['id', 'submitter_user_id'] as $int) {
+            if (isset($row[$int])) {
+                $row[$int] = (int) $row[$int];
+            }
+        }
+
+        return $row;
+    }
+
+    // ------------------------------------------------------------------
+    // The Village domain
+    // ------------------------------------------------------------------
+
+    /** @return array<string, mixed>|null */
+    public function villageBySlug(string $slug): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM villages WHERE slug = :slug');
+        $stmt->execute(['slug' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatVillage($row);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function villages(): array
+    {
+        return array_map(
+            fn (array $row) => $this->formatVillage($row),
+            $this->db->query("SELECT * FROM villages WHERE status != 'archived' ORDER BY name")
+                ->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    public function createVillage(string $slug, string $name, ?string $description = null, ?string $guidelines = null): int
+    {
+        $this->db->prepare(
+            'INSERT INTO villages (slug, name, description, guidelines) VALUES (:slug, :name, :description, :guidelines)'
+        )->execute([
+            'slug' => $slug,
+            'name' => $name,
+            'description' => $description,
+            'guidelines' => $guidelines,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function membershipById(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM village_memberships WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatMembership($row);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function villageMembership(int $villageId, int $userId): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM village_memberships WHERE village_id = :v AND user_id = :u'
+        );
+        $stmt->execute(['v' => $villageId, 'u' => $userId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatMembership($row);
+    }
+
+    /**
+     * Join (or fetch) a user's membership in a village. New members start
+     * as strangers with zero contextual reputation.
+     *
+     * @return array<string, mixed>
+     */
+    public function joinVillage(int $villageId, int $userId): array
+    {
+        $existing = $this->villageMembership($villageId, $userId);
+        if ($existing !== null) {
+            return $existing;
+        }
+
+        $this->db->prepare(
+            "INSERT INTO village_memberships (village_id, user_id, role) VALUES (:v, :u, 'stranger')"
+        )->execute(['v' => $villageId, 'u' => $userId]);
+
+        return $this->villageMembership($villageId, $userId);
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function villageMembers(int $villageId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT m.*, u.name, u.email FROM village_memberships m
+             JOIN users u ON u.id = m.user_id
+             WHERE m.village_id = :v ORDER BY m.role DESC, m.reputation DESC, u.name'
+        );
+        $stmt->execute(['v' => $villageId]);
+
+        return array_map(
+            fn (array $row) => $this->formatMembership($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    public function countVillageMembers(int $villageId): int
+    {
+        $stmt = $this->db->prepare('SELECT COUNT(*) FROM village_memberships WHERE village_id = :v');
+        $stmt->execute(['v' => $villageId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    public function setMembershipRole(int $membershipId, string $role): void
+    {
+        $this->db->prepare('UPDATE village_memberships SET role = :role WHERE id = :id')
+            ->execute(['role' => $role, 'id' => $membershipId]);
+    }
+
+    /**
+     * Adjust a member's contextual village reputation. Returns the new score.
+     */
+    public function adjustMembershipReputation(int $membershipId, float $delta): float
+    {
+        $stmt = $this->db->prepare('SELECT reputation FROM village_memberships WHERE id = :id');
+        $stmt->execute(['id' => $membershipId]);
+        $score = (float) $stmt->fetchColumn() + $delta;
+        $score = max(0.0, $score);
+
+        $this->db->prepare(
+            "UPDATE village_memberships SET reputation = :score, last_activity = datetime('now') WHERE id = :id"
+        )->execute(['score' => $score, 'id' => $membershipId]);
+
+        return $score;
+    }
+
+    public function touchMembershipActivity(int $membershipId): void
+    {
+        $this->db->prepare("UPDATE village_memberships SET last_activity = datetime('now') WHERE id = :id")
+            ->execute(['id' => $membershipId]);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function createVouch(int $villageId, int $voucherUserId, int $vouchedUserId, float $amount): ?array
+    {
+        $this->db->prepare(
+            'INSERT INTO vouches (village_id, voucher_user_id, vouched_user_id, amount)
+             VALUES (:v, :voucher, :vouched, :amount)'
+        )->execute([
+            'v' => $villageId,
+            'voucher' => $voucherUserId,
+            'vouched' => $vouchedUserId,
+            'amount' => $amount,
+        ]);
+
+        return $this->findVouch((int) $this->db->lastInsertId());
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findVouch(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM vouches WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatVouch($row);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function vouchesForVillage(int $villageId, ?string $status = null): array
+    {
+        $sql = 'SELECT * FROM vouches WHERE village_id = :v';
+        $params = ['v' => $villageId];
+        if ($status !== null) {
+            $sql .= ' AND status = :status';
+            $params['status'] = $status;
+        }
+        $sql .= ' ORDER BY id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(
+            fn (array $row) => $this->formatVouch($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function pendingVouchesForUser(int $villageId, int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT * FROM vouches WHERE village_id = :v AND vouched_user_id = :u AND status = 'pending'"
+        );
+        $stmt->execute(['v' => $villageId, 'u' => $userId]);
+
+        return array_map(
+            fn (array $row) => $this->formatVouch($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    public function resolveVouch(int $id, string $status): void
+    {
+        $this->db->prepare(
+            "UPDATE vouches SET status = :status, resolved_at = datetime('now') WHERE id = :id"
+        )->execute(['status' => $status, 'id' => $id]);
+    }
+
+    public function countFulfilledVouchesAsVoucher(int $villageId, int $userId): int
+    {
+        $stmt = $this->db->prepare(
+            "SELECT COUNT(*) FROM vouches
+             WHERE village_id = :v AND voucher_user_id = :u AND status = 'fulfilled'"
+        );
+        $stmt->execute(['v' => $villageId, 'u' => $userId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function villagePosts(int $villageId, ?string $status = 'published'): array
+    {
+        $sql = 'SELECT p.*, u.name AS author_name FROM village_posts p
+                JOIN users u ON u.id = p.author_user_id
+                WHERE p.village_id = :v';
+        $params = ['v' => $villageId];
+        if ($status !== null) {
+            $sql .= ' AND p.status = :status';
+            $params['status'] = $status;
+        }
+        $sql .= ' ORDER BY p.id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(
+            fn (array $row) => $this->formatPost($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed> */
+    public function createVillagePost(int $villageId, int $authorUserId, string $title, string $body, string $status = 'published'): array
+    {
+        $this->db->prepare(
+            'INSERT INTO village_posts (village_id, author_user_id, title, body, status)
+             VALUES (:v, :u, :title, :body, :status)'
+        )->execute([
+            'v' => $villageId,
+            'u' => $authorUserId,
+            'title' => $title,
+            'body' => $body,
+            'status' => $status,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        $stmt = $this->db->prepare('SELECT * FROM village_posts WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $this->formatPost($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function villageEvents(int $villageId, ?string $status = 'published'): array
+    {
+        $sql = 'SELECT e.*, u.name AS author_name FROM village_events e
+                LEFT JOIN users u ON u.id = e.author_user_id
+                WHERE e.village_id = :v';
+        $params = ['v' => $villageId];
+        if ($status !== null) {
+            $sql .= ' AND e.status = :status';
+            $params['status'] = $status;
+        }
+        $sql .= ' ORDER BY e.starts_at IS NULL, e.starts_at ASC, e.id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(
+            fn (array $row) => $this->formatVillageRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed> */
+    public function createVillageEvent(int $villageId, ?int $authorUserId, string $title, ?string $body, ?string $location, ?string $startsAt, string $status = 'published'): array
+    {
+        $this->db->prepare(
+            'INSERT INTO village_events (village_id, author_user_id, title, body, location, starts_at, status)
+             VALUES (:v, :u, :title, :body, :location, :starts, :status)'
+        )->execute([
+            'v' => $villageId,
+            'u' => $authorUserId,
+            'title' => $title,
+            'body' => $body,
+            'location' => $location,
+            'starts' => $startsAt,
+            'status' => $status,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        $stmt = $this->db->prepare('SELECT * FROM village_events WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function villageResources(?int $villageId, ?string $status = 'published'): array
+    {
+        $sql = 'SELECT r.*, u.name AS author_name FROM village_resources r
+                LEFT JOIN users u ON u.id = r.author_user_id
+                WHERE 1=1';
+        $params = [];
+        if ($status !== null) {
+            $sql .= ' AND r.status = :status';
+            $params['status'] = $status;
+        }
+        if ($villageId !== null) {
+            // null village_id = global commons; a village id matches village + global rows
+            $sql .= ' AND (r.village_id = :v OR r.village_id IS NULL)';
+            $params['v'] = $villageId;
+        }
+        $sql .= ' ORDER BY r.id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(
+            fn (array $row) => $this->formatVillageRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed> */
+    public function createVillageResource(?int $villageId, ?int $authorUserId, string $title, ?string $description, string $kind, ?string $url): array
+    {
+        $this->db->prepare(
+            'INSERT INTO village_resources (village_id, author_user_id, title, description, kind, url)
+             VALUES (:v, :u, :title, :description, :kind, :url)'
+        )->execute([
+            'v' => $villageId,
+            'u' => $authorUserId,
+            'title' => $title,
+            'description' => $description,
+            'kind' => $kind,
+            'url' => $url,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        $stmt = $this->db->prepare('SELECT * FROM village_resources WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function guildListings(int $villageId, ?string $status = 'published'): array
+    {
+        $sql = 'SELECT g.*, u.name AS author_name FROM guild_listings g
+                JOIN users u ON u.id = g.author_user_id
+                WHERE g.village_id = :v';
+        $params = ['v' => $villageId];
+        if ($status !== null) {
+            $sql .= ' AND g.status = :status';
+            $params['status'] = $status;
+        }
+        $sql .= ' ORDER BY g.id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(
+            fn (array $row) => $this->formatVillageRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed> */
+    public function createGuildListing(int $villageId, int $authorUserId, string $title, ?string $description, string $kind = 'showcase'): array
+    {
+        $this->db->prepare(
+            'INSERT INTO guild_listings (village_id, author_user_id, title, description, kind)
+             VALUES (:v, :u, :title, :description, :kind)'
+        )->execute([
+            'v' => $villageId,
+            'u' => $authorUserId,
+            'title' => $title,
+            'description' => $description,
+            'kind' => $kind,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        $stmt = $this->db->prepare('SELECT * FROM guild_listings WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<string, mixed> */
+    private function formatVillage(array $row): array
+    {
+        $row['id'] = (int) $row['id'];
+
+        return $row;
+    }
+
+    /** @return array<string, mixed> */
+    private function formatMembership(array $row): array
+    {
+        foreach (['id', 'village_id', 'user_id'] as $int) {
+            if (isset($row[$int])) {
+                $row[$int] = (int) $row[$int];
+            }
+        }
+        $row['reputation'] = (float) ($row['reputation'] ?? 0.0);
+
+        return $row;
+    }
+
+    /** @return array<string, mixed> */
+    private function formatVouch(array $row): array
+    {
+        foreach (['id', 'village_id', 'voucher_user_id', 'vouched_user_id'] as $int) {
+            if (isset($row[$int])) {
+                $row[$int] = (int) $row[$int];
+            }
+        }
+        $row['amount'] = (float) $row['amount'];
+
+        return $row;
+    }
+
+    /** @return array<string, mixed> */
+    private function formatPost(array $row): array
+    {
+        foreach (['id', 'village_id', 'author_user_id'] as $int) {
+            if (isset($row[$int])) {
+                $row[$int] = (int) $row[$int];
+            }
+        }
+
+        return $row;
+    }
+
+    /** @return array<string, mixed> */
+    private function formatVillageRow(array $row): array
+    {
+        foreach (['id', 'village_id', 'author_user_id'] as $int) {
             if (isset($row[$int])) {
                 $row[$int] = (int) $row[$int];
             }
