@@ -77,6 +77,32 @@ final class ControlClient
     }
 
     /**
+     * Forward village world-gap reports to the control plane for
+     * collation. Best-effort — failures are logged, never thrown.
+     *
+     * @param  array<int, string>  $reports
+     */
+    public function reportVillageGaps(string $village, array $reports): bool
+    {
+        try {
+            $this->http->post("{$this->config->controlUrl}/api/village/gaps", [
+                'json' => [
+                    'village' => $village,
+                    'node' => $this->config->publicKey,
+                    'reports' => $reports,
+                ],
+                'timeout' => 10,
+            ]);
+
+            return true;
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Village gap report forward failed', ['error' => $e->getMessage()]);
+
+            return false;
+        }
+    }
+
+    /**
      * Fetch the current peer list from the control server.
      *
      * @return array<int, array<string, mixed>>

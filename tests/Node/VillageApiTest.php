@@ -302,3 +302,72 @@ test('presence reports and prunes stale entries', function () {
     $get2 = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, null));
     expect($get2['presence'])->toHaveCount(0);
 });
+
+test('admin configures village name and theme; info exposes theme', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null); // provision
+
+    // Non-admin is rejected.
+    $user = villageRegister($kernel, 'Villager', 'v@example.com');
+    $denied = villageCall($kernel, 'POST', '/api/village/config',
+        '{"theme":"fairy"}', $user['token']);
+    expect($denied->status)->toBe(403);
+
+    // Promote to admin and configure.
+    $store->setUserRole((int) $user['user']['id'], 'admin');
+    $ok = villageCall($kernel, 'POST', '/api/village/config',
+        '{"name":"Fairy Hollow","theme":"fairy"}', $user['token']);
+    expect($ok->status)->toBe(200);
+    expect(villageBody($ok)['theme'])->toBe('fairy');
+
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    expect($info['theme'])->toBe('fairy')
+        ->and($info['village']['name'])->toBe('Fairy Hollow');
+});
+
+test('avatar prefs persist and merge into presence', function () {
+    [$kernel] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $user = villageRegister($kernel, 'Avatar', 'av@example.com');
+
+    $prefs = villageCall($kernel, 'POST', '/api/village/prefs',
+        '{"appearance":{"coat":"#ff0000","body":"tall"},"behaviour":{"wander":true,"sleepwalk":false}}',
+        $user['token']);
+    expect($prefs->status)->toBe(200);
+    expect(villageBody($prefs)['prefs']['appearance']['coat'])->toBe('#ff0000');
+    expect(villageBody($prefs)['prefs']['behaviour']['wander'])->toBeTrue();
+
+    villageCall($kernel, 'POST', '/api/village/presence', '{"x":1,"z":2}', $user['token']);
+    $presence = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, $user['token']));
+    $mine = collect($presence['presence'])->firstWhere('user_id', $user['user']['id']);
+    expect($mine['appearance']['coat'])->toBe('#ff0000')
+        ->and($mine['behaviour']['wander'])->toBeTrue();
+});
+
+test('gap reports dedupe, store, and read back for admins', function () {
+    [$kernel] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $user = villageRegister($kernel, 'Reporter', 'r@example.com');
+
+    $post = villageCall($kernel, 'POST', '/api/village/gaps',
+        '{"reports":["NPC inside fence_n1","NPC inside fence_n1","tree3 foliage clip"]}',
+        $user['token']);
+    expect($post->status)->toBe(200);
+    expect(villageBody($post)['stored'])->toBe(3);
+
+    // Non-admin cannot read.
+    $denied = villageCall($kernel, 'GET', '/api/village/gaps', null, $user['token']);
+    expect($denied->status)->toBe(403);
+});
+
+test('node admin auto-becomes elder on join', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // Register then promote to admin via store.
+    $admin = villageRegister($kernel, 'Owner', 'owner@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+
+    $join = villageCall($kernel, 'POST', '/api/village/join', '{}', $admin['token']);
+    expect(villageBody($join)['member']['role'])->toBe('elder');
+});

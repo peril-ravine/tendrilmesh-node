@@ -121,7 +121,7 @@ final class Bootstrap
         $this->messaging = new MessagingApi($this->content);
         $this->commerce = new CommerceApi($this->content);
         $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
-        $this->village = new VillageApi($this->content, $this->config, $realtime);
+        $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,

@@ -7,6 +7,7 @@ namespace Trellis\Node\Api;
 use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
+use Trellis\Node\Reporting\ControlClient;
 
 /**
  * The Village API — trust-based community domain.
@@ -63,6 +64,7 @@ final class VillageApi
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?ControlClient $control = null,
     ) {}
 
     /**
@@ -90,6 +92,9 @@ final class VillageApi
             $rest === 'guild' => $this->guild($method, $query, $input, $actor),
             $rest === 'vouches' || $rest === 'vouch' => $this->vouches($method, $rest, $query, $input, $actor),
             $rest === 'presence' => $this->presence($method, $query, $input, $actor),
+            $rest === 'config' => $this->config($method, $query, $input, $actor),
+            $rest === 'prefs' => $this->prefs($method, $query, $input, $actor),
+            $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
             preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
             preg_match('#^role/(\d+)$#', $rest, $m) === 1 => $this->setRole($method, (int) $m[1], $input, $actor),
             default => ['status' => 404, 'body' => ['error' => 'Not found']],
@@ -173,8 +178,11 @@ final class VillageApi
             $counts[$role] = ($counts[$role] ?? 0) + 1;
         }
 
+        $cfg = $this->villageConfig((string) $village['slug']);
+
         return $this->ok([
             'village' => $village,
+            'theme' => $cfg['theme'] ?? 'meadow',
             'member_count' => count($members),
             'roles' => $counts,
             'spaces' => ['bulletin_board', 'hall', 'commons', 'guild_hall'],
@@ -240,6 +248,13 @@ final class VillageApi
         }
 
         $membership = $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
+        // The node owner (admin) is always an Elder of their own village.
+        if ($this->isAdmin($actor)
+            && ($membership['role'] ?? '') !== 'elder'
+            && ($membership['role'] ?? '') !== 'reeve') {
+            $this->store->setMembershipRole((int) $membership['id'], 'elder');
+            $membership['role'] = 'elder';
+        }
         $this->broadcastVillageUpdate('membership', [
             'village' => $village['slug'],
             'user_id' => $actor['user_id'],
@@ -651,10 +666,13 @@ final class VillageApi
             $name = (string) ($input['name'] ?? 'Visitor');
         }
 
+        $prefs = $this->readPrefs($key);
         $entry = [
             'key' => $key,
             'name' => $name,
             'user_id' => $actor['user_id'] ?? null,
+            'appearance' => $prefs['appearance'] ?? null,
+            'behaviour' => $prefs['behaviour'] ?? null,
             'x' => (float) ($input['x'] ?? 0),
             'y' => (float) ($input['y'] ?? 0),
             'z' => (float) ($input['z'] ?? 0),
@@ -801,6 +819,147 @@ final class VillageApi
     {
         return $actor !== null
             && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /** Village look-and-feel config: name + renderer theme. Admin-only writes. */
+    private function config(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+
+        if ($method === 'GET') {
+            return $this->ok(['village' => $slug] + $this->villageConfig($slug));
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may configure the village.', 403);
+        }
+
+        if (isset($input['name']) && is_string($input['name']) && trim($input['name']) !== '') {
+            $this->store->renameVillage((int) $village['id'], trim($input['name']));
+        }
+        if (isset($input['theme']) && is_string($input['theme'])) {
+            $cfg = $this->villageConfig($slug);
+            $cfg['theme'] = $input['theme'];
+            $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+        }
+        $this->broadcastVillageUpdate('config', ['village' => $slug]);
+
+        return $this->ok(['village' => $slug] + $this->villageConfig($slug));
+    }
+
+    /** @return array{theme?: string} */
+    private function villageConfig(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_cfg_'.$slug);
+        $cfg = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($cfg) ? $cfg : [];
+    }
+
+    /** Per-user avatar prefs: appearance (colors/body) + behaviour toggles. */
+    private function prefs(string $method, array $query, array $input, ?array $actor): array
+    {
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $key = 'u'.$actor['user_id'];
+
+        if ($method === 'GET') {
+            return $this->ok(['prefs' => $this->readPrefs($key)]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $prefs = $this->readPrefs($key);
+        foreach (['appearance', 'behaviour'] as $section) {
+            if (isset($input[$section]) && is_array($input[$section])) {
+                $prefs[$section] = array_merge(
+                    $prefs[$section] ?? [],
+                    array_intersect_key($input[$section], array_flip(
+                        $section === 'appearance'
+                            ? ['body', 'coat', 'skin', 'hat', 'accent']
+                            : ['wander', 'sleepwalk']
+                    ))
+                );
+            }
+        }
+        $this->store->kvSet('village_prefs_'.$key, json_encode($prefs));
+
+        return $this->ok(['prefs' => $prefs]);
+    }
+
+    /** @return array{appearance?: array, behaviour?: array} */
+    private function readPrefs(string $key): array
+    {
+        $raw = $this->store->kvGet('village_prefs_'.$key);
+        $prefs = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($prefs) ? $prefs : [];
+    }
+
+    /** World-gap reports from wandering avatars/NPCs — stored locally and
+     * forwarded to the control plane for collation. */
+    private function gaps(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+
+        if ($method === 'GET') {
+            if (! $this->isAdmin($actor)) {
+                return $this->error('Only a node admin may read gap reports.', 403);
+            }
+            $raw = $this->store->kvGet('village_gaps_'.$slug);
+            $reports = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+            return $this->ok(['village' => $slug, 'gaps' => $reports]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $incoming = $input['reports'] ?? $input['report'] ?? null;
+        $items = is_array($incoming) ? $incoming : [$incoming];
+        $items = array_values(array_filter($items, 'is_string'));
+        if ($items === []) {
+            return $this->error('reports must be a non-empty list of strings', 422);
+        }
+
+        $raw = $this->store->kvGet('village_gaps_'.$slug);
+        $all = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $seen = array_flip(array_map(
+            static fn (array $r) => (string) ($r['msg'] ?? ''), $all));
+        $now = time();
+        foreach ($items as $msg) {
+            $msg = mb_substr(trim($msg), 0, 300);
+            if ($msg === '' || isset($seen[$msg])) {
+                continue;
+            }
+            $seen[$msg] = true;
+            $all[] = [
+                'msg' => $msg,
+                'source' => (string) ($input['source'] ?? 'renderer'),
+                'user_id' => $actor['user_id'] ?? null,
+                'ts' => $now,
+            ];
+        }
+        // Cap the store — oldest drop first.
+        $all = array_slice($all, -500);
+        $this->store->kvSet('village_gaps_'.$slug, json_encode($all));
+
+        // Best-effort forward to the control plane for collation.
+        $this->control?->reportVillageGaps($slug, array_slice($items, 0, 50));
+
+        return $this->ok(['village' => $slug, 'stored' => count($items)]);
     }
 
     private function presenceChannel(): string

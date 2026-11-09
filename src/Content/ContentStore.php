@@ -4205,6 +4205,12 @@ final class ContentStore
         );
     }
 
+    public function renameVillage(int $id, string $name): void
+    {
+        $this->db->prepare("UPDATE villages SET name = :name, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['name' => $name, 'id' => $id]);
+    }
+
     public function createVillage(string $slug, string $name, ?string $description = null, ?string $guidelines = null): int
     {
         $this->db->prepare(
