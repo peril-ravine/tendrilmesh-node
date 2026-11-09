@@ -897,7 +897,10 @@ final class Kernel
             return Response::json(['error' => 'Not found'], 404);
         }
 
-        if ($method === 'GET') {
+        // HEAD shares the GET surface for static assets and HTML shells —
+        // health checks and caches probe with HEAD and only want headers.
+        if ($method === 'GET' || $method === 'HEAD') {
+            $headOnly = $method === 'HEAD';
             $schemeHost = $this->schemeHost($host);
 
             // Real files under storage/wasm (bundles, styles, assets).
@@ -906,7 +909,7 @@ final class Kernel
             $assetPath = preg_replace('#^/wasm#', '', $path) ?: '/';
             $file = $this->assets->localPath($assetPath);
             if ($file !== null) {
-                return Response::file($file, $this->assets->mimeFor($file));
+                return Response::file($file, $this->assets->mimeFor($file), $headOnly);
             }
 
             // Site public assets (brand images, favicon, uploads) — anything
@@ -914,7 +917,7 @@ final class Kernel
             // fallback.
             $publicFile = $this->assets->publicPath($path);
             if ($publicFile !== null) {
-                return Response::file($publicFile, $this->assets->mimeFor($publicFile));
+                return Response::file($publicFile, $this->assets->mimeFor($publicFile), $headOnly);
             }
 
             // HTML shells — dashboard gets its own app, everything else is the
@@ -926,10 +929,10 @@ final class Kernel
             }
 
             if (str_starts_with($path, '/dashboard')) {
-                return Response::html(SiteShell::dashboard($config, $schemeHost));
+                return Response::html(SiteShell::dashboard($config, $schemeHost), 200, $headOnly);
             }
 
-            return Response::html(SiteShell::frontend($config, $schemeHost));
+            return Response::html(SiteShell::frontend($config, $schemeHost), 200, $headOnly);
         }
 
         return Response::json(['error' => 'Not found'], 404);

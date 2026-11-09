@@ -14,24 +14,25 @@ final class Response
         public readonly string $contentType,
         public readonly ?string $body,
         public readonly ?string $filePath,
+        public readonly bool $headOnly = false,
     ) {}
 
     /**
      * @param  mixed  $data  Any json_encode-able value (arrays, stdClass trees)
      */
-    public static function json(mixed $data, int $status = 200): self
+    public static function json(mixed $data, int $status = 200, bool $headOnly = false): self
     {
-        return new self($status, 'application/json', json_encode($data, JSON_THROW_ON_ERROR), null);
+        return new self($status, 'application/json', json_encode($data, JSON_THROW_ON_ERROR), null, $headOnly);
     }
 
-    public static function file(string $path, string $contentType): self
+    public static function file(string $path, string $contentType, bool $headOnly = false): self
     {
-        return new self(200, $contentType, null, $path);
+        return new self(200, $contentType, null, $path, $headOnly);
     }
 
-    public static function html(string $html, int $status = 200): self
+    public static function html(string $html, int $status = 200, bool $headOnly = false): self
     {
-        return new self($status, 'text/html; charset=utf-8', $html, null);
+        return new self($status, 'text/html; charset=utf-8', $html, null, $headOnly);
     }
 
     public function send(): void
@@ -42,12 +43,16 @@ final class Response
 
         if ($this->filePath !== null) {
             header('Content-Length: '.filesize($this->filePath));
-            readfile($this->filePath);
+            if (! $this->headOnly) {
+                readfile($this->filePath);
+            }
 
             return;
         }
 
-        echo $this->body;
+        if (! $this->headOnly) {
+            echo $this->body;
+        }
     }
 
     /**
@@ -58,7 +63,7 @@ final class Response
     private function sendCorsHeaders(): void
     {
         header('Access-Control-Allow-Origin: *');
-        header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        header('Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
         header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-TOKEN, Accept');
         header('Access-Control-Max-Age: 86400');
     }
