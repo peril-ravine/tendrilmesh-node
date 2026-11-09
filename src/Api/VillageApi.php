@@ -95,6 +95,7 @@ final class VillageApi
             $rest === 'config' => $this->config($method, $query, $input, $actor),
             $rest === 'prefs' => $this->prefs($method, $query, $input, $actor),
             $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
+            $rest === 'atlas' => $this->atlas($method, $query),
             preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
             preg_match('#^role/(\d+)$#', $rest, $m) === 1 => $this->setRole($method, (int) $m[1], $input, $actor),
             default => ['status' => 404, 'body' => ['error' => 'Not found']],
@@ -183,6 +184,7 @@ final class VillageApi
         return $this->ok([
             'village' => $village,
             'theme' => $cfg['theme'] ?? 'meadow',
+            'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => count($members),
             'roles' => $counts,
             'spaces' => ['bulletin_board', 'hall', 'commons', 'guild_hall'],
@@ -907,9 +909,88 @@ final class VillageApi
             $cfg['theme'] = $input['theme'];
             $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
         }
+        if (isset($input['geo_x']) || isset($input['geo_y'])) {
+            $cfg = $this->villageConfig($slug);
+            $cfg['geo_x'] = max(-8, min(8, (int) ($input['geo_x'] ?? $cfg['geo_x'] ?? 0)));
+            $cfg['geo_y'] = max(-8, min(8, (int) ($input['geo_y'] ?? $cfg['geo_y'] ?? 0)));
+            $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+        }
         $this->broadcastVillageUpdate('config', ['village' => $slug]);
 
         return $this->ok(['village' => $slug] + $this->villageConfig($slug));
+    }
+
+    /**
+     * The village atlas: this node's village plus every reachable peer
+     * village with its grid position, so clients can render the world as
+     * adjacent tiles. Cached briefly — peer info changes rarely.
+     */
+    private function atlas(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $cfg = $this->villageConfig($slug);
+        $self = [
+            'slug' => $slug,
+            'name' => (string) $village['name'],
+            'theme' => (string) ($cfg['theme'] ?? 'meadow'),
+            'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
+            'self' => true,
+        ];
+
+        $villages = [$self];
+        if ($this->control !== null) {
+            $cacheKey = 'village_atlas_'.$slug;
+            $raw = $this->store->kvGet($cacheKey);
+            $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+            $peers = is_array($cached) && time() - (int) ($cached['ts'] ?? 0) < 60
+                ? ($cached['villages'] ?? [])
+                : $this->fetchPeerVillages();
+            if (! is_array($cached) || time() - (int) ($cached['ts'] ?? 0) >= 60) {
+                $this->store->kvSet($cacheKey, json_encode(['ts' => time(), 'villages' => $peers]));
+            }
+            foreach ($peers as $p) {
+                if (is_array($p) && ($p['slug'] ?? null) !== $slug) {
+                    $villages[] = $p;
+                }
+            }
+        }
+
+        return $this->ok(['village' => $slug, 'villages' => $villages]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function fetchPeerVillages(): array
+    {
+        $out = [];
+        $self = rtrim((string) $this->config->address, '/');
+        foreach (array_slice($this->control->fetchPeers(false), 0, 8) as $peer) {
+            $address = $peer['address'] ?? null;
+            if (! is_string($address) || $address === '' || rtrim($address, '/') === $self) {
+                continue;
+            }
+            $info = $this->control->fetchRemoteJson(rtrim($address, '/').'/api/village/info');
+            $v = $info['village'] ?? null;
+            if (! is_array($v)) {
+                continue;
+            }
+            $geo = $info['geo'] ?? [];
+            $out[] = [
+                'slug' => (string) ($v['slug'] ?? ''),
+                'name' => (string) ($v['name'] ?? 'Village'),
+                'theme' => (string) ($info['theme'] ?? 'meadow'),
+                'geo' => ['x' => (int) ($geo['x'] ?? 0), 'y' => (int) ($geo['y'] ?? 0)],
+                'address' => rtrim($address, '/'),
+            ];
+        }
+
+        return $out;
     }
 
     /** @return array{theme?: string} */

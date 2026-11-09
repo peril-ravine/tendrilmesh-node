@@ -409,3 +409,51 @@ test('presence federates remote villagers from peer nodes', function () {
         ->and($remote['key'])->toBe('Peril Ravine:u7')
         ->and($remote['name'])->toBe('TPR Buyer');
 });
+
+test('admin sets geo coordinates; atlas lists self and peer villages', function () {
+    // Peers list, then the peer's /api/village/info for atlas metadata.
+    $mock = new MockHandler([
+        new Response(200, [], json_encode(['peers' => [
+            ['id' => 'p1', 'name' => 'Perilous', 'address' => 'http://tpr.test:3100'],
+        ]])),
+        new Response(200, [], json_encode([
+            'village' => ['slug' => 'perilravine-com', 'name' => 'Perilous'],
+            'theme' => 'meadow',
+            'geo' => ['x' => 1, 'y' => 0],
+        ])),
+    ]);
+    $http = new Client(['handler' => HandlerStack::create($mock)]);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        defaultSite: 'thevillage.test',
+    );
+    $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
+
+    [$kernel, $store] = villageKernel($control);
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // Defaults to grid origin; non-admin cannot move it.
+    $user = villageRegister($kernel, 'Geo', 'geo@example.com');
+    $denied = villageCall($kernel, 'POST', '/api/village/config',
+        '{"geo_x":2}', $user['token']);
+    expect($denied->status)->toBe(403);
+
+    $store->setUserRole((int) $user['user']['id'], 'admin');
+    $ok = villageCall($kernel, 'POST', '/api/village/config',
+        '{"geo_x":-1,"geo_y":2}', $user['token']);
+    expect($ok->status)->toBe(200);
+
+    $atlas = villageBody(villageCall($kernel, 'GET', '/api/village/atlas', null, null));
+    $self = collect($atlas['villages'])->firstWhere('self', true);
+    expect($self['geo'])->toBe(['x' => -1, 'y' => 2]);
+    $peer = collect($atlas['villages'])->firstWhere('slug', 'perilravine-com');
+    expect($peer['geo'])->toBe(['x' => 1, 'y' => 0])
+        ->and($peer['address'])->toBe('http://tpr.test:3100');
+});

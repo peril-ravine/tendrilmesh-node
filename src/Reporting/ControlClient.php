@@ -103,6 +103,28 @@ final class ControlClient
     }
 
     /**
+     * GET a JSON document from a peer node (best-effort).
+     *
+     * @return array<string, mixed>
+     */
+    public function fetchRemoteJson(string $url): array
+    {
+        try {
+            $response = $this->http->get($url, ['timeout' => 4]);
+            $body = json_decode((string) $response->getBody(), true);
+
+            return is_array($body) ? $body : [];
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Remote JSON fetch failed', [
+                'url' => $url,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [];
+        }
+    }
+
+    /**
      * Fetch a peer node's village presence list (its home village).
      *
      * @return array<int, array<string, mixed>>
