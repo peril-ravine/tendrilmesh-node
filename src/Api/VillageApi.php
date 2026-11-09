@@ -96,6 +96,8 @@ final class VillageApi
             $rest === 'prefs' => $this->prefs($method, $query, $input, $actor),
             $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
             $rest === 'atlas' => $this->atlas($method, $query),
+            $rest === 'tavern' => $this->tavern($method, $query),
+            $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
             preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
             preg_match('#^role/(\d+)$#', $rest, $m) === 1 => $this->setRole($method, (int) $m[1], $input, $actor),
             default => ['status' => 404, 'body' => ['error' => 'Not found']],
@@ -991,6 +993,145 @@ final class VillageApi
         }
 
         return $out;
+    }
+
+    /**
+     * Gateway tavern pick: choose a connected village whose tavern has a
+     * lively-but-not-crowded population. Presence count is the proxy —
+     * villagers gathered in the plaza are the tavern crowd. The pick is
+     * cached so every visitor sees the same village for ~2 minutes, and
+     * selection is deterministic within the window.
+     */
+    private function tavern(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $cfg = $this->villageConfig($slug);
+
+        $raw = $this->store->kvGet('village_tavern');
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (is_array($cached) && isset($cached['pick']) && time() - (int) ($cached['ts'] ?? 0) < 120) {
+            return $this->ok(['village' => $slug, 'tavern' => $cached['pick']]);
+        }
+
+        // Candidates: self + peer villages from the atlas.
+        $candidates = [[
+            'slug' => $slug,
+            'name' => (string) $village['name'],
+            'theme' => (string) ($cfg['theme'] ?? 'meadow'),
+            'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
+            'address' => rtrim((string) $this->config->address, '/'),
+            'self' => true,
+        ]];
+        if ($this->control !== null) {
+            foreach ($this->fetchPeerVillages() as $p) {
+                if (($p['slug'] ?? '') !== $slug) {
+                    $candidates[] = $p;
+                }
+            }
+        }
+
+        // Score by tavern population proxy — aim for busy, not packed.
+        $scored = [];
+        foreach ($candidates as $c) {
+            $pop = $this->tavernPopulation($c);
+            $c['population'] = $pop;
+            // Weight curve: empty=2, 1-2=4, 3-12=6 (sweet spot), 13+=2.
+            $weight = match (true) {
+                $pop === 0 => 2,
+                $pop <= 2 => 4,
+                $pop <= 12 => 6,
+                default => 2,
+            };
+            $scored[] = [$weight, $c];
+        }
+        $total = array_sum(array_column($scored, 0));
+        $roll = crc32($slug.'|'.intdiv(time(), 120)) % max(1, $total);
+        $pick = $scored[0][1];
+        foreach ($scored as [$w, $c]) {
+            if ($roll < $w) {
+                $pick = $c;
+                break;
+            }
+            $roll -= $w;
+        }
+
+        $this->store->kvSet('village_tavern', json_encode(['ts' => time(), 'pick' => $pick]));
+
+        return $this->ok(['village' => $slug, 'tavern' => $pick]);
+    }
+
+    /** Presence count for a candidate village (local or remote). */
+    private function tavernPopulation(array $candidate): int
+    {
+        if (($candidate['self'] ?? false) === true) {
+            return count($this->readPresence((string) ($candidate['slug'] ?? '')));
+        }
+        $address = (string) ($candidate['address'] ?? '');
+        if ($address === '' || $this->control === null) {
+            return 0;
+        }
+        $data = $this->control->fetchRemoteJson($address.'/api/village/presence?federated=0');
+        $presence = $data['presence'] ?? [];
+
+        return is_array($presence) ? count($presence) : 0;
+    }
+
+    /**
+     * Presence inside the picked tavern village — local entries for self,
+     * proxied non-federated presence for peer villages. Coordinates are
+     * the shared village layout (same template every node renders).
+     */
+    private function tavernPresence(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $target = (string) ($query['village'] ?? '');
+        if ($target === '') {
+            $raw = $this->store->kvGet('village_tavern');
+            $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+            $target = (string) ($cached['pick']['slug'] ?? $slug);
+        }
+
+        if ($target === $slug) {
+            return $this->ok(['village' => $slug, 'presence' => array_values($this->readPresence($slug))]);
+        }
+
+        // Peer village: find its address via the atlas peer list.
+        $address = null;
+        foreach ($this->fetchPeerVillages() as $p) {
+            if (($p['slug'] ?? '') === $target) {
+                $address = (string) ($p['address'] ?? '');
+                break;
+            }
+        }
+        if ($address === '' || $this->control === null) {
+            return $this->ok(['village' => $slug, 'presence' => []]);
+        }
+
+        $cacheKey = 'village_tavern_presence_'.md5($target);
+        $raw = $this->store->kvGet($cacheKey);
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (is_array($cached) && time() - (int) ($cached['ts'] ?? 0) < 8) {
+            return $this->ok(['village' => $slug, 'presence' => $cached['entries'] ?? []]);
+        }
+        $data = $this->control->fetchRemoteJson($address.'/api/village/presence?federated=0');
+        $entries = is_array($data['presence'] ?? null) ? $data['presence'] : [];
+        $this->store->kvSet($cacheKey, json_encode(['ts' => time(), 'entries' => $entries]));
+
+        return $this->ok(['village' => $slug, 'presence' => $entries]);
     }
 
     /** @return array{theme?: string} */
