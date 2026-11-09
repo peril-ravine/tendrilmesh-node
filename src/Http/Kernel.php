@@ -83,6 +83,11 @@ final class Kernel
             $method, $path, $rawBody, $host, $query, $referer, $authorization, $files, $ip
         );
 
+        // Every successful mutating API call is broadcast so dashboards and
+        // public pages live-update immediately instead of waiting for the
+        // next poll tick.
+        $this->broadcastMutation($method, $path, $host, $response->status);
+
         // Request log feeds the server-log viewer and traffic analytics.
         // Static WASM assets are excluded — they're noise, not traffic.
         if ($this->contentStore !== null && ! str_starts_with($path, '/wasm/')) {
@@ -1138,8 +1143,6 @@ final class Kernel
                 $slugs[] = $store->upsert($collection, $item);
             }
 
-            $this->broadcastContentUpdated($host, $collection);
-
             return Response::json(['ok' => true, 'collection' => $collection, 'slugs' => $slugs], 201);
         }
 
@@ -1149,16 +1152,12 @@ final class Kernel
                 return Response::json(['error' => 'Invalid JSON body'], 400);
             }
             $store->upsert($collection, $item, $slug);
-            $this->broadcastContentUpdated($host, $collection);
 
             return Response::json($store->find($collection, $slug) ?? ['slug' => $slug], 200);
         }
 
         if ($method === 'DELETE' && $slug !== null) {
             $deleted = $store->delete($collection, $slug);
-            if ($deleted) {
-                $this->broadcastContentUpdated($host, $collection);
-            }
 
             return $deleted
                 ? Response::json(['ok' => true])
@@ -1169,16 +1168,34 @@ final class Kernel
     }
 
     /**
-     * Broadcast a content mutation so subscribed frontends/dashboard can
-     * refresh. Channel/event names mirror trellis-control's broadcasts.
+     * Broadcast every successful mutating /api/ request as `content.updated`
+     * on `content-updates.<domain>` so subscribed clients can refresh
+     * immediately. Excludes auth (login/logout noise), p2p gossip traffic,
+     * and analytics ingest (high-volume, not user-visible state).
+     *
+     * Payload carries `path` + `method` always, and `collection` for
+     * /api/content/{collection} routes — clients match widgets/views
+     * against either.
      */
-    private function broadcastContentUpdated(string $host, string $collection): void
+    private function broadcastMutation(string $method, string $path, string $host, int $status): void
     {
+        if ($this->realtime === null
+            || $status >= 400
+            || ! in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)
+            || ! str_starts_with($path, '/api/')
+            || str_starts_with($path, '/api/auth/')
+            || str_starts_with($path, '/api/p2p/')
+            || str_starts_with($path, '/api/analytics/')) {
+            return;
+        }
+
+        $data = ['method' => $method, 'path' => $path, 'ts' => time()];
+        if (preg_match('#^/api/content/([^/?]+)#', $path, $m) === 1) {
+            $data['collection'] = $m[1];
+        }
+
         $domain = $this->channelDomain($host);
-        $this->realtime?->broadcast('content.updated', ["content-updates.{$domain}"], [
-            'collection' => $collection,
-            'ts' => time(),
-        ]);
+        $this->realtime->broadcast('content.updated', ["content-updates.{$domain}"], $data);
     }
 
     /**
