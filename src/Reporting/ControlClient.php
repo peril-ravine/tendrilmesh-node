@@ -103,6 +103,30 @@ final class ControlClient
     }
 
     /**
+     * Fetch a peer node's village presence list (its home village).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function fetchRemoteVillagePresence(string $baseUrl): array
+    {
+        try {
+            $response = $this->http->get(rtrim($baseUrl, '/').'/api/village/presence', [
+                'timeout' => 4,
+            ]);
+            $body = json_decode((string) $response->getBody(), true) ?: [];
+
+            return is_array($body['presence'] ?? null) ? $body['presence'] : [];
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Remote village presence fetch failed', [
+                'peer' => $baseUrl,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [];
+        }
+    }
+
+    /**
      * Fetch the current peer list from the control server.
      *
      * @return array<int, array<string, mixed>>

@@ -645,7 +645,13 @@ final class VillageApi
         $slug = (string) $village['slug'];
 
         if ($method === 'GET') {
-            return $this->ok(['village' => $slug, 'presence' => $this->readPresence($slug)]);
+            $local = array_values($this->readPresence($slug));
+            // Federated view: merge presence from peer nodes' home
+            // villages so avatars from other Trellis sites appear as
+            // visitors, tagged with their origin node.
+            $remote = $query['federated'] ?? true ? $this->remotePresence() : [];
+
+            return $this->ok(['village' => $slug, 'presence' => array_merge($local, $remote)]);
         }
 
         if ($method !== 'POST') {
@@ -713,6 +719,48 @@ final class VillageApi
         $all = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
         $all[$slug] = $entries;
         $this->store->kvSet('village_presence', json_encode($all));
+    }
+
+    /**
+     * Presence federated from peer nodes' home villages. Cached briefly in
+     * KV so a crowd of browsers doesn't stampede the mesh; best-effort —
+     * unreachable peers simply contribute nothing.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function remotePresence(): array
+    {
+        if ($this->control === null) {
+            return [];
+        }
+        $cacheKey = 'village_presence_mesh';
+        $raw = $this->store->kvGet($cacheKey);
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (is_array($cached) && time() - (int) ($cached['ts'] ?? 0) < 8) {
+            return is_array($cached['entries'] ?? null) ? $cached['entries'] : [];
+        }
+
+        $self = rtrim((string) $this->config->address, '/');
+        $entries = [];
+        foreach (array_slice($this->control->fetchPeers(), 0, 6) as $peer) {
+            $address = $peer['address'] ?? null;
+            if (! is_string($address) || $address === '' || rtrim($address, '/') === $self) {
+                continue;
+            }
+            $origin = (string) ($peer['name'] ?? $peer['domain'] ?? $peer['display_name'] ?? parse_url($address, PHP_URL_HOST) ?? 'peer');
+            foreach ($this->control->fetchRemoteVillagePresence($address) as $e) {
+                if (! is_array($e)) {
+                    continue;
+                }
+                $e['key'] = $origin.':'.($e['key'] ?? uniqid());
+                $e['origin'] = $origin;
+                $entries[] = $e;
+            }
+        }
+        $entries = array_slice($entries, 0, 100);
+        $this->store->kvSet($cacheKey, json_encode(['ts' => time(), 'entries' => $entries]));
+
+        return $entries;
     }
 
     // ------------------------------------------------------------------

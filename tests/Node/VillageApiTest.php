@@ -3,6 +3,9 @@
 declare(strict_types=1);
 
 use GuzzleHttp\Client;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\Response;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
 use Trellis\Node\Api\CommunityApi;
@@ -20,9 +23,10 @@ use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
+use Trellis\Node\Reporting\ControlClient;
 use Trellis\Node\Site\SiteConfigStore;
 
-function villageKernel(): array
+function villageKernel(?ControlClient $control = null): array
 {
     @unlink(sys_get_temp_dir().'/trellis-node-village-sqlite.sqlite');
     $storage = sys_get_temp_dir().'/trellis-node-village-test';
@@ -68,7 +72,7 @@ function villageKernel(): array
         new DigitalCommonsApi($store, $config),
         new CommunityApi($store),
         null, null, null, null, null, null, null, null, null,
-        new VillageApi($store, $config),
+        new VillageApi($store, $config, null, $control),
     );
 
     return [$kernel, $store];
@@ -370,4 +374,38 @@ test('node admin auto-becomes elder on join', function () {
 
     $join = villageCall($kernel, 'POST', '/api/village/join', '{}', $admin['token']);
     expect(villageBody($join)['member']['role'])->toBe('elder');
+});
+
+test('presence federates remote villagers from peer nodes', function () {
+    // Control plane returns one peer; the peer serves two avatars.
+    $mock = new MockHandler([
+        new Response(200, [], json_encode(['peers' => [
+            ['id' => 'p1', 'name' => 'Peril Ravine', 'address' => 'http://tpr.test:3100'],
+        ]])),
+        new Response(200, [], json_encode(['presence' => [
+            ['key' => 'u7', 'name' => 'TPR Buyer', 'x' => 3, 'z' => -2, 'ry' => 0, 'ts' => time()],
+        ]])),
+    ]);
+    $http = new Client(['handler' => HandlerStack::create($mock)]);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        defaultSite: 'thevillage.test',
+    );
+    $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
+
+    [$kernel] = villageKernel($control);
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $presence = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, null));
+    $remote = collect($presence['presence'])->firstWhere('origin', 'Peril Ravine');
+    expect($remote)->not->toBeNull()
+        ->and($remote['key'])->toBe('Peril Ravine:u7')
+        ->and($remote['name'])->toBe('TPR Buyer');
 });
