@@ -650,16 +650,20 @@ final class ContentStore
     public function published(string $collection): array
     {
         $stmt = $this->db->prepare(
-            "SELECT data FROM content_items
+            "SELECT data, updated_at, created_at FROM content_items
              WHERE collection = :collection AND status = 'published'
              ORDER BY position ASC, id ASC"
         );
         $stmt->execute(['collection' => $collection]);
 
         $items = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $json) {
-            $decoded = json_decode((string) $json);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $decoded = json_decode((string) $row['data']);
             if ($decoded instanceof stdClass) {
+                // Column timestamps are authoritative — feeds sort by
+                // most-recently-modified, not the display date field.
+                $decoded->updated_at = $row['updated_at'];
+                $decoded->created_at = $row['created_at'];
                 $items[] = $decoded;
             }
         }
@@ -675,7 +679,7 @@ final class ContentStore
     public function all(string $collection): array
     {
         $stmt = $this->db->prepare(
-            'SELECT data, status, position FROM content_items WHERE collection = :collection ORDER BY position ASC, id ASC'
+            'SELECT data, status, position, updated_at, created_at FROM content_items WHERE collection = :collection ORDER BY position ASC, id ASC'
         );
         $stmt->execute(['collection' => $collection]);
 
@@ -689,6 +693,8 @@ final class ContentStore
                 if (! isset($decoded->position)) {
                     $decoded->position = (int) $row['position'];
                 }
+                $decoded->updated_at = $row['updated_at'];
+                $decoded->created_at = $row['created_at'];
                 $items[] = $decoded;
             }
         }
