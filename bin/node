@@ -58,6 +58,14 @@ switch ($command) {
         echo "Token '{$name}': {$token}\n(Store this — it is shown only once.)\n";
         exit(0);
 
+    case 'village:decay':
+        // Erode village reputation for inactivity (see ContentStore::
+        // decayVillageReputations). Safe to run on a timer; VillageApi
+        // also sweeps lazily at most once per hour.
+        $changed = $app->content->decayVillageReputations();
+        echo "Village decay: adjusted {$changed} membership(s).\n";
+        exit(0);
+
     case 'content:import':
         $dir = dirname(__DIR__).'/storage/content';
         $files = glob($dir.'/*.json') ?: [];
@@ -81,6 +89,7 @@ switch ($command) {
         echo "  gossip:tick     Fetch peers and fan a discovery message\n";
         echo "  peers           List known peers\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
+        echo "  village:decay   Erode village reputation for inactivity\n";
         echo "  token:create    Issue an API token for content writes\n";
         exit($command === 'help' ? 0 : 1);
 }

@@ -77,6 +77,7 @@ final class VillageApi
         ?array $actor,
     ): ?array {
         $rest = substr($path, strlen('/api/village/'));
+        $this->maybeDecayReputations();
 
         return match (true) {
             $rest === 'info' => $this->info($method, $query),
@@ -98,6 +99,20 @@ final class VillageApi
     // ------------------------------------------------------------------
     // Villages & membership
     // ------------------------------------------------------------------
+
+    /**
+     * Time-based reputation erosion, throttled to at most one sweep per
+     * hour per node. `bin/node village:decay` can also be scheduled.
+     */
+    private function maybeDecayReputations(): void
+    {
+        $last = $this->store->kvGet('village_decay_last');
+        if ($last !== null && time() - strtotime($last) < 3600) {
+            return;
+        }
+        $this->store->kvSet('village_decay_last', gmdate('Y-m-d H:i:s'));
+        $this->store->decayVillageReputations();
+    }
 
     /** Resolve ?village=slug or default to this node's home village. */
     private function village(array $query): ?array

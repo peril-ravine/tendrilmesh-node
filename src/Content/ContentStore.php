@@ -664,12 +664,21 @@ final class ContentStore
                 user_id INTEGER NOT NULL,
                 role TEXT NOT NULL DEFAULT 'stranger',
                 reputation REAL NOT NULL DEFAULT 0,
+                decayed_amount REAL NOT NULL DEFAULT 0,
                 last_activity TEXT,
                 joined_at TEXT NOT NULL DEFAULT (datetime('now')),
                 UNIQUE (village_id, user_id)
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_memberships_village ON village_memberships (village_id, role)');
+
+        $membershipColumns = array_column(
+            $this->db->query('PRAGMA table_info(village_memberships)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('decayed_amount', $membershipColumns, true)) {
+            $this->db->exec('ALTER TABLE village_memberships ADD COLUMN decayed_amount REAL NOT NULL DEFAULT 0');
+        }
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS vouches (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4295,7 +4304,7 @@ final class ContentStore
         $score = max(0.0, $score);
 
         $this->db->prepare(
-            "UPDATE village_memberships SET reputation = :score, last_activity = datetime('now') WHERE id = :id"
+            "UPDATE village_memberships SET reputation = :score, decayed_amount = 0, last_activity = datetime('now') WHERE id = :id"
         )->execute(['score' => $score, 'id' => $membershipId]);
 
         return $score;
@@ -4303,8 +4312,55 @@ final class ContentStore
 
     public function touchMembershipActivity(int $membershipId): void
     {
-        $this->db->prepare("UPDATE village_memberships SET last_activity = datetime('now') WHERE id = :id")
+        $this->db->prepare("UPDATE village_memberships SET decayed_amount = 0, last_activity = datetime('now') WHERE id = :id")
             ->execute(['id' => $membershipId]);
+    }
+
+    /**
+     * Erode village reputation for inactivity. Reputation decays toward
+     * zero at $perDay points per day after $graceDays without activity.
+     * `decayed_amount` tracks how much erosion has already been applied so
+     * repeated runs are idempotent; it resets whenever the member is active
+     * (see adjustMembershipReputation/touchMembershipActivity).
+     *
+     * @return int number of memberships adjusted
+     */
+    public function decayVillageReputations(int $graceDays = 7, float $perDay = 0.5): int
+    {
+        $rows = $this->db->query(
+            'SELECT id, reputation, decayed_amount,
+                    COALESCE(last_activity, joined_at) AS anchor
+             FROM village_memberships
+             WHERE reputation > 0'
+        )->fetchAll(PDO::FETCH_ASSOC);
+
+        $changed = 0;
+        $update = $this->db->prepare(
+            'UPDATE village_memberships SET reputation = :score, decayed_amount = :decayed WHERE id = :id'
+        );
+
+        foreach ($rows as $row) {
+            $anchor = strtotime((string) $row['anchor']);
+            if ($anchor === false) {
+                continue;
+            }
+            $idleDays = (time() - $anchor) / 86400;
+            $owed = $perDay * max(0.0, $idleDays - $graceDays);
+            $remaining = $owed - (float) $row['decayed_amount'];
+            if ($remaining <= 0.0) {
+                continue;
+            }
+
+            $score = max(0.0, (float) $row['reputation'] - $remaining);
+            $update->execute([
+                'score' => $score,
+                'decayed' => $owed,
+                'id' => (int) $row['id'],
+            ]);
+            $changed++;
+        }
+
+        return $changed;
     }
 
     /** @return array<string, mixed>|null */

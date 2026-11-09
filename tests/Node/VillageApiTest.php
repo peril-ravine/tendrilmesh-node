@@ -248,6 +248,38 @@ test('guild hall requires denizen; events require steward', function () {
         '{"title":"Meetup","location":"The Hall"}', $user['token'])->status)->toBe(201);
 });
 
+test('village reputation erodes after inactivity grace period', function () {
+    [$kernel, $store] = villageKernel();
+    $user = villageRegister($kernel, 'Elder', 'elder@example.com');
+
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $village = $store->villageBySlug('thevillage-test');
+    $vId = (int) $village['id'];
+    $m = $store->joinVillage($vId, (int) $user['user']['id']);
+    $store->adjustMembershipReputation((int) $m['id'], 20.0);
+
+    // Backdate last_activity 30 days → 23 days past the 7-day grace at
+    // 0.5/day = 11.5 erosion owed.
+    $pdo = new PDO('sqlite:'.sys_get_temp_dir().'/trellis-node-village-sqlite.sqlite');
+    $pdo->exec("UPDATE village_memberships SET last_activity = datetime('now', '-30 days') WHERE id = ".(int) $m['id']);
+
+    $changed = $store->decayVillageReputations();
+    expect($changed)->toBe(1);
+
+    $after = $store->villageMembership($vId, (int) $user['user']['id']);
+    expect($after['reputation'])->toBe(8.5);
+
+    // Idempotent: a second sweep owes nothing new.
+    expect($store->decayVillageReputations())->toBe(0);
+
+    // Activity resets the erosion clock.
+    $store->touchMembershipActivity((int) $m['id']);
+    $pdo->exec("UPDATE village_memberships SET last_activity = datetime('now', '-30 days') WHERE id = ".(int) $m['id']);
+    $store->decayVillageReputations();
+    $again = $store->villageMembership($vId, (int) $user['user']['id']);
+    expect($again['reputation'])->toBeLessThan(8.5);
+});
+
 test('presence reports and prunes stale entries', function () {
     [$kernel, $store] = villageKernel();
     $user = villageRegister($kernel, 'Walker', 'walk@example.com');
