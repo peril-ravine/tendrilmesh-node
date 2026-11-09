@@ -26,6 +26,8 @@ final class NodeConfig
         public readonly ?string $contentDbPath = null,
         public readonly ?string $adminToken = null,
         public readonly ?string $publicPath = null,
+        // / Hub node that collates village gap reports (The Village).
+        public readonly ?string $villageHubUrl = null,
     ) {}
 
     public static function fromEnv(): self
@@ -52,6 +54,7 @@ final class NodeConfig
                 : null,
             adminToken: $env('TRELLIS_ADMIN_TOKEN'),
             publicPath: (string) $env('TRELLIS_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
+            villageHubUrl: ($hub = $env('TRELLIS_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
         );
     }
 }

@@ -84,8 +84,15 @@ final class ControlClient
      */
     public function reportVillageGaps(string $village, array $reports): bool
     {
+        // Village gap reports collate at the village hub node (The
+        // Village), not the control plane. When this node IS the hub
+        // the caller has already stored them locally — skip the POST.
+        $hub = $this->config->villageHubUrl ?? $this->config->controlUrl;
+        if (rtrim($hub, '/') === rtrim($this->config->address, '/')) {
+            return true;
+        }
         try {
-            $this->http->post("{$this->config->controlUrl}/api/village/gaps", [
+            $this->http->post(rtrim($hub, '/').'/api/village/gaps', [
                 'json' => [
                     'village' => $village,
                     'node' => $this->config->publicKey,
