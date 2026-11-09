@@ -52,10 +52,35 @@ switch ($command) {
         }
         exit(0);
 
+    case 'token:create':
+        $name = $argv[2] ?? 'unnamed';
+        $token = $app->content->createToken($name);
+        echo "Token '{$name}': {$token}\n(Store this — it is shown only once.)\n";
+        exit(0);
+
+    case 'content:import':
+        $dir = dirname(__DIR__).'/storage/content';
+        $files = glob($dir.'/*.json') ?: [];
+        if ($files === []) {
+            echo "No content files found in {$dir}\n";
+            exit(1);
+        }
+        $total = 0;
+        foreach ($files as $file) {
+            $count = $app->content->importFile($file);
+            $total += $count;
+            echo basename($file).": {$count} item(s)\n";
+        }
+        echo "Imported {$total} item(s) into ".($app->config->contentDbPath
+            ?? rtrim($app->config->storagePath, '/').'/content.sqlite')."\n";
+        exit(0);
+
     default:
         echo "Trellis Node CLI\n\nUsage: bin/node <command>\n\n";
-        echo "  register      Announce this node to the control server\n";
-        echo "  gossip:tick   Fetch peers and fan a discovery message\n";
-        echo "  peers         List known peers\n";
+        echo "  register        Announce this node to the control server\n";
+        echo "  gossip:tick     Fetch peers and fan a discovery message\n";
+        echo "  peers           List known peers\n";
+        echo "  content:import  Import storage/content/*.json into the content DB\n";
+        echo "  token:create    Issue an API token for content writes\n";
         exit($command === 'help' ? 0 : 1);
 }

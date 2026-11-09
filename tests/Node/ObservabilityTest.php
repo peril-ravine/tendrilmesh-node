@@ -155,21 +155,22 @@ test('node monitor endpoints report self and gossip peers', function () {
     $nodes = json_decode($kernel->handle('GET', '/api/admin/nodes', '', 'test.dev',
         [], null, $token)->body, true);
     expect($nodes['self'])->toHaveKeys(['host', 'uptime_seconds'])
-        ->and($nodes['nodes'])->toHaveCount(2)
+        ->and($nodes['nodes'])->toHaveCount(3) // self + control (auto-bootstrap) + gossip peer
         ->and($nodes['nodes'][0]['display_name'])->toBe('test-node')
-        ->and($nodes['nodes'][1]['status'])->toBe('active');
+        ->and($nodes['nodes'][1]['status'])->toBe('active')
+        ->and($nodes['nodes'][2]['status'])->toBe('active');
 
     $summary = json_decode($kernel->handle('GET', '/api/admin/nodes/metrics/summary', '', 'test.dev',
         [], null, $token)->body, true);
-    expect($summary['nodes']['total'])->toBe(2)
-        ->and($summary['nodes']['active'])->toBe(2)
+    expect($summary['nodes']['total'])->toBe(3)
+        ->and($summary['nodes']['active'])->toBe(3)
         ->and($summary['reputation_distribution'])->toHaveKey('standard');
 
     $topology = json_decode($kernel->handle('GET', '/api/admin/nodes/topology', '', 'test.dev',
         [], null, $token)->body, true);
-    expect($topology['nodes'])->toHaveCount(2)
-        ->and($topology['edges'])->toHaveCount(1)
-        ->and($topology['edges'][0])->toMatchArray(['from' => 1, 'to' => 2]);
+    expect($topology['nodes'])->toHaveCount(3)
+        ->and($topology['edges'])->toHaveCount(2)
+        ->and(collect($topology['edges'])->every(fn ($e) => $e['from'] === 1))->toBeTrue();
 
     $hist = json_decode($kernel->handle('GET', '/api/admin/nodes/reputation-histogram', '', 'test.dev',
         [], null, $token)->body, true);
