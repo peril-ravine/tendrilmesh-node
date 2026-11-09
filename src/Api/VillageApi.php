@@ -649,7 +649,8 @@ final class VillageApi
             // Federated view: merge presence from peer nodes' home
             // villages so avatars from other Trellis sites appear as
             // visitors, tagged with their origin node.
-            $remote = $query['federated'] ?? true ? $this->remotePresence() : [];
+            $federated = ($query['federated'] ?? '1') !== '0';
+            $remote = $federated ? $this->remotePresence() : [];
 
             return $this->ok(['village' => $slug, 'presence' => array_merge($local, $remote)]);
         }
@@ -741,10 +742,20 @@ final class VillageApi
         }
 
         $self = rtrim((string) $this->config->address, '/');
+        $selfPort = (int) (parse_url($self, PHP_URL_PORT) ?: $this->config->port);
         $entries = [];
-        foreach (array_slice($this->control->fetchPeers(), 0, 6) as $peer) {
+        // Unscoped peer list — federation shouldn't miss peers that
+        // never declared a geographic region.
+        foreach (array_slice($this->control->fetchPeers(false), 0, 6) as $peer) {
             $address = $peer['address'] ?? null;
-            if (! is_string($address) || $address === '' || rtrim($address, '/') === $self) {
+            if (! is_string($address) || $address === '') {
+                continue;
+            }
+            // Skip self — by exact address AND by port, since aliases like
+            // localhost vs 127.0.0.1 would otherwise deadlock: fetching our
+            // own presence endpoint re-enters this code path.
+            $peerPort = (int) (parse_url($address, PHP_URL_PORT) ?: 0);
+            if (rtrim($address, '/') === $self || ($peerPort !== 0 && $peerPort === $selfPort)) {
                 continue;
             }
             $origin = (string) ($peer['name'] ?? $peer['domain'] ?? $peer['display_name'] ?? parse_url($address, PHP_URL_HOST) ?? 'peer');

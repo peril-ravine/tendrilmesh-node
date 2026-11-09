@@ -110,7 +110,9 @@ final class ControlClient
     public function fetchRemoteVillagePresence(string $baseUrl): array
     {
         try {
-            $response = $this->http->get(rtrim($baseUrl, '/').'/api/village/presence', [
+            // federated=0 — peers return only their LOCAL presence, so
+            // federation never recurses node-to-node.
+            $response = $this->http->get(rtrim($baseUrl, '/').'/api/village/presence?federated=0', [
                 'timeout' => 4,
             ]);
             $body = json_decode((string) $response->getBody(), true) ?: [];
@@ -131,11 +133,13 @@ final class ControlClient
      *
      * @return array<int, array<string, mixed>>
      */
-    public function fetchPeers(): array
+    public function fetchPeers(bool $regionScoped = true): array
     {
         try {
             $response = $this->http->get("{$this->config->controlUrl}/api/p2p/peers", [
-                'query' => $this->config->region ? ['region' => $this->config->region] : [],
+                'query' => $regionScoped && $this->config->region
+                    ? ['region' => $this->config->region]
+                    : [],
                 'timeout' => 10,
             ]);
             $body = json_decode((string) $response->getBody(), true) ?: [];
