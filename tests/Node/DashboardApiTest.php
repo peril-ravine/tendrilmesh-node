@@ -205,3 +205,19 @@ test('user assets list is empty then reflects uploads', function () {
     $del = $kernel->handle('DELETE', "/api/assets/user/{$assetId}", '', 'test.dev', [], null, $token);
     expect($del->status)->toBe(200);
 });
+
+test('asset upload endpoint is wired and rejects missing file', function () {
+    [$kernel] = dashboardKernel();
+    $user = registerUser($kernel, 'upload@test.dev');
+    $token = 'Bearer '.$user['token'];
+
+    // Route exists and reaches the handler — a real multipart body can't be
+    // simulated through kernel->handle, so expect the no-file validation.
+    $res = $kernel->handle('POST', '/api/assets/user', '', 'test.dev', [], null, $token);
+    expect($res->status)->toBe(400);
+    expect(json_decode($res->body, true)['error'] ?? '')->toContain('No file');
+
+    // Unauthenticated is still rejected
+    $anon = $kernel->handle('POST', '/api/assets/user', '', 'test.dev');
+    expect($anon->status)->toBe(401);
+});

@@ -110,6 +110,47 @@ final class DashboardApi
         return $this->ok(['avatar_url' => $avatarUrl, 'asset_id' => $assetId]);
     }
 
+    /**
+     * General image upload for content editing — stores the file as a
+     * user asset WITHOUT touching the user's avatar. Used by the OPA
+     * image picker in content modals.
+     *
+     * @param  array<string, mixed>  $file  One entry of $_FILES
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function userAssetUpload(array $actor, array $file): array
+    {
+        $userId = $actor['user_id'] ?? null;
+        if ($userId === null) {
+            return $this->error('Asset upload requires a user account.', 403);
+        }
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
+            return $this->error('No file uploaded.');
+        }
+
+        $mime = (string) ($file['type'] ?? '');
+        $ext = self::AVATAR_MIMES[$mime] ?? null;
+        if ($ext === null || ! is_uploaded_file((string) $file['tmp_name'])) {
+            return $this->error('File must be a JPG, PNG, WebP or GIF image.');
+        }
+
+        $dir = rtrim($this->config->storagePath, '/').'/wasm/user-assets';
+        is_dir($dir) or mkdir($dir, 0755, true);
+
+        $filename = "u{$userId}-".bin2hex(random_bytes(6)).".{$ext}";
+        $relPath = "user-assets/{$filename}";
+        move_uploaded_file((string) $file['tmp_name'], "{$dir}/{$filename}");
+
+        $name = (string) ($file['name'] ?? 'upload');
+        $assetId = $this->store->addUserAsset((int) $userId, $name, $relPath, 'image');
+
+        return $this->ok([
+            'id' => $assetId,
+            'name' => $name,
+            'url' => '/wasm/'.$relPath,
+        ]);
+    }
+
     /** @return array{status: int, body: array<string, mixed>} */
     public function avatarSet(array $actor, array $input): array
     {
