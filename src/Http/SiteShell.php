@@ -53,7 +53,7 @@ final class SiteShell
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
         $wsUrl = self::e(self::reverbWsUrl());
         // Cache-bust WASM/CSS on every deploy — filemtime changes per build.
-        $wasmFile = storage_path("wasm/{$app}/main.wasm");
+        $wasmFile = dirname(__DIR__, 2)."/storage/wasm/{$app}/main.wasm";
         $wasmV = is_file($wasmFile) ? '?v='.filemtime($wasmFile) : '';
 
         $stylesheets = $app === 'dashboard'
