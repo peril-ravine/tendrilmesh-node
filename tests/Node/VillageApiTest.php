@@ -719,3 +719,35 @@ test('explorer discovery creates trade offer; mayor acceptance builds a road', f
     expect($roads['roads'])->toHaveCount(1)
         ->and((float) $roads['roads'][0]['progress'])->toBeFloat();
 });
+
+test('geomap reset is admin-only, confirmed, and clears exploration state', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Wanderer', 'w@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    villageCall($kernel, 'POST', '/api/village/explored',
+        '{"cells":["0,0","1,1"]}', $member['token']);
+
+    // Ordinary member cannot reset.
+    $pleb = villageRegister($kernel, 'Pleb', 'pleb@example.com');
+    $denied = villageCall($kernel, 'POST', '/api/village/reset',
+        '{"confirm":"reset-geomap"}', $pleb['token']);
+    expect($denied->status)->toBe(403);
+
+    // Missing confirmation.
+    $unconfirmed = villageCall($kernel, 'POST', '/api/village/reset', '{}', $member['token']);
+    expect($unconfirmed->status)->toBe(422);
+
+    $ok = villageBody(villageCall($kernel, 'POST', '/api/village/reset',
+        '{"confirm":"reset-geomap"}', $member['token']));
+    expect($ok['reset'])->toBeTrue()
+        ->and($ok['cleared'])->toContain('world')
+        ->and(collect($ok['cleared'])->contains(
+            fn ($k) => str_starts_with((string) $k, 'village_explored_')))->toBeTrue();
+
+    // Explored map is empty again.
+    $exp = villageBody(villageCall($kernel, 'GET', '/api/village/explored', null, $member['token']));
+    expect($exp['cells'])->toBe([]);
+});

@@ -111,6 +111,7 @@ final class VillageApi
             $rest === 'trade' => $this->trade($method, $query, $input, $actor),
             preg_match('#^trade/(\d+)/(accept|deny)$#', $rest, $m) === 1 => $this->resolveTrade($method, (int) $m[1], $m[2], $query, $actor),
             $rest === 'roads' => $this->roads($method, $query, $input, $actor),
+            $rest === 'reset' => $this->resetWorld($method, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
@@ -1918,6 +1919,53 @@ final class VillageApi
             $pending = array_slice($pending, -50);
         }
         $this->store->kvSet('village_evt_pending', json_encode($pending));
+    }
+
+    /**
+     * Remote geomap reset — admin only (Control's signed proxy actor
+     * qualifies). Clears the persisted world map (it regenerates
+     * deterministically from its seed at base radius), every village's
+     * cumulative explored map and trade offers, roads, positions and
+     * geo reports. Village configs, membership and geo claims stay.
+     */
+    private function resetWorld(string $method, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may reset the geomap.', 403);
+        }
+        if (($input['confirm'] ?? '') !== 'reset-geomap') {
+            return $this->error('Confirmation required: send {"confirm":"reset-geomap"}', 422);
+        }
+
+        $cleared = ['world'];
+        $this->store->kvSet('village_world_v1', '');
+        foreach ($this->store->villages() as $v) {
+            $slug = (string) $v['slug'];
+            foreach (['village_explored_', 'village_trade_'] as $prefix) {
+                $key = $prefix.$slug;
+                if ($this->store->kvGet($key) !== null) {
+                    $this->store->kvSet($key, '');
+                    $cleared[] = $key;
+                }
+            }
+        }
+        foreach (['world_roads', 'village_roads_remote',
+            'village_positions', 'village_positions_remote',
+            'village_geo_reports'] as $key) {
+            if ($this->store->kvGet($key) !== null) {
+                $this->store->kvSet($key, '');
+                $cleared[] = $key;
+            }
+        }
+
+        $this->broadcastVillageUpdate('config', [
+            'village' => $this->defaultSlug(), 'reset' => true,
+        ]);
+
+        return $this->ok(['reset' => true, 'cleared' => $cleared]);
     }
 
     /** Flush queued village events to Control at most every 10s. */
