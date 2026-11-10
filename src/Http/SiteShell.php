@@ -71,7 +71,7 @@ final class SiteShell
             <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
             <link rel="stylesheet" href="/wasm/dashboard/dashboard.css{$wasmV}">
             HTML
-            : <<<'HTML'
+            : <<<HTML
             <link rel="stylesheet" href="/wasm/frontend/styles.css{$wasmV}">
             <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
             HTML;
