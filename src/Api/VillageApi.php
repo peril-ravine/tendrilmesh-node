@@ -1920,6 +1920,17 @@ final class VillageApi
         $action = (string) ($input['action'] ?? '');
         $state = $this->vitalsState($slug);
 
+        // Autopilot toggle — when on, each vitals tick auto-spends coin
+        // on whichever need is lowest, so villages run themselves.
+        if (array_key_exists('autopilot', $input)) {
+            $state['autopilot'] = (bool) $input['autopilot'];
+            $state['lastTick'] = time();
+            $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+            $this->broadcastVillageUpdate('vitals', ['village' => $slug]);
+
+            return $this->ok(['vitals' => $state]);
+        }
+
         $cost = 0.0;
         $fx = [];
         switch ($action) {
@@ -1977,7 +1988,7 @@ final class VillageApi
             $state = [
                 'food' => 60.0, 'water' => 70.0, 'shelter' => 60.0,
                 'coin' => 20.0, 'morale' => 55.0, 'bonusShelter' => 0,
-                'lastTick' => time(),
+                'autopilot' => false, 'lastTick' => time(),
             ];
         }
 
@@ -2023,6 +2034,47 @@ final class VillageApi
         }
         $state['morale'] = round(min(100.0, max(0.0,
             ((float) ($state['morale'] ?? 55)) - $moraleRate * $hours)), 2);
+
+        // Autopilot: once per tick, spend coin on the neediest vital.
+        // Picks the cheapest action that addresses the lowest stat.
+        unset($state['autopilotAction']);
+        if (! empty($state['autopilot']) && $hours >= 0.25) {
+            $need = 'food';
+            foreach (['water', 'shelter', 'morale'] as $k) {
+                if (((float) $state[$k]) < ((float) $state[$need])) {
+                    $need = $k;
+                }
+            }
+            $coin = (float) $state['coin'];
+            [$act, $cost, $fx] = match ($need) {
+                'food' => $coin >= 12 ? ['granary', 12.0, ['food' => 25]]
+                    : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
+                        : ['', 0.0, []]),
+                'water' => $coin >= 15 ? ['festival', 15.0,
+                    ['food' => 6, 'water' => 6, 'morale' => 15, 'coin' => 5]]
+                    : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
+                        : ['', 0.0, []]),
+                'shelter' => $coin >= 14 ? ['cottage', 14.0, []]
+                    : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
+                        : ['', 0.0, []]),
+                default => ((float) $state['morale']) < 60
+                    ? ($coin >= 15 ? ['festival', 15.0,
+                        ['food' => 6, 'water' => 6, 'morale' => 15, 'coin' => 5]]
+                        : ($coin >= 8 ? ['feast', 8.0,
+                            ['food' => 18, 'morale' => 8]] : ['', 0.0, []]))
+                    : ['', 0.0, []],
+            };
+            if ($act !== '') {
+                $state['coin'] = round($coin - $cost, 2);
+                foreach ($fx as $k => $v) {
+                    $state[$k] = min(100.0, ((float) ($state[$k] ?? 50)) + (float) $v);
+                }
+                if ($act === 'cottage') {
+                    $state['bonusShelter'] = ((int) ($state['bonusShelter'] ?? 0)) + 1;
+                }
+                $state['autopilotAction'] = $act;
+            }
+        }
         $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
 
         return $state;

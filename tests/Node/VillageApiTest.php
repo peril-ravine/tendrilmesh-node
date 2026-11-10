@@ -600,3 +600,27 @@ test('village vitals tick lazily and actions spend coin', function () {
     expect((float) $feast['vitals']['coin'])->toBe(22.0)
         ->and((float) $feast['vitals']['food'])->toBe(68.0);
 });
+
+test('village vitals autopilot spends coin on the neediest need', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Auto', 'auto@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    // Toggle autopilot on, then force a stale tick with low food.
+    villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['autopilot' => true]), $member['token']);
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 20.0, 'water' => 80.0, 'shelter' => 80.0,
+        'coin' => 30.0, 'morale' => 70.0, 'bonusShelter' => 0,
+        'autopilot' => true, 'lastTick' => time() - 7200,
+    ]));
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']));
+    // Food was lowest → granary (12c) auto-applied on top of decay.
+    expect($v['autopilotAction'])->toBe('granary')
+        ->and((float) $v['coin'])->toBeLessThan(30.0)
+        ->and((float) $v['food'])->toBeGreaterThan(20.0);
+});
