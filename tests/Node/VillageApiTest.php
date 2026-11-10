@@ -816,3 +816,21 @@ test('geomap reseed repositions every known village under a fresh seed', functio
     expect($rep['relocate']['x'])->toBe($b['x'])
         ->and($rep['relocate']['y'])->toBe($b['y']);
 });
+
+test('village news feed records happenings for members only', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Newsman', 'news@example.com');
+    $pleb = villageRegister($kernel, ' lurker', 'lurker@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    // Non-member cannot read the feed.
+    expect(villageCall($kernel, 'GET', '/api/village/news', null, $pleb['token'])->status)->toBe(403);
+
+    $news = villageBody(villageCall($kernel, 'GET', '/api/village/news', null, $member['token']));
+    expect($news['news'])->not->toBeEmpty()
+        ->and($news['news'][0]['kind'])->toBe('member')
+        ->and($news['news'][0]['text'])->toContain('mayor');
+});

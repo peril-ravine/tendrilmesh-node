@@ -95,6 +95,7 @@ final class VillageApi
             preg_match('#^petitions/(\d+)/(approve|deny)$#', $rest, $m) === 1 => $this->resolvePetition($method, (int) $m[1], $m[2], $actor),
             $rest === 'posts' => $this->posts($method, $query, $input, $actor),
             $rest === 'events' => $this->events($method, $query, $input, $actor),
+            $rest === 'news' => $this->news($method, $query, $actor),
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
             $rest === 'guild' => $this->guild($method, $query, $input, $actor),
             $rest === 'vouches' || $rest === 'vouch' => $this->vouches($method, $rest, $query, $input, $actor),
@@ -302,6 +303,11 @@ final class VillageApi
                 'user_id' => $actor['user_id'],
                 'role' => $membership['role'],
             ]);
+            $this->recordNews((string) $village['slug'], 'member',
+                ($actor['name'] ?? 'The mayor')
+                .(($membership['role'] ?? '') === 'mayor'
+                    ? ' became mayor of the village.'
+                    : ' joined the village.'));
 
             return $this->ok(['member' => $membership], 201);
         }
@@ -388,7 +394,9 @@ final class VillageApi
         $this->store->resolvePetition($id, $status, (int) $actor['user_id']);
 
         $member = null;
-        $slug = $this->store->villageById($villageId)['slug'] ?? null;
+        $slug = (string) ($this->store->villageById($villageId)['slug'] ?? '');
+        $petitioner = $this->store->findUser((int) $petition['user_id']);
+        $who = (string) ($petitioner['name'] ?? 'A petitioner');
         if ($action === 'approve') {
             $member = $this->store->joinVillage($villageId, (int) $petition['user_id']);
             $this->broadcastVillageUpdate('membership', [
@@ -396,6 +404,10 @@ final class VillageApi
                 'user_id' => $petition['user_id'],
                 'role' => $member['role'],
             ]);
+            $this->recordNews($slug, 'member', "$who joined the village.");
+        } else {
+            $this->recordNews($slug, 'petition',
+                "$who's petition to join was denied.");
         }
         $this->broadcastVillageUpdate('petition_resolved', [
             'village' => $slug,
@@ -2002,7 +2014,8 @@ final class VillageApi
         $cleared = [];
         foreach ($this->store->villages() as $v) {
             $slug = (string) $v['slug'];
-            foreach (['village_explored_', 'village_trade_'] as $prefix) {
+            foreach (['village_explored_', 'village_trade_',
+                'village_news_', 'village_construct_'] as $prefix) {
                 $key = $prefix.$slug;
                 if ($this->store->kvGet($key) !== null) {
                     $this->store->kvSet($key, '');
@@ -2339,6 +2352,14 @@ final class VillageApi
         'chapel' => 2400,
     ];
 
+    /** Display names for civic buildings in news items. */
+    private const CIVIC_LABELS = [
+        'smithy' => 'The Smithy', 'mill' => 'The Windmill',
+        'school' => 'The Schoolhouse', 'market' => 'The Market',
+        'shop' => 'The Shop', 'watchtower' => 'The Watchtower',
+        'chapel' => 'The Chapel',
+    ];
+
     /**
      * Track worker construction: the first time a building id appears
      * in the client's reported unlock set its start is recorded; it is
@@ -2365,13 +2386,23 @@ final class VillageApi
                 unset($map[$id]);
             }
         }
-        $this->store->kvSet($key, json_encode($map));
-
         $out = [];
+        $completed = [];
         foreach ($map as $id => $rec) {
             $ready = (int) ($rec['start'] ?? $now)
                 + (self::CONSTRUCTION_SECONDS[$id] ?? 900);
-            $out[$id] = ['ready_at' => $ready, 'done' => $now >= $ready];
+            $done = $now >= $ready;
+            if ($done && empty($rec['news'])) {
+                $rec['news'] = true;
+                $completed[] = $id;
+            }
+            $map[$id] = $rec;
+            $out[$id] = ['ready_at' => $ready, 'done' => $done];
+        }
+        $this->store->kvSet($key, json_encode($map));
+        foreach ($completed as $id) {
+            $this->recordNews($slug, 'construction',
+                (self::CIVIC_LABELS[$id] ?? $id).' is complete.');
         }
 
         return $out;
@@ -2472,6 +2503,21 @@ final class VillageApi
                 }
                 $state['autopilotAction'] = $act;
             }
+        }
+        if (($state['autopilotAction'] ?? null) !== null) {
+            $this->recordNews($slug, 'vitals',
+                'Autopilot held a '.$state['autopilotAction']
+                .' to ease the village\'s needs.');
+        }
+        $struggling = ((float) $state['food'] < 30)
+            || ((float) $state['water'] < 30)
+            || ((float) $state['shelter'] < 30);
+        if ($struggling && empty($state['struggling'])) {
+            $state['struggling'] = true;
+            $this->recordNews($slug, 'vitals',
+                'The village is struggling — food, water or shelter is running low.');
+        } elseif (! $struggling) {
+            unset($state['struggling']);
         }
         $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
 
@@ -2747,6 +2793,10 @@ final class VillageApi
             }
         }
         $this->broadcastVillageUpdate('trade', ['village' => $slug, 'offer' => $list[$idx]]);
+        $other = (string) ($list[$idx]['name'] ?? 'a neighboring village');
+        $this->recordNews($slug, 'trade', $accept
+            ? "Trade established with $other — road builders are on the way."
+            : "The trade offer from $other was declined.");
 
         return $this->ok(['offer' => $list[$idx], 'road' => $road]);
     }
@@ -2781,7 +2831,10 @@ final class VillageApi
                 }
             }
 
-            return $this->ok(['roads' => $this->readRoads()]);
+            $roads = $this->readRoads();
+            $this->noteCompletedRoads($roads);
+
+            return $this->ok(['roads' => $roads]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -2854,6 +2907,138 @@ final class VillageApi
         $this->store->kvSet('world_roads', json_encode(['roads' => $roads]));
 
         return $this->ok(['road' => $road + ['progress' => 0.0]], 201);
+    }
+
+    /**
+     * Flag roads that just reached progress 1.0 and narrate the
+     * completion into each endpoint village's news feed. [roads] is
+     * index-aligned with the stored list (readRoads preserves order).
+     *
+     * @param  array<int, array<string, mixed>>  $roads
+     */
+    private function noteCompletedRoads(array $roads): void
+    {
+        $raw = $this->store->kvGet('world_roads');
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $stored = is_array($data['roads'] ?? null) ? $data['roads'] : [];
+        $dirty = false;
+        foreach ($roads as $i => $r) {
+            if (((float) ($r['progress'] ?? 0)) < 1.0
+                || ! isset($stored[$i]) || ! empty($stored[$i]['news'])) {
+                continue;
+            }
+            $stored[$i]['news'] = true;
+            $dirty = true;
+            $this->announceRoadComplete($stored[$i]);
+        }
+        if ($dirty) {
+            $this->store->kvSet('world_roads',
+                json_encode(['roads' => $stored]));
+        }
+    }
+
+    /** Narrate a finished road into both endpoint villages' feeds. */
+    private function announceRoadComplete(array $road): void
+    {
+        $a = $this->villageAtGeo((int) ($road['a']['x'] ?? 0),
+            (int) ($road['a']['y'] ?? 0));
+        $b = $this->villageAtGeo((int) ($road['b']['x'] ?? 0),
+            (int) ($road['b']['y'] ?? 0));
+        if ($a === null || $b === null) {
+            return;
+        }
+        $this->recordNews($a['slug'], 'roads',
+            'The road to '.$b['name'].' is complete.');
+        $this->recordNews($b['slug'], 'roads',
+            'The road to '.$a['name'].' is complete.');
+    }
+
+    /** Resolve an atlas cell to a known village (assignments, geo
+     * reports, then the home village's config). */
+    private function villageAtGeo(int $x, int $y): ?array
+    {
+        foreach ($this->readGeoAssignments() as $slug => $a) {
+            if ((int) ($a['x'] ?? -9999) === $x
+                && (int) ($a['y'] ?? -9999) === $y) {
+                return ['slug' => (string) $slug,
+                    'name' => (string) ($a['name'] ?? $slug)];
+            }
+        }
+        foreach ($this->readGeoReportsRaw() as $slug => $rep) {
+            if ((int) ($rep['x'] ?? -9999) === $x
+                && (int) ($rep['y'] ?? -9999) === $y) {
+                return ['slug' => (string) $slug,
+                    'name' => (string) ($rep['name'] ?? $slug)];
+            }
+        }
+        $cfg = $this->villageConfig($this->defaultSlug());
+        if ((int) ($cfg['geo_x'] ?? -9999) === $x
+            && (int) ($cfg['geo_y'] ?? -9999) === $y) {
+            $v = $this->store->villageBySlug($this->defaultSlug());
+            if ($v !== null) {
+                return ['slug' => (string) $v['slug'],
+                    'name' => (string) $v['name']];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Village happenings feed — members read the latest news items
+     * (newest first). Producers call [recordNews] as village life
+     * unfolds: joins, petitions, trade, construction, roads, vitals.
+     */
+    private function news(string $method, array $query, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $vid = (int) $village['id'];
+        if ($actor === null || $actor['user_id'] === null
+            || $this->store->villageMembership($vid, (int) $actor['user_id']) === null) {
+            return $this->error('Only villagers may read the village news.', 403);
+        }
+
+        return $this->ok([
+            'village' => $village['slug'],
+            'news' => $this->newsItems((string) $village['slug']),
+        ]);
+    }
+
+    /** @return array<int, array{ts: int, kind: string, text: string}> */
+    private function newsItems(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_news_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $items = is_array($data['items'] ?? null) ? $data['items'] : [];
+
+        return array_slice($items, 0, 20);
+    }
+
+    /**
+     * Append a happening to the village news feed (newest first, cap
+     * 50) and broadcast it so live widgets update immediately.
+     */
+    private function recordNews(string $slug, string $kind, string $text): void
+    {
+        $key = 'village_news_'.$slug;
+        $raw = $this->store->kvGet($key);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $items = is_array($data['items'] ?? null) ? $data['items'] : [];
+        array_unshift($items, [
+            'ts' => time(), 'kind' => $kind,
+            'text' => mb_substr($text, 0, 200),
+        ]);
+        $this->store->kvSet($key,
+            json_encode(['items' => array_slice($items, 0, 50)]));
+        $this->broadcastVillageUpdate('news', [
+            'village' => $slug, 'kind' => $kind, 'text' => $text,
+        ]);
     }
 
     /** @return array{status: int, body: mixed} */
