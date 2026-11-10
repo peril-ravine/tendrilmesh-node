@@ -31,7 +31,8 @@ final class VillageApi
         'denizen' => 2,
         'steward' => 3,
         'elder' => 4,
-        'reeve' => 5,
+        'mayor' => 5,
+        'reeve' => 6,
     ];
 
     /** Contextual village reputation needed for each auto role. */
@@ -182,7 +183,7 @@ final class VillageApi
         }
 
         $members = $this->store->villageMembers((int) $village['id']);
-        $counts = ['stranger' => 0, 'sojourner' => 0, 'denizen' => 0, 'steward' => 0, 'elder' => 0, 'reeve' => 0];
+        $counts = ['stranger' => 0, 'sojourner' => 0, 'denizen' => 0, 'steward' => 0, 'elder' => 0, 'mayor' => 0, 'reeve' => 0];
         foreach ($members as $m) {
             $role = (string) $m['role'];
             $counts[$role] = ($counts[$role] ?? 0) + 1;
@@ -263,15 +264,25 @@ final class VillageApi
 
         $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id']);
         if ($membership !== null) {
-            // Already a villager — idempotent join.
+            // Already a villager — idempotent join. The node admin's seat
+            // is mayor; upgrade legacy elder memberships on re-join.
+            if ($this->isAdmin($actor)
+                && ($membership['role'] ?? '') !== 'mayor') {
+                $this->store->setMembershipRole((int) $membership['id'], 'mayor');
+                $membership['role'] = 'mayor';
+            }
+
             return $this->ok(['member' => $membership]);
         }
 
-        // The node owner (admin) is always an Elder of their own village.
+        // The node owner (admin) is always the Mayor of their own village.
         if ($this->isAdmin($actor)) {
-            $membership = $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
-            $this->store->setMembershipRole((int) $membership['id'], 'elder');
-            $membership['role'] = 'elder';
+            $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id'])
+                ?? $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
+            if (($membership['role'] ?? '') !== 'mayor') {
+                $this->store->setMembershipRole((int) $membership['id'], 'mayor');
+                $membership['role'] = 'mayor';
+            }
             $this->broadcastVillageUpdate('membership', [
                 'village' => $village['slug'],
                 'user_id' => $actor['user_id'],
@@ -725,10 +736,11 @@ final class VillageApi
             return $this->error('role must be one of: '.implode(', ', array_keys(self::ROLE_RANK)), 422);
         }
 
-        // Elders+ may grant up to elder; reeve requires a node admin.
+        // Elders+ may grant up to elder; mayor and reeve require a node
+        // admin (the mayor's seat belongs to the node owner).
         $grantRank = self::ROLE_RANK[$role];
-        if ($grantRank >= self::ROLE_RANK['reeve'] && ! $this->isAdmin($actor)) {
-            return $this->error('Only a node admin may grant the reeve role.', 403);
+        if ($grantRank >= self::ROLE_RANK['mayor'] && ! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may grant the mayor or reeve role.', 403);
         }
         if (! $this->isAdmin($actor)) {
             $membership = $this->store->villageMembership((int) $village['id'], (int) ($actor['user_id'] ?? 0));

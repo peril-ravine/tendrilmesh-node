@@ -423,7 +423,7 @@ test('gap reports dedupe, store, and read back for admins', function () {
     expect($denied->status)->toBe(403);
 });
 
-test('node admin auto-becomes elder on join', function () {
+test('node admin auto-becomes mayor on join', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
 
@@ -432,7 +432,7 @@ test('node admin auto-becomes elder on join', function () {
     $store->setUserRole((int) $admin['user']['id'], 'admin');
 
     $join = villageCall($kernel, 'POST', '/api/village/join', '{}', $admin['token']);
-    expect(villageBody($join)['member']['role'])->toBe('elder');
+    expect(villageBody($join)['member']['role'])->toBe('mayor');
 });
 
 test('presence federates remote villagers from peer nodes', function () {
