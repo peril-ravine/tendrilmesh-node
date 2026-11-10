@@ -1069,6 +1069,42 @@ final class ContentStore
         return (int) $this->db->lastInsertId();
     }
 
+    /**
+     * Resolve a control-plane identity to a node-local user, creating a
+     * passwordless shadow account on first sight. Proxy-authenticated
+     * users never log in locally ('!proxy!' is not a valid hash), so
+     * the account exists purely to anchor village membership and roles.
+     * Control admins/superadmins map to node admins.
+     *
+     * @return array{id: int, role: string}
+     */
+    public function ensureProxyUser(string $email, string $name, bool $privileged): array
+    {
+        $email = strtolower(trim($email));
+        $row = $this->findUserByEmail($email);
+        if ($row !== null) {
+            $role = (string) $row['role'];
+            // A privileged proxy caller elevates an existing shadow
+            // account; never downgrades a real admin.
+            if ($privileged && ! in_array($role, ['admin', 'superAdmin'], true)) {
+                $this->db->prepare('UPDATE users SET role = :role WHERE id = :id')
+                    ->execute(['role' => 'admin', 'id' => $row['id']]);
+                $role = 'admin';
+            }
+
+            return ['id' => (int) $row['id'], 'role' => $role];
+        }
+        $local = strstr($email, '@', true);
+        $id = $this->createUser(
+            $name !== '' ? $name : ($local !== false ? $local : 'Neighbor'),
+            $email,
+            '!proxy!',
+            $privileged ? 'admin' : 'user'
+        );
+
+        return ['id' => $id, 'role' => $privileged ? 'admin' : 'user'];
+    }
+
     /** @return array<string, mixed>|null */
     public function findUser(int $id): ?array
     {

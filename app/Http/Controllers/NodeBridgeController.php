@@ -7,7 +7,6 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Response as ResponseFactory;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
-use Symfony\Component\HttpFoundation\StreamedResponse;
 use Trellis\Node\Bootstrap;
 use Trellis\Node\Http\Response as NodeResponse;
 
@@ -47,6 +46,13 @@ final class NodeBridgeController
             ];
         }
 
+        // Control-plane proxy identity: the control app asserts the
+        // caller's identity with an HMAC signature so dashboard users
+        // can act in the village (membership, roles, vitals). Only
+        // trusted when TRELLIS_VILLAGE_PROXY_SECRET is configured and
+        // the signature verifies.
+        $proxyActor = $this->proxyActor($request);
+
         $response = $kernel->handle(
             $request->method(),
             $path,
@@ -57,9 +63,33 @@ final class NodeBridgeController
             $authorization,
             $files,
             $request->ip(),
+            $proxyActor,
         );
 
         return $this->toSymfony($response);
+    }
+
+    /**
+     * Verify X-Village-Actor / X-Village-Sig headers from the control
+     * proxy and return the claimed identity, or null.
+     *
+     * @return array{email?: string, name?: string, role?: string}|null
+     */
+    private function proxyActor(Request $request): ?array
+    {
+        $secret = (string) env('TRELLIS_VILLAGE_PROXY_SECRET', '');
+        $encoded = $request->headers->get('x-village-actor');
+        $sig = $request->headers->get('x-village-sig');
+        if ($secret === '' || ! is_string($encoded) || ! is_string($sig)) {
+            return null;
+        }
+        $expected = hash_hmac('sha256', $encoded, $secret);
+        if (! hash_equals($expected, $sig)) {
+            return null;
+        }
+        $claims = json_decode((string) base64_decode($encoded, true), true);
+
+        return is_array($claims) ? $claims : null;
     }
 
     private function toSymfony(NodeResponse $response): mixed

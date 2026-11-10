@@ -79,10 +79,11 @@ final class Kernel
         ?string $authorization = null,
         array $files = [],
         ?string $ip = null,
+        ?array $proxyActor = null,
     ): Response {
         $start = microtime(true);
         $response = $this->dispatch(
-            $method, $path, $rawBody, $host, $query, $referer, $authorization, $files, $ip
+            $method, $path, $rawBody, $host, $query, $referer, $authorization, $files, $ip, $proxyActor
         );
 
         // Every successful mutating API call is broadcast so dashboards and
@@ -232,6 +233,7 @@ final class Kernel
         ?string $authorization = null,
         array $files = [],
         ?string $ip = null,
+        ?array $proxyActor = null,
     ): Response {
         $host = $host ?? 'localhost';
 
@@ -550,7 +552,8 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->village->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization)
+                $this->auth?->actor($authorization),
+                $proxyActor
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);

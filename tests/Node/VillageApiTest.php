@@ -624,3 +624,21 @@ test('village vitals autopilot spends coin on the neediest need', function () {
         ->and((float) $v['coin'])->toBeLessThan(30.0)
         ->and((float) $v['food'])->toBeGreaterThan(20.0);
 });
+
+test('proxy claims map control superadmin to village mayor', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // Simulate the control proxy's signed identity assertion reaching
+    // the kernel (signature verification lives in NodeBridgeController).
+    $resp = $kernel->handle('POST', '/api/village/join', '{}',
+        'thevillage.test', [], null, null, [], null,
+        ['email' => 'boss@control.test', 'name' => 'Boss', 'role' => 'superAdmin']);
+    expect($resp->status)->toBe(201);
+    $body = json_decode($resp->body, true);
+    expect($body['member']['role'] ?? null)->toBe('mayor');
+
+    // Same email again resolves to the same shadow user.
+    $user = $store->findUserByEmail('boss@control.test');
+    expect($user)->not->toBeNull()->and($user['role'])->toBe('admin');
+});

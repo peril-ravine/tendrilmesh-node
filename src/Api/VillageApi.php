@@ -79,7 +79,9 @@ final class VillageApi
         array $query,
         array $input,
         ?array $actor,
+        ?array $proxyClaims = null,
     ): ?array {
+        $actor ??= $this->actorFromProxyClaims($proxyClaims);
         $rest = substr($path, strlen('/api/village/'));
         $this->maybeDecayReputations();
 
@@ -197,6 +199,10 @@ final class VillageApi
             'theme' => $cfg['theme'] ?? 'meadow',
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => count($members),
+            // Published guild listings stand in for guilds until real
+            // guild entities land — the Guild Hall only appears once
+            // the village actually has a guild presence.
+            'guild_count' => count($this->store->guildListings((int) $village['id'])),
             'roles' => $counts,
             'spaces' => ['bulletin_board', 'hall', 'commons', 'guild_hall'],
         ]);
@@ -1079,6 +1085,7 @@ final class VillageApi
             'theme' => (string) ($cfg['theme'] ?? 'meadow'),
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => count($this->store->villageMembers((int) $village['id'])),
+            'guild_count' => count($this->store->guildListings((int) $village['id'])),
             'self' => true,
         ];
 
@@ -1599,6 +1606,7 @@ final class VillageApi
                 'theme' => (string) ($info['theme'] ?? 'meadow'),
                 'geo' => ['x' => (int) ($geo['x'] ?? 0), 'y' => (int) ($geo['y'] ?? 0)],
                 'member_count' => (int) ($info['member_count'] ?? 0),
+                'guild_count' => (int) ($info['guild_count'] ?? 0),
                 'address' => rtrim($address, '/'),
             ];
         }
@@ -2078,6 +2086,41 @@ final class VillageApi
         $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
 
         return $state;
+    }
+
+    /**
+     * Control-plane proxy identity: the control app asserts who the
+     * caller is (HMAC-verified upstream in NodeBridgeController); we
+     * map them onto a node-local shadow user so village membership,
+     * roles, and vitals actions work for dashboard users. Control
+     * admins/superadmins become node admins — on The Village that
+     * makes the control superadmin the mayor on join.
+     *
+     * @param  array{email?: string, name?: string, role?: string}|null  $claims
+     * @return array{name: string, user_id: int|null, role: string, kind: string}|null
+     */
+    private function actorFromProxyClaims(?array $claims): ?array
+    {
+        if ($claims === null) {
+            return null;
+        }
+        $email = strtolower(trim((string) ($claims['email'] ?? '')));
+        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+        $privileged = in_array($claims['role'] ?? '', ['admin', 'superAdmin'], true);
+        $user = $this->store->ensureProxyUser(
+            $email,
+            trim((string) ($claims['name'] ?? '')),
+            $privileged
+        );
+
+        return [
+            'name' => (string) ($claims['name'] ?? $email),
+            'user_id' => $user['id'],
+            'role' => $user['role'],
+            'kind' => 'proxy',
+        ];
     }
 
     /** @return array{status: int, body: mixed} */
