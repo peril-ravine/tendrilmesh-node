@@ -667,14 +667,18 @@ final class VillageApi
             ? 'u'.$actor['user_id']
             : 'guest-'.substr(md5((string) ($input['guest_id'] ?? 'anon')), 0, 12);
 
+        // Avatar display name: an explicit name posted with presence wins
+        // (players pick theme-flavoured names); otherwise fall back to the
+        // account name, then 'Visitor'.
+        $postedName = trim((string) ($input['name'] ?? ''));
         $name = 'Visitor';
-        if ($actor !== null && $actor['user_id'] !== null) {
+        if ($postedName !== '') {
+            $name = $postedName;
+        } elseif ($actor !== null && $actor['user_id'] !== null) {
             $user = $this->store->findUser((int) $actor['user_id']);
             $name = (string) ($user['name'] ?? $actor['name']);
         } elseif ($actor !== null && $actor['name'] !== '') {
             $name = (string) $actor['name'];
-        } else {
-            $name = (string) ($input['name'] ?? 'Visitor');
         }
 
         $prefs = $this->readPrefs($key);
@@ -1166,11 +1170,14 @@ final class VillageApi
                     $prefs[$section] ?? [],
                     array_intersect_key($input[$section], array_flip(
                         $section === 'appearance'
-                            ? ['body', 'coat', 'skin', 'hat', 'accent']
+                            ? ['body', 'coat', 'skin', 'hat', 'accent', 'name']
                             : ['wander', 'sleepwalk']
                     ))
                 );
             }
+        }
+        if (isset($input['name']) && is_string($input['name'])) {
+            $prefs['name'] = trim($input['name']);
         }
         $this->store->kvSet('village_prefs_'.$key, json_encode($prefs));
 
