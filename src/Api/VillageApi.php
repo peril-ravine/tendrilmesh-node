@@ -211,6 +211,7 @@ final class VillageApi
             // guild entities land — the Guild Hall only appears once
             // the village actually has a guild presence.
             'guild_count' => count($this->store->guildListings((int) $village['id'])),
+            'construction' => $this->unfinishedConstruction((string) $village['slug']),
             'roles' => $counts,
             'spaces' => ['bulletin_board', 'hall', 'commons', 'guild_hall'],
         ]);
@@ -1106,6 +1107,7 @@ final class VillageApi
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => $memberCount,
             'guild_count' => count($this->store->guildListings((int) $village['id'])),
+            'construction' => $this->unfinishedConstruction($slug),
             'self' => true,
         ];
 
@@ -1782,6 +1784,8 @@ final class VillageApi
                 'geo' => ['x' => (int) ($geo['x'] ?? 0), 'y' => (int) ($geo['y'] ?? 0)],
                 'member_count' => (int) ($info['member_count'] ?? 0),
                 'guild_count' => (int) ($info['guild_count'] ?? 0),
+                'construction' => is_array($info['construction'] ?? null)
+                    ? $info['construction'] : [],
                 'address' => rtrim($address, '/'),
             ];
         }
@@ -2533,12 +2537,45 @@ final class VillageApi
                 $completed[] = $id;
             }
             $map[$id] = $rec;
-            $out[$id] = ['ready_at' => $ready, 'done' => $done];
+            $start = (int) ($rec['start'] ?? $now);
+            $span = max(1, $ready - $start);
+            $out[$id] = [
+                'ready_at' => $ready,
+                'done' => $done,
+                'progress' => $done ? 1.0
+                    : round(max(0.0, min(0.99, ($now - $start) / $span)), 3),
+            ];
         }
         $this->store->kvSet($key, json_encode($map));
         foreach ($completed as $id) {
             $this->recordNews($slug, 'construction',
                 (self::CIVIC_LABELS[$id] ?? $id).' is complete.');
+        }
+
+        return $out;
+    }
+
+    /**
+     * Civic building ids still under construction (not yet done).
+     * Public-safe — used by atlas/info so maps can mark sites.
+     *
+     * @return array<int, string>
+     */
+    private function unfinishedConstruction(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_construct_'.$slug);
+        $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (! is_array($map)) {
+            return [];
+        }
+        $now = time();
+        $out = [];
+        foreach ($map as $id => $rec) {
+            $ready = (int) ($rec['start'] ?? 0)
+                + (self::CONSTRUCTION_SECONDS[$id] ?? 900);
+            if ($now < $ready) {
+                $out[] = (string) $id;
+            }
         }
 
         return $out;
