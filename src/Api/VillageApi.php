@@ -106,6 +106,10 @@ final class VillageApi
             $rest === 'positions' => $this->positions($method, $query, $input, $actor),
             $rest === 'vitals' => $this->vitals($method, $query, $input, $actor),
             $rest === 'provision' => $this->provision($method, $query, $input, $actor),
+            $rest === 'explored' => $this->explored($method, $query, $input, $actor),
+            $rest === 'trade' => $this->trade($method, $query, $input, $actor),
+            preg_match('#^trade/(\d+)/(accept|deny)$#', $rest, $m) === 1 => $this->resolveTrade($method, (int) $m[1], $m[2], $query, $actor),
+            $rest === 'roads' => $this->roads($method, $query, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
@@ -2121,6 +2125,349 @@ final class VillageApi
             'role' => $user['role'],
             'kind' => 'proxy',
         ];
+    }
+
+    // ------------------------------------------------------------------
+    // Explorer discovery -> trade -> roads.
+    //
+    // Members report the atlas cells their avatar has explored; the
+    // village keeps a cumulative union. When a report covers a village
+    // the settlement has never seen, the mayor gets a trade offer.
+    // Accepting sends a worker to build a road — slow, permanent, and
+    // recorded on the hub's geo map.
+    // ------------------------------------------------------------------
+
+    /** @return array<string, true> */
+    private function exploredSet(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_explored_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data['cells'] ?? null) ? $data['cells'] : [];
+    }
+
+    /** @return array{nextId?: int, offers?: array<int, array<string, mixed>>} */
+    private function tradeOffers(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_trade_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data) ? $data : ['nextId' => 1, 'offers' => []];
+    }
+
+    private function saveTradeOffers(string $slug, array $data): void
+    {
+        $this->store->kvSet('village_trade_'.$slug, json_encode($data));
+    }
+
+    /** Member-gated cumulative explored map + discovery detection. */
+    private function explored(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $vid = (int) $village['id'];
+
+        if ($method === 'GET') {
+            if ($actor === null || $actor['user_id'] === null
+                || $this->store->villageMembership($vid, (int) $actor['user_id']) === null) {
+                return $this->error('Only villagers may read the village map.', 403);
+            }
+            $cells = $this->exploredSet($slug);
+
+            return $this->ok([
+                'village' => $slug,
+                'count' => count($cells),
+                'cells' => array_slice(array_keys($cells), 0, 500),
+            ]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($this->store->villageMembership($vid, (int) $actor['user_id']) === null) {
+            return $this->error('Only villagers may chart the lands.', 403);
+        }
+
+        // Normalize reported cells: [[x,y],...] or ['x,y',...].
+        $reported = [];
+        foreach ((array) ($input['cells'] ?? []) as $c) {
+            if (is_array($c) && count($c) >= 2) {
+                $reported[((int) $c[0]).','.(int) $c[1]] = true;
+            } elseif (is_string($c) && preg_match('/^-?\d+,-?\d+$/', $c)) {
+                $reported[$c] = true;
+            }
+        }
+        if ($reported === []) {
+            return $this->error('cells is required', 422);
+        }
+
+        $known = $this->exploredSet($slug);
+        $atlas = $this->atlas('GET', $query);
+        $villages = is_array($atlas['body']['villages'] ?? null)
+            ? $atlas['body']['villages'] : [];
+        $selfGeo = $this->villageConfig($slug);
+        $selfKey = ((int) ($selfGeo['geo_x'] ?? 0)).','
+            .((int) ($selfGeo['geo_y'] ?? 0));
+
+        // Villages the settlement has never seen, newly reported now.
+        $discoveries = [];
+        $offers = $this->tradeOffers($slug);
+        $offerList = $offers['offers'] ?? [];
+        $seenSlugs = [];
+        foreach ($offerList as $o) {
+            $seenSlugs[(string) ($o['slug'] ?? '')] = true;
+        }
+        foreach ($villages as $v) {
+            if (! is_array($v) || ($v['self'] ?? false) === true) {
+                continue;
+            }
+            $g = $v['geo'] ?? [];
+            $key = ((int) ($g['x'] ?? 0)).','.(int) ($g['y'] ?? 0);
+            if ($key === $selfKey || isset($known[$key]) || ! isset($reported[$key])) {
+                continue;
+            }
+            $slugOther = (string) ($v['slug'] ?? '');
+            if ($slugOther === '' || isset($seenSlugs[$slugOther])) {
+                continue;
+            }
+            $offer = [
+                'id' => (int) ($offers['nextId'] ?? 1),
+                'slug' => $slugOther,
+                'name' => (string) ($v['name'] ?? 'Village'),
+                'geo' => ['x' => (int) ($g['x'] ?? 0), 'y' => (int) ($g['y'] ?? 0)],
+                'status' => 'pending',
+                'reported_by' => (int) $actor['user_id'],
+                'ts' => time(),
+            ];
+            $offers['nextId'] = $offer['id'] + 1;
+            $offerList[] = $offer;
+            $seenSlugs[$slugOther] = true;
+            $discoveries[] = $offer;
+        }
+
+        // Merge the report into the cumulative union (capped).
+        foreach ($reported as $k => $_) {
+            $known[$k] = true;
+        }
+        if (count($known) > 4000) {
+            $known = array_slice($known, -4000, null, true);
+        }
+        $this->store->kvSet('village_explored_'.$slug, json_encode(['cells' => $known]));
+        $offers['offers'] = $offerList;
+        $this->saveTradeOffers($slug, $offers);
+        if ($discoveries !== []) {
+            $this->broadcastVillageUpdate('trade', ['village' => $slug, 'offers' => $discoveries]);
+        }
+
+        return $this->ok([
+            'village' => $slug,
+            'added' => count($reported),
+            'count' => count($known),
+            'discoveries' => $discoveries,
+        ]);
+    }
+
+    /** Trade offers: GET lists them for members; resolve is elder+. */
+    private function trade(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+
+        if ($method === 'GET') {
+            if ($actor === null || $actor['user_id'] === null
+                || $this->store->villageMembership((int) $village['id'], (int) $actor['user_id']) === null) {
+                return $this->error('Only villagers may see trade offers.', 403);
+            }
+
+            return $this->ok([
+                'village' => $slug,
+                'offers' => $this->tradeOffers($slug)['offers'] ?? [],
+            ]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        return $this->error('Use /trade/{id}/accept or /deny.', 405);
+    }
+
+    /** Mayor/elder decision on a trade offer; accept builds a road. */
+    private function resolveTrade(string $method, int $id, string $decision,
+        array $query, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $vid = (int) $village['id'];
+
+        $gate = $this->requireRole($actor, $vid, 'elder',
+            'Only the mayor, elders, or reeve may answer trade offers.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $offers = $this->tradeOffers($slug);
+        $list = $offers['offers'] ?? [];
+        $idx = null;
+        foreach ($list as $i => $o) {
+            if ((int) ($o['id'] ?? 0) === $id) {
+                $idx = $i;
+                break;
+            }
+        }
+        if ($idx === null) {
+            return $this->error('Offer not found', 404);
+        }
+        if (($list[$idx]['status'] ?? '') !== 'pending') {
+            return $this->error('Offer already decided.', 422);
+        }
+
+        $accept = $decision === 'accept';
+        $list[$idx]['status'] = $accept ? 'accepted' : 'denied';
+        $list[$idx]['decided_by'] = (int) $actor['user_id'];
+        $list[$idx]['decided_at'] = time();
+        $offers['offers'] = $list;
+        $this->saveTradeOffers($slug, $offers);
+
+        $road = null;
+        if ($accept) {
+            $cfg = $this->villageConfig($slug);
+            $a = ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)];
+            $b = ['x' => (int) ($list[$idx]['geo']['x'] ?? 0),
+                'y' => (int) ($list[$idx]['geo']['y'] ?? 0)];
+            if (! $this->isHub() && $this->control !== null) {
+                // Roads are hub-authoritative — report upstream.
+                $this->control->postRemoteJson(
+                    rtrim((string) $this->config->villageHubUrl, '/').'/api/village/roads',
+                    ['a' => $a, 'b' => $b, 'village' => $slug]
+                );
+                $road = ['forwarded' => true];
+            } else {
+                $res = $this->recordRoad($a, $b, $slug);
+                $road = $res['body'] ?? null;
+            }
+        }
+        $this->broadcastVillageUpdate('trade', ['village' => $slug, 'offer' => $list[$idx]]);
+
+        return $this->ok(['offer' => $list[$idx], 'road' => $road]);
+    }
+
+    /**
+     * Permanent roads between trading villages. The hub owns the list;
+     * peers proxy reads and forward writes. Progress is time-derived —
+     * a worker needs ~3 weeks to pave a road.
+     */
+    private function roads(string $method, array $query, array $input, ?array $actor): array
+    {
+        if ($method === 'GET') {
+            if (! $this->isHub() && $this->control !== null) {
+                $hub = $this->config->villageHubUrl;
+                $raw = $this->store->kvGet('village_roads_remote');
+                $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+                if (is_array($cached) && isset($cached['data'])
+                    && time() - (int) ($cached['ts'] ?? 0) < 60) {
+                    return $this->ok($cached['data'] + ['hub' => true]);
+                }
+                try {
+                    $data = $this->control->fetchRemoteJson(
+                        rtrim((string) $hub, '/').'/api/village/roads');
+                } catch (\Throwable) {
+                    $data = [];
+                }
+                if (isset($data['roads']) && is_array($data['roads'])) {
+                    $this->store->kvSet('village_roads_remote',
+                        json_encode(['ts' => time(), 'data' => $data]));
+
+                    return $this->ok($data + ['hub' => true]);
+                }
+            }
+
+            return $this->ok(['roads' => $this->readRoads()]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        // Peer nodes forward road reports to the hub (same push model
+        // as geo reports — no synchronous peer calls).
+        if (! $this->isHub() && $this->control !== null) {
+            $hub = $this->config->villageHubUrl;
+            $this->control->postRemoteJson(
+                rtrim((string) $hub, '/').'/api/village/roads',
+                ['a' => $input['a'] ?? null, 'b' => $input['b'] ?? null,
+                    'village' => (string) ($input['village'] ?? '')]
+            );
+
+            return $this->ok(['forwarded' => true]);
+        }
+
+        return $this->recordRoad(
+            is_array($input['a'] ?? null) ? $input['a'] : null,
+            is_array($input['b'] ?? null) ? $input['b'] : null,
+            (string) ($input['village'] ?? '')
+        );
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function readRoads(): array
+    {
+        $raw = $this->store->kvGet('world_roads');
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $roads = is_array($data['roads'] ?? null) ? $data['roads'] : [];
+        // Progress derives from elapsed time: ~3 weeks to pave.
+        foreach ($roads as &$r) {
+            $r['progress'] = min(1.0, max(0.0,
+                (time() - (int) ($r['ts'] ?? time())) / (21.0 * 86400)));
+        }
+        unset($r);
+
+        return $roads;
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function recordRoad(?array $a, ?array $b, string $village): array
+    {
+        $ax = (int) ($a['x'] ?? 0);
+        $ay = (int) ($a['y'] ?? 0);
+        $bx = (int) ($b['x'] ?? 0);
+        $by = (int) ($b['y'] ?? 0);
+        if ($a === null || $b === null || ($ax === $bx && $ay === $by)) {
+            return $this->error('Two distinct geo endpoints required', 422);
+        }
+        $roads = $this->readRoads();
+        // One road per village pair — dedupe unordered.
+        foreach ($roads as $r) {
+            $same = ((int) $r['a']['x'] === $ax && (int) $r['a']['y'] === $ay
+                    && (int) $r['b']['x'] === $bx && (int) $r['b']['y'] === $by)
+                || ((int) $r['a']['x'] === $bx && (int) $r['a']['y'] === $by
+                    && (int) $r['b']['x'] === $ax && (int) $r['b']['y'] === $ay);
+            if ($same) {
+                return $this->ok(['road' => $r, 'existing' => true]);
+            }
+        }
+        $road = [
+            'a' => ['x' => $ax, 'y' => $ay],
+            'b' => ['x' => $bx, 'y' => $by],
+            'village' => mb_substr($village, 0, 80),
+            'ts' => time(),
+        ];
+        $roads[] = $road;
+        $this->store->kvSet('world_roads', json_encode(['roads' => $roads]));
+
+        return $this->ok(['road' => $road + ['progress' => 0.0]], 201);
     }
 
     /** @return array{status: int, body: mixed} */

@@ -642,3 +642,69 @@ test('proxy claims map control superadmin to village mayor', function () {
     $user = $store->findUserByEmail('boss@control.test');
     expect($user)->not->toBeNull()->and($user['role'])->toBe('admin');
 });
+
+test('explorer discovery creates trade offer; mayor acceptance builds a road', function () {
+    $mock = new MockHandler([
+        new Response(200, [], json_encode(['peers' => [
+            ['id' => 'p1', 'name' => 'Perilous', 'address' => 'http://tpr.test:3100'],
+        ]])),
+        new Response(200, [], json_encode([
+            'village' => ['slug' => 'perilravine-com', 'name' => 'Perilous'],
+            'theme' => 'meadow',
+            'geo' => ['x' => 1, 'y' => 0],
+        ])),
+        // Repeated atlas peer fetches inside the same test.
+        new Response(200, [], json_encode(['peers' => [
+            ['id' => 'p1', 'name' => 'Perilous', 'address' => 'http://tpr.test:3100'],
+        ]])),
+        new Response(200, [], json_encode([
+            'village' => ['slug' => 'perilravine-com', 'name' => 'Perilous'],
+            'theme' => 'meadow',
+            'geo' => ['x' => 1, 'y' => 0],
+        ])),
+    ]);
+    $http = new Client(['handler' => HandlerStack::create($mock)]);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        defaultSite: 'thevillage.test',
+    );
+    $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
+    [$kernel, $store] = villageKernel($control);
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Scout', 'scout@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    // Explorer reports the peer village's cell — first sighting.
+    $exp = villageBody(villageCall($kernel, 'POST', '/api/village/explored',
+        '{"cells":["0,0","1,0","2,2"]}', $member['token']));
+    expect($exp['discoveries'])->toHaveCount(1)
+        ->and($exp['discoveries'][0]['slug'])->toBe('perilravine-com');
+
+    // Same cell again — no duplicate offer.
+    $exp2 = villageBody(villageCall($kernel, 'POST', '/api/village/explored',
+        '{"cells":["1,0"]}', $member['token']));
+    expect($exp2['discoveries'])->toBe([]);
+
+    $offers = villageBody(villageCall($kernel, 'GET', '/api/village/trade', null, $member['token']));
+    $offer = $offers['offers'][0];
+    expect($offer['status'])->toBe('pending');
+
+    // Mayor accepts — a road is recorded on the hub map.
+    $res = villageBody(villageCall($kernel, 'POST',
+        '/api/village/trade/'.$offer['id'].'/accept', '{}', $member['token']));
+    expect($res['offer']['status'])->toBe('accepted')
+        ->and($res['road']['road']['a'] ?? null)->not->toBeNull();
+
+    $roads = villageBody(villageCall($kernel, 'GET', '/api/village/roads', null, null));
+    expect($roads['roads'])->toHaveCount(1)
+        ->and((float) $roads['roads'][0]['progress'])->toBeFloat();
+});
