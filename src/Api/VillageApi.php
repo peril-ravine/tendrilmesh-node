@@ -2033,9 +2033,21 @@ final class VillageApi
         $m = max(1, count($members));
 
         if ($method === 'GET') {
-            $buildings = $this->vitalBuildings($query['buildings'] ?? '');
+            $reported = $this->vitalBuildings($query['buildings'] ?? '');
+            $construction = $this->trackConstruction($slug, $reported);
+            // Only finished buildings earn production bonuses — a
+            // building under construction is a construction site, not
+            // yet part of the economy.
+            $built = ['tavern'];
+            foreach ($construction as $id => $c) {
+                if ($c['done']) {
+                    $built[] = $id;
+                }
+            }
+            $state = $this->tickVitals($slug, $vid, $m, $built);
+            $state['construction'] = $construction;
 
-            return $this->ok($this->tickVitals($slug, $vid, $m, $buildings));
+            return $this->ok($state);
         }
 
         if ($method !== 'POST') {
@@ -2109,6 +2121,55 @@ final class VillageApi
 
         return array_values(array_unique(array_intersect(
             $known, array_map('strval', $list))));
+    }
+
+    /**
+     * Construction durations per civic building (seconds). Bigger
+     * buildings take longer — workers build them slowly, and only
+     * completed buildings count toward vitals production.
+     */
+    private const CONSTRUCTION_SECONDS = [
+        'smithy' => 600, 'mill' => 900, 'school' => 1200,
+        'market' => 1500, 'shop' => 1800, 'watchtower' => 2100,
+        'chapel' => 2400,
+    ];
+
+    /**
+     * Track worker construction: the first time a building id appears
+     * in the client's reported unlock set its start is recorded; it is
+     * done once its duration elapses. Ids that disappear (member loss)
+     * are forgotten. Returns id => {ready_at, done}.
+     *
+     * @param  array<int, string>  $reported
+     * @return array<string, array{ready_at: int, done: bool}>
+     */
+    private function trackConstruction(string $slug, array $reported): array
+    {
+        $key = 'village_construct_'.$slug;
+        $raw = $this->store->kvGet($key);
+        $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $now = time();
+        foreach ($reported as $id) {
+            if ($id === 'tavern' || isset($map[$id])) {
+                continue;
+            }
+            $map[$id] = ['start' => $now];
+        }
+        foreach (array_keys($map) as $id) {
+            if (! in_array($id, $reported, true)) {
+                unset($map[$id]);
+            }
+        }
+        $this->store->kvSet($key, json_encode($map));
+
+        $out = [];
+        foreach ($map as $id => $rec) {
+            $ready = (int) ($rec['start'] ?? $now)
+                + (self::CONSTRUCTION_SECONDS[$id] ?? 900);
+            $out[$id] = ['ready_at' => $ready, 'done' => $now >= $ready];
+        }
+
+        return $out;
     }
 
     /** @return array<string, float|int> */

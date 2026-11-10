@@ -7,9 +7,9 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Response;
-use Psr\Http\Message\RequestInterface;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
+use Psr\Http\Message\RequestInterface;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DigitalCommonsApi;
@@ -80,8 +80,8 @@ function villageKernel(?ControlClient $control = null): array
     return [$kernel, $store];
 }
 
-/// ControlClient mock that routes by URL substring — village event
-/// forwarding adds requests the old queue-based mocks couldn't absorb.
+// / ControlClient mock that routes by URL substring — village event
+// / forwarding adds requests the old queue-based mocks couldn't absorb.
 function villageRoutedClient(array $routes): Client
 {
     return new Client(['handler' => HandlerStack::create(
@@ -750,4 +750,24 @@ test('geomap reset is admin-only, confirmed, and clears exploration state', func
     // Explored map is empty again.
     $exp = villageBody(villageCall($kernel, 'GET', '/api/village/explored', null, $member['token']));
     expect($exp['cells'])->toBe([]);
+});
+
+test('vitals track construction: reported buildings build slowly before earning bonuses', function () {
+    [$kernel] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // Report smithy+mill as unlocked — construction starts now.
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'smithy,mill']));
+    expect($v['construction']['smithy']['done'])->toBeFalse()
+        ->and($v['construction']['mill']['done'])->toBeFalse();
+
+    // Same report again — start time is stable, still building.
+    $v2 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'smithy,mill']));
+    expect($v2['construction']['smithy']['ready_at'])
+        ->toBe($v['construction']['smithy']['ready_at']);
+
+    // Tavern is never tracked — always done.
+    expect($v['construction'])->not->toHaveKey('tavern');
 });
