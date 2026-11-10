@@ -566,3 +566,37 @@ test('provision: hub assigns a free geo cell with local terrain', function () {
         '{"name":"Second Village"}', null, []));
     expect($post2['geo'])->not->toBe(['x' => $gx, 'y' => $gy]);
 });
+
+test('village vitals tick lazily and actions spend coin', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Vit', 'vit@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    // GET ticks from defaults and reports the needs.
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern,smithy']));
+    expect((float) $v['food'])->toBeGreaterThanOrEqual(0)
+        ->and((float) $v['coin'])->toBeGreaterThanOrEqual(0)
+        ->and((float) $v['morale'])->toBeGreaterThanOrEqual(0);
+
+    // Force low coin, then a feast should fail; top up and it should pass.
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 50.0, 'water' => 50.0, 'shelter' => 50.0,
+        'coin' => 5.0, 'morale' => 50.0, 'bonusShelter' => 0,
+        'lastTick' => time(),
+    ]));
+    $poor = villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['action' => 'feast']), $member['token']);
+    expect($poor->status)->toBe(422);
+
+    $state = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    $state['coin'] = 30.0;
+    $store->kvSet('village_vitals_'.$slug, json_encode($state));
+    $feast = villageBody(villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['action' => 'feast']), $member['token']));
+    expect((float) $feast['vitals']['coin'])->toBe(22.0)
+        ->and((float) $feast['vitals']['food'])->toBe(68.0);
+});

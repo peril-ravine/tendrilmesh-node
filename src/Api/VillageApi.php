@@ -102,6 +102,7 @@ final class VillageApi
             $rest === 'atlas' => $this->atlas($method, $query),
             $rest === 'world' => $this->world($method, $query),
             $rest === 'positions' => $this->positions($method, $query, $input, $actor),
+            $rest === 'vitals' => $this->vitals($method, $query, $input, $actor),
             $rest === 'provision' => $this->provision($method, $query, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
@@ -1877,6 +1878,154 @@ final class VillageApi
             'kind' => $kind,
             'data' => $data,
         ]);
+    }
+
+    // ------------------------------------------------------------------
+    // Village vitals — the settlement-management game. Needs (food,
+    // water, shelter, coin, morale) tick lazily on read using elapsed
+    // time; members spend coin on actions that boost them. Civic
+    // building bonuses arrive as a `buildings` list (the client derives
+    // unlocks deterministically from member_count).
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed} */
+    private function vitals(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $vid = (int) $village['id'];
+        $members = $this->store->villageMembers($vid);
+        $m = max(1, count($members));
+
+        if ($method === 'GET') {
+            $buildings = $this->vitalBuildings($query['buildings'] ?? '');
+
+            return $this->ok($this->tickVitals($slug, $vid, $m, $buildings));
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $membership = $this->store->villageMembership($vid, (int) $actor['user_id']);
+        if ($membership === null) {
+            return $this->error('Only villagers may manage the village.', 403);
+        }
+
+        $action = (string) ($input['action'] ?? '');
+        $state = $this->vitalsState($slug);
+
+        $cost = 0.0;
+        $fx = [];
+        switch ($action) {
+            case 'feast':
+                $cost = 8;
+                $fx = ['food' => 18, 'morale' => 8];
+                break;
+            case 'festival':
+                $cost = 15;
+                $fx = ['food' => 6, 'water' => 6, 'morale' => 15, 'coin' => 5];
+                break;
+            case 'granary':
+                $cost = 12;
+                $fx = ['food' => 25];
+                break;
+            case 'cottage':
+                $cost = 14;
+                $state['bonusShelter'] = ((int) ($state['bonusShelter'] ?? 0)) + 1;
+                break;
+            default:
+                return $this->error('Unknown action.', 422);
+        }
+
+        if (((float) $state['coin']) < $cost) {
+            return $this->error('Not enough coin.', 422);
+        }
+        $state['coin'] = round(((float) $state['coin']) - $cost, 2);
+        foreach ($fx as $k => $v) {
+            $state[$k] = min(100.0, ((float) ($state[$k] ?? 50)) + (float) $v);
+        }
+        $state['lastTick'] = time();
+        $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+        $this->broadcastVillageUpdate('vitals', ['village' => $slug]);
+
+        return $this->ok(['vitals' => $state, 'action' => $action]);
+    }
+
+    /** Normalize a buildings param (csv string or list) to known ids. */
+    private function vitalBuildings(mixed $raw): array
+    {
+        $list = is_array($raw) ? $raw : explode(',', (string) $raw);
+        $known = ['tavern', 'smithy', 'mill', 'school', 'market', 'shop',
+            'watchtower', 'chapel'];
+
+        return array_values(array_unique(array_intersect(
+            $known, array_map('strval', $list))));
+    }
+
+    /** @return array<string, float|int> */
+    private function vitalsState(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_vitals_'.$slug);
+        $state = $raw !== null ? json_decode($raw, true) : null;
+        if (! is_array($state)) {
+            $state = [
+                'food' => 60.0, 'water' => 70.0, 'shelter' => 60.0,
+                'coin' => 20.0, 'morale' => 55.0, 'bonusShelter' => 0,
+                'lastTick' => time(),
+            ];
+        }
+
+        return $state;
+    }
+
+    /** Advance vitals by elapsed time and persist. Returns the state. */
+    private function tickVitals(string $slug, int $vid, int $members, array $buildings): array
+    {
+        $state = $this->vitalsState($slug);
+        $now = time();
+        $last = (int) ($state['lastTick'] ?? $now);
+        $hours = min(48.0, max(0.0, ($now - $last) / 3600.0));
+        $state['lastTick'] = $now;
+        if ($hours <= 0) {
+            return $state;
+        }
+
+        $has = fn (string $b) => in_array($b, $buildings, true);
+        // Per-hour flows (positive = gain).
+        $foodRate = (0.4 + ($has('market') ? 1.4 : 0.0)
+            + ($has('mill') ? 0.3 : 0.0)) - $members * 0.38;
+        $waterRate = (0.9 + ($has('mill') ? 0.2 : 0.0)) - $members * 0.14;
+        $capacity = 4 + min($members, 10) + (int) ($state['bonusShelter'] ?? 0);
+        $shelterRate = $members > $capacity ? -1.6 : 0.6;
+        $coinRate = (0.15 * $members
+            + ($has('shop') ? 1.1 : 0.0)
+            + ($has('market') ? 0.7 : 0.0)
+            + ($has('chapel') ? 0.2 : 0.0)) - 0.35;
+        // Morale drifts toward a target set by current needs.
+        $target = 50.0
+            + (((float) $state['food']) > 30 ? 12 : -15)
+            + (((float) $state['water']) > 30 ? 12 : -15)
+            + (((float) $state['shelter']) > 30 ? 10 : -12);
+        $moraleRate = ((float) $state['morale'] - $target) / 12.0;
+
+        foreach ([
+            'food' => $foodRate, 'water' => $waterRate,
+            'shelter' => $shelterRate, 'coin' => $coinRate,
+        ] as $k => $r) {
+            $state[$k] = round(min(100.0, max(0.0,
+                ((float) ($state[$k] ?? 50)) + $r * $hours)), 2);
+        }
+        $state['morale'] = round(min(100.0, max(0.0,
+            ((float) ($state['morale'] ?? 55)) - $moraleRate * $hours)), 2);
+        $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+
+        return $state;
     }
 
     /** @return array{status: int, body: mixed} */
