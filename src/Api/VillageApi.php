@@ -100,6 +100,7 @@ final class VillageApi
             $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
             $rest === 'atlas' => $this->atlas($method, $query),
             $rest === 'world' => $this->world($method, $query),
+            $rest === 'positions' => $this->positions($method, $query, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
             preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
@@ -1217,6 +1218,97 @@ final class VillageApi
         }
 
         return $this->ok((new WorldMap($this->store))->data());
+    }
+
+    /**
+     * Avatar position reports: every node forwards its wandering
+     * avatars' last-known atlas positions here so the hub keeps the
+     * consolidated picture of who is where across the whole geo map.
+     * Entries older than 3 minutes are pruned on read.
+     */
+    private function positions(string $method, array $query, array $input, ?array $actor): array
+    {
+        $hub = $this->config->villageHubUrl;
+        $selfAddr = rtrim((string) $this->config->address, '/');
+        $isHub = ! is_string($hub) || $hub === '' || rtrim($hub, '/') === $selfAddr;
+
+        if ($method === 'POST') {
+            $name = mb_substr(trim((string) ($input['name'] ?? 'avatar')), 0, 60);
+            if ($name === '') {
+                return $this->error('name is required', 422);
+            }
+            $entry = [
+                'name' => $name,
+                'x' => (float) ($input['x'] ?? 0),
+                'z' => (float) ($input['z'] ?? 0),
+                'tile' => mb_substr((string) ($input['tile'] ?? ''), 0, 40),
+                'origin' => mb_substr((string) ($input['origin'] ?? ''), 0, 60),
+                'source' => mb_substr((string) ($input['source'] ?? 'local'), 0, 60),
+                'ts' => time(),
+            ];
+            $key = md5($entry['source'].'|'.$name.'|'.$entry['origin']);
+            $all = $this->readPositions();
+            $all[$key] = $entry;
+            // Cap the store — keep the freshest reports.
+            if (count($all) > 300) {
+                uasort($all, static fn (array $a, array $b) => ($b['ts'] ?? 0) <=> ($a['ts'] ?? 0));
+                $all = array_slice($all, 0, 300, true);
+            }
+            $this->store->kvSet('village_positions', json_encode($all));
+
+            if (! $isHub) {
+                $this->control?->forwardVillagePosition($entry);
+            }
+
+            return $this->ok(['stored' => true]);
+        }
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        if (! $isHub && $this->control !== null) {
+            $cacheKey = 'village_positions_remote';
+            $raw = $this->store->kvGet($cacheKey);
+            $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+            if (is_array($cached) && isset($cached['data']) && time() - (int) ($cached['ts'] ?? 0) < 8) {
+                return $this->ok($cached['data'] + ['hub' => true]);
+            }
+            try {
+                $data = $this->control->fetchRemoteJson(rtrim($hub, '/').'/api/village/positions');
+            } catch (\Throwable) {
+                $data = [];
+            }
+            if (isset($data['positions']) && is_array($data['positions'])) {
+                $payload = ['positions' => $data['positions']];
+                $this->store->kvSet($cacheKey, json_encode(['ts' => time(), 'data' => $payload]));
+
+                return $this->ok($payload + ['hub' => true]);
+            }
+        }
+
+        return $this->ok(['positions' => array_values($this->readPositions(true))]);
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    private function readPositions(bool $prune = false): array
+    {
+        $raw = $this->store->kvGet('village_positions');
+        $all = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (! is_array($all)) {
+            return [];
+        }
+        if ($prune) {
+            $cut = time() - 180;
+            $all = array_filter(
+                $all,
+                static fn (array $p) => (int) ($p['ts'] ?? 0) > $cut
+            );
+            $this->store->kvSet('village_positions', json_encode($all));
+        }
+
+        return $all;
     }
 
     /** @return array<int, array<string, mixed>> */

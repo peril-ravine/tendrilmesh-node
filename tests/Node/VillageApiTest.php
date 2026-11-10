@@ -518,3 +518,26 @@ test('admin sets geo coordinates; atlas lists self and peer villages', function 
     expect($peer['geo'])->toBe(['x' => 1, 'y' => 0])
         ->and($peer['address'])->toBe('http://tpr.test:3100');
 });
+
+test('positions: avatar reports store, read back, and prune', function () {
+    [$kernel] = villageKernel();
+
+    $post = villageCall($kernel, 'POST', '/api/village/positions',
+        '{"name":"Willow","x":44,"z":-10,"tile":"1,0","origin":"thevillage.test","source":"dashboard"}', null);
+    expect($post->status)->toBe(200);
+
+    $post2 = villageCall($kernel, 'POST', '/api/village/positions',
+        '{"name":"Bramble","x":-22,"z":0,"source":"wander"}', null);
+    expect($post2->status)->toBe(200);
+
+    $bad = villageCall($kernel, 'POST', '/api/village/positions', '{"name":""}', null);
+    expect($bad->status)->toBe(422);
+
+    $get = villageBody(villageCall($kernel, 'GET', '/api/village/positions', null, null, []));
+    $names = collect($get['positions'])->pluck('name')->sort()->values()->all();
+    expect($names)->toBe(['Bramble', 'Willow']);
+    $willow = collect($get['positions'])->firstWhere('name', 'Willow');
+    expect($willow['x'])->toBe(44)
+        ->and($willow['tile'])->toBe('1,0')
+        ->and($willow['source'])->toBe('dashboard');
+});

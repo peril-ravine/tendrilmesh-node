@@ -110,6 +110,35 @@ final class ControlClient
     }
 
     /**
+     * Forward an avatar position report to the village hub so it can
+     * keep the consolidated last-known-positions picture. Best-effort.
+     *
+     * @param  array<string, mixed>  $position
+     */
+    public function forwardVillagePosition(array $position): bool
+    {
+        $hub = $this->config->villageHubUrl;
+        if (! is_string($hub) || $hub === '') {
+            return false;
+        }
+        if (rtrim($hub, '/') === rtrim($this->config->address, '/')) {
+            return true;
+        }
+        try {
+            $this->http->post(rtrim($hub, '/').'/api/village/positions', [
+                'json' => $position + ['forwarded_by' => $this->config->publicKey],
+                'timeout' => 5,
+            ]);
+
+            return true;
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Village position forward failed', ['error' => $e->getMessage()]);
+
+            return false;
+        }
+    }
+
+    /**
      * GET a JSON document from a peer node (best-effort).
      *
      * @return array<string, mixed>
