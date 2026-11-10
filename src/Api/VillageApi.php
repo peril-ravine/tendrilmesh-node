@@ -84,6 +84,7 @@ final class VillageApi
         $actor ??= $this->actorFromProxyClaims($proxyClaims);
         $rest = substr($path, strlen('/api/village/'));
         $this->maybeDecayReputations();
+        $this->maybeFlushVillageEvents();
 
         return match (true) {
             $rest === 'info' => $this->info($method, $query),
@@ -1890,6 +1891,77 @@ final class VillageApi
             'kind' => $kind,
             'data' => $data,
         ]);
+        $this->queueVillageEvent($kind, $data);
+    }
+
+    /**
+     * Queue a village-updated event for forwarding to the Control plane.
+     * Control re-broadcasts it on its own Reverb so dashboard widgets
+     * (which only hold a socket to Control) still get live updates.
+     * Events are flushed opportunistically by [maybeFlushVillageEvents]
+     * on later requests — never inline, so a down Control can't stall
+     * the mutation that produced the event.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function queueVillageEvent(string $kind, array $data): void
+    {
+        if ($this->control === null
+            || ! is_string($this->config->controlUrl)
+            || $this->config->controlUrl === '') {
+            return;
+        }
+        $raw = $this->store->kvGet('village_evt_pending');
+        $pending = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $pending[] = ['kind' => $kind, 'data' => $data, 'ts' => time()];
+        if (count($pending) > 50) {
+            $pending = array_slice($pending, -50);
+        }
+        $this->store->kvSet('village_evt_pending', json_encode($pending));
+    }
+
+    /** Flush queued village events to Control at most every 10s. */
+    private function maybeFlushVillageEvents(): void
+    {
+        if ($this->control === null
+            || ! is_string($this->config->controlUrl)
+            || $this->config->controlUrl === '') {
+            return;
+        }
+        $raw = $this->store->kvGet('village_evt_pending');
+        $pending = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if ($pending === []) {
+            return;
+        }
+        $last = (int) ($this->store->kvGet('village_evt_flushed') ?: '0');
+        if (time() - $last < 10) {
+            return;
+        }
+        $this->store->kvSet('village_evt_flushed', (string) time());
+        $events = [];
+        foreach (array_slice($pending, 0, 50) as $e) {
+            if (! is_array($e) || ! isset($e['kind'])) {
+                continue;
+            }
+            $events[] = [
+                'kind' => (string) $e['kind'],
+                'data' => is_array($e['data'] ?? null) ? $e['data'] : [],
+            ];
+        }
+        if ($events === []) {
+            $this->store->kvSet('village_evt_pending', '[]');
+
+            return;
+        }
+        $this->control->postRemoteJson(
+            rtrim($this->config->controlUrl, '/').'/api/village/events',
+            ['domain' => (string) ($this->config->defaultSite ?? 'village'),
+                'events' => $events],
+            3,
+        );
+        // Drop what we sent; anything appended mid-flight stays queued.
+        $remaining = array_slice($pending, count($events));
+        $this->store->kvSet('village_evt_pending', json_encode(array_values($remaining)));
     }
 
     // ------------------------------------------------------------------

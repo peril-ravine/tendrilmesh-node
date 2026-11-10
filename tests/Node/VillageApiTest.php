@@ -5,7 +5,9 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Response;
+use Psr\Http\Message\RequestInterface;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
 use Trellis\Node\Api\CommunityApi;
@@ -76,6 +78,24 @@ function villageKernel(?ControlClient $control = null): array
     );
 
     return [$kernel, $store];
+}
+
+/// ControlClient mock that routes by URL substring — village event
+/// forwarding adds requests the old queue-based mocks couldn't absorb.
+function villageRoutedClient(array $routes): Client
+{
+    return new Client(['handler' => HandlerStack::create(
+        function (RequestInterface $req, array $opts) use ($routes) {
+            $url = (string) $req->getUri();
+            foreach ($routes as $needle => $response) {
+                if (str_contains($url, $needle)) {
+                    return Create::promiseFor($response);
+                }
+            }
+
+            return Create::promiseFor(new Response(404, [], '{}'));
+        },
+    )]);
 }
 
 function villageCall(Kernel $kernel, string $method, string $path, ?string $body, ?string $token, array $query = []): object
@@ -471,17 +491,17 @@ test('presence federates remote villagers from peer nodes', function () {
 
 test('admin sets geo coordinates; atlas lists self and peer villages', function () {
     // Peers list, then the peer's /api/village/info for atlas metadata.
-    $mock = new MockHandler([
-        new Response(200, [], json_encode(['peers' => [
+    $http = villageRoutedClient([
+        '/api/p2p/peers' => new Response(200, [], json_encode(['peers' => [
             ['id' => 'p1', 'name' => 'Perilous', 'address' => 'http://tpr.test:3100'],
         ]])),
-        new Response(200, [], json_encode([
+        'tpr.test' => new Response(200, [], json_encode([
             'village' => ['slug' => 'perilravine-com', 'name' => 'Perilous'],
             'theme' => 'meadow',
             'geo' => ['x' => 1, 'y' => 0],
         ])),
+        '/api/village/events' => new Response(201, [], '{"sent":0}'),
     ]);
-    $http = new Client(['handler' => HandlerStack::create($mock)]);
     $config = new NodeConfig(
         controlUrl: 'http://control.test',
         publicKey: 'test-pubkey',
@@ -644,26 +664,17 @@ test('proxy claims map control superadmin to village mayor', function () {
 });
 
 test('explorer discovery creates trade offer; mayor acceptance builds a road', function () {
-    $mock = new MockHandler([
-        new Response(200, [], json_encode(['peers' => [
+    $http = villageRoutedClient([
+        '/api/p2p/peers' => new Response(200, [], json_encode(['peers' => [
             ['id' => 'p1', 'name' => 'Perilous', 'address' => 'http://tpr.test:3100'],
         ]])),
-        new Response(200, [], json_encode([
+        'tpr.test' => new Response(200, [], json_encode([
             'village' => ['slug' => 'perilravine-com', 'name' => 'Perilous'],
             'theme' => 'meadow',
             'geo' => ['x' => 1, 'y' => 0],
         ])),
-        // Repeated atlas peer fetches inside the same test.
-        new Response(200, [], json_encode(['peers' => [
-            ['id' => 'p1', 'name' => 'Perilous', 'address' => 'http://tpr.test:3100'],
-        ]])),
-        new Response(200, [], json_encode([
-            'village' => ['slug' => 'perilravine-com', 'name' => 'Perilous'],
-            'theme' => 'meadow',
-            'geo' => ['x' => 1, 'y' => 0],
-        ])),
+        '/api/village/events' => new Response(201, [], '{"sent":0}'),
     ]);
-    $http = new Client(['handler' => HandlerStack::create($mock)]);
     $config = new NodeConfig(
         controlUrl: 'http://control.test',
         publicKey: 'test-pubkey',
