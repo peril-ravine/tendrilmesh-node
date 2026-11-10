@@ -139,6 +139,33 @@ final class ControlClient
     }
 
     /**
+     * POST a JSON payload to a peer/hub URL and return the decoded
+     * body (empty array on failure). Used for village provisioning.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    public function postRemoteJson(string $url, array $payload): array
+    {
+        try {
+            $response = $this->http->post($url, [
+                'json' => $payload,
+                'timeout' => 10,
+            ]);
+            $body = json_decode((string) $response->getBody(), true);
+
+            return is_array($body) ? $body : [];
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Remote JSON post failed', [
+                'url' => $url,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [];
+        }
+    }
+
+    /**
      * GET a JSON document from a peer node (best-effort).
      *
      * @return array<string, mixed>

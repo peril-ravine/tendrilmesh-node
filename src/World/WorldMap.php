@@ -18,13 +18,15 @@ class WorldMap
 {
     public const SEED = 20260214;
 
-    /** Grid radius in atlas cells — the map grows by bumping this. */
+    /** Grid radius in atlas cells — the map grows via expandTo(). */
     public const RADIUS = 8;
 
     private const KV_KEY = 'village_world_v1';
 
     /** @var array<string, string>|null */
     private ?array $cells = null;
+
+    private int $radius = self::RADIUS;
 
     public function __construct(private readonly ContentStore $store) {}
 
@@ -36,7 +38,7 @@ class WorldMap
     public function data(): array
     {
         $cells = $this->cells();
-        $r = self::RADIUS;
+        $r = $this->radius();
 
         return [
             'seed' => self::SEED,
@@ -49,10 +51,123 @@ class WorldMap
         ];
     }
 
+    /** Current terrain radius in atlas cells. */
+    public function radius(): int
+    {
+        $this->cells();
+
+        return $this->radius;
+    }
+
     /** Terrain id for an atlas cell ('meadow' off-grid). */
     public function terrainAt(int $gx, int $gy): string
     {
         return $this->cells()[$gx.','.$gy] ?? 'meadow';
+    }
+
+    /**
+     * Grow the map so atlas cell (gx, gy) plus [margin] cells around it
+     * are covered by terrain. Existing cells are never rewritten —
+     * new cells get noise-classified biomes and any rivers reaching
+     * the old edge continue downhill into the new territory.
+     */
+    public function ensureCoverage(int $gx, int $gy, int $margin = 2): void
+    {
+        $need = max(abs($gx), abs($gy)) + $margin;
+        $r = $this->radius();
+        if ($need <= $r) {
+            return;
+        }
+        $oldR = $r;
+        $this->radius = $need;
+        $cells = $this->cells();
+
+        // Classify every new cell from the same noise fields.
+        $elev = [];
+        $moist = [];
+        for ($x = -$need; $x <= $need; $x++) {
+            for ($y = -$need; $y <= $need; $y++) {
+                $k = $x.','.$y;
+                if (isset($cells[$k])) {
+                    continue;
+                }
+                $elev[$k] = $this->elevation($x, $y);
+                $moist[$k] = $this->moisture($x, $y);
+                $cells[$k] = $this->classify($elev[$k], $moist[$k]);
+            }
+        }
+
+        // Continue rivers: each river cell on the old boundary seeds a
+        // downhill walk into the new territory.
+        $starts = [];
+        foreach ($cells as $k => $t) {
+            if ($t !== 'river' || ! $this->onOldBoundary($k, $oldR)) {
+                continue;
+            }
+            $starts[] = $k;
+        }
+        foreach (array_slice($starts, 0, 8) as $sk) {
+            [$x, $y] = array_map('intval', explode(',', $sk));
+            $guard = 0;
+            while ($guard++ < 100) {
+                if (max(abs($x), abs($y)) >= $need) {
+                    break;
+                }
+                // Only carve into cells that were newly added.
+                $k = $x.','.$y;
+                if (! isset($elev[$k])) {
+                    break;
+                }
+                $cells[$k] = 'river';
+                // Step downhill.
+                $best = null;
+                $bestE = INF;
+                foreach ([[1, 0], [-1, 0], [0, 1], [0, -1]] as $d) {
+                    $nx = $x + $d[0];
+                    $ny = $y + $d[1];
+                    $nk = $nx.','.$ny;
+                    if (max(abs($nx), abs($ny)) > $need) {
+                        continue;
+                    }
+                    // Never carve into pre-existing cells — rivers
+                    // only extend into newly generated territory.
+                    if (! isset($elev[$nk]) || $cells[$nk] === 'river') {
+                        continue;
+                    }
+                    $score = $this->elevation($nx, $ny)
+                        + $this->hash($nx, $ny, self::SEED + 9) * 0.02;
+                    if ($score < $bestE) {
+                        $bestE = $score;
+                        $best = [$nx, $ny];
+                    }
+                }
+                if ($best === null) {
+                    break;
+                }
+                [$x, $y] = $best;
+            }
+        }
+
+        $this->cells = $cells;
+        $this->persist();
+    }
+
+    /** True when cell key sits on the edge of the previous radius. */
+    private function onOldBoundary(string $key, int $oldR): bool
+    {
+        [$x, $y] = array_map('intval', explode(',', $key));
+        if (max(abs($x), abs($y)) !== $oldR) {
+            return false;
+        }
+        foreach ([[1, 0], [-1, 0], [0, 1], [0, -1]] as $d) {
+            $nx = $x + $d[0];
+            $ny = $y + $d[1];
+            if (max(abs($nx), abs($ny)) > $oldR) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @return array<string, string> */
@@ -64,6 +179,8 @@ class WorldMap
         $raw = $this->store->kvGet(self::KV_KEY);
         $saved = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
         if (is_array($saved) && ($saved['seed'] ?? null) === self::SEED && is_array($saved['cells'] ?? null)) {
+            $this->radius = max(self::RADIUS, (int) ($saved['radius'] ?? self::RADIUS));
+
             return $this->cells = $saved['cells'];
         }
 
@@ -74,6 +191,7 @@ class WorldMap
     {
         $this->store->kvSet(self::KV_KEY, json_encode([
             'seed' => self::SEED,
+            'radius' => $this->radius,
             'cells' => $this->cells,
         ]));
     }
@@ -91,27 +209,14 @@ class WorldMap
         $moist = [];
         foreach (range(-$r, $r) as $x) {
             foreach (range(-$r, $r) as $y) {
-                // Two octaves of value noise → coherent regions.
-                $e = $this->vnoise($x, $y, self::SEED, 5.0) * 0.65
-                    + $this->vnoise($x, $y, self::SEED + 1, 2.5) * 0.35;
-                $m = $this->vnoise($x, $y, self::SEED + 2, 5.0) * 0.6
-                    + $this->vnoise($x, $y, self::SEED + 3, 2.5) * 0.4;
-                $elev[$x.','.$y] = $e;
-                $moist[$x.','.$y] = $m;
+                $elev[$x.','.$y] = $this->elevation($x, $y);
+                $moist[$x.','.$y] = $this->moisture($x, $y);
             }
         }
 
         $cells = [];
         foreach ($elev as $k => $e) {
-            $m = $moist[$k];
-            $cells[$k] = match (true) {
-                $e > 0.74 => 'mountain',
-                $e > 0.62 => 'hill',
-                $m > 0.68 && $e < 0.5 => 'marsh',
-                $m < 0.3 && $e < 0.55 => 'desert',
-                $m > 0.56 => 'forest',
-                default => 'meadow',
-            };
+            $cells[$k] = $this->classify($e, $moist[$k]);
         }
 
         // Rivers: start high, walk downhill to the map edge.
@@ -156,6 +261,33 @@ class WorldMap
         $this->persist();
 
         return $cells;
+    }
+
+    /** Combined elevation noise in [0,1]. */
+    private function elevation(int $x, int $y): float
+    {
+        return $this->vnoise($x, $y, self::SEED, 5.0) * 0.65
+            + $this->vnoise($x, $y, self::SEED + 1, 2.5) * 0.35;
+    }
+
+    /** Combined moisture noise in [0,1]. */
+    private function moisture(int $x, int $y): float
+    {
+        return $this->vnoise($x, $y, self::SEED + 2, 5.0) * 0.6
+            + $this->vnoise($x, $y, self::SEED + 3, 2.5) * 0.4;
+    }
+
+    /** Biome classification from elevation + moisture. */
+    private function classify(float $e, float $m): string
+    {
+        return match (true) {
+            $e > 0.74 => 'mountain',
+            $e > 0.62 => 'hill',
+            $m > 0.68 && $e < 0.5 => 'marsh',
+            $m < 0.3 && $e < 0.55 => 'desert',
+            $m > 0.56 => 'forest',
+            default => 'meadow',
+        };
     }
 
     /** Smooth value noise in [0,1] from hashed lattice corners. */

@@ -541,3 +541,28 @@ test('positions: avatar reports store, read back, and prune', function () {
         ->and($willow['tile'])->toBe('1,0')
         ->and($willow['source'])->toBe('dashboard');
 });
+
+test('provision: hub assigns a free geo cell with local terrain', function () {
+    [$kernel] = villageKernel();
+
+    // Preview does not claim.
+    $get = villageBody(villageCall($kernel, 'GET', '/api/village/provision', null, null, []));
+    expect($get['geo'])->not->toBeNull()
+        ->and($get['claimed'])->toBeFalse()
+        ->and($get['features'])->toHaveCount(25)
+        ->and($get['biome'])->toBeString();
+    $gx = $get['geo']['x'];
+    $gy = $get['geo']['y'];
+    // At least 3 cells from the home village at (0,0).
+    expect(max(abs($gx), abs($gy)))->toBeGreaterThanOrEqual(3);
+
+    // POST claims the cell; a second claim lands elsewhere.
+    $post = villageBody(villageCall($kernel, 'POST', '/api/village/provision',
+        '{"name":"New Village"}', null, []));
+    expect($post['claimed'])->toBeTrue()
+        ->and($post['geo'])->toBe(['x' => $gx, 'y' => $gy]);
+
+    $post2 = villageBody(villageCall($kernel, 'POST', '/api/village/provision',
+        '{"name":"Second Village"}', null, []));
+    expect($post2['geo'])->not->toBe(['x' => $gx, 'y' => $gy]);
+});

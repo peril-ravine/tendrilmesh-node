@@ -101,6 +101,7 @@ final class VillageApi
             $rest === 'atlas' => $this->atlas($method, $query),
             $rest === 'world' => $this->world($method, $query),
             $rest === 'positions' => $this->positions($method, $query, $input, $actor),
+            $rest === 'provision' => $this->provision($method, $query, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
             preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
@@ -1287,6 +1288,143 @@ final class VillageApi
         }
 
         return $this->ok(['positions' => array_values($this->readPositions(true))]);
+    }
+
+    /**
+     * Village provisioning: a new village asks the hub for a place to
+     * start. The hub picks the nearest unclaimed atlas cell with room
+     * for the village plus its rural ring, grows the world map to cover
+     * it, and returns the coordinates plus the local geography. Peer
+     * nodes proxy this to the hub.
+     */
+    private function provision(string $method, array $query, array $input, ?array $actor): array
+    {
+        $hub = $this->config->villageHubUrl;
+        $selfAddr = rtrim((string) $this->config->address, '/');
+        $isHub = ! is_string($hub) || $hub === '' || rtrim($hub, '/') === $selfAddr;
+
+        if (! $isHub && $this->control !== null) {
+            $url = rtrim($hub, '/').'/api/village/provision';
+            if ($method === 'GET') {
+                $data = $this->control->fetchRemoteJson($url);
+
+                return isset($data['geo'])
+                    ? $this->ok($data + ['hub' => true])
+                    : $this->error('Village hub unavailable', 502);
+            }
+            if ($method === 'POST') {
+                $data = $this->control->postRemoteJson($url, $input);
+
+                return isset($data['geo'])
+                    ? $this->ok($data + ['hub' => true])
+                    : $this->error('Village hub unavailable', 502);
+            }
+
+            return $this->error('Method not allowed', 405);
+        }
+
+        if (! in_array($method, ['GET', 'POST'], true)) {
+            return $this->error('Method not allowed', 405);
+        }
+
+        // Occupied cells: every known village plus outstanding claims.
+        $others = [];
+        $village = $this->village($query);
+        if ($village !== null) {
+            $cfg = $this->villageConfig((string) $village['slug']);
+            $others[] = [(int) ($cfg['geo_x'] ?? 0), (int) ($cfg['geo_y'] ?? 0)];
+        }
+        if ($this->control !== null) {
+            foreach ($this->fetchPeerVillages() as $p) {
+                $g = $p['geo'] ?? [];
+                $others[] = [(int) ($g['x'] ?? 0), (int) ($g['y'] ?? 0)];
+            }
+        }
+        $claims = $this->readClaims();
+        foreach (array_keys($claims) as $ck) {
+            $xy = array_map('intval', explode(',', $ck));
+            if (count($xy) === 2) {
+                $others[] = $xy;
+            }
+        }
+
+        // Nearest-to-origin cell at least 3 Chebyshev units from every
+        // village/claim — deterministic scan order.
+        $cell = null;
+        $candidates = [];
+        for ($d = 0; $d <= 12 && $cell === null; $d++) {
+            for ($y = -$d; $y <= $d; $y++) {
+                for ($x = -$d; $x <= $d; $x++) {
+                    if (max(abs($x), abs($y)) !== $d) {
+                        continue;
+                    }
+                    $candidates[] = [$x, $y];
+                }
+            }
+            foreach ($candidates as $c) {
+                $clear = true;
+                foreach ($others as $o) {
+                    if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < 3) {
+                        $clear = false;
+                        break;
+                    }
+                }
+                if ($clear) {
+                    $cell = $c;
+                    break;
+                }
+            }
+            $candidates = [];
+        }
+        if ($cell === null) {
+            return $this->error('No free atlas cells remain', 409);
+        }
+        [$gx, $gy] = $cell;
+
+        // Grow the world map so the village tile plus its rural ring
+        // are covered by authoritative terrain.
+        (new WorldMap($this->store))->ensureCoverage($gx, $gy, 2);
+        $world = (new WorldMap($this->store))->data();
+
+        // Relevant geography: terrain within Chebyshev distance 2.
+        $features = [];
+        for ($dy = -2; $dy <= 2; $dy++) {
+            for ($dx = -2; $dx <= 2; $dx++) {
+                $features[($gx + $dx).','.(($gy + $dy))]
+                    = (new WorldMap($this->store))->terrainAt($gx + $dx, $gy + $dy);
+            }
+        }
+
+        if ($method === 'POST') {
+            $claims = $this->readClaims();
+            $claims["$gx,$gy"] = [
+                'name' => mb_substr((string) ($input['name'] ?? ''), 0, 80),
+                'ts' => time(),
+            ];
+            $this->store->kvSet('village_claims', json_encode($claims));
+        }
+
+        return $this->ok([
+            'geo' => ['x' => $gx, 'y' => $gy],
+            'biome' => (new WorldMap($this->store))->terrainAt($gx, $gy),
+            'features' => $features,
+            'world' => [
+                'min_x' => $world['min_x'],
+                'max_x' => $world['max_x'],
+                'min_y' => $world['min_y'],
+                'max_y' => $world['max_y'],
+            ],
+            'claimed' => $method === 'POST',
+        ]);
+    }
+
+    /** @return array<string, array{ts: int, name?: string}> */
+    private function readClaims(): array
+    {
+        $raw = $this->store->kvGet('village_claims');
+        $claims = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($claims) ? $claims : [];
     }
 
     /**
