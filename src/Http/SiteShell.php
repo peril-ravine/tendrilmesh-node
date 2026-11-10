@@ -52,9 +52,12 @@ final class SiteShell
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
         $wsUrl = self::e(self::reverbWsUrl());
+        // Cache-bust WASM/CSS on every deploy — filemtime changes per build.
+        $wasmFile = storage_path("wasm/{$app}/main.wasm");
+        $wasmV = is_file($wasmFile) ? '?v='.filemtime($wasmFile) : '';
 
         $stylesheets = $app === 'dashboard'
-            ? <<<'HTML'
+            ? <<<HTML
             <link
               rel="stylesheet"
               type="text/css"
@@ -65,12 +68,12 @@ final class SiteShell
               type="text/css"
               href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/fill/style.css"
             />
-            <link rel="stylesheet" href="/wasm/frontend/trellis.css">
-            <link rel="stylesheet" href="/wasm/dashboard/dashboard.css">
+            <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
+            <link rel="stylesheet" href="/wasm/dashboard/dashboard.css{$wasmV}">
             HTML
             : <<<'HTML'
-            <link rel="stylesheet" href="/wasm/frontend/styles.css">
-            <link rel="stylesheet" href="/wasm/frontend/trellis.css">
+            <link rel="stylesheet" href="/wasm/frontend/styles.css{$wasmV}">
+            <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
             HTML;
 
         return <<<HTML
@@ -98,10 +101,10 @@ final class SiteShell
         <body>
             <div id="app"></div>
             <script type="module">
-                import { compileStreaming } from '/wasm/{$app}/main.mjs';
+                import { compileStreaming } from '/wasm/{$app}/main.mjs{$wasmV}';
 
                 async function run() {
-                    const app = await compileStreaming(fetch('/wasm/{$app}/main.wasm'));
+                    const app = await compileStreaming(fetch('/wasm/{$app}/main.wasm{$wasmV}'));
                     const instantiatedApp = await app.instantiate();
                     instantiatedApp.invokeMain();
                 }
