@@ -511,7 +511,9 @@ test('admin sets geo coordinates; atlas lists self and peer villages', function 
 
     $atlas = villageBody(villageCall($kernel, 'GET', '/api/village/atlas', null, null));
     $self = collect($atlas['villages'])->firstWhere('self', true);
-    expect($self['geo'])->toBe(['x' => -1, 'y' => 2]);
+    // Auto-spacing: the peer at (1,0) is within the rural-ring clearance,
+    // so self is nudged to the nearest free cell (-2,1).
+    expect($self['geo'])->toBe(['x' => -2, 'y' => 1]);
     $peer = collect($atlas['villages'])->firstWhere('slug', 'perilravine-com');
     expect($peer['geo'])->toBe(['x' => 1, 'y' => 0])
         ->and($peer['address'])->toBe('http://tpr.test:3100');

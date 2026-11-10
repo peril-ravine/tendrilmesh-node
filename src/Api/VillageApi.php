@@ -8,6 +8,7 @@ use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Reporting\ControlClient;
+use Trellis\Node\World\WorldMap;
 
 /**
  * The Village API — trust-based community domain.
@@ -98,6 +99,7 @@ final class VillageApi
             $rest === 'prefs' => $this->prefs($method, $query, $input, $actor),
             $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
             $rest === 'atlas' => $this->atlas($method, $query),
+            $rest === 'world' => $this->world($method, $query),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
             preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
@@ -1060,6 +1062,7 @@ final class VillageApi
             'name' => (string) $village['name'],
             'theme' => (string) ($cfg['theme'] ?? 'meadow'),
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
+            'member_count' => count($this->store->villageMembers((int) $village['id'])),
             'self' => true,
         ];
 
@@ -1081,7 +1084,139 @@ final class VillageApi
             }
         }
 
-        return $this->ok(['village' => $slug, 'villages' => $villages]);
+        // Keep village cells far enough apart that each has room for its
+        // own village tile plus surrounding rural area — nudge self to
+        // the nearest free cell when peers crowd it.
+        $others = [];
+        foreach ($villages as $i => $v) {
+            if ($i === 0) {
+                continue;
+            }
+            $g = $v['geo'] ?? [];
+            $others[] = [(int) ($g['x'] ?? 0), (int) ($g['y'] ?? 0)];
+        }
+        $free = $this->freeGeoCell((int) $self['geo']['x'], (int) $self['geo']['y'], $others);
+        if ($free !== null) {
+            $cfg['geo_x'] = $free[0];
+            $cfg['geo_y'] = $free[1];
+            $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+            $self['geo'] = ['x' => $free[0], 'y' => $free[1]];
+            $villages[0] = $self;
+        }
+
+        // World bounds: village cells plus a rural margin on every side.
+        $minX = PHP_INT_MAX;
+        $maxX = PHP_INT_MIN;
+        $minY = PHP_INT_MAX;
+        $maxY = PHP_INT_MIN;
+        foreach ($villages as $v) {
+            $g = $v['geo'] ?? [];
+            $minX = min($minX, (int) ($g['x'] ?? 0));
+            $maxX = max($maxX, (int) ($g['x'] ?? 0));
+            $minY = min($minY, (int) ($g['y'] ?? 0));
+            $maxY = max($maxY, (int) ($g['y'] ?? 0));
+        }
+
+        return $this->ok([
+            'village' => $slug,
+            'villages' => $villages,
+            'world' => [
+                'min_x' => $minX - 2,
+                'max_x' => $maxX + 2,
+                'min_y' => $minY - 2,
+                'max_y' => $maxY + 2,
+            ],
+        ]);
+    }
+
+    /**
+     * Nearest atlas cell at least 3 Chebyshev units from every other
+     * village (room for the rural ring), or null when the current cell
+     * already qualifies. Deterministic spiral search.
+     *
+     * @param  array<int, array{0: int, 1: int}>  $others
+     * @return array{0: int, 1: int}|null
+     */
+    private function freeGeoCell(int $x, int $y, array $others): ?array
+    {
+        $clear = function (int $cx, int $cy) use ($others): bool {
+            foreach ($others as $o) {
+                if (max(abs($cx - $o[0]), abs($cy - $o[1])) < 3) {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+        if ($clear($x, $y)) {
+            return null;
+        }
+        for ($ring = 1; $ring <= 10; $ring++) {
+            for ($dy = -$ring; $dy <= $ring; $dy++) {
+                for ($dx = -$ring; $dx <= $ring; $dx++) {
+                    if (max(abs($dx), abs($dy)) !== $ring) {
+                        continue;
+                    }
+                    $cx = $x + $dx;
+                    $cy = $y + $dy;
+                    if ($cx < -10 || $cx > 10 || $cy < -10 || $cy > 10) {
+                        continue;
+                    }
+                    if ($clear($cx, $cy)) {
+                        return [$cx, $cy];
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The hub-maintained world map: terrain cells (hills, forests,
+     * marshes, deserts, rivers) every village renders identically.
+     * Nodes configured with TRELLIS_VILLAGE_HUB_URL proxy the hub's
+     * map; the hub itself generates and persists it.
+     */
+    private function world(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $hub = $this->config->villageHubUrl;
+        $selfAddr = rtrim((string) $this->config->address, '/');
+        // A node pointing its hub URL at itself must serve the map
+        // locally — proxying would deadlock the single-threaded server.
+        if (is_string($hub) && $hub !== '' && $this->control !== null
+            && rtrim($hub, '/') !== $selfAddr) {
+            $cacheKey = 'village_world_remote';
+            $raw = $this->store->kvGet($cacheKey);
+            $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+            if (is_array($cached) && isset($cached['data']) && time() - (int) ($cached['ts'] ?? 0) < 300) {
+                return $this->ok($cached['data'] + ['hub' => true]);
+            }
+            try {
+                $data = $this->control->fetchRemoteJson(rtrim($hub, '/').'/api/village/world');
+            } catch (\Throwable) {
+                $data = [];
+            }
+            if (isset($data['seed'], $data['cells']) && is_array($data['cells'])) {
+                $payload = [
+                    'seed' => (int) $data['seed'],
+                    'radius' => (int) ($data['radius'] ?? 8),
+                    'cells' => $data['cells'],
+                    'min_x' => (int) ($data['min_x'] ?? -10),
+                    'max_x' => (int) ($data['max_x'] ?? 10),
+                    'min_y' => (int) ($data['min_y'] ?? -10),
+                    'max_y' => (int) ($data['max_y'] ?? 10),
+                ];
+                $this->store->kvSet($cacheKey, json_encode(['ts' => time(), 'data' => $payload]));
+
+                return $this->ok($payload + ['hub' => true]);
+            }
+        }
+
+        return $this->ok((new WorldMap($this->store))->data());
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -1105,6 +1240,7 @@ final class VillageApi
                 'name' => (string) ($v['name'] ?? 'Village'),
                 'theme' => (string) ($info['theme'] ?? 'meadow'),
                 'geo' => ['x' => (int) ($geo['x'] ?? 0), 'y' => (int) ($geo['y'] ?? 0)],
+                'member_count' => (int) ($info['member_count'] ?? 0),
                 'address' => rtrim($address, '/'),
             ];
         }
