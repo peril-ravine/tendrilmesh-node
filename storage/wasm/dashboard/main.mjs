@@ -696,6 +696,7 @@ class CompiledApp {
       _1694: x0 => x0.checked,
       _1695: (x0,x1) => { x0.checked = x1 },
       _1701: x0 => x0.files,
+      _1721: (x0,x1) => { x0.maxLength = x1 },
       _1723: (x0,x1) => { x0.min = x1 },
       _1728: x0 => x0.name,
       _1729: (x0,x1) => { x0.name = x1 },

@@ -115,17 +115,76 @@ test('unknown village slug returns 404', function () {
     expect($response->status)->toBe(404);
 });
 
-test('join creates stranger membership; strangers cannot post', function () {
-    [$kernel] = villageKernel();
+test('join petitions the village; elder approval creates stranger membership', function () {
+    [$kernel, $store] = villageKernel();
     $user = villageRegister($kernel, 'Newcomer', 'new@example.com');
+    $elder = villageRegister($kernel, 'Elder', 'elder@example.com');
 
+    villageCall($kernel, 'GET', '/api/village/info', null, null); // provision
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    // Elder setup at store level (role grants need an admin actor).
+    $em = $store->joinVillage($vId, (int) $elder['user']['id']);
+    $store->setMembershipRole((int) $em['id'], 'elder');
+
+    // Non-member join creates a petition, not a membership.
     $join = villageCall($kernel, 'POST', '/api/village/join', '{}', $user['token']);
     expect($join->status)->toBe(201);
-    expect(villageBody($join)['member']['role'])->toBe('stranger');
+    $body = villageBody($join);
+    expect($body['petition']['status'])->toBe('pending');
+    expect($store->villageMembership($vId, (int) $user['user']['id']))->toBeNull();
+    $pid = (int) $body['petition']['id'];
 
+    // A non-elder cannot approve.
+    $deny = villageCall($kernel, 'POST', "/api/village/petitions/{$pid}/approve", '{}', $user['token']);
+    expect($deny->status)->toBe(403);
+
+    // Elder sees the queue and approves.
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/petitions', null, $elder['token']));
+    expect($list['petitions'])->toHaveCount(1)
+        ->and($list['mine'])->toBeNull();
+
+    $approve = villageCall($kernel, 'POST', "/api/village/petitions/{$pid}/approve", '{}', $elder['token']);
+    expect($approve->status)->toBe(200);
+    expect(villageBody($approve)['member']['role'])->toBe('stranger');
+    expect($store->villageMembership($vId, (int) $user['user']['id'])['role'])->toBe('stranger');
+
+    // Re-joining is idempotent — membership returned, no new petition.
+    $rejoin = villageCall($kernel, 'POST', '/api/village/join', '{}', $user['token']);
+    expect(villageBody($rejoin)['member']['role'])->toBe('stranger');
+
+    // Stranger-rank members still cannot post.
     $post = villageCall($kernel, 'POST', '/api/village/posts',
         '{"title":"Hi","body":"Hello village"}', $user['token']);
     expect($post->status)->toBe(403);
+});
+
+test('denied petition keeps the user out; rejoin files a new petition', function () {
+    [$kernel, $store] = villageKernel();
+    $user = villageRegister($kernel, 'Rejected', 'rej@example.com');
+    $elder = villageRegister($kernel, 'Elder', 'elder2@example.com');
+
+    villageCall($kernel, 'GET', '/api/village/info', null, null); // provision
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    $em = $store->joinVillage($vId, (int) $elder['user']['id']);
+    $store->setMembershipRole((int) $em['id'], 'elder');
+
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $user['token']);
+    $mine = villageBody(villageCall($kernel, 'GET', '/api/village/petitions', null, $user['token']));
+    $pid = (int) $mine['mine']['id'];
+
+    $deny = villageCall($kernel, 'POST', "/api/village/petitions/{$pid}/deny", '{}', $elder['token']);
+    expect($deny->status)->toBe(200)
+        ->and(villageBody($deny)['petition']['status'])->toBe('denied');
+    expect($store->villageMembership($vId, (int) $user['user']['id']))->toBeNull();
+
+    // Double-resolve is rejected.
+    $again = villageCall($kernel, 'POST', "/api/village/petitions/{$pid}/approve", '{}', $elder['token']);
+    expect($again->status)->toBe(409);
+
+    // A fresh petition can be filed after denial.
+    $rejoin = villageCall($kernel, 'POST', '/api/village/join', '{}', $user['token']);
+    expect(villageBody($rejoin)['petition']['status'])->toBe('pending')
+        ->and((int) villageBody($rejoin)['petition']['id'])->not->toBe($pid);
 });
 
 test('vouch flow: denizen stakes rep, stranger becomes sojourner', function () {

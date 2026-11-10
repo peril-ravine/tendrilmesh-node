@@ -693,6 +693,19 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vouches_village ON vouches (village_id, status)');
         $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_petitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                message TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                resolved_at TEXT,
+                resolved_by INTEGER
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_petitions_village ON village_petitions (village_id, status)');
+        $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -4195,6 +4208,15 @@ final class ContentStore
         return $row === false ? null : $this->formatVillage($row);
     }
 
+    public function villageById(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM villages WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatVillage($row);
+    }
+
     /** @return array<int, array<string, mixed>> */
     public function villages(): array
     {
@@ -4445,6 +4467,94 @@ final class ContentStore
         $stmt->execute(['v' => $villageId, 'u' => $userId]);
 
         return (int) $stmt->fetchColumn();
+    }
+
+    // ------------------------------------------------------------------
+    // Village petitions (join requests awaiting elder approval)
+    // ------------------------------------------------------------------
+
+    /** @return array<string, mixed>|null */
+    public function createPetition(int $villageId, int $userId, ?string $message = null): array
+    {
+        $this->db->prepare(
+            'INSERT INTO village_petitions (village_id, user_id, message)
+             VALUES (:v, :u, :m)'
+        )->execute([
+            'v' => $villageId,
+            'u' => $userId,
+            'm' => $message,
+        ]);
+
+        return $this->findPetition((int) $this->db->lastInsertId());
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findPetition(int $id): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT p.*, u.name AS user_name FROM village_petitions p
+             LEFT JOIN users u ON u.id = p.user_id WHERE p.id = :id'
+        );
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatPetition($row);
+    }
+
+    /** Latest petition for a user in a village, optionally filtered by status. */
+    public function petitionForUser(int $villageId, int $userId, ?string $status = null): ?array
+    {
+        $sql = 'SELECT p.*, u.name AS user_name FROM village_petitions p
+                LEFT JOIN users u ON u.id = p.user_id
+                WHERE p.village_id = :v AND p.user_id = :u';
+        $params = ['v' => $villageId, 'u' => $userId];
+        if ($status !== null) {
+            $sql .= ' AND p.status = :status';
+            $params['status'] = $status;
+        }
+        $sql .= ' ORDER BY p.id DESC LIMIT 1';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatPetition($row);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function pendingPetitions(int $villageId): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT p.*, u.name AS user_name FROM village_petitions p
+             LEFT JOIN users u ON u.id = p.user_id
+             WHERE p.village_id = :v AND p.status = 'pending'
+             ORDER BY p.id ASC"
+        );
+        $stmt->execute(['v' => $villageId]);
+
+        return array_map(
+            fn (array $row) => $this->formatPetition($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    public function resolvePetition(int $id, string $status, ?int $resolvedBy = null): void
+    {
+        $this->db->prepare(
+            "UPDATE village_petitions SET status = :status, resolved_at = datetime('now'), resolved_by = :by WHERE id = :id"
+        )->execute(['status' => $status, 'by' => $resolvedBy, 'id' => $id]);
+    }
+
+    /** @return array<string, mixed> */
+    private function formatPetition(array $row): array
+    {
+        foreach (['id', 'village_id', 'user_id', 'resolved_by'] as $int) {
+            if (isset($row[$int]) && $row[$int] !== null) {
+                $row[$int] = (int) $row[$int];
+            }
+        }
+
+        return $row;
     }
 
     /** @return array<int, array<string, mixed>> */

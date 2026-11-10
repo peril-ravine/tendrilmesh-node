@@ -86,6 +86,8 @@ final class VillageApi
             $rest === 'members' => $this->members($method, $query),
             $rest === 'me' => $this->me($method, $query, $actor),
             $rest === 'join' => $this->join($method, $input, $actor),
+            $rest === 'petitions' => $this->petitions($method, $query, $actor),
+            preg_match('#^petitions/(\d+)/(approve|deny)$#', $rest, $m) === 1 => $this->resolvePetition($method, (int) $m[1], $m[2], $actor),
             $rest === 'posts' => $this->posts($method, $query, $input, $actor),
             $rest === 'events' => $this->events($method, $query, $input, $actor),
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
@@ -232,6 +234,9 @@ final class VillageApi
             'village' => $village['slug'],
             'member' => $membership,
             'role_rank' => $membership !== null ? self::ROLE_RANK[$membership['role']] ?? 0 : 0,
+            'petition' => $membership === null
+                ? $this->store->petitionForUser((int) $village['id'], (int) $actor['user_id'])
+                : null,
         ]);
     }
 
@@ -251,21 +256,128 @@ final class VillageApi
             return $this->error('Village not found', 404);
         }
 
-        $membership = $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
+        $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id']);
+        if ($membership !== null) {
+            // Already a villager — idempotent join.
+            return $this->ok(['member' => $membership]);
+        }
+
         // The node owner (admin) is always an Elder of their own village.
-        if ($this->isAdmin($actor)
-            && ($membership['role'] ?? '') !== 'elder'
-            && ($membership['role'] ?? '') !== 'reeve') {
+        if ($this->isAdmin($actor)) {
+            $membership = $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
             $this->store->setMembershipRole((int) $membership['id'], 'elder');
             $membership['role'] = 'elder';
+            $this->broadcastVillageUpdate('membership', [
+                'village' => $village['slug'],
+                'user_id' => $actor['user_id'],
+                'role' => $membership['role'],
+            ]);
+
+            return $this->ok(['member' => $membership], 201);
         }
-        $this->broadcastVillageUpdate('membership', [
+
+        // Everyone else petitions the village; an elder/reeve must approve.
+        $existing = $this->store->petitionForUser(
+            (int) $village['id'], (int) $actor['user_id'], 'pending'
+        );
+        $petition = $existing ?? $this->store->createPetition(
+            (int) $village['id'],
+            (int) $actor['user_id'],
+            isset($input['message']) && is_string($input['message'])
+                ? trim($input['message']) : null
+        );
+        $this->broadcastVillageUpdate('petition', [
             'village' => $village['slug'],
-            'user_id' => $actor['user_id'],
-            'role' => $membership['role'],
+            'petition' => $petition,
         ]);
 
-        return $this->ok(['member' => $membership], 201);
+        return $this->ok(['petition' => $petition], $existing === null ? 201 : 200);
+    }
+
+    /**
+     * Join petitions: GET lists pending petitions (plus the caller's own
+     * latest petition for status display). Approval is elder/reeve/admin.
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function petitions(string $method, array $query, ?array $actor): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+
+        return $this->ok([
+            'village' => $village['slug'],
+            'petitions' => $this->store->pendingPetitions($villageId),
+            'mine' => $this->store->petitionForUser($villageId, (int) $actor['user_id']),
+        ]);
+    }
+
+    /**
+     * Approve or deny a join petition. Elders, reeves, and node admins may
+     * resolve; approval creates the membership as a stranger.
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function resolvePetition(string $method, int $id, string $action, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $petition = $this->store->findPetition($id);
+        if ($petition === null) {
+            return $this->error('Petition not found', 404);
+        }
+        if (($petition['status'] ?? '') !== 'pending') {
+            return $this->error('Petition already resolved.', 409);
+        }
+
+        $villageId = (int) $petition['village_id'];
+        $allowed = $this->isAdmin($actor);
+        if (! $allowed) {
+            $membership = $this->store->villageMembership($villageId, (int) $actor['user_id']);
+            $rank = $membership !== null ? (self::ROLE_RANK[$membership['role']] ?? 0) : 0;
+            $allowed = $rank >= self::ROLE_RANK['elder'];
+        }
+        if (! $allowed) {
+            return $this->error('Only elders may decide petitions.', 403);
+        }
+
+        $status = $action === 'approve' ? 'approved' : 'denied';
+        $this->store->resolvePetition($id, $status, (int) $actor['user_id']);
+
+        $member = null;
+        $slug = $this->store->villageById($villageId)['slug'] ?? null;
+        if ($action === 'approve') {
+            $member = $this->store->joinVillage($villageId, (int) $petition['user_id']);
+            $this->broadcastVillageUpdate('membership', [
+                'village' => $slug,
+                'user_id' => $petition['user_id'],
+                'role' => $member['role'],
+            ]);
+        }
+        $this->broadcastVillageUpdate('petition_resolved', [
+            'village' => $slug,
+            'petition_id' => $id,
+            'status' => $status,
+            'resolved_by' => $actor['user_id'],
+        ]);
+
+        return $this->ok([
+            'petition' => $this->store->findPetition($id),
+            'member' => $member,
+        ]);
     }
 
     // ------------------------------------------------------------------
