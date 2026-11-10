@@ -98,6 +98,8 @@ final class VillageApi
             $rest === 'news' => $this->news($method, $query, $actor),
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
             $rest === 'guild' => $this->guild($method, $query, $input, $actor),
+            $rest === 'guilds' => $this->guilds($method, $query, $input, $actor),
+            preg_match('#^guilds/(\d+)/(accept|decline|invite|leave)$#', $rest, $m) === 1 => $this->guildAction($method, (int) $m[1], $m[2], $query, $input, $actor),
             $rest === 'vouches' || $rest === 'vouch' => $this->vouches($method, $rest, $query, $input, $actor),
             $rest === 'presence' => $this->presence($method, $query, $input, $actor),
             $rest === 'config' => $this->config($method, $query, $input, $actor),
@@ -210,7 +212,8 @@ final class VillageApi
             // Published guild listings stand in for guilds until real
             // guild entities land — the Guild Hall only appears once
             // the village actually has a guild presence.
-            'guild_count' => count($this->store->guildListings((int) $village['id'])),
+            'guild_count' => count($this->store->guildListings((int) $village['id']))
+                + $this->store->countActiveGuilds((int) $village['id']),
             'construction' => $this->unfinishedConstruction((string) $village['slug']),
             'roles' => $counts,
             'spaces' => ['bulletin_board', 'hall', 'commons', 'guild_hall'],
@@ -603,6 +606,134 @@ final class VillageApi
         $this->broadcastVillageUpdate('guild', ['village' => $village['slug'], 'listing' => $listing]);
 
         return $this->ok(['listing' => $listing], 201);
+    }
+
+    // ------------------------------------------------------------------
+    // Guilds — real guild entities. Two villagers who meet can form a
+    // guild: one proposes (name + invitee), the other accepts, and the
+    // guild activates. Officers can invite more villagers the same way.
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed} */
+    private function guilds(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+
+        if ($method === 'GET') {
+            return $this->ok([
+                'village' => $village['slug'],
+                'guilds' => $this->store->villageGuilds($villageId),
+                'invitations' => $actor !== null && $actor['user_id'] !== null
+                    ? $this->store->guildsInvitingUser($villageId, (int) $actor['user_id'])
+                    : [],
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        // Any villager can found a guild — strangers included; the
+        // guild hall gate still applies to its other business.
+        $gate = $this->requireRole($actor, $villageId, 'stranger', 'Only villagers may found guilds.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $name = trim((string) ($input['name'] ?? ''));
+        if ($name === '') {
+            return $this->error('name is required', 422);
+        }
+        $inviteeId = (int) ($input['invitee_id'] ?? 0);
+        if ($inviteeId <= 0 || $inviteeId === (int) $actor['user_id']) {
+            return $this->error('invitee_id must be another villager', 422);
+        }
+        // The invitee must already belong to this village.
+        if ($this->store->villageMembership($villageId, $inviteeId) === null) {
+            return $this->error('invitee is not a villager', 422);
+        }
+
+        $guild = $this->store->createGuild($villageId, $name, (int) $actor['user_id']);
+        $this->store->inviteGuildMember((int) $guild['id'], $inviteeId);
+        $this->broadcastVillageUpdate('guild', ['village' => $village['slug'], 'guild' => $guild]);
+
+        return $this->ok(['guild' => $guild], 201);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function guildAction(string $method, int $guildId, string $action, array $query, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+        $guild = $this->store->guildById($guildId);
+        if ($guild === null || (int) $guild['village_id'] !== $villageId) {
+            return $this->error('Guild not found', 404);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $userId = (int) $actor['user_id'];
+        $slug = (string) $village['slug'];
+
+        switch ($action) {
+            case 'accept':
+            case 'decline':
+                $result = $this->store->respondGuildInvite($guildId, $userId, $action === 'accept');
+                if ($result === 'missing') {
+                    return $this->error('No pending invitation', 404);
+                }
+                if ($action === 'accept') {
+                    $guild = $this->store->guildById($guildId);
+                    if ($guild !== null && $guild['status'] === 'active') {
+                        $this->recordNews($slug, 'guild',
+                            "The {$guild['name']} guild was founded.");
+                    }
+                }
+                $this->broadcastVillageUpdate('guild', ['village' => $slug, 'guild_id' => $guildId]);
+
+                return $this->ok(['result' => $result]);
+
+            case 'invite':
+                $role = $this->store->guildRole($guildId, $userId);
+                if ($role !== 'founder' && $role !== 'officer') {
+                    return $this->error('Only guild founders and officers may invite', 403);
+                }
+                $targetId = (int) ($input['user_id'] ?? 0);
+                if ($targetId <= 0 || $targetId === $userId) {
+                    return $this->error('user_id must be another villager', 422);
+                }
+                if ($this->store->villageMembership($villageId, $targetId) === null) {
+                    return $this->error('user is not a villager', 422);
+                }
+                if ($this->store->guildMemberRow($guildId, $targetId) !== null) {
+                    return $this->error('user is already in this guild', 409);
+                }
+                $this->store->inviteGuildMember($guildId, $targetId);
+                $this->broadcastVillageUpdate('guild', ['village' => $slug, 'guild_id' => $guildId]);
+
+                return $this->ok(['invited' => true], 201);
+
+            case 'leave':
+                if ($this->store->guildMemberRow($guildId, $userId) === null) {
+                    return $this->error('Not a guild member', 404);
+                }
+                $this->store->leaveGuild($guildId, $userId);
+                $this->broadcastVillageUpdate('guild', ['village' => $slug, 'guild_id' => $guildId]);
+
+                return $this->ok(['left' => true]);
+        }
+
+        return $this->error('Unknown guild action', 404);
     }
 
     // ------------------------------------------------------------------
@@ -1106,7 +1237,8 @@ final class VillageApi
             'theme' => (string) ($cfg['theme'] ?? 'meadow'),
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => $memberCount,
-            'guild_count' => count($this->store->guildListings((int) $village['id'])),
+            'guild_count' => count($this->store->guildListings((int) $village['id']))
+                + $this->store->countActiveGuilds((int) $village['id']),
             'construction' => $this->unfinishedConstruction($slug),
             'self' => true,
         ];

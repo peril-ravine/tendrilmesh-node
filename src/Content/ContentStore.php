@@ -762,6 +762,29 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_guild_listings_village ON guild_listings (village_id, status)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_guilds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                founder_user_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'forming',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guilds_village ON village_guilds (village_id, status)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_guild_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                status TEXT NOT NULL DEFAULT 'invited',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(guild_id, user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_members_user ON village_guild_members (user_id, status)');
     }
 
     /**
@@ -4773,6 +4796,247 @@ final class ContentStore
         $stmt->execute(['id' => $id]);
 
         return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    // ------------------------------------------------------------------
+    // Guilds — real guild entities formed by consenting villagers.
+    // A guild starts 'forming' with an invited second member; it becomes
+    // 'active' when the invite is accepted, and disbands below two
+    // joined members.
+    // ------------------------------------------------------------------
+
+    /** @return array<string, mixed> */
+    public function createGuild(int $villageId, string $name, int $founderUserId): array
+    {
+        $this->db->prepare(
+            'INSERT INTO village_guilds (village_id, name, founder_user_id, status)
+             VALUES (:v, :name, :u, \'forming\')'
+        )->execute(['v' => $villageId, 'name' => $name, 'u' => $founderUserId]);
+        $guildId = (int) $this->db->lastInsertId();
+        $this->db->prepare(
+            'INSERT INTO village_guild_members (guild_id, user_id, role, status)
+             VALUES (:g, :u, \'founder\', \'joined\')'
+        )->execute(['g' => $guildId, 'u' => $founderUserId]);
+
+        return $this->guildById($guildId);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function guildById(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM village_guilds WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($row) ? $this->formatVillageRow($row) : null;
+    }
+
+    /**
+     * Active guilds in a village with their members.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function villageGuilds(int $villageId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM village_guilds WHERE village_id = :v AND status = \'active\' ORDER BY id'
+        );
+        $stmt->execute(['v' => $villageId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $guild = $this->formatVillageRow($row);
+            $guild['members'] = $this->guildMembers((int) $guild['id']);
+            $out[] = $guild;
+        }
+
+        return $out;
+    }
+
+    public function countActiveGuilds(int $villageId): int
+    {
+        $stmt = $this->db->prepare(
+            'SELECT COUNT(*) FROM village_guilds WHERE village_id = :v AND status = \'active\''
+        );
+        $stmt->execute(['v' => $villageId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /**
+     * Guild members (joined and invited) with display names.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function guildMembers(int $guildId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT m.*, u.name AS user_name FROM village_guild_members m
+             JOIN users u ON u.id = m.user_id
+             WHERE m.guild_id = :g ORDER BY m.status = \'invited\', m.id'
+        );
+        $stmt->execute(['g' => $guildId]);
+
+        return array_map(
+            fn (array $row) => $this->formatVillageRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed>|null */
+    public function guildMemberRow(int $guildId, int $userId): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM village_guild_members WHERE guild_id = :g AND user_id = :u'
+        );
+        $stmt->execute(['g' => $guildId, 'u' => $userId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($row) ? $this->formatVillageRow($row) : null;
+    }
+
+    /** @return string|null joined role, or null when not a member */
+    public function guildRole(int $guildId, int $userId): ?string
+    {
+        $row = $this->guildMemberRow($guildId, $userId);
+
+        return ($row !== null && $row['status'] === 'joined')
+            ? (string) $row['role'] : null;
+    }
+
+    /** Invite (or re-invite) a user to a guild. */
+    public function inviteGuildMember(int $guildId, int $userId, string $role = 'member'): void
+    {
+        $this->db->prepare(
+            'INSERT INTO village_guild_members (guild_id, user_id, role, status)
+             VALUES (:g, :u, :r, \'invited\')
+             ON CONFLICT(guild_id, user_id) DO UPDATE SET status = \'invited\''
+        )->execute(['g' => $guildId, 'u' => $userId, 'r' => $role]);
+    }
+
+    /**
+     * Pending guild invitations for a user within one village.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function guildsInvitingUser(int $villageId, int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT g.id AS guild_id, g.name AS guild_name, g.status AS guild_status,
+                    g.village_id, v.slug AS village_slug, m.role AS invite_role
+             FROM village_guild_members m
+             JOIN village_guilds g ON g.id = m.guild_id
+             JOIN villages v ON v.id = g.village_id
+             WHERE m.user_id = :u AND m.status = \'invited\' AND g.village_id = :v'
+        );
+        $stmt->execute(['u' => $userId, 'v' => $villageId]);
+
+        return array_map(
+            fn (array $row) => $this->formatVillageRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /**
+     * Accept or decline a guild invitation.
+     *
+     * @return string 'joined'|'declined'|'missing'
+     */
+    public function respondGuildInvite(int $guildId, int $userId, bool $accept): string
+    {
+        $row = $this->guildMemberRow($guildId, $userId);
+        if ($row === null || $row['status'] !== 'invited') {
+            return 'missing';
+        }
+        if (! $accept) {
+            $this->db->prepare(
+                'DELETE FROM village_guild_members WHERE guild_id = :g AND user_id = :u'
+            )->execute(['g' => $guildId, 'u' => $userId]);
+            $this->maybeDisbandGuild($guildId);
+
+            return 'declined';
+        }
+        $this->db->prepare(
+            'UPDATE village_guild_members SET status = \'joined\' WHERE guild_id = :g AND user_id = :u'
+        )->execute(['g' => $guildId, 'u' => $userId]);
+        // A forming guild activates once it has two joined members.
+        $guild = $this->guildById($guildId);
+        if ($guild !== null && $guild['status'] === 'forming') {
+            $joined = 0;
+            foreach ($this->guildMembers($guildId) as $m) {
+                if ($m['status'] === 'joined') {
+                    $joined++;
+                }
+            }
+            if ($joined >= 2) {
+                $this->db->prepare(
+                    'UPDATE village_guilds SET status = \'active\' WHERE id = :id'
+                )->execute(['id' => $guildId]);
+            }
+        }
+
+        return 'joined';
+    }
+
+    /** Remove a member; founder departure promotes the eldest member. */
+    public function leaveGuild(int $guildId, int $userId): void
+    {
+        $row = $this->guildMemberRow($guildId, $userId);
+        if ($row === null) {
+            return;
+        }
+        $this->db->prepare(
+            'DELETE FROM village_guild_members WHERE guild_id = :g AND user_id = :u'
+        )->execute(['g' => $guildId, 'u' => $userId]);
+        $members = array_values(array_filter(
+            $this->guildMembers($guildId),
+            static fn (array $m) => $m['status'] === 'joined'
+        ));
+        if (count($members) < 2) {
+            $this->disbandGuild($guildId);
+
+            return;
+        }
+        $founder = null;
+        foreach ($members as $m) {
+            if ($m['role'] === 'founder') {
+                $founder = $m;
+                break;
+            }
+        }
+        if ($founder === null) {
+            $this->db->prepare(
+                'UPDATE village_guild_members SET role = \'founder\' WHERE id = :id'
+            )->execute(['id' => $members[0]['id']]);
+        }
+    }
+
+    public function disbandGuild(int $guildId): void
+    {
+        $this->db->prepare('DELETE FROM village_guild_members WHERE guild_id = :g')
+            ->execute(['g' => $guildId]);
+        $this->db->prepare('DELETE FROM village_guilds WHERE id = :id')
+            ->execute(['id' => $guildId]);
+    }
+
+    /** Disband a forming guild that can no longer reach two members. */
+    private function maybeDisbandGuild(int $guildId): void
+    {
+        $guild = $this->guildById($guildId);
+        if ($guild === null || $guild['status'] !== 'forming') {
+            return;
+        }
+        $joined = 0;
+        $invited = 0;
+        foreach ($this->guildMembers($guildId) as $m) {
+            if ($m['status'] === 'joined') {
+                $joined++;
+            } elseif ($m['status'] === 'invited') {
+                $invited++;
+            }
+        }
+        if ($joined < 2 && $invited === 0) {
+            $this->disbandGuild($guildId);
+        }
     }
 
     /** @return array<string, mixed> */

@@ -879,3 +879,56 @@ test('atlas keeps geo-report villages when the peer list is empty', function () 
         ->and($peer['member_count'])->toBe(3)
         ->and($peer['address'])->toBe('http://tpr.test:3100');
 });
+
+test('guilds form by consent: propose, accept, activate; decline disbands', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    $a = villageRegister($kernel, 'Alice', 'alice@example.com');
+    $b = villageRegister($kernel, 'Bob', 'bob@example.com');
+    $c = villageRegister($kernel, 'Cid', 'cid@example.com');
+    $d = villageRegister($kernel, 'Dee', 'dee@example.com');
+    foreach ([$a, $b, $c, $d] as $u) {
+        $store->joinVillage($vId, (int) $u['user']['id']);
+    }
+
+    // Alice proposes a guild to Bob.
+    $propose = villageCall($kernel, 'POST', '/api/village/guilds',
+        json_encode(['name' => 'Night Watch', 'invitee_id' => (int) $b['user']['id']]),
+        $a['token']);
+    expect($propose->status)->toBe(201);
+    $guildId = (int) villageBody($propose)['guild']['id'];
+
+    // Bob sees the invitation; the guild is not yet active.
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/guilds', null, $b['token']));
+    expect($list['guilds'])->toBeEmpty()
+        ->and(collect($list['invitations'])->firstWhere('guild_id', $guildId))->not->toBeNull();
+
+    // Bob accepts — the guild activates with both as members.
+    $acc = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/accept", '{}', $b['token']);
+    expect(villageBody($acc)['result'])->toBe('joined');
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/guilds', null, null));
+    $guild = collect($list['guilds'])->firstWhere('id', $guildId);
+    expect($guild['status'])->toBe('active')
+        ->and(collect($guild['members'])->where('status', 'joined'))->toHaveCount(2);
+
+    // Officers can invite; plain members cannot. Cid is not in the
+    // guild, so his invite attempt fails; Alice (founder) invites him.
+    $deny = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/invite",
+        json_encode(['user_id' => (int) $d['user']['id']]), $c['token']);
+    expect($deny->status)->toBe(403);
+    $inv = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/invite",
+        json_encode(['user_id' => (int) $c['user']['id']]), $a['token']);
+    expect($inv->status)->toBe(201);
+
+    // A declined formation invite disbands the guild.
+    $propose2 = villageCall($kernel, 'POST', '/api/village/guilds',
+        json_encode(['name' => 'Brief Society', 'invitee_id' => (int) $d['user']['id']]),
+        $c['token']);
+    $guild2 = (int) villageBody($propose2)['guild']['id'];
+    $dec = villageCall($kernel, 'POST', "/api/village/guilds/$guild2/decline", '{}', $d['token']);
+    expect(villageBody($dec)['result'])->toBe('declined');
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/guilds', null, null));
+    expect(collect($list['guilds'])->firstWhere('id', $guild2))->toBeNull();
+});
