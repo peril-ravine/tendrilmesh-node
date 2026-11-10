@@ -130,6 +130,8 @@ final class Kernel
 
     private const GOSSIP_HEARTBEAT_SECONDS = 240;
 
+    private const CONTROL_SEEN_SECONDS = 1800;
+
     /**
      * Fan a peer_discovery heartbeat out to all known peers when the last
      * one is older than GOSSIP_HEARTBEAT_SECONDS. Timestamp lives in
@@ -146,6 +148,7 @@ final class Kernel
                 return;
             }
             $this->ensureControlTrust();
+            $this->maybeControlSeen();
             $peerUrls = [];
             $knownPeerIds = [];
             foreach ($this->contentStore->peers() as $peer) {
@@ -180,6 +183,26 @@ final class Kernel
         } catch (\Throwable) {
             // Heartbeats are best-effort — never break request handling.
         }
+    }
+
+    /**
+     * Refresh this node's last_seen on the control server at most every
+     * CONTROL_SEEN_SECONDS. Control's peers endpoint drops nodes whose
+     * last_seen is older than 24h, which made village atlases lose peer
+     * villages — nodes that never mesh-joined have no token for /hello,
+     * so this ping is their heartbeat.
+     */
+    private function maybeControlSeen(): void
+    {
+        if ($this->control === null || $this->contentStore === null) {
+            return;
+        }
+        $last = (int) ($this->contentStore->kvGet('p2p_last_control_seen') ?? '0');
+        if (time() - $last < self::CONTROL_SEEN_SECONDS) {
+            return;
+        }
+        $this->contentStore->kvSet('p2p_last_control_seen', (string) time());
+        $this->control->markSeen();
     }
 
     /**

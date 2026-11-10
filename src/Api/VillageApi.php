@@ -1098,12 +1098,13 @@ final class VillageApi
         }
         $slug = (string) $village['slug'];
         $cfg = $this->villageConfig($slug);
+        $memberCount = count($this->store->villageMembers((int) $village['id']));
         $self = [
             'slug' => $slug,
             'name' => (string) $village['name'],
             'theme' => (string) ($cfg['theme'] ?? 'meadow'),
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
-            'member_count' => count($this->store->villageMembers((int) $village['id'])),
+            'member_count' => $memberCount,
             'guild_count' => count($this->store->guildListings((int) $village['id'])),
             'self' => true,
         ];
@@ -1124,6 +1125,22 @@ final class VillageApi
                     $villages[] = $p;
                 }
             }
+        }
+
+        // Geo reports are the hub-authoritative village registry: a
+        // village stays on the atlas even when Control's peer list is
+        // empty (stale last_seen, region filters, mesh issues).
+        $seenSlugs = [];
+        foreach ($villages as $v) {
+            $seenSlugs[(string) ($v['slug'] ?? '')] = true;
+        }
+        foreach ($this->geoReportVillages() as $g) {
+            $gslug = (string) ($g['slug'] ?? '');
+            if ($gslug === '' || $gslug === $slug || isset($seenSlugs[$gslug])) {
+                continue;
+            }
+            $villages[] = $g;
+            $seenSlugs[$gslug] = true;
         }
 
         // Keep village cells far enough apart that each has room for its
@@ -1152,7 +1169,12 @@ final class VillageApi
             $slug,
             (string) $village['name'],
             (int) $self['geo']['x'],
-            (int) $self['geo']['y']
+            (int) $self['geo']['y'],
+            [
+                'theme' => (string) $self['theme'],
+                'member_count' => $memberCount,
+                'address' => rtrim((string) $this->config->address, '/'),
+            ]
         );
 
         // World bounds: village cells plus a rural margin on every side.
@@ -1500,7 +1522,10 @@ final class VillageApi
                 rtrim((string) $hub, '/').'/api/village/geo',
                 ['slug' => $slug, 'name' => (string) ($input['name'] ?? ''),
                     'geo' => ['x' => $gx, 'y' => $gy],
-                    'source' => (string) ($input['source'] ?? 'node')]
+                    'source' => (string) ($input['source'] ?? 'node'),
+                    'theme' => mb_substr((string) ($input['theme'] ?? ''), 0, 40),
+                    'member_count' => max(0, (int) ($input['member_count'] ?? 0)),
+                    'address' => mb_substr((string) ($input['address'] ?? ''), 0, 300)]
             );
 
             return $this->ok(['forwarded' => true]);
@@ -1526,6 +1551,9 @@ final class VillageApi
             'name' => mb_substr((string) ($input['name'] ?? ''), 0, 80),
             'x' => $gx,
             'y' => $gy,
+            'theme' => mb_substr((string) ($input['theme'] ?? ''), 0, 40),
+            'member_count' => max(0, (int) ($input['member_count'] ?? 0)),
+            'address' => mb_substr((string) ($input['address'] ?? ''), 0, 300),
             'ts' => time(),
         ];
         $this->store->kvSet('village_geo_reports', json_encode($reports));
@@ -1536,7 +1564,7 @@ final class VillageApi
 
     /** Push this village's geo to the hub, at most every 5 minutes
      * unless the cell changed. Best-effort — never blocks atlas. */
-    private function reportGeoToHub(string $slug, string $name, int $gx, int $gy): void
+    private function reportGeoToHub(string $slug, string $name, int $gx, int $gy, array $meta = []): void
     {
         if ($this->isHub() || $this->control === null) {
             return;
@@ -1555,7 +1583,7 @@ final class VillageApi
         $resp = $this->control->postRemoteJson(
             rtrim($hub, '/').'/api/village/geo',
             ['slug' => $slug, 'name' => $name,
-                'geo' => ['x' => $gx, 'y' => $gy], 'source' => 'atlas']
+                'geo' => ['x' => $gx, 'y' => $gy], 'source' => 'atlas'] + $meta
         );
         // The hub may answer with a reseed assignment — adopt it as
         // this village's new atlas cell.
@@ -1608,6 +1636,66 @@ final class VillageApi
         $reports = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
 
         return is_array($reports) ? $reports : [];
+    }
+
+    /**
+     * Atlas-shaped village entries derived from geo reports — the
+     * hub-authoritative registry. On the hub these come from local
+     * storage; peers fetch the hub's report list (cached ~60s) so a
+     * dead Control peer list can't make villages disappear.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function geoReportVillages(): array
+    {
+        $reports = $this->readGeoReports();
+        if (! $this->isHub() && $this->control !== null) {
+            $hub = $this->config->villageHubUrl;
+            if (is_string($hub) && $hub !== '') {
+                $cacheKey = 'village_geo_remote';
+                $raw = $this->store->kvGet($cacheKey);
+                $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+                $remote = is_array($cached['reports'] ?? null)
+                    && time() - (int) ($cached['ts'] ?? 0) < 60
+                    ? $cached['reports']
+                    : null;
+                if ($remote === null) {
+                    $data = $this->control->fetchRemoteJson(
+                        rtrim($hub, '/').'/api/village/geo'
+                    );
+                    $remote = is_array($data['reports'] ?? null) ? $data['reports'] : [];
+                    $this->store->kvSet($cacheKey, json_encode(['ts' => time(), 'reports' => $remote]));
+                }
+                // Hub reports are authoritative — they override any
+                // stale local copies of the same slug.
+                $bySlug = [];
+                foreach (array_merge($reports, $remote) as $rep) {
+                    $bySlug[(string) ($rep['slug'] ?? '')] = $rep;
+                }
+                $reports = array_values(array_filter($bySlug, static fn ($s) => $s !== ''));
+            }
+        }
+
+        $out = [];
+        $seen = [];
+        foreach ($reports as $rep) {
+            $rslug = (string) ($rep['slug'] ?? '');
+            if ($rslug === '' || isset($seen[$rslug])) {
+                continue;
+            }
+            $seen[$rslug] = true;
+            $out[] = [
+                'slug' => $rslug,
+                'name' => (string) ($rep['name'] ?? 'Village'),
+                'theme' => (string) ($rep['theme'] ?? 'meadow'),
+                'geo' => ['x' => (int) ($rep['x'] ?? 0), 'y' => (int) ($rep['y'] ?? 0)],
+                'member_count' => (int) ($rep['member_count'] ?? 0),
+                'guild_count' => (int) ($rep['guild_count'] ?? 0),
+                'address' => (string) ($rep['address'] ?? ''),
+            ];
+        }
+
+        return $out;
     }
 
     /** @return array<string, array{ts: int, name?: string}> */
@@ -1712,6 +1800,20 @@ final class VillageApi
                 }
             }
         }
+        // Geo-report villages with a reachable address are valid tavern
+        // candidates even when the Control peer list is empty.
+        $have = [];
+        foreach ($candidates as $c) {
+            $have[(string) ($c['slug'] ?? '')] = true;
+        }
+        foreach ($this->geoReportVillages() as $g) {
+            $gslug = (string) ($g['slug'] ?? '');
+            if ($gslug !== '' && $gslug !== $slug && ! isset($have[$gslug])
+                && (string) ($g['address'] ?? '') !== '') {
+                $candidates[] = $g;
+                $have[$gslug] = true;
+            }
+        }
 
         // Score by tavern population proxy — aim for busy, not packed.
         $scored = [];
@@ -1785,7 +1887,8 @@ final class VillageApi
             return $this->ok(['village' => $slug, 'presence' => array_values($this->readPresence($slug))]);
         }
 
-        // Peer village: find its address via the atlas peer list.
+        // Peer village: find its address via the atlas peer list, then
+        // fall back to geo reports when the peer list is unavailable.
         $address = null;
         foreach ($this->fetchPeerVillages() as $p) {
             if (($p['slug'] ?? '') === $target) {
@@ -1793,7 +1896,15 @@ final class VillageApi
                 break;
             }
         }
-        if ($address === '' || $this->control === null) {
+        if (($address === null || $address === '') && $this->control !== null) {
+            foreach ($this->geoReportVillages() as $g) {
+                if (($g['slug'] ?? '') === $target) {
+                    $address = (string) ($g['address'] ?? '');
+                    break;
+                }
+            }
+        }
+        if (! is_string($address) || $address === '' || $this->control === null) {
             return $this->ok(['village' => $slug, 'presence' => []]);
         }
 

@@ -55,6 +55,29 @@ final class ControlClient
     }
 
     /**
+     * Liveness ping: tell the control server this node is alive so its
+     * `last_seen` stays inside the peers endpoint's 24h window. Nodes
+     * that never mesh-joined have no reputation token for /hello, so
+     * this unauthenticated address ping is their only heartbeat.
+     * Best-effort — failures are logged, never thrown.
+     */
+    public function markSeen(): bool
+    {
+        try {
+            $this->http->post("{$this->config->controlUrl}/api/p2p/seen", [
+                'json' => ['address' => $this->config->address],
+                'timeout' => 5,
+            ]);
+
+            return true;
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Node seen ping failed', ['error' => $e->getMessage()]);
+
+            return false;
+        }
+    }
+
+    /**
      * Forward a support ticket to the control server's public submit
      * endpoint. Best-effort — failures are logged, never thrown.
      *

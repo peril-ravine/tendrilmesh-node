@@ -834,3 +834,47 @@ test('village news feed records happenings for members only', function () {
         ->and($news['news'][0]['kind'])->toBe('member')
         ->and($news['news'][0]['text'])->toContain('mayor');
 });
+
+test('atlas keeps geo-report villages when the peer list is empty', function () {
+    // Control's peers endpoint can return nothing (stale last_seen,
+    // region filters) — the hub's geo reports must still populate
+    // the atlas so villages never "disappear".
+    $http = villageRoutedClient([
+        '/api/p2p/peers' => new Response(200, [], json_encode(['peers' => []])),
+        '/api/village/events' => new Response(201, [], '{"sent":0}'),
+    ]);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        defaultSite: 'thevillage.test',
+    );
+    $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
+
+    [$kernel, $store] = villageKernel($control);
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // A peer village reports its cell directly to the hub.
+    $rep = villageBody(villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"perilravine-com","name":"Perilous","geo":{"x":1,"y":0},'
+        .'"theme":"meadow","member_count":3,"address":"http://tpr.test:3100"}', null));
+    expect($rep['stored'] ?? null)->toBeTrue();
+
+    $stored = villageBody(villageCall($kernel, 'GET', '/api/village/geo', null, null));
+    $entry = collect($stored['reports'])->firstWhere('slug', 'perilravine-com');
+    expect($entry['member_count'] ?? null)->toBe(3)
+        ->and($entry['address'] ?? null)->toBe('http://tpr.test:3100');
+
+    $atlas = villageBody(villageCall($kernel, 'GET', '/api/village/atlas', null, null));
+    $peer = collect($atlas['villages'])->firstWhere('slug', 'perilravine-com');
+    expect($peer)->not->toBeNull()
+        ->and($peer['geo'])->toBe(['x' => 1, 'y' => 0])
+        ->and($peer['name'])->toBe('Perilous')
+        ->and($peer['member_count'])->toBe(3)
+        ->and($peer['address'])->toBe('http://tpr.test:3100');
+});
