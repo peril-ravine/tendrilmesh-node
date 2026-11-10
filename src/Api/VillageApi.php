@@ -1203,9 +1203,69 @@ final class VillageApi
     }
 
     /**
+     * Atlas cells in square-spiral order from the origin — the order
+     * the world "grows" as villages join, so the map expands as a
+     * compact spiral rather than a blocky ring scan.
+     *
+     * @return array<int, array{0: int, 1: int}>
+     */
+    private function spiralCells(int $maxRing = 14): array
+    {
+        $limit = (2 * $maxRing + 1) ** 2;
+        $cells = [[0, 0]];
+        $x = 0;
+        $y = 0;
+        // E, S, W, N — leg lengths grow 1,1,2,2,3,3,...
+        $dirs = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+        $dir = 0;
+        $step = 1;
+        while (count($cells) < $limit) {
+            for ($leg = 0; $leg < 2 && count($cells) < $limit; $leg++) {
+                for ($s = 0; $s < $step && count($cells) < $limit; $s++) {
+                    $x += $dirs[$dir][0];
+                    $y += $dirs[$dir][1];
+                    $cells[] = [$x, $y];
+                }
+                $dir = ($dir + 1) % 4;
+            }
+            $step++;
+        }
+
+        return $cells;
+    }
+
+    /**
+     * First spiral-ordered cell at least 3 Chebyshev units from every
+     * other village/claim, or null when the spiral is exhausted.
+     *
+     * @param  array<int, array{0: int, 1: int}>  $others
+     * @return array{0: int, 1: int}|null
+     */
+    private function firstFreeSpiralCell(array $others, int $maxRing = 14): ?array
+    {
+        foreach ($this->spiralCells($maxRing) as $c) {
+            $clear = true;
+            foreach ($others as $o) {
+                if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < 3) {
+                    $clear = false;
+                    break;
+                }
+            }
+            if ($clear) {
+                return $c;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Nearest atlas cell at least 3 Chebyshev units from every other
      * village (room for the rural ring), or null when the current cell
-     * already qualifies. Deterministic spiral search.
+     * already qualifies. Searches a spiral outward from the village's
+     * own cell — position-dependent, so two crowded villages can't
+     * lockstep onto the same escape cell the way a shared global
+     * ordering would.
      *
      * @param  array<int, array{0: int, 1: int}>  $others
      * @return array{0: int, 1: int}|null
@@ -1224,21 +1284,14 @@ final class VillageApi
         if ($clear($x, $y)) {
             return null;
         }
-        for ($ring = 1; $ring <= 10; $ring++) {
-            for ($dy = -$ring; $dy <= $ring; $dy++) {
-                for ($dx = -$ring; $dx <= $ring; $dx++) {
-                    if (max(abs($dx), abs($dy)) !== $ring) {
-                        continue;
-                    }
-                    $cx = $x + $dx;
-                    $cy = $y + $dy;
-                    if ($cx < -10 || $cx > 10 || $cy < -10 || $cy > 10) {
-                        continue;
-                    }
-                    if ($clear($cx, $cy)) {
-                        return [$cx, $cy];
-                    }
-                }
+        foreach ($this->spiralCells(12) as $o) {
+            $cx = $x + $o[0];
+            $cy = $y + $o[1];
+            if ($cx < -12 || $cx > 12 || $cy < -12 || $cy > 12) {
+                continue;
+            }
+            if ($clear($cx, $cy)) {
+                return [$cx, $cy];
             }
         }
 
@@ -1363,8 +1416,9 @@ final class VillageApi
 
     /**
      * Village provisioning: a new village asks the hub for a place to
-     * start. The hub picks the nearest unclaimed atlas cell with room
-     * for the village plus its rural ring, grows the world map to cover
+     * start. The hub picks the first free atlas cell in spiral order
+     * from the origin (room for the village plus its rural ring),
+     * grows the world map to cover
      * it, and returns the coordinates plus the local geography. Peer
      * nodes proxy this to the hub.
      */
@@ -1425,34 +1479,10 @@ final class VillageApi
             }
         }
 
-        // Nearest-to-origin cell at least 3 Chebyshev units from every
-        // village/claim — deterministic scan order.
-        $cell = null;
-        $candidates = [];
-        for ($d = 0; $d <= 12 && $cell === null; $d++) {
-            for ($y = -$d; $y <= $d; $y++) {
-                for ($x = -$d; $x <= $d; $x++) {
-                    if (max(abs($x), abs($y)) !== $d) {
-                        continue;
-                    }
-                    $candidates[] = [$x, $y];
-                }
-            }
-            foreach ($candidates as $c) {
-                $clear = true;
-                foreach ($others as $o) {
-                    if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < 3) {
-                        $clear = false;
-                        break;
-                    }
-                }
-                if ($clear) {
-                    $cell = $c;
-                    break;
-                }
-            }
-            $candidates = [];
-        }
+        // First spiral-ordered cell at least 3 Chebyshev units from
+        // every village/claim — the world grows outward from the
+        // center in a spiral as villages join.
+        $cell = $this->firstFreeSpiralCell($others);
         if ($cell === null) {
             return $this->error('No free atlas cells remain', 409);
         }
@@ -2247,22 +2277,17 @@ final class VillageApi
         mt_srand($seed);
         shuffle($slugs);
 
-        $candidates = [];
-        for ($d = 0; $d <= 14; $d++) {
-            for ($y = -$d; $y <= $d; $y++) {
-                for ($x = -$d; $x <= $d; $x++) {
-                    if (max(abs($x), abs($y)) === $d) {
-                        $candidates[] = [$x, $y];
-                    }
-                }
-            }
-        }
+        // Spiral order from the origin: reseeded villages repopulate
+        // the map as a compact growing spiral. Prefer the atlas's
+        // 3-cell rural-ring spacing, relaxing only when the spiral
+        // fragment is exhausted.
+        $candidates = $this->spiralCells(14);
 
         $out = [];
         $taken = [];
         foreach ($slugs as $slug) {
             $cell = null;
-            foreach ([4, 3, 2, 1] as $gap) {
+            foreach ([3, 2, 1] as $gap) {
                 foreach ($candidates as $c) {
                     $clear = true;
                     foreach ($taken as $t) {

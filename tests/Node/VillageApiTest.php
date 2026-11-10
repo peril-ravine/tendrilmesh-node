@@ -532,8 +532,8 @@ test('admin sets geo coordinates; atlas lists self and peer villages', function 
     $atlas = villageBody(villageCall($kernel, 'GET', '/api/village/atlas', null, null));
     $self = collect($atlas['villages'])->firstWhere('self', true);
     // Auto-spacing: the peer at (1,0) is within the rural-ring clearance,
-    // so self is nudged to the nearest free cell (-2,1).
-    expect($self['geo'])->toBe(['x' => -2, 'y' => 1]);
+    // so self is nudged to the nearest free cell in spiral order (0,3).
+    expect($self['geo'])->toBe(['x' => 0, 'y' => 3]);
     $peer = collect($atlas['villages'])->firstWhere('slug', 'perilravine-com');
     expect($peer['geo'])->toBe(['x' => 1, 'y' => 0])
         ->and($peer['address'])->toBe('http://tpr.test:3100');
@@ -796,11 +796,12 @@ test('geomap reseed repositions every known village under a fresh seed', functio
         ->and($ok['seed'])->toBe(12345)
         ->and($ok['villages'])->toHaveKeys(['thevillage-test', 'peer-village']);
 
-    // Villages land on distinct, well-separated cells.
+    // Villages land on distinct cells at the atlas's rural-ring
+    // spacing, packed in spiral order from the origin.
     $a = $ok['villages']['thevillage-test'];
     $b = $ok['villages']['peer-village'];
     expect(max(abs($a['x'] - $b['x']), abs($a['y'] - $b['y'])))
-        ->toBeGreaterThanOrEqual(4);
+        ->toBeGreaterThanOrEqual(3);
 
     // World terrain carries the new seed; the hub village adopted
     // its assigned cell in config.
