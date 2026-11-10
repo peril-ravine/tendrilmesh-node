@@ -102,6 +102,7 @@ final class VillageApi
             $rest === 'world' => $this->world($method, $query),
             $rest === 'positions' => $this->positions($method, $query, $input, $actor),
             $rest === 'provision' => $this->provision($method, $query, $input, $actor),
+            $rest === 'geo' => $this->geoReport($method, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
             preg_match('#^vouches/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolveVouch($method, (int) $m[1], $input, $actor),
@@ -1106,6 +1107,15 @@ final class VillageApi
             $villages[0] = $self;
         }
 
+        // Report this village's atlas position to the hub (throttled)
+        // so provisioning never calls peers synchronously.
+        $this->reportGeoToHub(
+            $slug,
+            (string) $village['name'],
+            (int) $self['geo']['x'],
+            (int) $self['geo']['y']
+        );
+
         // World bounds: village cells plus a rural margin on every side.
         $minX = PHP_INT_MAX;
         $maxX = PHP_INT_MIN;
@@ -1327,18 +1337,18 @@ final class VillageApi
             return $this->error('Method not allowed', 405);
         }
 
-        // Occupied cells: every known village plus outstanding claims.
+        // Occupied cells: every known village (self + geo reports from
+        // peers) plus outstanding provisioning claims. Geo reports are
+        // pushed by nodes — no synchronous peer calls, which could
+        // deadlock against single-threaded dev servers.
         $others = [];
         $village = $this->village($query);
         if ($village !== null) {
             $cfg = $this->villageConfig((string) $village['slug']);
             $others[] = [(int) ($cfg['geo_x'] ?? 0), (int) ($cfg['geo_y'] ?? 0)];
         }
-        if ($this->control !== null) {
-            foreach ($this->fetchPeerVillages() as $p) {
-                $g = $p['geo'] ?? [];
-                $others[] = [(int) ($g['x'] ?? 0), (int) ($g['y'] ?? 0)];
-            }
+        foreach ($this->readGeoReports() as $rep) {
+            $others[] = [(int) $rep['x'], (int) $rep['y']];
         }
         $claims = $this->readClaims();
         foreach (array_keys($claims) as $ck) {
@@ -1416,6 +1426,111 @@ final class VillageApi
             ],
             'claimed' => $method === 'POST',
         ]);
+    }
+
+    /**
+     * Geo reports: nodes push their village's atlas position to the hub
+     * so provisioning never has to call peers synchronously. POST on a
+     * peer forwards to the hub; the hub persists by slug.
+     */
+    private function geoReport(string $method, array $input, ?array $actor): array
+    {
+        if ($method === 'GET') {
+            return $this->ok(['reports' => $this->readGeoReports()]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $slug = mb_substr((string) ($input['slug'] ?? ''), 0, 80);
+        $gx = (int) ($input['geo']['x'] ?? $input['x'] ?? 0);
+        $gy = (int) ($input['geo']['y'] ?? $input['y'] ?? 0);
+        if ($slug === '') {
+            return $this->error('slug is required', 422);
+        }
+
+        if (! $this->isHub() && $this->control !== null) {
+            $hub = $this->config->villageHubUrl;
+            $this->control->postRemoteJson(
+                rtrim((string) $hub, '/').'/api/village/geo',
+                ['slug' => $slug, 'name' => (string) ($input['name'] ?? ''),
+                    'geo' => ['x' => $gx, 'y' => $gy],
+                    'source' => (string) ($input['source'] ?? 'node')]
+            );
+
+            return $this->ok(['forwarded' => true]);
+        }
+
+        $reports = $this->readGeoReportsRaw();
+        $reports[$slug] = [
+            'name' => mb_substr((string) ($input['name'] ?? ''), 0, 80),
+            'x' => $gx,
+            'y' => $gy,
+            'ts' => time(),
+        ];
+        $this->store->kvSet('village_geo_reports', json_encode($reports));
+
+        return $this->ok(['stored' => true]);
+    }
+
+    /** Push this village's geo to the hub, at most every 5 minutes
+     * unless the cell changed. Best-effort — never blocks atlas. */
+    private function reportGeoToHub(string $slug, string $name, int $gx, int $gy): void
+    {
+        if ($this->isHub() || $this->control === null) {
+            return;
+        }
+        $hub = $this->config->villageHubUrl;
+        if (! is_string($hub) || $hub === '') {
+            return;
+        }
+        $cacheKey = 'village_geo_reported';
+        $raw = $this->store->kvGet($cacheKey);
+        $last = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (($last['x'] ?? null) === $gx && ($last['y'] ?? null) === $gy
+            && time() - (int) ($last['ts'] ?? 0) < 300) {
+            return;
+        }
+        $resp = $this->control->postRemoteJson(
+            rtrim($hub, '/').'/api/village/geo',
+            ['slug' => $slug, 'name' => $name,
+                'geo' => ['x' => $gx, 'y' => $gy], 'source' => 'atlas']
+        );
+        if ($resp !== []) {
+            $this->store->kvSet($cacheKey, json_encode(['x' => $gx, 'y' => $gy, 'ts' => time()]));
+        }
+    }
+
+    /** True when this node IS the configured village hub. */
+    private function isHub(): bool
+    {
+        $hub = $this->config->villageHubUrl;
+
+        return ! is_string($hub) || $hub === ''
+            || rtrim($hub, '/') === rtrim((string) $this->config->address, '/');
+    }
+
+    /** Fresh geo reports (under 30 days), values only. */
+    private function readGeoReports(): array
+    {
+        $cut = time() - 30 * 86400;
+        $out = [];
+        foreach ($this->readGeoReportsRaw() as $slug => $rep) {
+            if ((int) ($rep['ts'] ?? 0) > $cut) {
+                $out[] = ['slug' => (string) $slug] + $rep;
+            }
+        }
+
+        return $out;
+    }
+
+    /** @return array<string, array<string, mixed>> */
+    private function readGeoReportsRaw(): array
+    {
+        $raw = $this->store->kvGet('village_geo_reports');
+        $reports = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($reports) ? $reports : [];
     }
 
     /** @return array<string, array{ts: int, name?: string}> */
