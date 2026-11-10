@@ -688,6 +688,7 @@ final class VillageApi
             'y' => (float) ($input['y'] ?? 0),
             'z' => (float) ($input['z'] ?? 0),
             'ry' => (float) ($input['ry'] ?? 0),
+            'theme' => is_string($input['theme'] ?? null) ? $input['theme'] : null,
             'ts' => time(),
         ];
 
