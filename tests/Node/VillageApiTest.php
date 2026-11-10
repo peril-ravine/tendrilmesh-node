@@ -771,3 +771,48 @@ test('vitals track construction: reported buildings build slowly before earning 
     // Tavern is never tracked — always done.
     expect($v['construction'])->not->toHaveKey('tavern');
 });
+
+test('geomap reseed repositions every known village under a fresh seed', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // A peer village reports its position to the hub.
+    villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"peer-village","name":"Peer Village","geo":{"x":3,"y":3}}', null);
+
+    $member = villageRegister($kernel, 'Reeve', 'reeve@example.com');
+    $pleb = villageRegister($kernel, 'Pleb', 'pleb2@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+
+    // Non-admin denied; missing confirmation rejected.
+    expect(villageCall($kernel, 'POST', '/api/village/reseed',
+        '{"confirm":"reseed-world","seed":12345}', $pleb['token'])->status)->toBe(403);
+    expect(villageCall($kernel, 'POST', '/api/village/reseed',
+        '{"seed":12345}', $member['token'])->status)->toBe(422);
+
+    $ok = villageBody(villageCall($kernel, 'POST', '/api/village/reseed',
+        '{"confirm":"reseed-world","seed":12345}', $member['token']));
+    expect($ok['reseeded'])->toBeTrue()
+        ->and($ok['seed'])->toBe(12345)
+        ->and($ok['villages'])->toHaveKeys(['thevillage-test', 'peer-village']);
+
+    // Villages land on distinct, well-separated cells.
+    $a = $ok['villages']['thevillage-test'];
+    $b = $ok['villages']['peer-village'];
+    expect(max(abs($a['x'] - $b['x']), abs($a['y'] - $b['y'])))
+        ->toBeGreaterThanOrEqual(4);
+
+    // World terrain carries the new seed; the hub village adopted
+    // its assigned cell in config.
+    $world = villageBody(villageCall($kernel, 'GET', '/api/village/world', null, null));
+    expect($world['seed'])->toBe(12345);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    expect($info['geo']['x'])->toBe($a['x'])
+        ->and($info['geo']['y'])->toBe($a['y']);
+
+    // A stale peer report is answered with the assigned cell.
+    $rep = villageBody(villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"peer-village","name":"Peer Village","geo":{"x":3,"y":3}}', null));
+    expect($rep['relocate']['x'])->toBe($b['x'])
+        ->and($rep['relocate']['y'])->toBe($b['y']);
+});

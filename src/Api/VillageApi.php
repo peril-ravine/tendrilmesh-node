@@ -112,6 +112,7 @@ final class VillageApi
             preg_match('#^trade/(\d+)/(accept|deny)$#', $rest, $m) === 1 => $this->resolveTrade($method, (int) $m[1], $m[2], $query, $actor),
             $rest === 'roads' => $this->roads($method, $query, $input, $actor),
             $rest === 'reset' => $this->resetWorld($method, $input, $actor),
+            $rest === 'reseed' => $this->reseedWorld($method, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
@@ -1383,6 +1384,12 @@ final class VillageApi
                 $others[] = $xy;
             }
         }
+        // Reseed assignments reserve cells until peers re-report.
+        foreach ($this->readGeoAssignments() as $a) {
+            if (isset($a['x'], $a['y'])) {
+                $others[] = [(int) $a['x'], (int) $a['y']];
+            }
+        }
 
         // Nearest-to-origin cell at least 3 Chebyshev units from every
         // village/claim — deterministic scan order.
@@ -1487,6 +1494,21 @@ final class VillageApi
             return $this->ok(['forwarded' => true]);
         }
 
+        // After a geomap reseed the hub's assignment is authoritative:
+        // store the assigned cell and tell the node to relocate when
+        // its reported position differs.
+        $assign = $this->readGeoAssignments();
+        $relocate = null;
+        if (isset($assign[$slug]) && is_array($assign[$slug])) {
+            $ax = (int) ($assign[$slug]['x'] ?? $gx);
+            $ay = (int) ($assign[$slug]['y'] ?? $gy);
+            if ($ax !== $gx || $ay !== $gy) {
+                $relocate = ['x' => $ax, 'y' => $ay];
+            }
+            $gx = $ax;
+            $gy = $ay;
+        }
+
         $reports = $this->readGeoReportsRaw();
         $reports[$slug] = [
             'name' => mb_substr((string) ($input['name'] ?? ''), 0, 80),
@@ -1496,7 +1518,8 @@ final class VillageApi
         ];
         $this->store->kvSet('village_geo_reports', json_encode($reports));
 
-        return $this->ok(['stored' => true]);
+        return $this->ok(['stored' => true]
+            + ($relocate !== null ? ['relocate' => $relocate] : []));
     }
 
     /** Push this village's geo to the hub, at most every 5 minutes
@@ -1522,6 +1545,22 @@ final class VillageApi
             ['slug' => $slug, 'name' => $name,
                 'geo' => ['x' => $gx, 'y' => $gy], 'source' => 'atlas']
         );
+        // The hub may answer with a reseed assignment — adopt it as
+        // this village's new atlas cell.
+        $relocate = $resp['relocate'] ?? null;
+        if (is_array($relocate)) {
+            $rx = max(-12, min(12, (int) ($relocate['x'] ?? $gx)));
+            $ry = max(-12, min(12, (int) ($relocate['y'] ?? $gy)));
+            if ($rx !== $gx || $ry !== $gy) {
+                $cfg = $this->villageConfig($slug);
+                $cfg['geo_x'] = $rx;
+                $cfg['geo_y'] = $ry;
+                $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+                $gx = $rx;
+                $gy = $ry;
+                $this->broadcastVillageUpdate('config', ['village' => $slug]);
+            }
+        }
         if ($resp !== []) {
             $this->store->kvSet($cacheKey, json_encode(['x' => $gx, 'y' => $gy, 'ts' => time()]));
         }
@@ -1942,6 +1981,25 @@ final class VillageApi
 
         $cleared = ['world'];
         $this->store->kvSet('village_world_v1', '');
+        $cleared = array_merge($cleared, $this->clearEphemeralWorldState());
+
+        $this->broadcastVillageUpdate('config', [
+            'village' => $this->defaultSlug(), 'reset' => true,
+        ]);
+
+        return $this->ok(['reset' => true, 'cleared' => $cleared]);
+    }
+
+    /**
+     * Clear per-village explored maps/trade offers plus world-level
+     * roads, positions and geo reports. Shared by [resetWorld] and
+     * [reseedWorld]. Returns the kv keys that were cleared.
+     *
+     * @return array<int, string>
+     */
+    private function clearEphemeralWorldState(): array
+    {
+        $cleared = [];
         foreach ($this->store->villages() as $v) {
             $slug = (string) $v['slug'];
             foreach (['village_explored_', 'village_trade_'] as $prefix) {
@@ -1961,11 +2019,158 @@ final class VillageApi
             }
         }
 
+        return $cleared;
+    }
+
+    /**
+     * Regenerate the master geomap from scratch: a fresh terrain seed
+     * and every known village repositioned onto a new deterministic
+     * layout. Peer nodes adopt their assigned cell on their next geo
+     * report (the hub answers with `relocate`). Also clears roads,
+     * positions, explored maps and trade offers — a truly fresh map.
+     * `bin/node village:reseed` wraps this for the hub operator.
+     */
+    private function reseedWorld(string $method, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may reseed the geomap.', 403);
+        }
+        if (($input['confirm'] ?? '') !== 'reseed-world') {
+            return $this->error('Confirmation required: send {"confirm":"reseed-world"}', 422);
+        }
+
+        if (! $this->isHub() && $this->control !== null) {
+            $hub = $this->config->villageHubUrl;
+            $resp = $this->control->postRemoteJson(
+                rtrim((string) $hub, '/').'/api/village/reseed', $input);
+
+            return $resp !== []
+                ? $this->ok($resp + ['hub' => true])
+                : $this->error('Village hub unavailable', 502);
+        }
+
+        $seedOpt = $input['seed'] ?? null;
+        $world = new WorldMap($this->store);
+        $newSeed = $world->regenerate(is_numeric($seedOpt) ? (int) $seedOpt : null);
+
+        // Every village the hub knows: itself plus geo reports pushed
+        // by peers. Claims carry no slug and are released below.
+        $villages = [];
+        $selfSlug = $this->defaultSlug();
+        $selfVillage = $this->store->villageBySlug($selfSlug);
+        if ($selfVillage !== null) {
+            $villages[$selfSlug] = (string) $selfVillage['name'];
+        }
+        foreach ($this->readGeoReportsRaw() as $slug => $rep) {
+            $villages[(string) $slug] = (string) ($rep['name'] ?? $slug);
+        }
+
+        $assignments = $this->assignGeoCells(array_keys($villages), $newSeed);
+        $placed = [];
+        $map = [];
+        foreach ($villages as $slug => $name) {
+            [$x, $y] = $assignments[$slug];
+            $placed[$slug] = ['x' => $x, 'y' => $y, 'name' => $name];
+            $map[$slug] = ['x' => $x, 'y' => $y, 'name' => $name, 'ts' => time()];
+        }
+        $this->store->kvSet('village_geo_assignments', json_encode($map));
+
+        // The hub's own village adopts its cell immediately; peers
+        // adopt theirs via the relocate response to their next report.
+        if ($selfVillage !== null && isset($assignments[$selfSlug])) {
+            $cfg = $this->villageConfig($selfSlug);
+            $cfg['geo_x'] = $assignments[$selfSlug][0];
+            $cfg['geo_y'] = $assignments[$selfSlug][1];
+            $this->store->kvSet('village_cfg_'.$selfSlug, json_encode($cfg));
+        }
+
+        $cleared = $this->clearEphemeralWorldState();
+        foreach (['village_claims', 'village_world_remote'] as $key) {
+            if ($this->store->kvGet($key) !== null) {
+                $this->store->kvSet($key, '');
+                $cleared[] = $key;
+            }
+        }
+
         $this->broadcastVillageUpdate('config', [
-            'village' => $this->defaultSlug(), 'reset' => true,
+            'village' => $selfSlug, 'reset' => true, 'reseeded' => true,
         ]);
 
-        return $this->ok(['reset' => true, 'cleared' => $cleared]);
+        return $this->ok([
+            'reseeded' => true,
+            'seed' => $newSeed,
+            'radius' => $world->radius(),
+            'villages' => $placed,
+            'cleared' => $cleared,
+        ]);
+    }
+
+    /**
+     * Deterministic village layout for a reseed: slugs are shuffled by
+     * the new world seed, then each takes the first atlas cell (scan
+     * order from the origin) at least 4 Chebyshev units from every
+     * already-placed village — roomy separation for rural rings.
+     *
+     * @param  array<int, string>  $slugs
+     * @return array<string, array{0: int, 1: int}>
+     */
+    private function assignGeoCells(array $slugs, int $seed): array
+    {
+        usort($slugs, static fn (string $a, string $b) => $a <=> $b);
+        mt_srand($seed);
+        shuffle($slugs);
+
+        $candidates = [];
+        for ($d = 0; $d <= 14; $d++) {
+            for ($y = -$d; $y <= $d; $y++) {
+                for ($x = -$d; $x <= $d; $x++) {
+                    if (max(abs($x), abs($y)) === $d) {
+                        $candidates[] = [$x, $y];
+                    }
+                }
+            }
+        }
+
+        $out = [];
+        $taken = [];
+        foreach ($slugs as $slug) {
+            $cell = null;
+            foreach ([4, 3, 2, 1] as $gap) {
+                foreach ($candidates as $c) {
+                    $clear = true;
+                    foreach ($taken as $t) {
+                        if (max(abs($c[0] - $t[0]), abs($c[1] - $t[1])) < $gap) {
+                            $clear = false;
+                            break;
+                        }
+                    }
+                    if ($clear) {
+                        $cell = $c;
+                        break;
+                    }
+                }
+                if ($cell !== null) {
+                    break;
+                }
+            }
+            $cell ??= [0, 0];
+            $out[$slug] = $cell;
+            $taken[] = $cell;
+        }
+
+        return $out;
+    }
+
+    /** @return array<string, array{x: int, y: int, name?: string, ts?: int}> */
+    private function readGeoAssignments(): array
+    {
+        $raw = $this->store->kvGet('village_geo_assignments');
+        $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($map) ? $map : [];
     }
 
     /** Flush queued village events to Control at most every 10s. */

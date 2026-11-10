@@ -28,6 +28,9 @@ class WorldMap
 
     private int $radius = self::RADIUS;
 
+    /** Active terrain seed — SEED by default, replaced on regenerate(). */
+    private int $seed = self::SEED;
+
     public function __construct(private readonly ContentStore $store) {}
 
     /**
@@ -41,7 +44,7 @@ class WorldMap
         $r = $this->radius();
 
         return [
-            'seed' => self::SEED,
+            'seed' => $this->seed,
             'radius' => $r,
             'cells' => $cells,
             'min_x' => -$r - 2,
@@ -57,6 +60,21 @@ class WorldMap
         $this->cells();
 
         return $this->radius;
+    }
+
+    /**
+     * Regenerate the whole map under a fresh seed (random when none is
+     * given) at base radius. Existing cells are discarded — callers
+     * repositioning villages must do so explicitly afterwards.
+     */
+    public function regenerate(?int $seed = null): int
+    {
+        $this->seed = $seed ?? random_int(1, 2_000_000_000);
+        $this->radius = self::RADIUS;
+        $this->cells = null;
+        $this->generate();
+
+        return $this->seed;
     }
 
     /** Terrain id for an atlas cell ('meadow' off-grid). */
@@ -135,7 +153,7 @@ class WorldMap
                         continue;
                     }
                     $score = $this->elevation($nx, $ny)
-                        + $this->hash($nx, $ny, self::SEED + 9) * 0.02;
+                        + $this->hash($nx, $ny, $this->seed + 9) * 0.02;
                     if ($score < $bestE) {
                         $bestE = $score;
                         $best = [$nx, $ny];
@@ -178,7 +196,8 @@ class WorldMap
         }
         $raw = $this->store->kvGet(self::KV_KEY);
         $saved = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
-        if (is_array($saved) && ($saved['seed'] ?? null) === self::SEED && is_array($saved['cells'] ?? null)) {
+        if (is_array($saved) && is_int($saved['seed'] ?? null) && is_array($saved['cells'] ?? null)) {
+            $this->seed = (int) $saved['seed'];
             $this->radius = max(self::RADIUS, (int) ($saved['radius'] ?? self::RADIUS));
 
             return $this->cells = $saved['cells'];
@@ -190,7 +209,7 @@ class WorldMap
     private function persist(): void
     {
         $this->store->kvSet(self::KV_KEY, json_encode([
-            'seed' => self::SEED,
+            'seed' => $this->seed,
             'radius' => $this->radius,
             'cells' => $this->cells,
         ]));
@@ -245,7 +264,7 @@ class WorldMap
                     if (! isset($elev[$nk]) || $cells[$nk] === 'river') {
                         continue;
                     }
-                    $score = $elev[$nk] + $this->hash($nx, $ny, self::SEED + 9) * 0.02;
+                    $score = $elev[$nk] + $this->hash($nx, $ny, $this->seed + 9) * 0.02;
                     if ($score < $bestE) {
                         $bestE = $score;
                         $best = [$nx, $ny];
@@ -258,6 +277,7 @@ class WorldMap
             }
         }
 
+        $this->cells = $cells;
         $this->persist();
 
         return $cells;
@@ -266,15 +286,15 @@ class WorldMap
     /** Combined elevation noise in [0,1]. */
     private function elevation(int $x, int $y): float
     {
-        return $this->vnoise($x, $y, self::SEED, 5.0) * 0.65
-            + $this->vnoise($x, $y, self::SEED + 1, 2.5) * 0.35;
+        return $this->vnoise($x, $y, $this->seed, 5.0) * 0.65
+            + $this->vnoise($x, $y, $this->seed + 1, 2.5) * 0.35;
     }
 
     /** Combined moisture noise in [0,1]. */
     private function moisture(int $x, int $y): float
     {
-        return $this->vnoise($x, $y, self::SEED + 2, 5.0) * 0.6
-            + $this->vnoise($x, $y, self::SEED + 3, 2.5) * 0.4;
+        return $this->vnoise($x, $y, $this->seed + 2, 5.0) * 0.6
+            + $this->vnoise($x, $y, $this->seed + 3, 2.5) * 0.4;
     }
 
     /** Biome classification from elevation + moisture. */
