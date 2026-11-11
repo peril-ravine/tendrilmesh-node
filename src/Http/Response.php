@@ -9,12 +9,16 @@ namespace Trellis\Node\Http;
  */
 final class Response
 {
+    /**
+     * @param  array<string, string>  $headers
+     */
     private function __construct(
         public readonly int $status,
         public readonly string $contentType,
         public readonly ?string $body,
         public readonly ?string $filePath,
         public readonly bool $headOnly = false,
+        public readonly array $headers = [],
     ) {}
 
     /**
@@ -30,15 +34,21 @@ final class Response
         return new self(200, $contentType, null, $path, $headOnly);
     }
 
-    public static function html(string $html, int $status = 200, bool $headOnly = false): self
+    /**
+     * @param  array<string, string>  $headers
+     */
+    public static function html(string $html, int $status = 200, bool $headOnly = false, array $headers = []): self
     {
-        return new self($status, 'text/html; charset=utf-8', $html, null, $headOnly);
+        return new self($status, 'text/html; charset=utf-8', $html, null, $headOnly, $headers);
     }
 
     public function send(): void
     {
         http_response_code($this->status);
         header("Content-Type: {$this->contentType}");
+        foreach ($this->headers as $name => $value) {
+            header("{$name}: {$value}");
+        }
         $this->sendCorsHeaders();
 
         if ($this->filePath !== null) {

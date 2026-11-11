@@ -88,6 +88,7 @@ final class VillageApi
 
         return match (true) {
             $rest === 'info' => $this->info($method, $query),
+            $rest === 'overview' => $this->overview($method, $query),
             $rest === 'members' => $this->members($method, $query),
             $rest === 'me' => $this->me($method, $query, $actor),
             $rest === 'join' => $this->join($method, $input, $actor),
@@ -97,12 +98,17 @@ final class VillageApi
             $rest === 'events' => $this->events($method, $query, $input, $actor),
             $rest === 'news' => $this->news($method, $query, $actor),
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
+            preg_match('#^resources/(\d+)/(claim|release|remove)$#', $rest, $m) === 1 => $this->resourceAction($method, (int) $m[1], $m[2], $query, $actor),
             $rest === 'guild' => $this->guild($method, $query, $input, $actor),
             $rest === 'guilds' => $this->guilds($method, $query, $input, $actor),
+            $rest === 'guild-fund' => $this->guildFund($method, $query, $input, $actor),
+            $rest === 'guild-quest' => $this->guildQuest($method, $query, $input, $actor),
             preg_match('#^guilds/(\d+)/(accept|decline|invite|leave)$#', $rest, $m) === 1 => $this->guildAction($method, (int) $m[1], $m[2], $query, $input, $actor),
             $rest === 'vouches' || $rest === 'vouch' => $this->vouches($method, $rest, $query, $input, $actor),
             $rest === 'presence' => $this->presence($method, $query, $input, $actor),
             $rest === 'config' => $this->config($method, $query, $input, $actor),
+            $rest === 'host' => $this->host($method, $query, $input, $actor),
+            $rest === 'invite' => $this->invite($method, $query, $input, $actor),
             $rest === 'prefs' => $this->prefs($method, $query, $input, $actor),
             $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
             $rest === 'atlas' => $this->atlas($method, $query),
@@ -112,8 +118,13 @@ final class VillageApi
             $rest === 'provision' => $this->provision($method, $query, $input, $actor),
             $rest === 'explored' => $this->explored($method, $query, $input, $actor),
             $rest === 'trade' => $this->trade($method, $query, $input, $actor),
-            preg_match('#^trade/(\d+)/(accept|deny)$#', $rest, $m) === 1 => $this->resolveTrade($method, (int) $m[1], $m[2], $query, $actor),
+            $rest === 'trade-policy' => $this->tradePolicy($method, $query, $input, $actor),
+            $rest === 'aid' => $this->aid($method, $query, $input, $actor),
+            $rest === 'trust' => $this->trust($method, $query, $actor),
+            preg_match('#^trade/(\d+)/(accept|deny)$#', $rest, $m) === 1 => $this->resolveTrade($method, (int) $m[1], $m[2], $query, $input, $actor),
             $rest === 'roads' => $this->roads($method, $query, $input, $actor),
+            $rest === 'nodes' => $this->nodes($method, $query),
+            $rest === 'nodes/harvest' => $this->nodeHarvest($method, $input),
             $rest === 'reset' => $this->resetWorld($method, $input, $actor),
             $rest === 'reseed' => $this->reseedWorld($method, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
@@ -161,6 +172,14 @@ final class VillageApi
                     'A trust-based community built on reputation and neighborly vouching.',
                     "Be honest. Honor your word. Uplift your neighbors.\nBad faith is remembered; trust is earned."
                 );
+                // A village that nobody has chosen to host yet is
+                // dormant — it springs to life when an admin flips the
+                // hosting toggle (which also makes them mayor).
+                $cfg = $this->villageConfig($slug);
+                if (! isset($cfg['hosted'])) {
+                    $cfg['hosted'] = false;
+                    $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+                }
                 $village = $this->store->villageBySlug($slug);
                 assert($village !== null);
 
@@ -215,9 +234,124 @@ final class VillageApi
             'guild_count' => count($this->store->guildListings((int) $village['id']))
                 + $this->store->countActiveGuilds((int) $village['id']),
             'construction' => $this->unfinishedConstruction((string) $village['slug']),
+            // Snapshot (no tick) so peer nodes can render this
+            // village's want — same sanitized shape geo reports carry.
+            'vitals' => $this->sanitizeVitals(
+                $this->vitalsState((string) $village['slug'])),
             'roles' => $counts,
             'spaces' => ['bulletin_board', 'hall', 'commons', 'guild_hall'],
         ]);
+    }
+
+    /**
+     * Public village-world digest for visitors without an account: every
+     * known village (name, theme, geo, members, live population), the
+     * road network, and construction in progress. No member identities
+     * or private state — safe to show on the public map and tavern.
+     */
+    private function overview(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+
+        $cacheKey = 'village_overview_'.$slug;
+        $raw = $this->store->kvGet($cacheKey);
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (is_array($cached) && isset($cached['villages'])
+            && time() - (int) ($cached['ts'] ?? 0) < 60) {
+            unset($cached['ts']);
+
+            return $this->ok($cached);
+        }
+
+        $cfg = $this->villageConfig($slug);
+        $villages = [];
+        $seen = [];
+
+        $members = $this->store->villageMembers((int) $village['id']);
+        $villages[] = [
+            'slug' => $slug,
+            'name' => (string) $village['name'],
+            'theme' => (string) ($cfg['theme'] ?? 'meadow'),
+            'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
+            'member_count' => count($members),
+            'guild_count' => count($this->store->guildListings((int) $village['id']))
+                + $this->store->countActiveGuilds((int) $village['id']),
+            'population' => count($this->readPresence($slug)),
+            'construction' => $this->unfinishedConstruction($slug),
+            'hosted' => $this->villageHosted($slug),
+            'self' => true,
+        ];
+        $seen[$slug] = true;
+
+        // Remote villages ride in on geo reports — already the public,
+        // sanitized shape (no member identities).
+        $remotePresence = 0;
+        foreach ($this->geoReportVillages() as $g) {
+            $gslug = (string) ($g['slug'] ?? '');
+            if ($gslug === '' || isset($seen[$gslug])) {
+                continue;
+            }
+            $seen[$gslug] = true;
+            $pop = null;
+            if ($remotePresence < 8
+                && (string) ($g['address'] ?? '') !== ''
+                && $this->control !== null) {
+                $pop = $this->tavernPopulation($g);
+                $remotePresence++;
+            }
+            $villages[] = [
+                'slug' => $gslug,
+                'name' => (string) ($g['name'] ?? 'Village'),
+                'theme' => (string) ($g['theme'] ?? 'meadow'),
+                'geo' => is_array($g['geo'] ?? null) ? $g['geo'] : ['x' => 0, 'y' => 0],
+                'member_count' => (int) ($g['member_count'] ?? 0),
+                'guild_count' => (int) ($g['guild_count'] ?? 0),
+                'population' => $pop,
+                'construction' => [],
+                'self' => false,
+            ];
+        }
+
+        $roads = [];
+        $completed = 0;
+        foreach ($this->readRoads() as $r) {
+            $progress = (float) ($r['progress'] ?? 0);
+            if ($progress >= 1.0) {
+                $completed++;
+            }
+            $va = $this->villageAtGeo((int) ($r['a']['x'] ?? 0), (int) ($r['a']['y'] ?? 0));
+            $vb = $this->villageAtGeo((int) ($r['b']['x'] ?? 0), (int) ($r['b']['y'] ?? 0));
+            $roads[] = [
+                'a' => $va['name'] ?? 'the wilds',
+                'b' => $vb['name'] ?? 'the wilds',
+                'progress' => round($progress, 3),
+            ];
+        }
+
+        $body = [
+            'villages' => $villages,
+            'roads' => $roads,
+            'roads_completed' => $completed,
+            'totals' => [
+                'villages' => count($villages),
+                'members' => array_sum(array_map(
+                    static fn (array $v) => (int) $v['member_count'], $villages)),
+                'people_now' => array_sum(array_map(
+                    static fn (array $v) => (int) ($v['population'] ?? 0), $villages)),
+            ],
+        ];
+        $this->store->kvSet($cacheKey,
+            json_encode(['ts' => time()] + $body));
+
+        return $this->ok($body);
     }
 
     /** @return array{status: int, body: mixed} */
@@ -326,6 +460,15 @@ final class VillageApi
             isset($input['message']) && is_string($input['message'])
                 ? trim($input['message']) : null
         );
+        if ($existing === null) {
+            // Petitions are hall business — pin them to the notice
+            // wall so villagers see who wants in without polling.
+            $this->store->createVillageEvent((int) $village['id'],
+                (int) $actor['user_id'],
+                ($actor['name'] ?? 'A stranger').' petitions to join',
+                'Waiting on an elder\'s answer at the hall.',
+                'hall', null);
+        }
         $this->broadcastVillageUpdate('petition', [
             'village' => $village['slug'],
             'petition' => $petition,
@@ -409,9 +552,17 @@ final class VillageApi
                 'role' => $member['role'],
             ]);
             $this->recordNews($slug, 'member', "$who joined the village.");
+            $this->store->createVillageEvent($villageId, (int) $actor['user_id'],
+                "$who joins the village",
+                'The petition was approved — welcome, neighbour.',
+                'hall', null);
         } else {
             $this->recordNews($slug, 'petition',
                 "$who's petition to join was denied.");
+            $this->store->createVillageEvent($villageId, (int) $actor['user_id'],
+                "$who's petition was denied",
+                'The village closed its doors to this petitioner.',
+                'hall', null);
         }
         $this->broadcastVillageUpdate('petition_resolved', [
             'village' => $slug,
@@ -518,9 +669,21 @@ final class VillageApi
         $villageId = $village !== null ? (int) $village['id'] : null;
 
         if ($method === 'GET') {
+            // Members see the whole commons — claimed listings stay
+            // visible so nobody double-books a shared item. Anonymous
+            // readers only get the open shelf.
+            $rows = $this->store->villageResources($villageId, null);
+            if ($actor === null) {
+                $rows = array_values(array_filter($rows,
+                    static fn (array $r) => ($r['status'] ?? '') === 'published'));
+            } else {
+                $rows = array_values(array_filter($rows,
+                    static fn (array $r) => ($r['status'] ?? '') !== 'removed'));
+            }
+
             return $this->ok([
                 'village' => $village['slug'] ?? null,
-                'resources' => $this->store->villageResources($villageId, $this->isAdmin($actor) ? null : 'published'),
+                'resources' => $rows,
             ]);
         }
 
@@ -563,6 +726,96 @@ final class VillageApi
         $this->broadcastVillageUpdate('resource', ['resource' => $resource]);
 
         return $this->ok(['resource' => $resource], 201);
+    }
+
+    /**
+     * Commons lifecycle: claim marks a listing taken (first come,
+     * first served — the shelf shows who holds it), release returns
+     * it, remove pulls it (author or elder+).
+     */
+    private function resourceAction(string $method, int $id, string $action,
+        array $query, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $vid = (int) $village['id'];
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $resource = $this->store->villageResource($id);
+        if ($resource === null
+            || ($resource['status'] ?? '') === 'removed') {
+            return $this->error('Listing not found', 404);
+        }
+        // Village-scoped listings answer to their village; global
+        // commons listings are open to any signed-in user.
+        $resVillage = $resource['village_id'] ?? null;
+        if ($resVillage !== null && (int) $resVillage !== $vid) {
+            return $this->error('Listing belongs to another village.', 403);
+        }
+        $membership = $this->store->villageMembership($vid, (int) $actor['user_id']);
+        $isAuthor = (int) ($resource['author_user_id'] ?? 0) === (int) $actor['user_id'];
+        $isAdmin = $this->isAdmin($actor);
+
+        return match ($action) {
+            'claim' => $this->commonsClaim($id, $actor, $membership, $isAuthor, $isAdmin, $resource),
+            'release' => $this->commonsRelease($id, $actor, $membership, $isAuthor, $isAdmin, $resource),
+            'remove' => $this->commonsRemove($id, $actor, $membership, $isAuthor, $isAdmin),
+            default => $this->error('Unknown action.', 422),
+        };
+    }
+
+    private function commonsClaim(int $id, ?array $actor, ?array $membership,
+        bool $isAuthor, bool $isAdmin, array $resource): array
+    {
+        if (($resource['status'] ?? '') !== 'published') {
+            return $this->error('Already claimed.', 422);
+        }
+        if ($membership === null && ! $isAdmin) {
+            return $this->error('Only villagers may claim commons listings.', 403);
+        }
+        if ($isAuthor) {
+            return $this->error('You posted this — it is already yours.', 422);
+        }
+        $user = $this->store->findUser((int) $actor['user_id']);
+        $name = (string) ($user['name'] ?? $actor['name'] ?? 'A villager');
+        $updated = $this->store->claimVillageResource($id, (int) $actor['user_id'], $name);
+        $this->broadcastVillageUpdate('resource', ['resource' => $updated]);
+
+        return $this->ok(['resource' => $updated]);
+    }
+
+    private function commonsRelease(int $id, ?array $actor, ?array $membership,
+        bool $isAuthor, bool $isAdmin, array $resource): array
+    {
+        $claimer = (int) ($resource['claimed_by_user_id'] ?? 0);
+        if (($resource['status'] ?? '') !== 'claimed'
+            || ($claimer !== (int) $actor['user_id'] && ! $isAuthor && ! $isAdmin)) {
+            return $this->error('Only the holder, author, or an admin may release this.', 403);
+        }
+        $updated = $this->store->releaseVillageResource($id);
+        $this->broadcastVillageUpdate('resource', ['resource' => $updated]);
+
+        return $this->ok(['resource' => $updated]);
+    }
+
+    private function commonsRemove(int $id, ?array $actor, ?array $membership,
+        bool $isAuthor, bool $isAdmin): array
+    {
+        $rank = self::ROLE_RANK[$membership['role'] ?? ''] ?? 0;
+        $canRemove = $isAuthor || $isAdmin || $rank >= self::ROLE_RANK['elder'];
+        if (! $canRemove) {
+            return $this->error('Only the author or village leadership may remove listings.', 403);
+        }
+        $updated = $this->store->removeVillageResource($id);
+        $this->broadcastVillageUpdate('resource', ['resource' => $updated]);
+
+        return $this->ok(['resource' => $updated]);
     }
 
     /** @return array{status: int, body: mixed} */
@@ -734,6 +987,248 @@ final class VillageApi
         }
 
         return $this->error('Unknown guild action', 404);
+    }
+
+    // ------------------------------------------------------------------
+    // Guild fund & quests — the guildhall's shared stockpile. Members
+    // contribute village vitals resources into a per-guild fund;
+    // founders/officers post quests the fund completes collectively.
+    // ------------------------------------------------------------------
+
+    /** @return array<string, array<string, float>> guildId => balances */
+    private function guildFunds(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_guild_fund_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data) ? $data : [];
+    }
+
+    private function saveGuildFunds(string $slug, array $data): void
+    {
+        $this->store->kvSet('village_guild_fund_'.$slug, json_encode($data));
+    }
+
+    /** @return array{nextId?: int, quests?: array<int, array<string, mixed>>} */
+    private function guildQuests(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_guild_quests_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data) ? $data : ['nextId' => 1, 'quests' => []];
+    }
+
+    private function saveGuildQuests(string $slug, array $data): void
+    {
+        $this->store->kvSet('village_guild_quests_'.$slug, json_encode($data));
+    }
+
+    /** Resolve `guild` param + enforce village membership and guild
+     * membership. Returns [village, guild, role] or an error tuple. */
+    private function guildFundContext(array $query, array $input,
+        ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return ['error' => $this->error('Village not found', 404)];
+        }
+        $guildId = (int) ($query['guild'] ?? $input['guild'] ?? 0);
+        $guild = $this->store->guildById($guildId);
+        if ($guild === null
+            || (int) $guild['village_id'] !== (int) $village['id']) {
+            return ['error' => $this->error('Guild not found', 404)];
+        }
+        if ($actor === null || $actor['user_id'] === null
+            || $this->store->villageMembership((int) $village['id'],
+                (int) $actor['user_id']) === null) {
+            return ['error' => $this->error('Only villagers may use the guild fund.', 403)];
+        }
+        $role = $this->store->guildRole($guildId, (int) $actor['user_id']);
+        if ($role === null) {
+            return ['error' => $this->error('Only guild members may use the fund.', 403)];
+        }
+
+        return ['village' => $village, 'guild' => $guild, 'role' => $role];
+    }
+
+    /** Guild fund balances + quests for one guild. GET member-readable;
+     * POST (any guild member) contributes vitals resources. */
+    private function guildFund(string $method, array $query, array $input,
+        ?array $actor): array
+    {
+        $ctx = $this->guildFundContext($query, $input, $actor);
+        if (isset($ctx['error'])) {
+            return $ctx['error'];
+        }
+        ['village' => $village, 'guild' => $guild, 'role' => $role] = $ctx;
+        $slug = (string) $village['slug'];
+        $guildId = (int) $guild['id'];
+
+        if ($method === 'GET') {
+            return $this->ok($this->guildFundView($slug, $guildId, $role));
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $resource = (string) ($input['resource'] ?? '');
+        if (! in_array($resource, self::AID_RESOURCES, true)) {
+            return $this->error('resource must be food, water, coin, lumber or stone', 422);
+        }
+        $amount = min(200.0, max(1.0, (float) ($input['amount'] ?? 10)));
+
+        // The fund is a sub-account of the village stockpile — the
+        // gift must actually exist in the vitals.
+        $state = $this->vitalsState($slug);
+        $stock = (float) ($state[$resource] ?? 50);
+        if ($amount > $stock + 0.001) {
+            return $this->error(sprintf(
+                'The village stockpile holds only %.0f %s.',
+                max(0.0, $stock), $resource), 422);
+        }
+        $state[$resource] = round($stock - $amount, 2);
+        $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+
+        $funds = $this->guildFunds($slug);
+        $funds[$guildId] ??= [];
+        $funds[$guildId][$resource] =
+            round((float) ($funds[$guildId][$resource] ?? 0) + $amount, 2);
+        $this->saveGuildFunds($slug, $funds);
+
+        $completed = $this->checkGuildQuests($slug, $guildId);
+        $this->recordNews($slug, 'guild', sprintf(
+            'The %s guild received %.0f %s into the common fund.',
+            $guild['name'], $amount, $resource));
+        $this->broadcastVillageUpdate('guild',
+            ['village' => $slug, 'guild_id' => $guildId]);
+
+        return $this->ok([
+            'village' => $slug,
+            'guild' => $guildId,
+            'fund' => $funds[$guildId],
+            'completed' => $completed,
+        ]);
+    }
+
+    /** Complete any open quests the fund now covers; returns count. */
+    private function checkGuildQuests(string $slug, int $guildId): int
+    {
+        $data = $this->guildQuests($slug);
+        $quests = is_array($data['quests'] ?? null) ? $data['quests'] : [];
+        $funds = $this->guildFunds($slug);
+        $balances = is_array($funds[$guildId] ?? null) ? $funds[$guildId] : [];
+        $guild = $this->store->guildById($guildId);
+        $gname = (string) ($guild['name'] ?? 'the guild');
+        $done = 0;
+        foreach ($quests as $i => $q) {
+            if ((int) ($q['guild'] ?? 0) !== $guildId
+                || ($q['status'] ?? '') !== 'open') {
+                continue;
+            }
+            $res = (string) ($q['resource'] ?? '');
+            $target = (float) ($q['target'] ?? 0);
+            if ($target <= 0
+                || (float) ($balances[$res] ?? 0) < $target) {
+                continue;
+            }
+            $quests[$i]['status'] = 'done';
+            $quests[$i]['done_at'] = time();
+            $done++;
+            $this->recordNews($slug, 'guild', sprintf(
+                'The %s quest is complete — %s reached its goal of %.0f %s.',
+                $gname, (string) ($q['label'] ?? 'the drive'), $target, $res));
+        }
+        if ($done > 0) {
+            $data['quests'] = $quests;
+            $this->saveGuildQuests($slug, $data);
+            // Shared endeavor lifts village spirit a little.
+            $state = $this->vitalsState($slug);
+            $state['morale'] = min(100.0,
+                ((float) ($state['morale'] ?? 55)) + 3.0 * $done);
+            $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+        }
+
+        return $done;
+    }
+
+    /** @return array<string, mixed> */
+    private function guildFundView(string $slug, int $guildId, ?string $role): array
+    {
+        $funds = $this->guildFunds($slug);
+        $quests = [];
+        foreach (($this->guildQuests($slug)['quests'] ?? []) as $q) {
+            if ((int) ($q['guild'] ?? 0) === $guildId) {
+                $q['progress'] = min(1.0,
+                    ((float) ($funds[$guildId][$q['resource'] ?? ''] ?? 0))
+                        / max(1.0, (float) ($q['target'] ?? 1)));
+                $quests[] = $q;
+            }
+        }
+
+        return [
+            'fund' => $funds[$guildId] ?? new \stdClass,
+            'quests' => $quests,
+            'role' => $role,
+        ];
+    }
+
+    /** Officers post collective goals; the fund completes them. */
+    private function guildQuest(string $method, array $query, array $input,
+        ?array $actor): array
+    {
+        $ctx = $this->guildFundContext($query, $input, $actor);
+        if (isset($ctx['error'])) {
+            return $ctx['error'];
+        }
+        ['village' => $village, 'guild' => $guild, 'role' => $role] = $ctx;
+        if ($role !== 'founder' && $role !== 'officer') {
+            return $this->error('Only guild founders and officers may post quests.', 403);
+        }
+        $slug = (string) $village['slug'];
+        $guildId = (int) $guild['id'];
+
+        if ($method === 'GET') {
+            return $this->ok($this->guildFundView($slug, $guildId, $role));
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $resource = (string) ($input['resource'] ?? '');
+        if (! in_array($resource, self::AID_RESOURCES, true)) {
+            return $this->error('resource must be food, water, coin, lumber or stone', 422);
+        }
+        $target = (float) ($input['target'] ?? 0);
+        if ($target < 5 || $target > 500) {
+            return $this->error('target must be between 5 and 500', 422);
+        }
+        $label = mb_substr(trim((string) ($input['label'] ?? '')),
+            0, 80);
+
+        $data = $this->guildQuests($slug);
+        $quest = [
+            'id' => (int) ($data['nextId'] ?? 1),
+            'guild' => $guildId,
+            'resource' => $resource,
+            'target' => $target,
+            'label' => $label !== '' ? $label : 'the common good',
+            'status' => 'open',
+            'created_by' => (int) $actor['user_id'],
+            'ts' => time(),
+        ];
+        $data['nextId'] = $quest['id'] + 1;
+        $quests = is_array($data['quests'] ?? null) ? $data['quests'] : [];
+        $quests[] = $quest;
+        $data['quests'] = $quests;
+        $this->saveGuildQuests($slug, $data);
+
+        $this->recordNews($slug, 'guild', sprintf(
+            'The %s guild posted a quest — %.0f %s for %s.',
+            $guild['name'], $target, $resource, $quest['label']));
+        $this->broadcastVillageUpdate('guild',
+            ['village' => $slug, 'guild_id' => $guildId]);
+
+        return $this->ok(['quest' => $quest], 201);
     }
 
     // ------------------------------------------------------------------
@@ -912,12 +1407,24 @@ final class VillageApi
         }
 
         $target = $this->store->joinVillage((int) $village['id'], $userId);
+        $oldRole = (string) ($target['role'] ?? '');
         $this->store->setMembershipRole((int) $target['id'], $role);
         $this->broadcastVillageUpdate('role', [
             'village' => $village['slug'],
             'user_id' => $userId,
             'role' => $role,
         ]);
+        if ($oldRole !== $role) {
+            $name = 'A villager';
+            foreach ($this->store->villageMembers((int) $village['id']) as $m) {
+                if ((int) ($m['user_id'] ?? 0) === $userId) {
+                    $name = (string) ($m['name'] ?? $name);
+                    break;
+                }
+            }
+            $this->recordNews((string) $village['slug'], 'role',
+                "$name was made {$role} of the village.");
+        }
 
         return $this->ok(['member' => $this->store->villageMembership((int) $village['id'], $userId)]);
     }
@@ -980,8 +1487,19 @@ final class VillageApi
             'z' => (float) ($input['z'] ?? 0),
             'ry' => (float) ($input['ry'] ?? 0),
             'theme' => is_string($input['theme'] ?? null) ? $input['theme'] : null,
+            // Interior location — set on the final post before an
+            // avatar steps inside a building (lot = house address).
+            'space' => is_string($input['space'] ?? null)
+                ? mb_substr($input['space'], 0, 60) : null,
+            'lot' => is_string($input['lot'] ?? null)
+                ? mb_substr($input['lot'], 0, 40) : null,
             'ts' => time(),
         ];
+
+        if ($this->atlasWaterAt((float) ($input['x'] ?? 0),
+            (float) ($input['z'] ?? 0), $slug)) {
+            return $this->error('Avatars cannot be on water', 422);
+        }
 
         $presence = $this->readPresence($slug);
         $presence[$key] = $entry;
@@ -1240,6 +1758,7 @@ final class VillageApi
             'guild_count' => count($this->store->guildListings((int) $village['id']))
                 + $this->store->countActiveGuilds((int) $village['id']),
             'construction' => $this->unfinishedConstruction($slug),
+            'hosted' => $this->villageHosted($slug),
             'self' => true,
         ];
 
@@ -1308,6 +1827,7 @@ final class VillageApi
                 'theme' => (string) $self['theme'],
                 'member_count' => $memberCount,
                 'address' => rtrim((string) $this->config->address, '/'),
+                'vitals' => $this->sanitizeVitals($this->vitalsState($slug)),
             ]
         );
 
@@ -1433,6 +1953,36 @@ final class VillageApi
     }
 
     /**
+     * Atlas cells already claimed by other known villages — used when
+     * (re)hosting a village so it lands on free land.
+     *
+     * @return array<int, array{0: int, 1: int}>
+     */
+    private function occupiedGeoCells(string $excludeSlug): array
+    {
+        $out = [];
+        foreach ($this->geoReportVillages() as $g) {
+            if (($g['slug'] ?? '') === $excludeSlug) {
+                continue;
+            }
+            $geo = $g['geo'] ?? [];
+            $out[] = [(int) ($geo['x'] ?? 0), (int) ($geo['y'] ?? 0)];
+        }
+        foreach ($this->store->villages() as $lv) {
+            $lslug = (string) ($lv['slug'] ?? '');
+            if ($lslug === '' || $lslug === $excludeSlug) {
+                continue;
+            }
+            $c = $this->villageConfig($lslug);
+            if (isset($c['geo_x'], $c['geo_y'])) {
+                $out[] = [(int) $c['geo_x'], (int) $c['geo_y']];
+            }
+        }
+
+        return $out;
+    }
+
+    /**
      * The hub-maintained world map: terrain cells (hills, forests,
      * marshes, deserts, rivers) every village renders identically.
      * Nodes configured with TRELLIS_VILLAGE_HUB_URL proxy the hub's
@@ -1505,6 +2055,9 @@ final class VillageApi
                 'source' => mb_substr((string) ($input['source'] ?? 'local'), 0, 60),
                 'ts' => time(),
             ];
+            if ($this->atlasWaterAt((float) $entry['x'], (float) $entry['z'])) {
+                return $this->error('Avatars cannot be on water', 422);
+            }
             $key = md5($entry['source'].'|'.$name.'|'.$entry['origin']);
             $all = $this->readPositions();
             $all[$key] = $entry;
@@ -1689,7 +2242,9 @@ final class VillageApi
                     'source' => (string) ($input['source'] ?? 'node'),
                     'theme' => mb_substr((string) ($input['theme'] ?? ''), 0, 40),
                     'member_count' => max(0, (int) ($input['member_count'] ?? 0)),
-                    'address' => mb_substr((string) ($input['address'] ?? ''), 0, 300)]
+                    'address' => mb_substr((string) ($input['address'] ?? ''), 0, 300),
+                    'vitals' => $this->sanitizeVitals($input['vitals'] ?? null),
+                    'hosted' => (bool) ($input['hosted'] ?? true)]
             );
 
             return $this->ok(['forwarded' => true]);
@@ -1718,6 +2273,8 @@ final class VillageApi
             'theme' => mb_substr((string) ($input['theme'] ?? ''), 0, 40),
             'member_count' => max(0, (int) ($input['member_count'] ?? 0)),
             'address' => mb_substr((string) ($input['address'] ?? ''), 0, 300),
+            'vitals' => $this->sanitizeVitals($input['vitals'] ?? null),
+            'hosted' => (bool) ($input['hosted'] ?? true),
             'ts' => time(),
         ];
         $this->store->kvSet('village_geo_reports', json_encode($reports));
@@ -1730,6 +2287,9 @@ final class VillageApi
      * unless the cell changed. Best-effort — never blocks atlas. */
     private function reportGeoToHub(string $slug, string $name, int $gx, int $gy, array $meta = []): void
     {
+        if (! $this->villageHosted($slug)) {
+            return;
+        }
         if ($this->isHub() || $this->control === null) {
             return;
         }
@@ -1760,6 +2320,9 @@ final class VillageApi
                 $cfg['geo_x'] = $rx;
                 $cfg['geo_y'] = $ry;
                 $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+                // The terrain changed wholesale — the local explored
+                // map is fog over a world that no longer exists here.
+                $this->store->kvSet('village_explored_'.$slug, '');
                 $gx = $rx;
                 $gy = $ry;
                 $this->broadcastVillageUpdate('config', ['village' => $slug]);
@@ -1843,6 +2406,10 @@ final class VillageApi
         $out = [];
         $seen = [];
         foreach ($reports as $rep) {
+            // Unhosted villages are off the mesh — the land is free.
+            if (($rep['hosted'] ?? true) === false) {
+                continue;
+            }
             $rslug = (string) ($rep['slug'] ?? '');
             if ($rslug === '' || isset($seen[$rslug])) {
                 continue;
@@ -1856,6 +2423,7 @@ final class VillageApi
                 'member_count' => (int) ($rep['member_count'] ?? 0),
                 'guild_count' => (int) ($rep['guild_count'] ?? 0),
                 'address' => (string) ($rep['address'] ?? ''),
+                'vitals' => is_array($rep['vitals'] ?? null) ? $rep['vitals'] : null,
             ];
         }
 
@@ -1918,6 +2486,8 @@ final class VillageApi
                 'guild_count' => (int) ($info['guild_count'] ?? 0),
                 'construction' => is_array($info['construction'] ?? null)
                     ? $info['construction'] : [],
+                'vitals' => is_array($info['vitals'] ?? null)
+                    ? $info['vitals'] : null,
                 'address' => rtrim($address, '/'),
             ];
         }
@@ -2094,6 +2664,198 @@ final class VillageApi
         $cfg = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
 
         return is_array($cfg) ? $cfg : [];
+    }
+
+    /**
+     * Whether this node is actively hosting the village's settlement
+     * simulation. Villages auto-provision dormant (`hosted: false`);
+     * an admin flips the toggle to bring the village to life — or to
+     * lay it to rest. Configs written before the flag existed count
+     * as hosted so live villages don't go dark on upgrade.
+     */
+    private function villageHosted(string $slug): bool
+    {
+        return ($this->villageConfig($slug)['hosted'] ?? true) !== false;
+    }
+
+    /**
+     * Village hosting lifecycle — the master switch for the
+     * settlement. GET reports state (admin-only); POST {hosted: bool}
+     * creates/destroys the hosted village:
+     *
+     *  - enable: the toggling admin joins as mayor (the only mayor —
+     *    any previous one is demoted), the village gets an atlas cell,
+     *    and the management autopilots default on.
+     *  - disable: every membership is dissolved (users become
+     *    strangers again), settlement state is wiped, the atlas cell
+     *    is released, and the hub is told the village is gone.
+     *
+     * The Village Management and Village widgets stay usable either
+     * way — unhosted just means nobody's running the town.
+     */
+    private function host(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $vid = (int) $village['id'];
+
+        if ($method === 'GET') {
+            if (! $this->isAdmin($actor)) {
+                return $this->error('Only a node admin may view hosting state.', 403);
+            }
+
+            return $this->ok([
+                'village' => $slug,
+                'hosted' => $this->villageHosted($slug),
+            ]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may host the village.', 403);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+
+        $hosted = (bool) ($input['hosted'] ?? false);
+        $cfg = $this->villageConfig($slug);
+        $cfg['hosted'] = $hosted;
+        $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+
+        if ($hosted) {
+            // Founding mayor — the admin who chose to host the village
+            // leads it. Exactly one mayor: demote any incumbent first.
+            foreach ($this->store->villageMembers($vid) as $m) {
+                if (($m['role'] ?? '') === 'mayor'
+                    && (int) $m['user_id'] !== (int) $actor['user_id']) {
+                    $this->store->setMembershipRole((int) $m['id'], 'elder');
+                }
+            }
+            $membership = $this->store->villageMembership($vid, (int) $actor['user_id'])
+                ?? $this->store->joinVillage($vid, (int) $actor['user_id']);
+            if (($membership['role'] ?? '') !== 'mayor') {
+                $this->store->setMembershipRole((int) $membership['id'], 'mayor');
+            }
+            // Land: claim the nearest free atlas cell if the village
+            // doesn't already hold one — same 3-cell rural-ring
+            // spacing the reseed assignment uses.
+            if (! isset($cfg['geo_x']) || ! isset($cfg['geo_y'])) {
+                $others = $this->occupiedGeoCells($slug);
+                foreach ($this->spiralCells(14) as $c) {
+                    $clear = true;
+                    foreach ($others as $o) {
+                        if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < 3) {
+                            $clear = false;
+                            break;
+                        }
+                    }
+                    if ($clear) {
+                        $cfg['geo_x'] = $c[0];
+                        $cfg['geo_y'] = $c[1];
+                        $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+                        break;
+                    }
+                }
+            }
+            $this->recordNews($slug, 'member',
+                ($actor['name'] ?? 'The host')
+                .' founded the village and became its mayor.');
+        } else {
+            // Lay the village to rest: dissolve every membership so
+            // all users are strangers again, wipe settlement state,
+            // and release the atlas cell back to the world.
+            foreach ($this->store->villageMembers($vid) as $m) {
+                $this->store->removeVillageMembership((int) $m['id']);
+            }
+            foreach ([
+                'village_vitals_'.$slug, 'village_trade_'.$slug,
+                'village_trade_policy_'.$slug, 'village_aid_'.$slug,
+                'village_aid_req_'.$slug, 'village_construct_'.$slug,
+                'village_explored_'.$slug, 'village_news_'.$slug,
+                'village_trust_'.$slug, 'village_geo_reported',
+            ] as $key) {
+                $this->store->kvSet($key, '');
+            }
+            unset($cfg['geo_x'], $cfg['geo_y']);
+            $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+            // Tell the hub the village is gone so peers drop it from
+            // the atlas and its land is freed for reassignment.
+            if ($this->isHub()) {
+                $reports = $this->readGeoReportsRaw();
+                unset($reports[$slug]);
+                $this->store->kvSet('village_geo_reports', json_encode($reports));
+            } elseif ($this->control !== null) {
+                $this->control->postRemoteJson(
+                    rtrim((string) $this->config->villageHubUrl, '/').'/api/village/geo',
+                    ['slug' => $slug, 'name' => (string) $village['name'],
+                        'geo' => ['x' => 0, 'y' => 0], 'hosted' => false,
+                        'source' => 'unhost']
+                );
+            }
+        }
+
+        $this->broadcastVillageUpdate('config', ['village' => $slug]);
+
+        return $this->ok([
+            'village' => $slug,
+            'hosted' => $hosted,
+        ]);
+    }
+
+    /**
+     * Invite a stranger into the village — elders+ (or the mayor)
+     * pull a user straight to membership as a stranger, skipping the
+     * petition queue. Accepts `email` or `user_id`.
+     */
+    private function invite(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $slug = (string) $village['slug'];
+        $vid = (int) $village['id'];
+        $gate = $this->requireRole($actor, $vid, 'elder',
+            'Only the mayor, elders, or reeve may invite strangers.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $target = null;
+        $uid = (int) ($input['user_id'] ?? 0);
+        if ($uid > 0) {
+            $target = $this->store->findUser($uid);
+        } else {
+            $email = trim((string) ($input['email'] ?? ''));
+            if ($email !== '') {
+                $target = $this->store->findUserByEmail($email);
+            }
+        }
+        if ($target === null) {
+            return $this->error('No such user — invite by account email.', 404);
+        }
+        $tid = (int) $target['id'];
+        if ($this->store->villageMembership($vid, $tid) !== null) {
+            return $this->error('User is already a villager.', 409);
+        }
+        $member = $this->store->joinVillage($vid, $tid);
+        $name = (string) ($target['name'] ?? 'A stranger');
+        $this->recordNews($slug, 'member', $name.' was invited to the village.');
+        $this->broadcastVillageUpdate('membership', [
+            'village' => $slug,
+            'user_id' => $tid,
+            'role' => $member['role'] ?? 'stranger',
+        ]);
+
+        return $this->ok(['member' => $member], 201);
     }
 
     /** Per-user avatar prefs: appearance (colors/body) + behaviour toggles. */
@@ -2524,18 +3286,81 @@ final class VillageApi
 
         if ($method === 'GET') {
             $reported = $this->vitalBuildings($query['buildings'] ?? '');
-            $construction = $this->trackConstruction($slug, $reported);
+            // Cottage sites are injected after the NPC count is known,
+            // so the first pass must not prune them.
+            $construction = $this->trackConstruction($slug, $reported, true);
             // Only finished buildings earn production bonuses — a
             // building under construction is a construction site, not
-            // yet part of the economy.
+            // yet part of the economy. Worker cottages house NPCs;
+            // they are not civic buildings.
             $built = ['tavern'];
             foreach ($construction as $id => $c) {
-                if ($c['done']) {
+                if ($c['done']
+                    && $this->constructionKind((string) $id) !== 'cottage') {
                     $built[] = $id;
                 }
             }
-            $state = $this->tickVitals($slug, $vid, $m, $built);
+            $npcPop = $this->npcPopulation($slug, $built);
+            // Workers house newcomers: every NPC beyond the founding
+            // cottages and bought shelters gets a cottage site raised
+            // by the crew. Sites are numbered cottage, cottage-2, …
+            $pre = $this->vitalsState($slug);
+            $homes = 2 + (int) ($pre['workers'] ?? 3)
+                + (int) ($pre['explorers'] ?? 1)
+                + (int) ($pre['bonusShelter'] ?? 0);
+            $wantCottages = min(12, max(0, $npcPop - $homes));
+            $cottageIds = [];
+            for ($i = 1; $i <= $wantCottages; $i++) {
+                $cottageIds[] = $i === 1 ? 'cottage' : 'cottage-'.$i;
+            }
+            $allReported = array_merge($reported, $cottageIds);
+            // Always re-run: the second pass prunes cottage sites the
+            // roster no longer needs and keeps the wanted ones.
+            $construction = $this->trackConstruction($slug, $allReported);
+            $doneCottages = 0;
+            $pendingCottages = 0;
+            foreach ($construction as $id => $c) {
+                if ($this->constructionKind((string) $id) === 'cottage') {
+                    if ($c['done']) {
+                        $doneCottages++;
+                    } else {
+                        $pendingCottages++;
+                    }
+                }
+            }
+            $cottages = $homes + $doneCottages;
+            $state = $this->tickVitals($slug, $vid, $m, $built, $npcPop, $cottages);
+            // Materials + what the surrounding land can yield —
+            // computed fresh per read so zero-elapsed ticks still
+            // report them.
+            $state['lumber'] = (float) ($state['lumber'] ?? 0.0);
+            $state['stone'] = (float) ($state['stone'] ?? 0.0);
+            $state['extractable'] = $this->accessibleNodes($slug);
             $state['construction'] = $construction;
+            $state['npcs'] = $npcPop;
+            $state['npc_roles'] = $this->npcStaffing($npcPop, $state);
+            // Housing + work roster for the status panel: founding
+            // villagers each have a cottage; newcomers beyond the
+            // roster sleep in tents until a worker raises a house.
+            $state['cottages'] = $cottages;
+            $state['tents'] = min(12, max(0, $npcPop - $cottages));
+            $unfinished = array_filter($construction,
+                static fn (array $c) => empty($c['done']));
+            $nodes = $state['extractable'] ?? ['lumber' => 0, 'stone' => 0];
+            // The worker crew splits between the woodlots and the
+            // quarries — spare hands roll to whichever has ground.
+            $fellCrew = (int) ceil(((int) ($state['workers'] ?? 3)) / 2);
+            $state['work'] = [
+                'scouting' => (int) ($state['explorers'] ?? 1),
+                'tending' => 2,
+                'felling' => min($fellCrew, (int) ($nodes['lumber'] ?? 0)),
+                'quarrying' => min(
+                    (int) ($state['workers'] ?? 3) - $fellCrew
+                        + max(0, $fellCrew - (int) ($nodes['lumber'] ?? 0)),
+                    (int) ($nodes['stone'] ?? 0)),
+                'building' => count($unfinished),
+            ];
+            $state['population'] = $m + $npcPop;
 
             return $this->ok($state);
         }
@@ -2558,6 +3383,30 @@ final class VillageApi
         // on whichever need is lowest, so villages run themselves.
         if (array_key_exists('autopilot', $input)) {
             $state['autopilot'] = (bool) $input['autopilot'];
+            $state['lastTick'] = time();
+            $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+            $this->broadcastVillageUpdate('vitals', ['village' => $slug]);
+
+            return $this->ok(['vitals' => $state]);
+        }
+
+        // Auto trade toggle — when on, each vitals tick accepts pending
+        // trade offers automatically, so roads and caravans run
+        // themselves.
+        if (array_key_exists('auto_trade', $input)) {
+            $state['autoTrade'] = (bool) $input['auto_trade'];
+            $state['lastTick'] = time();
+            $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+            $this->broadcastVillageUpdate('vitals', ['village' => $slug]);
+
+            return $this->ok(['vitals' => $state]);
+        }
+
+        // Auto mutual aid toggle — when on, each vitals tick checks
+        // trade partners against their reported vitals and ships aid
+        // to any partner below its configured aid threshold.
+        if (array_key_exists('auto_aid', $input)) {
+            $state['autoAid'] = (bool) $input['auto_aid'];
             $state['lastTick'] = time();
             $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
             $this->broadcastVillageUpdate('vitals', ['village' => $slug]);
@@ -2591,7 +3440,17 @@ final class VillageApi
         if (((float) $state['coin']) < $cost) {
             return $this->error('Not enough coin.', 422);
         }
+        // A cottage is timber work — no lumber stockpile, no cottage.
+        if ($action === 'cottage'
+            && ((float) ($state['lumber'] ?? 0)) < 10) {
+            return $this->error(
+                'Not enough lumber — the village needs timber for a cottage.', 422);
+        }
         $state['coin'] = round(((float) $state['coin']) - $cost, 2);
+        if ($action === 'cottage') {
+            $state['lumber'] = round(
+                max(0.0, ((float) ($state['lumber'] ?? 0)) - 10), 2);
+        }
         foreach ($fx as $k => $v) {
             $state[$k] = min(100.0, ((float) ($state[$k] ?? 50)) + (float) $v);
         }
@@ -2600,6 +3459,23 @@ final class VillageApi
         $this->broadcastVillageUpdate('vitals', ['village' => $slug]);
 
         return $this->ok(['vitals' => $state, 'action' => $action]);
+    }
+
+    /** Clamp a vitals summary to need + material stats, 0–100. */
+    private function sanitizeVitals(mixed $raw): ?array
+    {
+        if (! is_array($raw)) {
+            return null;
+        }
+        $out = [];
+        foreach (['food', 'water', 'shelter', 'coin', 'morale',
+            'lumber', 'stone'] as $k) {
+            if (isset($raw[$k]) && is_numeric($raw[$k])) {
+                $out[$k] = round(max(0.0, min(100.0, (float) $raw[$k])), 1);
+            }
+        }
+
+        return $out === [] ? null : $out;
     }
 
     /** Normalize a buildings param (csv string or list) to known ids. */
@@ -2621,7 +3497,7 @@ final class VillageApi
     private const CONSTRUCTION_SECONDS = [
         'smithy' => 600, 'mill' => 900, 'school' => 1200,
         'market' => 1500, 'shop' => 1800, 'watchtower' => 2100,
-        'chapel' => 2400,
+        'chapel' => 2400, 'cottage' => 3600,
     ];
 
     /** Display names for civic buildings in news items. */
@@ -2629,8 +3505,14 @@ final class VillageApi
         'smithy' => 'The Smithy', 'mill' => 'The Windmill',
         'school' => 'The Schoolhouse', 'market' => 'The Market',
         'shop' => 'The Shop', 'watchtower' => 'The Watchtower',
-        'chapel' => 'The Chapel',
+        'chapel' => 'The Chapel', 'cottage' => 'A Cottage',
     ];
+
+    /** Worker housing sites are numbered cottage, cottage-2, … */
+    private function constructionKind(string $id): string
+    {
+        return (string) preg_replace('/-\d+$/', '', $id);
+    }
 
     /**
      * Track worker construction: the first time a building id appears
@@ -2639,9 +3521,11 @@ final class VillageApi
      * are forgotten. Returns id => {ready_at, done}.
      *
      * @param  array<int, string>  $reported
+     * @param  bool  $keepCottages  worker cottage sites are managed
+     *                              server-side — keep them until the housing pass prunes
      * @return array<string, array{ready_at: int, done: bool}>
      */
-    private function trackConstruction(string $slug, array $reported): array
+    private function trackConstruction(string $slug, array $reported, bool $keepCottages = false): array
     {
         $key = 'village_construct_'.$slug;
         $raw = $this->store->kvGet($key);
@@ -2654,15 +3538,22 @@ final class VillageApi
             $map[$id] = ['start' => $now];
         }
         foreach (array_keys($map) as $id) {
-            if (! in_array($id, $reported, true)) {
+            if (! in_array($id, $reported, true)
+                && ! ($keepCottages
+                    && $this->constructionKind((string) $id) === 'cottage')) {
                 unset($map[$id]);
             }
         }
         $out = [];
         $completed = [];
+        // The worker crew sets the build pace — three founding workers
+        // raise a cottage in about half the solo estimate, and each
+        // additional hand shaves more off.
+        $crew = 1.0 + ((float) ($this->vitalsState($slug)['workers'] ?? 3)) / 4.0;
         foreach ($map as $id => $rec) {
+            $kind = $this->constructionKind($id);
             $ready = (int) ($rec['start'] ?? $now)
-                + (self::CONSTRUCTION_SECONDS[$id] ?? 900);
+                + (int) round((self::CONSTRUCTION_SECONDS[$kind] ?? 900) / $crew);
             $done = $now >= $ready;
             if ($done && empty($rec['news'])) {
                 $rec['news'] = true;
@@ -2680,11 +3571,40 @@ final class VillageApi
         }
         $this->store->kvSet($key, json_encode($map));
         foreach ($completed as $id) {
+            $kind = $this->constructionKind($id);
             $this->recordNews($slug, 'construction',
-                (self::CIVIC_LABELS[$id] ?? $id).' is complete.');
+                (self::CIVIC_LABELS[$kind] ?? $id).' is complete.');
+            // Raising a civic building consumes the village's
+            // stockpile — soft drain so remote/world-gen builds
+            // never fail for want of timber.
+            $this->spendMaterials($slug, ['lumber' => 15.0, 'stone' => 10.0]);
         }
 
         return $out;
+    }
+
+    /**
+     * Drain material stocks (lumber/stone) up to the amounts given,
+     * floored at zero. Used by construction completions and road
+     * crews — a soft sink: builders use what's stockpiled.
+     *
+     * @param  array<string, float>  $costs
+     */
+    private function spendMaterials(string $slug, array $costs): void
+    {
+        $state = $this->vitalsState($slug);
+        $changed = false;
+        foreach ($costs as $k => $amount) {
+            $have = (float) ($state[$k] ?? 0);
+            $take = min($have, (float) $amount);
+            if ($take > 0) {
+                $state[$k] = round($have - $take, 2);
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+        }
     }
 
     /**
@@ -2722,33 +3642,536 @@ final class VillageApi
             $state = [
                 'food' => 60.0, 'water' => 70.0, 'shelter' => 60.0,
                 'coin' => 20.0, 'morale' => 55.0, 'bonusShelter' => 0,
-                'autopilot' => false, 'lastTick' => time(),
+                'lumber' => 0.0, 'stone' => 0.0,
+                'autopilot' => true, 'autoTrade' => true, 'autoAid' => true,
+                'lastTick' => time(),
             ];
         }
+        // Founding crew — every village starts with 3 workers and an
+        // explorer alongside the tavern staff. Backfilled for saves
+        // written before the roster existed.
+        $state['workers'] = (int) ($state['workers'] ?? 3);
+        $state['explorers'] = (int) ($state['explorers'] ?? 1);
+        // Management autopilots default on for every village — the
+        // master autopilot, auto trade, and auto mutual aid all run
+        // hands-off until an admin dials them back.
+        $state['autopilot'] = (bool) ($state['autopilot'] ?? true);
+        $state['autoTrade'] = (bool) ($state['autoTrade'] ?? true);
+        $state['autoAid'] = (bool) ($state['autoAid'] ?? true);
 
         return $state;
     }
 
+    /**
+     * Resident NPC population, derived from the economic chain rather
+     * than reported: the tavern always staffs a barkeep and a bard,
+     * each finished civic building implies a crew, each accepted trade
+     * partner needs a wagon driver, and each road touching the village
+     * keeps a crew. Everyone implied has a job — which is also why
+     * they produce.
+     *
+     * @param  array<int, string>  $built
+     */
+    private function npcPopulation(string $slug, array $built): int
+    {
+        // An unhosted village has no residents — nobody is running
+        // the settlement, so there's nobody to count.
+        if (! $this->villageHosted($slug)) {
+            return 0;
+        }
+        // Founding roster: the tavern staffs a barkeep and a bard,
+        // plus the 3 workers and explorer every village is planted
+        // with — all housed in their own cottages.
+        $crew = $this->vitalsState($slug);
+        $n = 2 + (int) ($crew['workers'] ?? 3) + (int) ($crew['explorers'] ?? 1);
+        $n += 2 * count(array_diff($built, ['tavern']));
+        foreach (($this->tradeOffers($slug)['offers'] ?? []) as $o) {
+            if (($o['status'] ?? '') === 'accepted') {
+                $n++; // wagon driver for the route
+            }
+        }
+        $cfg = $this->villageConfig($slug);
+        $cell = [(int) ($cfg['geo_x'] ?? 0), (int) ($cfg['geo_y'] ?? 0)];
+        foreach ($this->readRoads() as $r) {
+            $a = [(int) ($r['a']['x'] ?? 0), (int) ($r['a']['y'] ?? 0)];
+            $b = [(int) ($r['b']['x'] ?? 0), (int) ($r['b']['y'] ?? 0)];
+            if ($a === $cell || $b === $cell) {
+                $n++; // road crew / trade traffic
+            }
+        }
+
+        return min($n, 60);
+    }
+
+    // ------------------------------------------------------------------
+    // Resource nodes — depletable, renewable extraction sites on the
+    // world map. Terrain decides where nodes can exist (forest →
+    // woodlot/lumber, hill/mountain → quarry/stone); every node
+    // computes the same catalog from the shared world seed, and the
+    // hub tracks stock so all villages see the same diggings. Stocks
+    // regenerate toward cap — a worked-out woodlot grows back, a
+    // quarried hillside keeps giving, just slowly.
+    // ------------------------------------------------------------------
+
+    private const NODE_CAP = 100.0;
+
+    /** Stock regeneration per hour by kind — quarry faces run deep. */
+    private const NODE_REGEN = ['lumber' => 0.15, 'stone' => 0.30];
+
+    /** Furthest atlas-cell distance a village can work without roads. */
+    private const NODE_RADIUS = 5;
+
+    /**
+     * Deterministic node catalog around an atlas cell: every
+     * forest/hill/mountain cell out to [radius] is a potential
+     * woodlot or quarry, nearest first.
+     *
+     * @return array<int, array{cell: string, kind: string, dist: int}>
+     */
+    private function resourceNodeCatalog(int $gx, int $gy, int $radius = self::NODE_RADIUS): array
+    {
+        $world = new WorldMap($this->store);
+        $out = [];
+        for ($dy = -$radius; $dy <= $radius; $dy++) {
+            for ($dx = -$radius; $dx <= $radius; $dx++) {
+                if ($dx === 0 && $dy === 0) {
+                    continue; // the village cell itself
+                }
+                $t = $world->terrainAt($gx + $dx, $gy + $dy);
+                $kind = $t === 'forest' ? 'lumber'
+                    : (in_array($t, ['hill', 'mountain'], true) ? 'stone' : null);
+                if ($kind === null) {
+                    continue;
+                }
+                $out[] = [
+                    'cell' => ($gx + $dx).','.($gy + $dy),
+                    'kind' => $kind,
+                    'dist' => max(abs($dx), abs($dy)),
+                ];
+            }
+        }
+        usort($out, static fn (array $a, array $b) => $a['dist'] <=> $b['dist']);
+
+        return $out;
+    }
+
+    /** Harvest-eligible node counts per kind — what `extractable` reports. */
+    private function accessibleNodes(string $slug): array
+    {
+        $cfg = $this->villageConfig($slug);
+        $gx = (int) ($cfg['geo_x'] ?? 0);
+        $gy = (int) ($cfg['geo_y'] ?? 0);
+        $explored = $this->exploredSet($slug);
+        $out = ['lumber' => 0, 'stone' => 0];
+        foreach ($this->resourceNodeCatalog($gx, $gy) as $n) {
+            // The home ring is common knowledge; farther ground must
+            // be charted on the village's explored map first.
+            if ($n['dist'] > 2 && ! isset($explored[$n['cell']])) {
+                continue;
+            }
+            $out[$n['kind']]++;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Villagers work the resource nodes their village can reach.
+     * Nearest-first allocation: each node supplies up to its
+     * labor-weighted share of the tick, far nodes yield at half or
+     * quarter rate (the haul) and only once explored. Returns debit
+     * orders for the hub (or local registry on the hub itself).
+     *
+     * @return array<int, array{cell: string, kind: string, amount: float}>
+     */
+    private function planNodeHarvest(string $slug, string $kind, float $labor, float $hours): array
+    {
+        $cfg = $this->villageConfig($slug);
+        $gx = (int) ($cfg['geo_x'] ?? 0);
+        $gy = (int) ($cfg['geo_y'] ?? 0);
+        $explored = $this->exploredSet($slug);
+        $nodes = [];
+        foreach ($this->resourceNodeCatalog($gx, $gy) as $n) {
+            if ($n['kind'] !== $kind) {
+                continue;
+            }
+            if ($n['dist'] > 2 && ! isset($explored[$n['cell']])) {
+                continue;
+            }
+            $nodes[] = [
+                'cell' => $n['cell'],
+                'kind' => $n['kind'],
+                'far' => $n['dist'] > 2,
+                'factor' => $n['dist'] <= 2 ? 1.0 : ($n['dist'] <= 4 ? 0.5 : 0.25),
+            ];
+        }
+        if ($nodes === [] || $labor <= 0 || $hours <= 0) {
+            return [];
+        }
+        $remaining = 0.5 * $labor * $hours
+            * array_sum(array_column($nodes, 'factor'));
+        $debits = [];
+        foreach ($nodes as $n) {
+            $cap = 0.5 * $n['factor'] * $labor * $hours;
+            $take = min($cap, $remaining);
+            if ($take <= 0.0005) {
+                break;
+            }
+            $debits[] = ['cell' => $n['cell'], 'kind' => $kind,
+                'far' => $n['far'], 'amount' => round($take, 3)];
+            $remaining -= $take;
+        }
+
+        return $debits;
+    }
+
+    /**
+     * Dispatch planned debits: peer nodes forward to the hub (same
+     * push model as roads), the hub applies them to its registry.
+     * Returns the amount actually drawn — depleted nodes give less
+     * than asked, or nothing.
+     *
+     * @param  array<int, array{cell: string, kind: string, amount: float}>  $debits
+     */
+    private function applyNodeHarvest(array $debits): float
+    {
+        if ($debits === []) {
+            return 0.0;
+        }
+        if (! $this->isHub() && $this->control !== null) {
+            $hub = $this->config->villageHubUrl;
+            try {
+                $data = $this->control->postRemoteJson(
+                    rtrim((string) $hub, '/').'/api/village/nodes/harvest',
+                    ['debits' => $debits]);
+
+                return (float) ($data['drawn'] ?? 0.0);
+            } catch (\Throwable) {
+                return 0.0; // hub unreachable — crews stay home
+            }
+        }
+
+        return $this->applyNodeDebits($debits)['drawn'];
+    }
+
+    /**
+     * Hub-side debit application, shared by the harvest endpoint and
+     * hub-local ticks. Lazy regen runs first so idle nodes recover;
+     * each debit is validated against the terrain — a cell only yields
+     * the kind its biome actually provides.
+     *
+     * @param  array<int, array{cell: string, kind: string, amount: float}>  $debits
+     * @return array{drawn: float, nodes: array<string, float>}
+     */
+    private function applyNodeDebits(array $debits): array
+    {
+        $raw = $this->store->kvGet('world_resources');
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $reg = is_array($data['nodes'] ?? null) ? $data['nodes'] : [];
+        $world = new WorldMap($this->store);
+        $now = time();
+        $drawn = 0.0;
+        $out = [];
+        $grew = false;
+        foreach ($debits as $d) {
+            $cell = (string) ($d['cell'] ?? '');
+            $kind = (string) ($d['kind'] ?? '');
+            $amount = min(200.0, (float) ($d['amount'] ?? 0));
+            if ($cell === '' || $amount <= 0
+                || ! in_array($kind, ['lumber', 'stone'], true)) {
+                continue;
+            }
+            // Validate the claim against terrain: the cell must exist
+            // in the world map and actually yield this kind. Grow
+            // coverage first so remote villages' rings resolve.
+            [$cx, $cy] = array_map('intval', explode(',', $cell));
+            if (max(abs($cx), abs($cy)) > $world->radius()) {
+                $world->ensureCoverage($cx, $cy, 1);
+                $grew = true;
+            }
+            $terrain = $world->terrainAt($cx, $cy);
+            $realKind = $terrain === 'forest' ? 'lumber'
+                : (in_array($terrain, ['hill', 'mountain'], true) ? 'stone' : null);
+            if ($realKind !== $kind) {
+                continue;
+            }
+            $entry = is_array($reg[$cell] ?? null) ? $reg[$cell] : null;
+            if ($entry === null || ($entry['kind'] ?? '') !== $kind) {
+                $entry = ['kind' => $kind, 'stock' => self::NODE_CAP, 'ts' => $now];
+            } else {
+                $elapsed = max(0, $now - (int) ($entry['ts'] ?? $now)) / 3600.0;
+                $entry['stock'] = min(self::NODE_CAP,
+                    (float) $entry['stock']
+                        + self::NODE_REGEN[$kind] * $elapsed);
+            }
+            $take = min((float) $entry['stock'], $amount);
+            $entry['stock'] = round((float) $entry['stock'] - $take, 3);
+            $entry['ts'] = $now;
+            $reg[$cell] = $entry;
+            $drawn += $take;
+            $out[$cell] = ($out[$cell] ?? 0.0) + $take;
+        }
+        if ($drawn > 0 || $grew) {
+            $this->store->kvSet('world_resources',
+                json_encode(['nodes' => $reg]));
+        }
+
+        return ['drawn' => round($drawn, 3), 'nodes' => $out];
+    }
+
+    /**
+     * Resource nodes around a village: the deterministic catalog
+     * (forest→woodlot, hill/mountain→quarry out to five cells) merged
+     * with hub-tracked stock. `eligible` marks nodes the village can
+     * actually work — the home ring always, farther cells once they
+     * are charted on the explored map. Peer nodes proxy the hub like
+     * roads do.
+     *
+     * @param  array<string, mixed>  $query
+     * @return array{status: int, body: mixed}
+     */
+    private function nodes(string $method, array $query): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+
+        if (! $this->isHub() && $this->control !== null) {
+            $hub = $this->config->villageHubUrl;
+            $cacheKey = 'village_nodes_remote_'.$slug;
+            $raw = $this->store->kvGet($cacheKey);
+            $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+            if (is_array($cached['data'] ?? null)
+                && time() - (int) ($cached['ts'] ?? 0) < 60) {
+                return $this->ok($cached['data'] + ['hub' => true]);
+            }
+            try {
+                $data = $this->control->fetchRemoteJson(
+                    rtrim((string) $hub, '/').'/api/village/nodes?village='.$slug);
+            } catch (\Throwable) {
+                $data = [];
+            }
+            if (isset($data['nodes']) && is_array($data['nodes'])) {
+                $this->store->kvSet($cacheKey,
+                    json_encode(['ts' => time(), 'data' => $data]));
+
+                return $this->ok($data + ['hub' => true]);
+            }
+            // Hub unreachable — fall through to the local catalog.
+        }
+
+        $cfg = $this->villageConfig($slug);
+        $gx = (int) ($cfg['geo_x'] ?? 0);
+        $gy = (int) ($cfg['geo_y'] ?? 0);
+        $explored = $this->exploredSet($slug);
+        $stocks = $this->nodeStocksEffective();
+        $out = [];
+        foreach ($this->resourceNodeCatalog($gx, $gy) as $n) {
+            $cell = $n['cell'];
+            [$cx, $cy] = array_map('intval', explode(',', $cell));
+            $out[] = $n + [
+                'x' => $cx,
+                'y' => $cy,
+                'eligible' => $n['dist'] <= 2 || isset($explored[$cell]),
+                'stock' => isset($stocks[$cell])
+                    ? round($stocks[$cell], 1) : self::NODE_CAP,
+            ];
+        }
+
+        return $this->ok(['village' => $slug, 'nodes' => $out]);
+    }
+
+    /**
+     * Effective node stocks with lazy regen applied (read-only — used
+     * for display; debits persist their own regen in applyNodeDebits).
+     *
+     * @return array<string, float> cell => stock units
+     */
+    private function nodeStocksEffective(): array
+    {
+        $raw = $this->store->kvGet('world_resources');
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $nodes = is_array($data['nodes'] ?? null) ? $data['nodes'] : [];
+        $now = time();
+        $out = [];
+        foreach ($nodes as $cell => $n) {
+            if (! is_array($n)) {
+                continue;
+            }
+            $kind = (string) ($n['kind'] ?? '');
+            if (! isset(self::NODE_REGEN[$kind])) {
+                continue;
+            }
+            $elapsed = max(0, $now - (int) ($n['ts'] ?? $now)) / 3600.0;
+            $out[(string) $cell] = min(self::NODE_CAP,
+                (float) ($n['stock'] ?? self::NODE_CAP)
+                    + self::NODE_REGEN[$kind] * $elapsed);
+        }
+
+        return $out;
+    }
+
+    /**
+     * First time crews work a node beyond the home ring, the village
+     * hears about the expedition — once per node, remembered in kv so
+     * a busy tick narrates one event rather than a stream.
+     *
+     * @param  array<int, array{cell: string, kind: string, amount: float, far?: bool}>  $debits
+     */
+    private function maybeExpeditionNews(string $slug, array $debits): void
+    {
+        $fresh = [];
+        foreach ($debits as $d) {
+            if (! empty($d['far']) && isset($d['cell'])) {
+                $fresh[(string) $d['cell']] = (string) ($d['kind'] ?? '');
+            }
+        }
+        if ($fresh === []) {
+            return;
+        }
+        $key = 'village_far_nodes_'.$slug;
+        $raw = $this->store->kvGet($key);
+        $seenRaw = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $seen = is_array($seenRaw) ? $seenRaw : [];
+        $seenSet = array_fill_keys(array_map('strval', $seen), true);
+        $new = array_diff_key($fresh, $seenSet);
+        if ($new === []) {
+            return;
+        }
+        $this->store->kvSet($key,
+            json_encode(array_values(array_keys($seenSet + $new))));
+        $counts = array_count_values($new);
+        $parts = [];
+        foreach (['lumber' => 'woodlots', 'stone' => 'quarries'] as $k => $label) {
+            $c = $counts[$k] ?? 0;
+            if ($c > 0) {
+                $parts[] = $c.' '.$label;
+            }
+        }
+        $this->recordNews($slug, 'explore',
+            'Crews reached new ground — far '.implode(' and ', $parts)
+                .' now supply the village.');
+    }
+
+    /**
+     * Hub endpoint: peer nodes forward planned harvest debits here;
+     * the hub is the single authority on node stocks.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: mixed}
+     */
+    private function nodeHarvest(string $method, array $input): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $debits = $input['debits'] ?? null;
+        if (! is_array($debits) || $debits === []) {
+            return $this->error('debits array required', 422);
+        }
+        $clean = [];
+        foreach (array_slice($debits, 0, 64) as $d) {
+            if (is_array($d)) {
+                $clean[] = [
+                    'cell' => (string) ($d['cell'] ?? ''),
+                    'kind' => (string) ($d['kind'] ?? ''),
+                    'amount' => (float) ($d['amount'] ?? 0),
+                ];
+            }
+        }
+
+        return $this->ok($this->applyNodeDebits($clean));
+    }
+
+    /**
+     * Staffing split for the implied NPC population. Roughly a third
+     * of villagers are homesteaders — hunters, fishers, foragers and
+     * millers who work the land and water; the rest (tavern staff,
+     * civic crews, wagon drivers, road crews) work trades that earn
+     * coin. Because only providers grow food, a village that swells
+     * through trade and roads grows hungrier per coin earned — it
+     * must build market/mill or keep homesteaders fed.
+     *
+     * @return array{providers: int, workers: int}
+     */
+    /**
+     * Split the NPC roster into homesteaders (providers) and trade
+     * labour (workers). The tavern staff and explorers forage and
+     * serve — providers by nature. Founding workers split between
+     * the fields and the haul; implied crews (civic, wagon drivers,
+     * road gangs) split evenly.
+     *
+     * @param  array<string, mixed>  $crew
+     * @return array{providers: int, workers: int}
+     */
+    private function npcStaffing(int $npcPop, array $crew): array
+    {
+        $staff = 2 + (int) ($crew['explorers'] ?? 1);
+        $hands = (int) ($crew['workers'] ?? 3);
+        $extras = max(0, $npcPop - $staff - $hands);
+        $providers = $staff + intdiv($hands, 2) + intdiv($extras, 2);
+
+        return ['providers' => $providers, 'workers' => $npcPop - $providers];
+    }
+
     /** Advance vitals by elapsed time and persist. Returns the state. */
-    private function tickVitals(string $slug, int $vid, int $members, array $buildings): array
+    private function tickVitals(string $slug, int $vid, int $members, array $buildings, int $npcPop = 0, ?int $cottages = null): array
     {
         $state = $this->vitalsState($slug);
+        // Unhosted villages don't simulate — no decay, no production,
+        // no autopilot. The widget still reads vitals; they just
+        // stand still until someone hosts the village again.
+        if (! $this->villageHosted($slug)) {
+            return $state;
+        }
         $now = time();
         $last = (int) ($state['lastTick'] ?? $now);
         $hours = min(48.0, max(0.0, ($now - $last) / 3600.0));
         $state['lastTick'] = $now;
         if ($hours <= 0) {
+            // Aid requests are cooldown-gated like auto-aid, so they
+            // still evaluate on reads with no elapsed time.
+            if ($this->maybeAutoAid($slug, $state)) {
+                $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+            }
+            $this->maybeRequestAid($slug, $state);
+
             return $state;
         }
 
         $has = fn (string $b) => in_array($b, $buildings, true);
-        // Per-hour flows (positive = gain).
+        // Per-hour flows (positive = gain). NPCs are residents: they
+        // eat, drink, and need roof — and their labour produces, split
+        // by role: homesteaders grow food and draw water, trade
+        // workers earn coin.
+        $staff = $this->npcStaffing($npcPop, $state);
         $foodRate = (0.4 + ($has('market') ? 1.4 : 0.0)
-            + ($has('mill') ? 0.3 : 0.0)) - $members * 0.38;
-        $waterRate = (0.9 + ($has('mill') ? 0.2 : 0.0)) - $members * 0.14;
-        $capacity = 4 + min($members, 10) + (int) ($state['bonusShelter'] ?? 0);
-        $shelterRate = $members > $capacity ? -1.6 : 0.6;
-        $coinRate = (0.15 * $members
+            + ($has('mill') ? 0.3 : 0.0) + $staff['providers'] * 0.45)
+            - $members * 0.38 - $npcPop * 0.30;
+        $waterRate = (0.9 + ($has('mill') ? 0.2 : 0.0)
+            + $staff['providers'] * 0.05)
+            - $members * 0.14 - $npcPop * 0.10;
+        // Every founding villager has a cottage of their own — the
+        // tavern staff, the workers, the explorer — plus any bought
+        // with coin or raised by the crew for newcomers. Cottages
+        // beyond the roster house newcomers; overflow sleeps in the
+        // tent camp.
+        $cottages ??= 2 + (int) ($state['workers'] ?? 3)
+            + (int) ($state['explorers'] ?? 1)
+            + (int) ($state['bonusShelter'] ?? 0);
+        $capacity = 4 + min($members + intdiv($npcPop, 2), 12) + $cottages;
+        // Tent camp: NPCs overflow into canvas shelters while housing
+        // is built — a camp's worth (12) needs no cottage. Only
+        // residents beyond cottages + camp strain shelter.
+        $homeless = max(0, ($members + $npcPop)
+            - ($capacity + min($npcPop, 12)));
+        $shelterRate = $homeless > 0 ? -1.6 : 0.6;
+        $coinRate = (0.15 * $members + $staff['workers'] * 0.35
             + ($has('shop') ? 1.1 : 0.0)
             + ($has('market') ? 0.7 : 0.0)
             + ($has('chapel') ? 0.2 : 0.0)) - 0.35;
@@ -2759,6 +4182,9 @@ final class VillageApi
             + (((float) $state['shelter']) > 30 ? 10 : -12);
         $moraleRate = ((float) $state['morale'] - $target) / 12.0;
 
+        $state['lumber'] = (float) ($state['lumber'] ?? 0.0);
+        $state['stone'] = (float) ($state['stone'] ?? 0.0);
+
         foreach ([
             'food' => $foodRate, 'water' => $waterRate,
             'shelter' => $shelterRate, 'coin' => $coinRate,
@@ -2768,6 +4194,24 @@ final class VillageApi
         }
         $state['morale'] = round(min(100.0, max(0.0,
             ((float) ($state['morale'] ?? 55)) - $moraleRate * $hours)), 2);
+
+        // Materials come from resource nodes, not the market: crews
+        // work woodlots and quarries the village can reach — the home
+        // ring at full rate, explored ground farther out at a haul
+        // discount — and the hub debits real stock, so worked-out
+        // nodes yield less until they regenerate.
+        // Workers are the resource crew — they fell timber and break
+        // stone at the woodlots and quarries. Four hands fill a full
+        // crew's output.
+        $labor = min(1.0, ((float) ($state['workers'] ?? 3)) / 4.0);
+        $lumberDebits = $this->planNodeHarvest($slug, 'lumber', $labor, $hours);
+        $stoneDebits = $this->planNodeHarvest($slug, 'stone', $labor, $hours);
+        $state['lumber'] = min(100.0, round($state['lumber']
+            + $this->applyNodeHarvest($lumberDebits), 2));
+        $state['stone'] = min(100.0, round($state['stone']
+            + $this->applyNodeHarvest($stoneDebits), 2));
+        $this->maybeExpeditionNews($slug,
+            array_merge($lumberDebits, $stoneDebits));
 
         // Autopilot: once per tick, spend coin on the neediest vital.
         // Picks the cheapest action that addresses the lowest stat.
@@ -2788,7 +4232,9 @@ final class VillageApi
                     ['food' => 6, 'water' => 6, 'morale' => 15, 'coin' => 5]]
                     : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
                         : ['', 0.0, []]),
-                'shelter' => $coin >= 14 ? ['cottage', 14.0, []]
+                'shelter' => $coin >= 14
+                    && ((float) ($state['lumber'] ?? 0)) >= 10
+                    ? ['cottage', 14.0, []]
                     : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
                         : ['', 0.0, []]),
                 default => ((float) $state['morale']) < 60
@@ -2805,8 +4251,49 @@ final class VillageApi
                 }
                 if ($act === 'cottage') {
                     $state['bonusShelter'] = ((int) ($state['bonusShelter'] ?? 0)) + 1;
+                    $state['lumber'] = round(max(0.0,
+                        ((float) ($state['lumber'] ?? 0)) - 10), 2);
                 }
                 $state['autopilotAction'] = $act;
+            }
+
+            // Staffing: the autopilot also manages the crew. Thin
+            // stockpiles pull in hands; glutted stores send them back
+            // to the fields. Explorers scale with open trade business.
+            $workers = (int) ($state['workers'] ?? 3);
+            $explorers = (int) ($state['explorers'] ?? 1);
+            $lumber = (float) ($state['lumber'] ?? 0);
+            $stone = (float) ($state['stone'] ?? 0);
+            $coin = (float) ($state['coin'] ?? 0);
+            $pendingOffers = 0;
+            foreach (($this->tradeOffers($slug)['offers'] ?? []) as $o) {
+                if (($o['status'] ?? '') === 'pending') {
+                    $pendingOffers++;
+                }
+            }
+            $staffChanged = false;
+            if (($lumber < 25 || $stone < 25) && $workers < 8 && $coin >= 8) {
+                $state['workers'] = ++$workers;
+                $state['coin'] = round($coin - 8, 2);
+                $coin -= 8;
+                $staffChanged = true;
+            } elseif ($lumber > 70 && $stone > 70 && $workers > 3) {
+                $state['workers'] = --$workers;
+                $staffChanged = true;
+            }
+            $targetExplorers = min(4, max(1, 1 + $pendingOffers));
+            if ($explorers < $targetExplorers && $coin >= 5) {
+                $state['explorers'] = ++$explorers;
+                $state['coin'] = round($coin - 5, 2);
+                $staffChanged = true;
+            } elseif ($explorers > $targetExplorers && $explorers > 1) {
+                $state['explorers'] = --$explorers;
+                $staffChanged = true;
+            }
+            if ($staffChanged) {
+                $this->recordNews($slug, 'vitals',
+                    'Autopilot adjusted the crew — '.$state['workers']
+                    .' workers, '.$state['explorers'].' explorers.');
             }
         }
         if (($state['autopilotAction'] ?? null) !== null) {
@@ -2814,6 +4301,9 @@ final class VillageApi
                 'Autopilot held a '.$state['autopilotAction']
                 .' to ease the village\'s needs.');
         }
+        $this->maybeAutoTrade($slug, $state);
+        $this->maybeAutoAid($slug, $state);
+        $this->maybeRequestAid($slug, $state);
         $struggling = ((float) $state['food'] < 30)
             || ((float) $state['water'] < 30)
             || ((float) $state['shelter'] < 30);
@@ -2824,9 +4314,118 @@ final class VillageApi
         } elseif (! $struggling) {
             unset($state['struggling']);
         }
+        $this->maybeMemberDeparture($slug, $vid, $state);
+        $this->maybeTavernHappening($slug, $state, $hours, $npcPop, $members);
         $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
 
         return $state;
+    }
+
+    /**
+     * Shortage consequences: a village in critical want (any vital
+     * below survival floor) eventually loses people. `starveSince`
+     * tracks how long the crisis has lasted; once it passes 24h the
+     * lowest-ranked, least-reputed non-elder member walks out, at most
+     * one departure per 24h. Leadership (elder+) stays — someone has
+     * to keep the remaining villagers fed and governed.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function maybeMemberDeparture(string $slug, int $vid, array &$state): void
+    {
+        $critical = ((float) ($state['food'] ?? 50) < 15)
+            || ((float) ($state['water'] ?? 50) < 15)
+            || ((float) ($state['shelter'] ?? 50) < 10);
+        $now = time();
+        if (! $critical) {
+            unset($state['starveSince']);
+
+            return;
+        }
+        $state['starveSince'] ??= $now;
+        if ($now - (int) $state['starveSince'] < 86400) {
+            return;
+        }
+        if ($now - (int) ($state['lastDeparture'] ?? 0) < 86400) {
+            return;
+        }
+
+        $candidates = [];
+        foreach ($this->store->villageMembers($vid) as $m) {
+            $rank = self::ROLE_RANK[$m['role'] ?? ''] ?? 0;
+            if ($rank >= self::ROLE_RANK['elder']) {
+                continue;
+            }
+            $candidates[] = $m;
+        }
+        if ($candidates === []) {
+            return;
+        }
+        usort($candidates, fn (array $a, array $b) => [
+            self::ROLE_RANK[$a['role'] ?? ''] ?? 0,
+            (float) ($a['reputation'] ?? 0),
+        ] <=> [
+            self::ROLE_RANK[$b['role'] ?? ''] ?? 0,
+            (float) ($b['reputation'] ?? 0),
+        ]);
+        $leaver = $candidates[0];
+        $this->store->removeVillageMembership((int) $leaver['id']);
+        $state['lastDeparture'] = $now;
+        $name = (string) ($leaver['name'] ?? 'A villager');
+        $this->recordNews($slug, 'vitals',
+            $name.' left the village — the hunger drove them out.');
+        $this->broadcastVillageUpdate('membership', [
+            'village' => $slug,
+            'user_id' => (int) ($leaver['user_id'] ?? 0),
+            'role' => null,
+        ]);
+    }
+
+    /**
+     * Tavern meetings: the hearth is where village life is narrated.
+     * On a lazy probabilistic clock (~one happening per 20h of ticking,
+     * never while the village is starving) the tavern cast — Wren's
+     * songs, Oswin's gossip, Marta's suppers, Petra's counsel —
+     * generates a news item. Struggling villages keep their heads
+     * down instead.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function maybeTavernHappening(string $slug, array &$state, float $hours, int $npcPop, int $members): void
+    {
+        $state['lastTavernNews'] ??= 0;
+        if (time() - (int) $state['lastTavernNews'] < 72000) {
+            return; // ~20h minimum between hearth stories
+        }
+        $struggling = ((float) ($state['food'] ?? 50) < 30)
+            || ((float) ($state['water'] ?? 50) < 30)
+            || ((float) ($state['shelter'] ?? 50) < 30);
+        if ($struggling) {
+            return;
+        }
+        // Chance scales with elapsed time so idle villages still
+        // occasionally produce a story on the next read.
+        if (mt_rand(1, 1000) > (int) min(1000, $hours * 40)) {
+            return;
+        }
+
+        $crowd = $members + $npcPop;
+        $lines = [
+            'Wren played for the evening crowd — the hall was standing room only.',
+            'Oswin kept the taps flowing and the gossip flowing faster.',
+            'Marta\'s supper drew half the village to the long tables.',
+            'Petra settled a dispute over the fire before it reached the elders.',
+            'A traveller at the bar told of roads and raiders in equal measure.',
+        ];
+        if ($crowd >= 8) {
+            $lines[] = 'The tavern was so full the overflow spilled into the tent camp.';
+        }
+        if ($npcPop > $members) {
+            $lines[] = 'The workers drank deep after a long shift on the sites.';
+        }
+        $text = $lines[mt_rand(0, count($lines) - 1)];
+        $state['lastTavernNews'] = time();
+        $this->recordNews($slug, 'tavern', $text);
     }
 
     /**
@@ -3024,9 +4623,21 @@ final class VillageApi
                 return $this->error('Only villagers may see trade offers.', 403);
             }
 
+            $trust = $this->trustMap($slug);
+            $offersOut = [];
+            foreach ($this->tradeOffers($slug)['offers'] ?? [] as $o) {
+                $oSlug = (string) ($o['slug'] ?? '');
+                $level = (string) ($trust[$oSlug]['level'] ?? 'stranger');
+                $offersOut[] = $o + [
+                    'trust_score' => (int) ($trust[$oSlug]['score'] ?? 0),
+                    'trust_level' => $level,
+                    'terms' => $this->tradeTerms($slug, $oSlug, $level),
+                ];
+            }
+
             return $this->ok([
                 'village' => $slug,
-                'offers' => $this->tradeOffers($slug)['offers'] ?? [],
+                'offers' => $offersOut,
             ]);
         }
         if ($method !== 'POST') {
@@ -3036,9 +4647,1021 @@ final class VillageApi
         return $this->error('Use /trade/{id}/accept or /deny.', 405);
     }
 
-    /** Mayor/elder decision on a trade offer; accept builds a road. */
+    /**
+     * Per-partner trade policy — reserve amounts, mutual-aid toggle and
+     * the aid threshold each known village trades under. Reads are
+     * member-gated; writes need elder+ like trade decisions. Stored
+     * per village slug under `village_trade_policy_{slug}`.
+     */
+    private function tradePolicy(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $vid = (int) $village['id'];
+
+        if ($method === 'GET') {
+            if ($actor === null || $actor['user_id'] === null
+                || $this->store->villageMembership($vid, (int) $actor['user_id']) === null) {
+                return $this->error('Only villagers may read trade policy.', 403);
+            }
+
+            return $this->ok([
+                'village' => $slug,
+                'partners' => $this->tradePolicies($slug)['partners'] ?? [],
+            ]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $gate = $this->requireRole($actor, $vid, 'elder',
+            'Only the mayor, elders, or reeve may set trade policy.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $partner = trim((string) ($input['partner'] ?? ''));
+        if ($partner === '' || strlen($partner) > 80) {
+            return $this->error('partner is required', 422);
+        }
+        $policies = $this->tradePolicies($slug);
+        $partners = $policies['partners'] ?? [];
+        $partners[$partner] = [
+            'reserve_food' => max(0, min(100, (int) ($input['reserve_food'] ?? 0))),
+            'reserve_water' => max(0, min(100, (int) ($input['reserve_water'] ?? 0))),
+            'reserve_coin' => max(0, min(1000, (int) ($input['reserve_coin'] ?? 0))),
+            'mutual_aid' => (bool) ($input['mutual_aid'] ?? false),
+            'aid_threshold' => max(0, min(100, (int) ($input['aid_threshold'] ?? 30))),
+        ];
+        $policies['partners'] = $partners;
+        $this->store->kvSet('village_trade_policy_'.$slug, json_encode($policies));
+
+        return $this->ok([
+            'village' => $slug,
+            'partner' => $partner,
+            'policy' => $partners[$partner],
+        ]);
+    }
+
+    /** @return array<string, mixed> */
+    private function tradePolicies(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_trade_policy_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data) ? $data : [];
+    }
+
+    // ------------------------------------------------------------------
+    // Mutual aid — resource shipments between partner villages.
+    //
+    // Elders (or the auto-aid autopilot) ship surplus vitals to known
+    // trade partners, never dipping into the per-partner reserves set
+    // in trade policy. Shipments are recorded in each village's local
+    // log and on the hub's aid bus; receiving nodes pull pending
+    // shipments on their next aid read and credit the vital once
+    // (deduped by shipment ref). Partner vitals arrive via geo
+    // reports, so auto-aid sees need the same way the atlas does.
+    // ------------------------------------------------------------------
+
+    private const AID_RESOURCES = ['food', 'water', 'coin', 'lumber', 'stone'];
+
+    /** @return array{nextId?: int, shipments?: array<int, array<string, mixed>>} */
+    private function aidShipments(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_aid_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data) ? $data : ['nextId' => 1, 'shipments' => []];
+    }
+
+    private function saveAidShipments(string $slug, array $data): void
+    {
+        $this->store->kvSet('village_aid_'.$slug, json_encode($data));
+    }
+
+    /** @return array{nextId?: int, shipments?: array<int, array<string, mixed>>} */
+    private function aidBus(): array
+    {
+        $raw = $this->store->kvGet('village_aid_bus');
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data) ? $data : ['nextId' => 1, 'shipments' => []];
+    }
+
+    private function saveAidBus(array $data): void
+    {
+        $this->store->kvSet('village_aid_bus', json_encode($data));
+    }
+
+    /**
+     * Aid requests — a village in want broadcasts what it needs;
+     * partners reply with shipments (or ignore it). Open requests
+     * expire after 72h as 'ignored'.
+     *
+     * @return array{nextId?: int, requests?: array<int, array<string, mixed>>}
+     */
+    private function aidRequests(string $slug): array
+    {
+        $raw = $this->store->kvGet('village_aid_req_'.$slug);
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+
+        return is_array($data) ? $data : ['nextId' => 1, 'requests' => []];
+    }
+
+    private function saveAidRequests(string $slug, array $data): void
+    {
+        $this->store->kvSet('village_aid_req_'.$slug, json_encode($data));
+    }
+
+    /**
+     * Raise aid requests for any resource below the want threshold.
+     * Runs inside the vitals tick; one open request per resource per
+     * day so a starving village doesn't spam the wire. Requests that
+     * go unanswered for 72h are marked 'ignored'.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function maybeRequestAid(string $slug, array $state): bool
+    {
+        $log = $this->aidRequests($slug);
+        $reqs = is_array($log['requests'] ?? null) ? $log['requests'] : [];
+        $now = time();
+        $dirty = false;
+        foreach ($reqs as $i => $r) {
+            if (($r['status'] ?? '') === 'open'
+                && $now - (int) ($r['ts'] ?? 0) > 259200) {
+                $reqs[$i]['status'] = 'ignored';
+                $dirty = true;
+            }
+        }
+        // Requests cover survival needs only — materials and coin
+        // move through trade caravans, and stockpiles legitimately
+        // sit low early on.
+        foreach (['food', 'water'] as $res) {
+            $level = (float) ($state[$res] ?? 50);
+            if ($level >= 30) {
+                continue;
+            }
+            $recent = false;
+            foreach ($reqs as $r) {
+                if (($r['resource'] ?? '') === $res
+                    && in_array($r['status'] ?? '', ['open', 'answered'], true)
+                    && $now - (int) ($r['ts'] ?? 0) < 86400) {
+                    $recent = true;
+                    break;
+                }
+            }
+            if ($recent) {
+                continue;
+            }
+            $reqs[] = [
+                'id' => (int) ($log['nextId'] ?? 1),
+                'resource' => $res,
+                'need' => round(max(0.0, 50 - $level), 1),
+                'ts' => $now,
+                'status' => 'open',
+            ];
+            $log['nextId'] = (int) ($log['nextId'] ?? 1) + 1;
+            $dirty = true;
+            $this->recordNews($slug, 'aid',
+                'The village sent out an aid request — '.$res.' is running low.');
+        }
+        if (count($reqs) > 100) {
+            $reqs = array_slice($reqs, -100);
+        }
+        $log['requests'] = $reqs;
+        if ($dirty) {
+            $this->saveAidRequests($slug, $log);
+            $this->broadcastVillageUpdate('aid', ['village' => $slug]);
+        }
+
+        return $dirty;
+    }
+
+    /**
+     * Close the oldest open request matching [resource] — called when
+     * aid is credited so the requester can see whether help came.
+     */
+    private function answerAidRequest(string $toSlug, string $fromSlug,
+        string $resource, float $amount): void
+    {
+        $log = $this->aidRequests($toSlug);
+        $reqs = is_array($log['requests'] ?? null) ? $log['requests'] : [];
+        $now = time();
+        foreach ($reqs as $i => $r) {
+            if (($r['status'] ?? '') === 'open'
+                && ($r['resource'] ?? '') === $resource) {
+                $reqs[$i]['status'] = 'answered';
+                $reqs[$i]['answered_by'] = $fromSlug;
+                $reqs[$i]['answered_ts'] = $now;
+                $reqs[$i]['amount'] = round(
+                    ((float) ($reqs[$i]['amount'] ?? 0)) + $amount, 2);
+                $log['requests'] = $reqs;
+                $this->saveAidRequests($toSlug, $log);
+
+                return;
+            }
+        }
+    }
+
+    /**
+     * Aid shipments: GET lists this village's sent/received log for
+     * members (peers also pull pending inbound shipments from the hub
+     * and apply them). POST sends aid to a trade partner — elder+ —
+     * or, with `to`+`from` and no `partner`, records a bus shipment
+     * node-to-node (peers forward these to the hub).
+     */
+    private function aid(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $slug = (string) $village['slug'];
+        $vid = (int) $village['id'];
+
+        // Hub inbox read — node-to-node, no member auth. Peers pull
+        // their own slug's pending shipments; the receiver dedupes.
+        if ($method === 'GET' && isset($query['for']) && is_string($query['for'])) {
+            if (! $this->isHub()) {
+                return $this->error('Not found', 404);
+            }
+            $for = mb_substr($query['for'], 0, 80);
+            $pending = [];
+            foreach (($this->aidBus()['shipments'] ?? []) as $s) {
+                if (($s['to'] ?? '') === $for || ($s['from'] ?? '') === $for) {
+                    $pending[] = $s;
+                }
+            }
+
+            return $this->ok(['for' => $for, 'shipments' => $pending]);
+        }
+
+        if ($method === 'POST' && isset($input['to'], $input['from'])
+            && ! isset($input['partner'])) {
+            // Bus write — peers forward shipments to the hub.
+            $from = mb_substr((string) $input['from'], 0, 80);
+            $to = mb_substr((string) $input['to'], 0, 80);
+            $resource = (string) ($input['resource'] ?? '');
+            $amount = (float) ($input['amount'] ?? 0);
+            if ($from === '' || $to === '' || $from === $to
+                || ! in_array($resource, self::AID_RESOURCES, true)
+                || $amount < 1 || $amount > 200) {
+                return $this->error('Valid from/to, resource and amount required', 422);
+            }
+            if (! $this->isHub() && $this->control !== null) {
+                $this->control->postRemoteJson(
+                    rtrim((string) $this->config->villageHubUrl, '/').'/api/village/aid',
+                    ['from' => $from, 'to' => $to, 'resource' => $resource,
+                        'amount' => $amount,
+                        'ref' => mb_substr((string) ($input['ref'] ?? ''), 0, 80)]
+                );
+
+                return $this->ok(['forwarded' => true]);
+            }
+            $ref = mb_substr((string) ($input['ref'] ?? ''), 0, 80);
+            $bus = $this->aidBus();
+            $shipments = $bus['shipments'] ?? [];
+            $shipments[] = [
+                'id' => (int) ($bus['nextId'] ?? 1),
+                'from' => $from, 'to' => $to,
+                'resource' => $resource, 'amount' => $amount,
+                'ref' => $ref !== '' ? $ref : null,
+                'ts' => time(),
+            ];
+            $bus['nextId'] = (int) ($bus['nextId'] ?? 1) + 1;
+            if (count($shipments) > 500) {
+                $shipments = array_slice($shipments, -500);
+            }
+            $bus['shipments'] = $shipments;
+            $this->saveAidBus($bus);
+            $this->deliverLocalAid($to, $from, $resource, $amount, $ref);
+
+            return $this->ok(['stored' => true]);
+        }
+
+        if ($method === 'GET') {
+            if ($actor === null || $actor['user_id'] === null
+                || $this->store->villageMembership($vid, (int) $actor['user_id']) === null) {
+                return $this->error('Only villagers may read aid shipments.', 403);
+            }
+            // Peers pull pending inbound shipments from the hub and
+            // apply them once before reporting the local log.
+            if (! $this->isHub() && $this->control !== null) {
+                $this->pullInboundAid($slug);
+            }
+            $log = $this->aidShipments($slug);
+            $list = $log['shipments'] ?? [];
+            usort($list, static fn (array $a, array $b) => ($b['ts'] ?? 0) <=> ($a['ts'] ?? 0));
+            $reqs = $this->aidRequests($slug)['requests'] ?? [];
+            usort($reqs, static fn (array $a, array $b) => ($b['ts'] ?? 0) <=> ($a['ts'] ?? 0));
+
+            return $this->ok([
+                'village' => $slug,
+                'shipments' => array_slice($list, 0, 50),
+                'requests' => array_slice($reqs, 0, 20),
+            ]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $gate = $this->requireRole($actor, $vid, 'elder',
+            'Only the mayor, elders, or reeve may send aid.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $partner = trim((string) ($input['partner'] ?? ''));
+        if ($partner === '' || strlen($partner) > 80) {
+            return $this->error('partner is required', 422);
+        }
+        $resource = (string) ($input['resource'] ?? 'food');
+        if (! in_array($resource, self::AID_RESOURCES, true)) {
+            return $this->error('resource must be food, water, or coin', 422);
+        }
+        $amount = min(200.0, max(1.0, (float) ($input['amount'] ?? 10)));
+
+        $policies = $this->tradePolicies($slug)['partners'] ?? [];
+        // Partner must be known: a policy key or an accepted offer.
+        $accepted = [];
+        foreach (($this->tradeOffers($slug)['offers'] ?? []) as $o) {
+            if (($o['status'] ?? '') === 'accepted') {
+                $accepted[] = (string) ($o['slug'] ?? '');
+            }
+        }
+        $partnerKey = isset($policies[$partner]) ? $partner
+            : (in_array($partner, $accepted, true) ? $partner : null);
+        if ($partnerKey === null) {
+            return $this->error('Unknown trade partner — set policy or accept their offer first.', 422);
+        }
+        $toSlug = $this->resolvePartnerSlug($partnerKey, $accepted);
+        if ($toSlug === null) {
+            return $this->error('Partner village not found on the atlas.', 422);
+        }
+
+        // Surplus check: may only give what sits above the reserve.
+        $policy = is_array($policies[$partnerKey] ?? null) ? $policies[$partnerKey] : [];
+        $state = $this->vitalsState($slug);
+        $reserve = $this->aidReserve($policy, $resource);
+        $surplus = ((float) ($state[$resource] ?? 50)) - $reserve;
+        if ($amount > $surplus + 0.001) {
+            return $this->error(sprintf(
+                'Not enough surplus — %.0f %s available above the %.0f reserve.',
+                max(0.0, $surplus), $resource, $reserve), 422);
+        }
+        $state[$resource] = round(((float) ($state[$resource] ?? 50)) - $amount, 2);
+        $state['lastTick'] = time();
+        $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+
+        $log = $this->aidShipments($slug);
+        $ship = [
+            'id' => (int) ($log['nextId'] ?? 1),
+            'direction' => 'sent',
+            'partner' => $partnerKey,
+            'to' => $toSlug,
+            'resource' => $resource,
+            'amount' => $amount,
+            'ts' => time(),
+            'by' => (int) $actor['user_id'],
+        ];
+        $ship['ref'] = 'aid-'.$slug.'-'.$ship['id'];
+        $log['nextId'] = $ship['id'] + 1;
+        $list = $log['shipments'] ?? [];
+        $list[] = $ship;
+        if (count($list) > 300) {
+            $list = array_slice($list, -300);
+        }
+        $log['shipments'] = $list;
+        $this->saveAidShipments($slug, $log);
+
+        $label = $this->partnerLabel($partnerKey, $toSlug);
+        $this->recordNews($slug, 'aid',
+            sprintf('Aid sent to %s — %.0f %s.', $label, $amount, $resource));
+        $this->dispatchAid($slug, $toSlug, $resource, $amount,
+            'aid-'.$slug.'-'.$ship['id']);
+        $this->broadcastVillageUpdate('aid', ['village' => $slug, 'shipment' => $ship]);
+
+        return $this->ok(['village' => $slug, 'shipment' => $ship]);
+    }
+
+    /**
+     * Auto mutual aid, run inside tickVitals before persist: for each
+     * partner policy with mutual_aid on, check the partner's reported
+     * vitals (geo reports / co-located villages) and ship the neediest
+     * vital when it sits below the configured aid threshold. One
+     * shipment per partner per hour.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    /**
+     * Auto trade — when enabled, each vitals tick accepts pending
+     * trade offers hands-off: the offer flips to accepted, the road
+     * to the partner starts building, and a caravan leaves with the
+     * trust-appropriate goods. Capped per tick so a discovery burst
+     * doesn't open every road at once.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function maybeAutoTrade(string $slug, array &$state): bool
+    {
+        if (empty($state['autoTrade'])) {
+            return false;
+        }
+        $offers = $this->tradeOffers($slug);
+        $list = $offers['offers'] ?? [];
+        $accepted = 0;
+        foreach ($list as $i => $o) {
+            if ($accepted >= 3) {
+                break;
+            }
+            if (($o['status'] ?? '') !== 'pending') {
+                continue;
+            }
+            $partnerSlug = (string) ($o['slug'] ?? '');
+            $tm = $this->trustMap($slug);
+            $level = (string) ($tm[$partnerSlug]['level'] ?? 'stranger');
+            $check = $this->tradeCaravanGoods($slug, $partnerSlug,
+                $this->tradeTerms($slug, $partnerSlug, $level));
+            $goods = $check['goods'] ?? null;
+
+            $list[$i]['status'] = 'accepted';
+            $list[$i]['decided_by'] = 0;
+            $list[$i]['decided_at'] = time();
+            $list[$i]['auto'] = true;
+            if ($goods !== null) {
+                $list[$i]['goods'] = $goods;
+            }
+            $accepted++;
+
+            // Road to the partner — hub-authoritative like a manual
+            // accept; peers forward the report upstream.
+            $cfg = $this->villageConfig($slug);
+            $a = ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)];
+            $b = ['x' => (int) ($o['geo']['x'] ?? 0), 'y' => (int) ($o['geo']['y'] ?? 0)];
+            if (! $this->isHub() && $this->control !== null) {
+                $this->control->postRemoteJson(
+                    rtrim((string) $this->config->villageHubUrl, '/').'/api/village/roads',
+                    ['a' => $a, 'b' => $b, 'village' => $slug]
+                );
+            } else {
+                $this->recordRoad($a, $b, $slug);
+            }
+            $caravan = $goods !== null
+                ? $this->dispatchTradeCaravan($slug, $list[$i], $goods) : null;
+            $other = (string) ($o['name'] ?? 'a neighboring village');
+            $this->recordNews($slug, 'trade',
+                'Autopilot accepted the trade offer from '.$other
+                .' — road builders are on the way.'
+                .($caravan !== null ? ' A caravan set out bearing '.$caravan.'.' : ''));
+        }
+        if ($accepted === 0) {
+            return false;
+        }
+        $offers['offers'] = $list;
+        $this->saveTradeOffers($slug, $offers);
+        $this->store->kvSet('village_trust_'.$slug,
+            json_encode(['ts' => 0, 'map' => []]));
+        $this->broadcastVillageUpdate('trade', ['village' => $slug]);
+
+        return true;
+    }
+
+    private function maybeAutoAid(string $slug, array &$state): bool
+    {
+        if (empty($state['autoAid'])) {
+            return false;
+        }
+        $policies = $this->tradePolicies($slug)['partners'] ?? [];
+        if ($policies === []) {
+            return false;
+        }
+        $known = $this->partnerVitals($slug);
+        if ($known === []) {
+            return false;
+        }
+        // Autopilot aid only flows to partners the village has a
+        // record with — strangers must earn acquaintance first
+        // (accepted offer, completed road, or prior shipments).
+        $trust = $this->trustMap($slug);
+        $now = time();
+        $sentAt = is_array($state['autoAidAt'] ?? null) ? $state['autoAidAt'] : [];
+        $sent = false;
+        foreach ($policies as $partner => $p) {
+            if (! is_array($p) || empty($p['mutual_aid'])) {
+                continue;
+            }
+            if ($now - (int) ($sentAt[$partner] ?? 0) < 3600) {
+                continue;
+            }
+            $toSlug = $this->resolvePartnerSlug((string) $partner, []);
+            if ($toSlug === null || ! isset($known[$toSlug])) {
+                continue;
+            }
+            if (($trust[$toSlug]['level'] ?? 'stranger') === 'stranger') {
+                continue;
+            }
+            $pv = $known[$toSlug];
+            $threshold = (float) ($p['aid_threshold'] ?? 30);
+            $need = null;
+            $low = null;
+            foreach (self::AID_RESOURCES as $k) {
+                $v = (float) ($pv[$k] ?? 100);
+                if ($v < $threshold && ($low === null || $v < $low)) {
+                    $need = $k;
+                    $low = $v;
+                }
+            }
+            if ($need === null) {
+                continue;
+            }
+            $reserve = $this->aidReserve($p, $need);
+            $amount = min(20.0, floor(((float) ($state[$need] ?? 50)) - $reserve));
+            if ($amount < 1) {
+                continue;
+            }
+            $state[$need] = round(((float) ($state[$need] ?? 50)) - $amount, 2);
+            $sentAt[$partner] = $now;
+            $label = $this->partnerLabel((string) $partner, $toSlug);
+            $ref = 'auto-aid-'.$slug.'-'.$partner.'-'.$now;
+            $this->recordAidShipmentLocal($slug, (string) $partner, $toSlug,
+                $need, $amount, 'auto', $ref);
+            $this->recordNews($slug, 'aid',
+                sprintf('Autopilot sent %.0f %s to aid %s.', $amount, $need, $label));
+            $this->dispatchAid($slug, $toSlug, $need, $amount, $ref);
+            $sent = true;
+        }
+        $state['autoAidAt'] = $sentAt;
+
+        return $sent;
+    }
+
+    /**
+     * Partner slug → latest reported vitals. Sourced from geo reports
+     * (federated villages) plus any villages co-located on this node.
+     *
+     * @return array<string, array<string, float>> slug => vitals
+     */
+    private function partnerVitals(string $selfSlug): array
+    {
+        $out = [];
+        foreach ($this->geoReportVillages() as $v) {
+            $vitals = $v['vitals'] ?? null;
+            if (is_array($vitals) && ($v['slug'] ?? '') !== $selfSlug) {
+                $out[(string) $v['slug']] = $vitals;
+            }
+        }
+        foreach ($this->store->villages() as $lv) {
+            $lslug = (string) ($lv['slug'] ?? '');
+            if ($lslug === '' || $lslug === $selfSlug || isset($out[$lslug])) {
+                continue;
+            }
+            $st = $this->vitalsState($lslug);
+            $out[$lslug] = array_intersect_key($st, array_flip(self::AID_RESOURCES));
+        }
+
+        return $out;
+    }
+
+    /**
+     * Resolve a partner policy/offer key to a village slug. Keys are
+     * slugs or 'x,y' geo cells (what the widget picker emits).
+     *
+     * @param  array<int, string>  $acceptedSlugs
+     */
+    private function resolvePartnerSlug(string $partner, array $acceptedSlugs = []): ?string
+    {
+        if (in_array($partner, $acceptedSlugs, true)
+            || $this->store->villageBySlug($partner) !== null) {
+            return $partner;
+        }
+        foreach ($this->geoReportVillages() as $v) {
+            $slug = (string) ($v['slug'] ?? '');
+            if ($slug === '') {
+                continue;
+            }
+            $g = $v['geo'] ?? [];
+            $geoKey = ((int) ($g['x'] ?? 0)).','.(int) ($g['y'] ?? 0);
+            if ($slug === $partner || $geoKey === $partner) {
+                return $slug;
+            }
+        }
+
+        return null;
+    }
+
+    private function partnerLabel(string $partner, string $toSlug): string
+    {
+        foreach ($this->geoReportVillages() as $v) {
+            if ((string) ($v['slug'] ?? '') === $toSlug) {
+                return (string) ($v['name'] ?? $toSlug);
+            }
+        }
+
+        return $toSlug;
+    }
+
+    /** Reserve held back per resource; coin reserves are coin units. */
+    private function aidReserve(array $policy, string $resource): float
+    {
+        return match ($resource) {
+            'food' => (float) ($policy['reserve_food'] ?? 0),
+            'water' => (float) ($policy['reserve_water'] ?? 0),
+            'coin' => ((float) ($policy['reserve_coin'] ?? 0)) / 10.0,
+            'lumber' => (float) ($policy['reserve_lumber'] ?? 0),
+            'stone' => (float) ($policy['reserve_stone'] ?? 0),
+            default => 0.0,
+        };
+    }
+
+    /** Record a locally-initiated shipment in the village's aid log. */
+    private function recordAidShipmentLocal(string $slug, string $partner, string $toSlug,
+        string $resource, float $amount, string $kind, string $ref = ''): void
+    {
+        $log = $this->aidShipments($slug);
+        $ship = [
+            'id' => (int) ($log['nextId'] ?? 1),
+            'direction' => 'sent',
+            'partner' => $partner,
+            'to' => $toSlug,
+            'resource' => $resource,
+            'amount' => $amount,
+            'kind' => $kind,
+            'ref' => $ref !== '' ? $ref : null,
+            'ts' => time(),
+        ];
+        $log['nextId'] = $ship['id'] + 1;
+        $list = $log['shipments'] ?? [];
+        $list[] = $ship;
+        if (count($list) > 300) {
+            $list = array_slice($list, -300);
+        }
+        $log['shipments'] = $list;
+        $this->saveAidShipments($slug, $log);
+    }
+
+    /**
+     * Put a shipment on the bus: local append on the hub, forwarded
+     * node-to-node otherwise. If the receiver village lives on this
+     * node the vital is credited immediately.
+     */
+    private function dispatchAid(string $fromSlug, string $toSlug, string $resource,
+        float $amount, string $ref): void
+    {
+        if (! $this->isHub() && $this->control !== null) {
+            $this->control->postRemoteJson(
+                rtrim((string) $this->config->villageHubUrl, '/').'/api/village/aid',
+                ['from' => $fromSlug, 'to' => $toSlug, 'resource' => $resource,
+                    'amount' => $amount, 'ref' => $ref]
+            );
+
+            return;
+        }
+        $bus = $this->aidBus();
+        $shipments = $bus['shipments'] ?? [];
+        $shipments[] = [
+            'id' => (int) ($bus['nextId'] ?? 1),
+            'from' => $fromSlug, 'to' => $toSlug,
+            'resource' => $resource, 'amount' => $amount,
+            'ref' => $ref, 'ts' => time(),
+        ];
+        $bus['nextId'] = (int) ($bus['nextId'] ?? 1) + 1;
+        if (count($shipments) > 500) {
+            $shipments = array_slice($shipments, -500);
+        }
+        $bus['shipments'] = $shipments;
+        $this->saveAidBus($bus);
+        $this->deliverLocalAid($toSlug, $fromSlug, $resource, $amount, $ref);
+    }
+
+    /** Credit aid when the receiving village is hosted on this node. */
+    private function deliverLocalAid(string $toSlug, string $fromSlug,
+        string $resource, float $amount, string $ref): void
+    {
+        if ($toSlug === '' || $this->store->villageBySlug($toSlug) === null) {
+            return;
+        }
+        $this->creditAid($toSlug, $fromSlug, $resource, $amount, $ref);
+    }
+
+    /**
+     * Pull pending inbound shipments from the hub and apply each once.
+     * Applied refs are remembered so repeat reads don't double-credit.
+     */
+    private function pullInboundAid(string $slug): void
+    {
+        $hub = $this->config->villageHubUrl;
+        if (! is_string($hub) || $hub === '' || $this->control === null) {
+            return;
+        }
+        try {
+            $data = $this->control->fetchRemoteJson(
+                rtrim($hub, '/').'/api/village/aid?for='.rawurlencode($slug));
+        } catch (\Throwable) {
+            return;
+        }
+        $remote = is_array($data['shipments'] ?? null) ? $data['shipments'] : [];
+        if ($remote === []) {
+            return;
+        }
+        $appliedKey = 'village_aid_applied_'.$slug;
+        $raw = $this->store->kvGet($appliedKey);
+        $applied = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $applied = is_array($applied) ? $applied : [];
+        $dirty = false;
+        foreach ($remote as $s) {
+            if (($s['to'] ?? '') !== $slug) {
+                continue; // outbound shipments aren't ours to apply
+            }
+            $ref = (string) ($s['ref'] ?? 'bus-'.($s['id'] ?? uniqid()));
+            if (isset($applied[$ref])) {
+                continue;
+            }
+            $this->creditAid($slug,
+                (string) ($s['from'] ?? 'a neighboring village'),
+                (string) ($s['resource'] ?? 'food'),
+                (float) ($s['amount'] ?? 0), $ref);
+            $applied[$ref] = true;
+            $dirty = true;
+        }
+        if ($dirty) {
+            if (count($applied) > 500) {
+                $applied = array_slice($applied, -500, null, true);
+            }
+            $this->store->kvSet($appliedKey, json_encode($applied));
+        }
+    }
+
+    /** Credit a received shipment to this village's vitals + log. */
+    private function creditAid(string $toSlug, string $fromSlug, string $resource,
+        float $amount, string $ref): void
+    {
+        if (! in_array($resource, self::AID_RESOURCES, true) || $amount <= 0) {
+            return;
+        }
+        $appliedKey = 'village_aid_applied_'.$toSlug;
+        $raw = $this->store->kvGet($appliedKey);
+        $applied = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $key = $ref !== '' ? $ref : 'bus-'.time().'-'.mt_rand();
+        if (isset($applied[$key])) {
+            return;
+        }
+        $state = $this->vitalsState($toSlug);
+        $state[$resource] = min(100.0, ((float) ($state[$resource] ?? 50)) + $amount);
+        $this->store->kvSet('village_vitals_'.$toSlug, json_encode($state));
+        $applied[$key] = true;
+        if (count($applied) > 500) {
+            $applied = array_slice($applied, -500, null, true);
+        }
+        $this->store->kvSet($appliedKey, json_encode($applied));
+
+        $log = $this->aidShipments($toSlug);
+        $ship = [
+            'id' => (int) ($log['nextId'] ?? 1),
+            'direction' => 'received',
+            'partner' => $fromSlug,
+            'from' => $fromSlug,
+            'resource' => $resource,
+            'amount' => $amount,
+            'ref' => $ref !== '' ? $ref : null,
+            'ts' => time(),
+        ];
+        $log['nextId'] = $ship['id'] + 1;
+        $list = $log['shipments'] ?? [];
+        $list[] = $ship;
+        if (count($list) > 300) {
+            $list = array_slice($list, -300);
+        }
+        $log['shipments'] = $list;
+        $this->saveAidShipments($toSlug, $log);
+
+        $label = $this->partnerLabel($fromSlug, $fromSlug);
+        $this->recordNews($toSlug, 'aid',
+            sprintf('Aid arrived from %s — %.0f %s.', $label, $amount, $resource));
+        $this->answerAidRequest($toSlug, $fromSlug, $resource, $amount);
+        $this->broadcastVillageUpdate('aid', ['village' => $toSlug, 'shipment' => $ship]);
+    }
+
+    // ------------------------------------------------------------------
+    // Inter-village trust — derived from the relationship record rather
+    // than stored: aid shipments on the hub bus, trade-offer decisions,
+    // and completed roads. Aid received counts most (they helped us);
+    // aid sent, accepted offers, and finished roads build standing too.
+    // Denied offers sting. Cached ~60s per village.
+    // ------------------------------------------------------------------
+
+    /**
+     * All aid-bus shipments involving this village — hub-local on the
+     * hub, pulled node-to-node on peers. Local log entries are merged
+     * for same-node edge cases.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function aidShipmentsFor(string $slug): array
+    {
+        $out = [];
+        $seen = [];
+        $push = function (array $s) use (&$out, &$seen): void {
+            $key = (string) ($s['ref'] ?? 'bus-'.($s['id'] ?? ''));
+            if ($key !== '' && isset($seen[$key])) {
+                return;
+            }
+            $seen[$key] = true;
+            $out[] = $s;
+        };
+        if (! $this->isHub() && $this->control !== null) {
+            $hub = $this->config->villageHubUrl;
+            if (is_string($hub) && $hub !== '') {
+                try {
+                    $data = $this->control->fetchRemoteJson(
+                        rtrim($hub, '/').'/api/village/aid?for='
+                            .rawurlencode($slug));
+                    foreach ((array) ($data['shipments'] ?? []) as $s) {
+                        if (is_array($s)) {
+                            $push($s);
+                        }
+                    }
+                } catch (\Throwable) {
+                    // Bus unreachable — fall back to the local log.
+                }
+            }
+        } else {
+            foreach (($this->aidBus()['shipments'] ?? []) as $s) {
+                if (is_array($s)) {
+                    $push($s);
+                }
+            }
+        }
+        // Local log: sent entries carry 'to', received carry 'from'.
+        foreach (($this->aidShipments($slug)['shipments'] ?? []) as $s) {
+            if (! is_array($s)) {
+                continue;
+            }
+            $dir = (string) ($s['direction'] ?? '');
+            if ($dir === 'sent') {
+                $push(['from' => $slug, 'to' => (string) ($s['to'] ?? $s['partner'] ?? ''),
+                    'id' => 'local-'.($s['id'] ?? ''),
+                    'resource' => $s['resource'] ?? null,
+                    'ref' => $s['ref'] ?? null]);
+            } elseif ($dir === 'received') {
+                $push(['from' => (string) ($s['from'] ?? $s['partner'] ?? ''),
+                    'to' => $slug, 'id' => 'local-'.($s['id'] ?? ''),
+                    'resource' => $s['resource'] ?? null,
+                    'ref' => $s['ref'] ?? null]);
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Partner slug → trust stats + score/level. Score weights:
+     * aid received +3, aid sent +1, accepted offer +2, denied −1,
+     * completed road +2 (floor 0). Levels: stranger <3,
+     * acquaintance <10, trusted <25, ally ≥25.
+     *
+     * @return array<string, array{score: int, level: string, aid_sent: int,
+     *     aid_received: int, offers_accepted: int, offers_denied: int, roads: int}>
+     */
+    private function trustMap(string $slug): array
+    {
+        $cacheKey = 'village_trust_'.$slug;
+        $raw = $this->store->kvGet($cacheKey);
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (is_array($cached['map'] ?? null)
+            && time() - (int) ($cached['ts'] ?? 0) < 60) {
+            return $cached['map'];
+        }
+
+        $stats = [];
+        $bump = function (string $partner, string $field) use (&$stats): void {
+            if ($partner === '') {
+                return;
+            }
+            $stats[$partner] ??= ['aid_sent' => 0, 'aid_received' => 0,
+                'offers_accepted' => 0, 'offers_denied' => 0, 'roads' => 0];
+            $stats[$partner][$field]++;
+        };
+
+        foreach ($this->aidShipmentsFor($slug) as $s) {
+            $from = (string) ($s['from'] ?? '');
+            $to = (string) ($s['to'] ?? '');
+            if ($from === $slug && $to !== '') {
+                $bump($to, 'aid_sent');
+            }
+            if ($to === $slug && $from !== '') {
+                $bump($from, 'aid_received');
+            }
+        }
+        foreach (($this->tradeOffers($slug)['offers'] ?? []) as $o) {
+            $p = (string) ($o['slug'] ?? '');
+            $status = (string) ($o['status'] ?? '');
+            if ($status === 'accepted') {
+                $bump($p, 'offers_accepted');
+            } elseif ($status === 'denied') {
+                $bump($p, 'offers_denied');
+            }
+        }
+
+        // Completed roads to partner villages (hub-authoritative list).
+        $cfg = $this->villageConfig($slug);
+        $own = [(int) ($cfg['geo_x'] ?? 0), (int) ($cfg['geo_y'] ?? 0)];
+        $byGeo = [];
+        foreach ($this->geoReportVillages() as $v) {
+            $g = $v['geo'] ?? [];
+            $byGeo[((int) ($g['x'] ?? 0)).','.(int) ($g['y'] ?? 0)]
+                = (string) ($v['slug'] ?? '');
+        }
+        $roadsRes = $this->roads('GET', [], [], null);
+        foreach ((array) ($roadsRes['body']['roads'] ?? []) as $r) {
+            if (! is_array($r) || (float) ($r['progress'] ?? 0) < 1.0) {
+                continue;
+            }
+            $a = [(int) ($r['a']['x'] ?? 0), (int) ($r['a']['y'] ?? 0)];
+            $b = [(int) ($r['b']['x'] ?? 0), (int) ($r['b']['y'] ?? 0)];
+            $other = null;
+            if ($a === $own) {
+                $other = $b;
+            } elseif ($b === $own) {
+                $other = $a;
+            }
+            if ($other === null) {
+                continue;
+            }
+            $pslug = $byGeo[$other[0].','.$other[1]] ?? null;
+            if ($pslug !== null && $pslug !== $slug) {
+                $bump($pslug, 'roads');
+            }
+        }
+
+        $map = [];
+        foreach ($stats as $p => $s) {
+            $score = max(0,
+                3 * $s['aid_received'] + $s['aid_sent']
+                + 2 * $s['offers_accepted'] - $s['offers_denied']
+                + 2 * $s['roads']);
+            $map[$p] = $s + [
+                'score' => $score,
+                'level' => $score >= 25 ? 'ally'
+                    : ($score >= 10 ? 'trusted'
+                        : ($score >= 3 ? 'acquaintance' : 'stranger')),
+            ];
+        }
+        // Narrate upward trust transitions once per level — the news
+        // feed is the village's memory of relationships warming.
+        $order = ['stranger' => 0, 'acquaintance' => 1,
+            'trusted' => 2, 'ally' => 3];
+        $prevRaw = $this->store->kvGet('village_trust_levels_'.$slug);
+        $prev = is_string($prevRaw) ? (json_decode($prevRaw, true) ?: []) : [];
+        $prev = is_array($prev) ? $prev : [];
+        $levels = [];
+        foreach ($map as $p => $t) {
+            $lvl = (string) $t['level'];
+            $levels[$p] = $lvl;
+            if ($lvl !== 'stranger'
+                && ($order[$lvl] ?? 0)
+                    > ($order[(string) ($prev[$p] ?? 'stranger')] ?? 0)) {
+                $this->recordNews($slug, 'trust',
+                    'Trust with '.$this->partnerLabel($p, $p)
+                    .' grows — now '.$lvl.'.');
+            }
+        }
+        $this->store->kvSet('village_trust_levels_'.$slug,
+            json_encode($levels));
+        $this->store->kvSet($cacheKey, json_encode(['ts' => time(), 'map' => $map]));
+
+        return $map;
+    }
+
+    /** Member-readable trust scores per partner village. */
+    private function trust(string $method, array $query, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null
+            || $this->store->villageMembership((int) $village['id'], (int) $actor['user_id']) === null) {
+            return $this->error('Only villagers may read trust scores.', 403);
+        }
+
+        return $this->ok([
+            'village' => (string) $village['slug'],
+            'partners' => $this->trustMap((string) $village['slug']),
+        ]);
+    }
+
+    /** Mayor/elder decision on a trade offer; accept builds a road
+     * and can dispatch a goods caravan (`goods` in the body). */
     private function resolveTrade(string $method, int $id, string $decision,
-        array $query, ?array $actor): array
+        array $query, array $input, ?array $actor): array
     {
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -3073,11 +5696,42 @@ final class VillageApi
         }
 
         $accept = $decision === 'accept';
+        // Optional caravan manifest — validated before the decision
+        // mutates anything so a bad payload can't strand an offer.
+        $goods = null;
+        $goodsError = null;
+        if ($accept) {
+            $partnerSlug = (string) ($list[$idx]['slug'] ?? '');
+            $rawGoods = $input['goods'] ?? null;
+            if ($rawGoods === 'auto') {
+                // Trust-modulated terms: the relationship decides what
+                // the village sends — strangers propose nothing.
+                $tm = $this->trustMap($slug);
+                $level = (string) ($tm[$partnerSlug]['level'] ?? 'stranger');
+                $rawGoods = $this->tradeTerms($slug, $partnerSlug, $level);
+            }
+            $check = $this->tradeCaravanGoods($slug, $partnerSlug, $rawGoods);
+            if (isset($check['error'])) {
+                $goodsError = $check['error'];
+            } else {
+                $goods = $check['goods'] ?? null;
+            }
+        }
+        if ($goodsError !== null) {
+            return $this->error($goodsError, 422);
+        }
         $list[$idx]['status'] = $accept ? 'accepted' : 'denied';
+        if ($goods !== null) {
+            $list[$idx]['goods'] = $goods;
+        }
         $list[$idx]['decided_by'] = (int) $actor['user_id'];
         $list[$idx]['decided_at'] = time();
         $offers['offers'] = $list;
         $this->saveTradeOffers($slug, $offers);
+        // The decision just changed trust — drop the cached map so
+        // road-priority stamping sees the fresh score.
+        $this->store->kvSet('village_trust_'.$slug,
+            json_encode(['ts' => 0, 'map' => []]));
 
         $road = null;
         if ($accept) {
@@ -3097,13 +5751,138 @@ final class VillageApi
                 $road = $res['body'] ?? null;
             }
         }
+        $caravan = null;
+        if ($goods !== null) {
+            $caravan = $this->dispatchTradeCaravan($slug, $list[$idx], $goods);
+        }
         $this->broadcastVillageUpdate('trade', ['village' => $slug, 'offer' => $list[$idx]]);
         $other = (string) ($list[$idx]['name'] ?? 'a neighboring village');
         $this->recordNews($slug, 'trade', $accept
             ? "Trade established with $other — road builders are on the way."
+                .($caravan !== null ? ' A caravan set out bearing '.$caravan.'.' : '')
             : "The trade offer from $other was declined.");
 
-        return $this->ok(['offer' => $list[$idx], 'road' => $road]);
+        return $this->ok(['offer' => $list[$idx], 'road' => $road,
+            'caravan' => $caravan]);
+    }
+
+    /**
+     * Validate an accept-time caravan manifest against the village's
+     * stockpiles. Returns the normalized goods map, or an error —
+     * same surplus rules as manual aid (per-partner reserves hold).
+     *
+     * @return array{goods?: array<string, float>, error?: string}
+     */
+    private function tradeCaravanGoods(string $slug, string $partnerSlug,
+        mixed $raw): array
+    {
+        if (! is_array($raw) || $raw === []) {
+            return ['goods' => null];
+        }
+        $goods = [];
+        foreach ($raw as $res => $amt) {
+            $res = (string) $res;
+            if (! in_array($res, self::AID_RESOURCES, true)) {
+                return ['error' => 'goods must use food, water, coin, lumber or stone'];
+            }
+            $amt = (float) $amt;
+            if ($amt < 1 || $amt > 200) {
+                return ['error' => "goods.$res must be between 1 and 200"];
+            }
+            $goods[$res] = round($amt, 2);
+        }
+        if (count($goods) > count(self::AID_RESOURCES)) {
+            return ['error' => 'Too many goods on one caravan.'];
+        }
+        $policies = $this->tradePolicies($slug)['partners'] ?? [];
+        $policy = is_array($policies[$partnerSlug] ?? null)
+            ? $policies[$partnerSlug] : [];
+        $state = $this->vitalsState($slug);
+        foreach ($goods as $res => $amt) {
+            $surplus = ((float) ($state[$res] ?? 50))
+                - $this->aidReserve($policy, $res);
+            if ($amt > $surplus + 0.001) {
+                return ['error' => sprintf(
+                    'Not enough surplus for the caravan — %.0f %s available above reserve.',
+                    max(0.0, $surplus), $res)];
+            }
+        }
+
+        return ['goods' => $goods];
+    }
+
+    /**
+     * Trust-modulated caravan terms: what a relationship earns the
+     * village when an offer is accepted. Strangers get nothing
+     * proposed — trust literally moves goods. Trimmed to what the
+     * stockpiles can spare above reserves.
+     *
+     * @return array<string, float>|null
+     */
+    private function tradeTerms(string $slug, string $partnerSlug,
+        string $level): ?array
+    {
+        $base = match ($level) {
+            'acquaintance' => ['food' => 5.0],
+            'trusted' => ['food' => 10.0, 'water' => 5.0],
+            'ally' => ['food' => 15.0, 'water' => 8.0, 'coin' => 5.0],
+            default => null,
+        };
+        if ($base === null) {
+            return null;
+        }
+        $policies = $this->tradePolicies($slug)['partners'] ?? [];
+        $policy = is_array($policies[$partnerSlug] ?? null)
+            ? $policies[$partnerSlug] : [];
+        $state = $this->vitalsState($slug);
+        $out = [];
+        foreach ($base as $res => $amt) {
+            $surplus = ((float) ($state[$res] ?? 50))
+                - $this->aidReserve($policy, $res);
+            $take = min($amt, floor(max(0.0, $surplus)));
+            if ($take >= 1) {
+                $out[$res] = $take;
+            }
+        }
+
+        return $out === [] ? null : $out;
+    }
+
+    /**
+     * Debit the manifest from vitals and send each resource down the
+     * aid bus as a `caravan` shipment — the partner credits it on
+     * their next aid read exactly like mutual aid.
+     *
+     * @param  array<string, mixed>  $offer
+     * @param  array<string, float>  $goods
+     */
+    private function dispatchTradeCaravan(string $slug, array $offer,
+        array $goods): ?string
+    {
+        $partnerSlug = (string) ($offer['slug'] ?? '');
+        if ($partnerSlug === '') {
+            return null;
+        }
+        $toSlug = $this->resolvePartnerSlug($partnerSlug, [$partnerSlug])
+            ?? $partnerSlug;
+        $offerId = (int) ($offer['id'] ?? 0);
+        $state = $this->vitalsState($slug);
+        foreach ($goods as $res => $amt) {
+            $state[$res] = round(
+                ((float) ($state[$res] ?? 50)) - (float) $amt, 2);
+        }
+        $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+
+        $parts = [];
+        foreach ($goods as $res => $amt) {
+            $ref = sprintf('caravan-%s-%d-%s', $slug, $offerId, $res);
+            $this->recordAidShipmentLocal($slug, $partnerSlug, $toSlug,
+                $res, (float) $amt, 'caravan', $ref);
+            $this->dispatchAid($slug, $toSlug, $res, (float) $amt, $ref);
+            $parts[] = rtrim(rtrim(number_format((float) $amt, 1), '0'), '.').' '.$res;
+        }
+
+        return implode(', ', $parts);
     }
 
     /**
@@ -3171,14 +5950,112 @@ final class VillageApi
         $raw = $this->store->kvGet('world_roads');
         $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
         $roads = is_array($data['roads'] ?? null) ? $data['roads'] : [];
-        // Progress derives from elapsed time: ~3 weeks to pave.
+        // Build time is crew-paced: one hour per atlas cell the road
+        // spans, quadrupled where it must bridge water. The builder
+        // village's worker crew shaves time off the pace — a full
+        // founding crew (3) paves ~28% faster than one hand.
+        $world = new WorldMap($this->store);
         foreach ($roads as &$r) {
+            $ax = (int) ($r['a']['x'] ?? 0);
+            $ay = (int) ($r['a']['y'] ?? 0);
+            $bx = (int) ($r['b']['x'] ?? 0);
+            $by = (int) ($r['b']['y'] ?? 0);
+            $cells = (int) ($r['cells'] ?? 0) > 0
+                ? (int) $r['cells']
+                : $this->roadCellCount($ax, $ay, $bx, $by);
+            $bridge = (bool) ($r['bridge'] ?? false)
+                || $this->roadCrossesWater($world, $ax, $ay, $bx, $by);
+            $r['cells'] = $cells;
+            $r['bridge'] = $bridge;
+            $seconds = $cells * 3600.0 * ($bridge ? 4.0 : 1.0);
+            $builder = (string) ($r['village'] ?? '');
+            if ($builder !== '') {
+                $crew = 1.0 + ((float) ($this->vitalsState($builder)['workers'] ?? 3)) / 10.0;
+                $seconds /= $crew;
+            }
             $r['progress'] = min(1.0, max(0.0,
-                (time() - (int) ($r['ts'] ?? time())) / (21.0 * 86400)));
+                (time() - (int) ($r['ts'] ?? time())) / $seconds));
         }
         unset($r);
 
         return $roads;
+    }
+
+    /** Atlas cells a road spans — Chebyshev steps between endpoints. */
+    /** Lazily-built world map for terrain lookups. */
+    private ?WorldMap $worldMap = null;
+
+    /** @var array<string, bool> atlas cell => is water (no village) */
+    private array $waterCellCache = [];
+
+    /**
+     * Whether an absolute world position sits on water terrain with
+     * no village — avatars may not report presence there. Village
+     * cells are exempt (a settlement on a riverbank is still land).
+     */
+    private function atlasWaterAt(float $x, float $z, ?string $slug = null): bool
+    {
+        $gx = (int) floor(($x + 22) / 44);
+        $gz = (int) floor(($z + 22) / 44);
+        if ($this->villageAtGeo($gx, $gz) !== null) {
+            return false;
+        }
+        // The reporting village's own cell is always land to its
+        // residents. A village with no atlas cell yet has an
+        // ambiguous local frame — don't second-guess its reports.
+        if ($slug !== null) {
+            $cfg = $this->villageConfig($slug);
+            if (! isset($cfg['geo_x']) || ! isset($cfg['geo_y'])) {
+                return false;
+            }
+            if ((int) $cfg['geo_x'] === $gx
+                && (int) $cfg['geo_y'] === $gz) {
+                return false;
+            }
+        }
+        $key = $gx.','.$gz;
+        if (! array_key_exists($key, $this->waterCellCache)) {
+            $this->worldMap ??= new WorldMap($this->store);
+            $this->worldMap->ensureCoverage($gx, $gz, 1);
+            $terrain = $this->worldMap->terrainAt($gx, $gz);
+            $this->waterCellCache[$key] = $terrain === 'river'
+                || $terrain === 'marsh';
+            if (count($this->waterCellCache) > 512) {
+                $this->waterCellCache = array_slice(
+                    $this->waterCellCache, -256, null, true);
+            }
+        }
+
+        return $this->waterCellCache[$key];
+    }
+
+    private function roadCellCount(int $ax, int $ay, int $bx, int $by): int
+    {
+        return max(1, max(abs($bx - $ax), abs($by - $ay)));
+    }
+
+    /**
+     * Whether the straight-line route between two atlas cells crosses
+     * water terrain (rivers, marsh pools). Sampled along the line so
+     * a road that clips a river bend still needs a bridge.
+     */
+    private function roadCrossesWater(WorldMap $world, int $ax, int $ay, int $bx, int $by): bool
+    {
+        $world->ensureCoverage($ax, $ay, 1);
+        $world->ensureCoverage($bx, $by, 1);
+        $cells = $this->roadCellCount($ax, $ay, $bx, $by);
+        $steps = max(2, $cells * 3);
+        for ($i = 1; $i < $steps; $i++) {
+            $t = $i / $steps;
+            $x = (int) round($ax + ($bx - $ax) * $t);
+            $y = (int) round($ay + ($by - $ay) * $t);
+            $terrain = $world->terrainAt($x, $y);
+            if ($terrain === 'river' || $terrain === 'marsh') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @return array{status: int, body: mixed} */
@@ -3202,14 +6079,49 @@ final class VillageApi
                 return $this->ok(['road' => $r, 'existing' => true]);
             }
         }
+        // Stamp the requester's trust in the partner — road crews
+        // pave faster for villages the requester has a record with.
+        $trustScore = 0;
+        if ($village !== '') {
+            $own = $this->villageConfig($village);
+            $ownCell = [(int) ($own['geo_x'] ?? -9999), (int) ($own['geo_y'] ?? -9999)];
+            $partnerSlug = null;
+            foreach ([$b, $a] as $cell) {
+                $cx = (int) ($cell['x'] ?? 0);
+                $cy = (int) ($cell['y'] ?? 0);
+                if ([$cx, $cy] === $ownCell) {
+                    continue;
+                }
+                $candidate = $this->villageSlugAtGeo($cx, $cy);
+                if ($candidate !== null && $candidate !== $village) {
+                    $partnerSlug = $candidate;
+                    break;
+                }
+            }
+            if ($partnerSlug !== null) {
+                $trustScore = (int) ($this->trustMap($village)[$partnerSlug]['score'] ?? 0);
+            }
+        }
+        $world = new WorldMap($this->store);
         $road = [
             'a' => ['x' => $ax, 'y' => $ay],
             'b' => ['x' => $bx, 'y' => $by],
             'village' => mb_substr($village, 0, 80),
+            'trust' => $trustScore,
+            'cells' => $this->roadCellCount($ax, $ay, $bx, $by),
+            'bridge' => $this->roadCrossesWater($world, $ax, $ay, $bx, $by),
             'ts' => time(),
         ];
         $roads[] = $road;
         $this->store->kvSet('world_roads', json_encode(['roads' => $roads]));
+
+        // Road crews eat stone — drain the requester's quarry stock
+        // when that village lives on this node (soft sink; remote
+        // villages pay from their own stockpile on their own reads).
+        if ($village !== ''
+            && $this->store->villageBySlug($village) !== null) {
+            $this->spendMaterials($village, ['stone' => 20.0]);
+        }
 
         return $this->ok(['road' => $road + ['progress' => 0.0]], 201);
     }
@@ -3256,6 +6168,22 @@ final class VillageApi
             'The road to '.$b['name'].' is complete.');
         $this->recordNews($b['slug'], 'roads',
             'The road to '.$a['name'].' is complete.');
+    }
+
+    /** Resolve an atlas cell to a village slug via geo reports. */
+    private function villageSlugAtGeo(int $x, int $y): ?string
+    {
+        foreach ($this->geoReportVillages() as $v) {
+            $g = $v['geo'] ?? [];
+            if ((int) ($g['x'] ?? -9999) === $x
+                && (int) ($g['y'] ?? -9999) === $y) {
+                $slug = (string) ($v['slug'] ?? '');
+
+                return $slug !== '' ? $slug : null;
+            }
+        }
+
+        return null;
     }
 
     /** Resolve an atlas cell to a known village (assignments, geo

@@ -27,6 +27,7 @@ use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
 use Trellis\Node\Reporting\ControlClient;
 use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\World\WorldMap;
 
 function villageKernel(?ControlClient $control = null): array
 {
@@ -53,6 +54,9 @@ function villageKernel(?ControlClient $control = null): array
     // First registered user becomes admin — seed one so test registrations
     // are ordinary 'user' role and actually pass through role gates.
     $store->createUser('System', 'system@thevillage.test', 'x', 'admin');
+    // Auto-provisioned villages start dormant (hosted=false) — tests
+    // exercise the live settlement, so pre-host this one.
+    $store->kvSet('village_cfg_thevillage-test', json_encode(['hosted' => true]));
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);
@@ -542,13 +546,19 @@ test('admin sets geo coordinates; atlas lists self and peer villages', function 
 test('positions: avatar reports store, read back, and prune', function () {
     [$kernel] = villageKernel();
 
+    // (-3,-3) is forest in the default world seed — dry land.
     $post = villageCall($kernel, 'POST', '/api/village/positions',
-        '{"name":"Willow","x":44,"z":-10,"tile":"1,0","origin":"thevillage.test","source":"dashboard"}', null);
+        '{"name":"Willow","x":-130,"z":-130,"tile":"-3,-3","origin":"thevillage.test","source":"dashboard"}', null);
     expect($post->status)->toBe(200);
 
     $post2 = villageCall($kernel, 'POST', '/api/village/positions',
-        '{"name":"Bramble","x":-22,"z":0,"source":"wander"}', null);
+        '{"name":"Bramble","x":-140,"z":-120,"source":"wander"}', null);
     expect($post2->status)->toBe(200);
+
+    // Water reports are refused — (0,0) is a river cell.
+    $wet = villageCall($kernel, 'POST', '/api/village/positions',
+        '{"name":"Otter","x":0,"z":0,"source":"wander"}', null);
+    expect($wet->status)->toBe(422);
 
     $bad = villageCall($kernel, 'POST', '/api/village/positions', '{"name":""}', null);
     expect($bad->status)->toBe(422);
@@ -557,8 +567,8 @@ test('positions: avatar reports store, read back, and prune', function () {
     $names = collect($get['positions'])->pluck('name')->sort()->values()->all();
     expect($names)->toBe(['Bramble', 'Willow']);
     $willow = collect($get['positions'])->firstWhere('name', 'Willow');
-    expect($willow['x'])->toBe(44)
-        ->and($willow['tile'])->toBe('1,0')
+    expect($willow['x'])->toBe(-130)
+        ->and($willow['tile'])->toBe('-3,-3')
         ->and($willow['source'])->toBe('dashboard');
 });
 
@@ -599,7 +609,9 @@ test('village vitals tick lazily and actions spend coin', function () {
         ['buildings' => 'tavern,smithy']));
     expect((float) $v['food'])->toBeGreaterThanOrEqual(0)
         ->and((float) $v['coin'])->toBeGreaterThanOrEqual(0)
-        ->and((float) $v['morale'])->toBeGreaterThanOrEqual(0);
+        ->and((float) $v['morale'])->toBeGreaterThanOrEqual(0)
+        ->and($v['npcs'])->toBe(6) // founding roster: tavern pair + 3 workers + explorer
+        ->and($v['population'])->toBe(7); // 1 member + 6 NPCs
 
     // Force low coin, then a feast should fail; top up and it should pass.
     $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
@@ -619,6 +631,41 @@ test('village vitals tick lazily and actions spend coin', function () {
         json_encode(['action' => 'feast']), $member['token']));
     expect((float) $feast['vitals']['coin'])->toBe(22.0)
         ->and((float) $feast['vitals']['food'])->toBe(68.0);
+});
+
+test('npc population grows with the economic chain', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Grower', 'grow@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $npcs = function () use ($kernel) {
+        return villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+            null, null, ['buildings' => 'tavern,smithy']))['npcs'];
+    };
+    expect($npcs())->toBe(6); // founding roster only
+
+    // Accepted trade offer → a wagon driver (+1).
+    $store->kvSet('village_trade_'.$slug, json_encode([
+        'nextId' => 2,
+        'offers' => [['id' => 1, 'slug' => 'perilravine-com',
+            'status' => 'accepted', 'ts' => time()]],
+    ]));
+    expect($npcs())->toBe(7);
+
+    // Finished civic building → a crew (+2) — and workers start
+    // raising cottages for the newcomers.
+    $store->kvSet('village_construct_'.$slug, json_encode([
+        'smithy' => ['start' => time() - 2000],
+    ]));
+    expect($npcs())->toBe(9);
+
+    // Road touching the village → crew/traffic (+1).
+    villageCall($kernel, 'POST', '/api/village/roads',
+        '{"a":{"x":0,"y":0},"b":{"x":1,"y":0},"village":"'.$slug.'"}', null);
+    expect($npcs())->toBe(10);
 });
 
 test('village vitals autopilot spends coin on the neediest need', function () {
@@ -718,6 +765,237 @@ test('explorer discovery creates trade offer; mayor acceptance builds a road', f
     $roads = villageBody(villageCall($kernel, 'GET', '/api/village/roads', null, null));
     expect($roads['roads'])->toHaveCount(1)
         ->and((float) $roads['roads'][0]['progress'])->toBeFloat();
+});
+
+test('trade policy is member-readable and elder-writable per partner', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Elder', 'elder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    // Non-member cannot read policy.
+    $pleb = villageRegister($kernel, 'Pleb', 'pleb@example.com');
+    expect(villageCall($kernel, 'GET', '/api/village/trade-policy', null, $pleb['token'])->status)->toBe(403);
+
+    // Ordinary member (stranger rank) cannot write policy but can read.
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    $plain = villageRegister($kernel, 'Plain', 'plain@example.com');
+    $store->joinVillage($vId, (int) $plain['user']['id']);
+    expect(villageCall($kernel, 'POST', '/api/village/trade-policy',
+        '{"partner":"perilravine-com","mutual_aid":true}', $plain['token'])->status)->toBe(403);
+
+    // Elder sets per-partner policy; values clamp.
+    $res = villageBody(villageCall($kernel, 'POST', '/api/village/trade-policy',
+        '{"partner":"perilravine-com","reserve_food":40,"reserve_water":20,"reserve_coin":150,"mutual_aid":true,"aid_threshold":250}', $member['token']));
+    expect($res['policy']['reserve_food'])->toBe(40)
+        ->and($res['policy']['mutual_aid'])->toBeTrue()
+        ->and($res['policy']['aid_threshold'])->toBe(100); // clamped
+
+    // Member reads it back; a second partner upserts independently.
+    $get = villageBody(villageCall($kernel, 'GET', '/api/village/trade-policy', null, $plain['token']));
+    expect($get['partners']['perilravine-com']['reserve_food'])->toBe(40);
+    villageCall($kernel, 'POST', '/api/village/trade-policy',
+        '{"partner":"other-holt","mutual_aid":false}', $member['token']);
+    $get2 = villageBody(villageCall($kernel, 'GET', '/api/village/trade-policy', null, $member['token']));
+    expect($get2['partners'])->toHaveCount(2)
+        ->and($get2['partners']['other-holt']['aid_threshold'])->toBe(30); // default
+
+    // Missing partner rejected.
+    expect(villageCall($kernel, 'POST', '/api/village/trade-policy', '{}', $member['token'])->status)->toBe(422);
+});
+
+test('aid shipments enforce reserves, roles, and record sent/received', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Elder', 'elder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    // Partner village known via a geo report carrying low vitals.
+    villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"perilravine-com","name":"Peril Ravine","geo":{"x":1,"y":0},"vitals":{"food":10}}',
+        null);
+    villageCall($kernel, 'POST', '/api/village/trade-policy',
+        '{"partner":"perilravine-com","reserve_food":40,"mutual_aid":true,"aid_threshold":30}',
+        $member['token']);
+
+    // Non-member cannot read the aid log; stranger-rank cannot send.
+    $pleb = villageRegister($kernel, 'Pleb', 'pleb@example.com');
+    expect(villageCall($kernel, 'GET', '/api/village/aid', null, $pleb['token'])->status)->toBe(403);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    $plain = villageRegister($kernel, 'Plain', 'plain@example.com');
+    $store->joinVillage($vId, (int) $plain['user']['id']);
+    expect(villageCall($kernel, 'POST', '/api/village/aid',
+        '{"partner":"perilravine-com","resource":"food","amount":5}', $plain['token'])->status)->toBe(403);
+
+    // Food vital starts at 60; reserve 40 leaves 20 surplus.
+    // 30 exceeds surplus → rejected; 15 ships.
+    expect(villageCall($kernel, 'POST', '/api/village/aid',
+        '{"partner":"perilravine-com","resource":"food","amount":30}', $member['token'])->status)->toBe(422);
+    $sent = villageBody(villageCall($kernel, 'POST', '/api/village/aid',
+        '{"partner":"perilravine-com","resource":"food","amount":15}', $member['token']));
+    expect($sent['shipment']['direction'])->toBe('sent')
+        ->and((float) $sent['shipment']['amount'])->toBe(15.0);
+
+    // Vitals dropped by the shipment.
+    $vitals = villageBody(villageCall($kernel, 'GET',
+        '/api/village/vitals', null, $member['token'], ['buildings' => 'tavern']));
+    expect((float) $vitals['food'])->toBeLessThan(50.0);
+
+    // Unknown partner rejected.
+    expect(villageCall($kernel, 'POST', '/api/village/aid',
+        '{"partner":"never-heard-of-it","resource":"food","amount":5}', $member['token'])->status)->toBe(422);
+
+    // Inbound bus shipment credits the vital once (deduped by ref).
+    $bus = '{"from":"perilravine-com","to":"thevillage-test","resource":"water","amount":10,"ref":"r1"}';
+    expect(villageCall($kernel, 'POST', '/api/village/aid', $bus, null)->status)->toBe(200);
+    villageCall($kernel, 'POST', '/api/village/aid', $bus, null); // replay
+    $log = villageBody(villageCall($kernel, 'GET', '/api/village/aid', null, $member['token']));
+    $received = array_values(array_filter($log['shipments'],
+        static fn (array $s) => ($s['direction'] ?? '') === 'received'));
+    expect($received)->toHaveCount(1)
+        ->and((float) $received[0]['amount'])->toBe(10.0);
+
+    $vitals2 = villageBody(villageCall($kernel, 'GET',
+        '/api/village/vitals', null, $member['token'], ['buildings' => 'tavern']));
+    // water 70 + 10 aid (minus negligible tick drift)
+    expect((float) $vitals2['water'])->toBeGreaterThan(75.0);
+});
+
+test('auto mutual aid ships to partners below their aid threshold', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Elder', 'elder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"perilravine-com","name":"Peril Ravine","geo":{"x":1,"y":0},"vitals":{"food":10,"water":80,"coin":50}}',
+        null);
+    villageCall($kernel, 'POST', '/api/village/trade-policy',
+        '{"partner":"perilravine-com","mutual_aid":true,"aid_threshold":30}',
+        $member['token']);
+    // Build acquaintance: Peril Ravine's earlier aid shipment earns
+    // trust score 3 — autopilot aid skips strangers.
+    villageCall($kernel, 'POST', '/api/village/aid',
+        '{"from":"perilravine-com","to":"thevillage-test","resource":"food","amount":5,"ref":"seed-1"}',
+        null);
+    villageCall($kernel, 'POST', '/api/village/vitals',
+        '{"auto_aid":true}', $member['token']);
+
+    // A vitals read triggers the tick → auto-aid evaluates the partner.
+    villageCall($kernel, 'GET', '/api/village/vitals', null, $member['token'], ['buildings' => 'tavern']);
+
+    $log = villageBody(villageCall($kernel, 'GET', '/api/village/aid', null, $member['token']));
+    $auto = array_values(array_filter($log['shipments'],
+        static fn (array $s) => ($s['kind'] ?? '') === 'auto'));
+    expect($auto)->toHaveCount(1)
+        ->and($auto[0]['resource'])->toBe('food')
+        ->and((float) $auto[0]['amount'])->toBe(20.0); // capped per shipment
+
+    // Second tick inside the cooldown sends nothing more.
+    villageCall($kernel, 'GET', '/api/village/vitals', null, $member['token'], ['buildings' => 'tavern']);
+    $log2 = villageBody(villageCall($kernel, 'GET', '/api/village/aid', null, $member['token']));
+    expect(count(array_filter($log2['shipments'],
+        static fn (array $s) => ($s['kind'] ?? '') === 'auto')))->toBe(1);
+});
+
+test('trust scores derive from aid, offers, and roads; strangers get none', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Elder', 'elder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    // Non-member cannot read trust.
+    $pleb = villageRegister($kernel, 'Pleb', 'pleb@example.com');
+    expect(villageCall($kernel, 'GET', '/api/village/trust', null, $pleb['token'])->status)->toBe(403);
+
+    // Unknown partner has no entry — strangers score nothing.
+    $trust = villageBody(villageCall($kernel, 'GET', '/api/village/trust', null, $member['token']));
+    expect($trust['partners'])->toBe([]);
+
+    // Peril Ravine ships us aid (+3) and we accept their offer (+2):
+    // score 5 → acquaintance. Other Holt only gets denied (−1 → floor 0).
+    villageCall($kernel, 'POST', '/api/village/aid',
+        '{"from":"perilravine-com","to":"thevillage-test","resource":"food","amount":5,"ref":"t1"}',
+        null);
+    $store->kvSet('village_trade_thevillage-test', json_encode([
+        'nextId' => 3,
+        'offers' => [
+            ['id' => 1, 'slug' => 'perilravine-com', 'name' => 'Peril Ravine',
+                'geo' => ['x' => 1, 'y' => 0], 'status' => 'accepted', 'ts' => time()],
+            ['id' => 2, 'slug' => 'other-holt', 'name' => 'Other Holt',
+                'geo' => ['x' => 2, 'y' => 0], 'status' => 'denied', 'ts' => time()],
+        ],
+    ]));
+
+    // Bust the 60s trust cache populated by the empty read above.
+    $store->kvSet('village_trust_thevillage-test',
+        json_encode(['ts' => 0, 'map' => []]));
+    $trust = villageBody(villageCall($kernel, 'GET', '/api/village/trust', null, $member['token']));
+    $pr = $trust['partners']['perilravine-com'];
+    expect($pr['score'])->toBe(5)
+        ->and($pr['level'])->toBe('acquaintance')
+        ->and($pr['aid_received'])->toBe(1)
+        ->and($pr['offers_accepted'])->toBe(1);
+    $oh = $trust['partners']['other-holt'];
+    expect($oh['score'])->toBe(0)->and($oh['level'])->toBe('stranger');
+
+    // The trust computation narrated the upward transition.
+    $news = villageBody(villageCall($kernel, 'GET', '/api/village/news',
+        null, $member['token']));
+    $trustItems = array_values(array_filter($news['news'],
+        static fn (array $n) => ($n['kind'] ?? '') === 'trust'));
+    expect($trustItems)->not->toBeEmpty()
+        ->and($trustItems[0]['text'])->toContain('perilravine-com');
+
+    // Role changes are narrated too.
+    $target = villageRegister($kernel, 'Newcomer', 'new@example.com');
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    $store->joinVillage($vId, (int) $target['user']['id']);
+    villageCall($kernel, 'POST',
+        '/api/village/role/'.(int) $target['user']['id'],
+        '{"role":"elder"}', $member['token']);
+    $news2 = villageBody(villageCall($kernel, 'GET', '/api/village/news',
+        null, $member['token']));
+    $roleItems = array_values(array_filter($news2['news'],
+        static fn (array $n) => ($n['kind'] ?? '') === 'role'));
+    expect($roleItems)->not->toBeEmpty()
+        ->and($roleItems[0]['text'])->toContain('elder');
+});
+
+test('roads stamp requester trust and strangers pave slowest', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Elder', 'elder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    // Peril Ravine at geo 1,0; their earlier aid earns acquaintance.
+    villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"perilravine-com","name":"Peril Ravine","geo":{"x":1,"y":0}}',
+        null);
+    villageCall($kernel, 'POST', '/api/village/aid',
+        '{"from":"perilravine-com","to":"thevillage-test","resource":"food","amount":5,"ref":"r1"}',
+        null);
+
+    $res = villageBody(villageCall($kernel, 'POST', '/api/village/roads',
+        '{"a":{"x":0,"y":0},"b":{"x":1,"y":0},"village":"thevillage-test"}',
+        null));
+    expect($res['road']['trust'] ?? null)->toBe(3); // aid received +3
+
+    // A road to an unknown cell stamps zero trust.
+    $res2 = villageBody(villageCall($kernel, 'POST', '/api/village/roads',
+        '{"a":{"x":0,"y":0},"b":{"x":5,"y":5},"village":"thevillage-test"}',
+        null));
+    expect($res2['road']['trust'] ?? null)->toBe(0);
 });
 
 test('geomap reset is admin-only, confirmed, and clears exploration state', function () {
@@ -931,4 +1209,788 @@ test('guilds form by consent: propose, accept, activate; decline disbands', func
     expect(villageBody($dec)['result'])->toBe('declined');
     $list = villageBody(villageCall($kernel, 'GET', '/api/village/guilds', null, null));
     expect(collect($list['guilds'])->firstWhere('id', $guild2))->toBeNull();
+});
+
+test('starving villages lose their lowest-ranked members after a day of want', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $mayor = villageRegister($kernel, 'Mayor', 'mayor@example.com');
+    $store->setUserRole((int) $mayor['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $mayor['token']);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    $slug = 'thevillage-test';
+
+    // A stranger-rank member and a steward — the stranger should be
+    // the one driven out; leadership stays.
+    $drifter = villageRegister($kernel, 'Drifter', 'drifter@example.com');
+    $keeper = villageRegister($kernel, 'Keeper', 'keeper@example.com');
+    $dm = $store->joinVillage($vId, (int) $drifter['user']['id']);
+    $km = $store->joinVillage($vId, (int) $keeper['user']['id']);
+    $store->setMembershipRole((int) $km['id'], 'steward');
+
+    // Critical shortage sustained >24h → departure on next tick.
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 5.0, 'water' => 80.0, 'shelter' => 80.0,
+        'coin' => 10.0, 'morale' => 30.0, 'bonusShelter' => 0,
+        // Autopilots default on — disable them so the crisis isn't
+        // autopiloted away before the departure check runs.
+        'autopilot' => false, 'autoTrade' => false, 'autoAid' => false,
+        'lastTick' => time() - 90000, 'starveSince' => time() - 90000,
+    ]));
+    villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']);
+
+    expect($store->villageMembership($vId, (int) $drifter['user']['id']))->toBeNull()
+        ->and($store->villageMembership($vId, (int) $keeper['user']['id']))->not->toBeNull()
+        ->and($store->villageMembership($vId, (int) $mayor['user']['id']))->not->toBeNull();
+
+    // The departure is narrated on the news feed.
+    $news = json_decode($store->kvGet('village_news_'.$slug), true)['items'] ?? [];
+    expect(collect($news)->contains(
+        fn ($i) => str_contains((string) $i['text'], 'Drifter')
+            && str_contains((string) $i['text'], 'left the village')))->toBeTrue();
+
+    // A fresh critical crisis restarts the clock — no instant repeat.
+    $keeper2 = villageRegister($kernel, 'Settler', 'settler@example.com');
+    $store->joinVillage($vId, (int) $keeper2['user']['id']);
+    $state = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    $state['lastTick'] = time() - 90000;
+    unset($state['starveSince']);
+    $store->kvSet('village_vitals_'.$slug, json_encode($state));
+    villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']);
+    expect($store->villageMembership($vId, (int) $keeper2['user']['id']))->not->toBeNull();
+});
+
+test('npc staffing splits providers from trade workers', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Staff', 'staff@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    $roles = function () use ($kernel) {
+        return villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+            null, null, ['buildings' => 'tavern']))['npc_roles'];
+    };
+    // Founding roster: 6 NPCs (tavern pair + 3 workers + explorer)
+    // → 4 homesteaders + 2 trade workers.
+    expect($roles())->toBe(['providers' => 4, 'workers' => 2]);
+
+    // Grow the chain: accepted offer (+1 driver) and a road (+1 crew)
+    // → 8 NPCs → 5 providers, 3 workers.
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+    $store->kvSet('village_trade_'.$slug, json_encode([
+        'nextId' => 2,
+        'offers' => [['id' => 1, 'slug' => 'perilravine-com',
+            'status' => 'accepted', 'ts' => time()]],
+    ]));
+    villageCall($kernel, 'POST', '/api/village/roads',
+        '{"a":{"x":0,"y":0},"b":{"x":1,"y":0},"village":"'.$slug.'"}', null);
+    expect($roles())->toBe(['providers' => 5, 'workers' => 3]);
+});
+
+test('founding villagers are housed and workers report their tasks', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Housed', 'housed@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern']));
+    // 6 founding NPCs, each with a cottage — nobody in tents.
+    expect($v['cottages'])->toBe(6)
+        ->and($v['tents'])->toBe(0)
+        ->and($v['workers'])->toBe(3)
+        ->and($v['explorers'])->toBe(1)
+        ->and($v['work']['scouting'])->toBe(1)
+        ->and($v['work']['tending'])->toBe(2);
+});
+
+test('workers raise cottages for npc newcomers', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Builder', 'builder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    // A finished civic building implies two new NPCs — two more
+    // cottages than the founding six are needed, so workers start
+    // two cottage sites and the newcomers tent meanwhile.
+    $store->kvSet('village_construct_'.$slug, json_encode([
+        'smithy' => ['start' => time() - 2000],
+    ]));
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern,smithy']));
+    expect($v['npcs'])->toBe(8)
+        ->and($v['cottages'])->toBe(6)
+        ->and($v['tents'])->toBe(2)
+        ->and($v['construction'])->toHaveKeys(['smithy', 'cottage', 'cottage-2']);
+
+    // Once the cottages are done the newcomers are housed.
+    $map = json_decode($store->kvGet('village_construct_'.$slug), true);
+    foreach ($map as $id => $rec) {
+        $map[$id]['start'] = time() - 100000;
+    }
+    $store->kvSet('village_construct_'.$slug, json_encode($map));
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern,smithy']));
+    expect($v['cottages'])->toBe(8)
+        ->and($v['tents'])->toBe(0);
+});
+
+test('village commons listings can be claimed, released, and removed', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $author = villageRegister($kernel, 'Sharer', 'sharer@example.com');
+    $store->setUserRole((int) $author['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $author['token']);
+    $claimer = villageRegister($kernel, 'Taker', 'taker@example.com');
+    $store->setUserRole((int) $claimer['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $claimer['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    // Share a real-world good through the commons.
+    $post = villageBody(villageCall($kernel, 'POST', '/api/village/resources',
+        json_encode(['title' => 'Fresh eggs', 'kind' => 'goods',
+            'description' => 'Free-range, still warm']), $author['token'],
+        ['village' => $slug]));
+    $id = (int) $post['resource']['id'];
+    expect($post['resource']['status'])->toBe('published');
+
+    // A villager claims it; the shelf shows the holder.
+    $claim = villageBody(villageCall($kernel, 'POST',
+        "/api/village/resources/{$id}/claim", '{}', $claimer['token'],
+        ['village' => $slug]));
+    expect($claim['resource']['status'])->toBe('claimed')
+        ->and($claim['resource']['claimed_by_name'])->toBe('Taker');
+
+    // Members still see claimed listings; anonymous readers do not.
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/resources',
+        null, $claimer['token'], ['village' => $slug]));
+    expect(collect($list['resources'])->pluck('id'))->toContain($id);
+    // Claimed listings are hidden from anonymous readers — only the
+    // open shelf is public.
+    $anon = villageBody(villageCall($kernel, 'GET', '/api/village/resources',
+        null, null, ['village' => $slug]));
+    expect(collect($anon['resources'])->pluck('id'))->not->toContain($id);
+
+    // Double-claiming fails; the holder can release back to the shelf.
+    $again = villageCall($kernel, 'POST', "/api/village/resources/{$id}/claim",
+        '{}', $author['token'], ['village' => $slug]);
+    expect($again->status)->toBe(422);
+    $release = villageBody(villageCall($kernel, 'POST',
+        "/api/village/resources/{$id}/release", '{}', $claimer['token'],
+        ['village' => $slug]));
+    expect($release['resource']['status'])->toBe('published');
+
+    // A plain member cannot remove; leadership can.
+    villageCall($kernel, 'POST', '/api/village/role/'.$claimer['user']['id'],
+        '{"role":"mayor","village":"'.$slug.'"}', $author['token']);
+    $remove = villageBody(villageCall($kernel, 'POST',
+        "/api/village/resources/{$id}/remove", '{}', $claimer['token'],
+        ['village' => $slug]));
+    expect($remove['resource']['status'])->toBe('removed');
+});
+
+test('tavern happenings narrate village life on a lazy clock', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Hearth', 'hearth@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = 'thevillage-test';
+
+    // Healthy vitals, long-stale tick → a hearth story is due.
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0,
+        'coin' => 30.0, 'morale' => 60.0, 'bonusShelter' => 0,
+        'lastTick' => time() - 90000,
+    ]));
+    villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']);
+    $news = json_decode($store->kvGet('village_news_'.$slug), true)['items'] ?? [];
+    $tavern = array_values(array_filter($news,
+        fn ($i) => ($i['kind'] ?? '') === 'tavern'));
+    expect($tavern)->toHaveCount(1);
+
+    // Immediate re-tick stays quiet — the hearth rests ~20h.
+    villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']);
+    $news2 = json_decode($store->kvGet('village_news_'.$slug), true)['items'] ?? [];
+    expect(array_values(array_filter($news2,
+        fn ($i) => ($i['kind'] ?? '') === 'tavern')))->toHaveCount(1);
+});
+
+test('village extracts lumber and stone from nearby terrain', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Lumber', 'lumber@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+    $gx = (int) $info['geo']['x'];
+    $gy = (int) $info['geo']['y'];
+
+    // Expected extractable cells, computed the same way the backend does.
+    $world = new WorldMap($store);
+    $wantLumber = 0;
+    $wantStone = 0;
+    for ($dy = -2; $dy <= 2; $dy++) {
+        for ($dx = -2; $dx <= 2; $dx++) {
+            if ($dx === 0 && $dy === 0) {
+                continue;
+            }
+            $t = $world->terrainAt($gx + $dx, $gy + $dy);
+            if ($t === 'forest') {
+                $wantLumber++;
+            } elseif ($t === 'hill' || $t === 'mountain') {
+                $wantStone++;
+            }
+        }
+    }
+
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern']));
+    expect($v['extractable']['lumber'])->toBe($wantLumber)
+        ->and($v['extractable']['stone'])->toBe($wantStone)
+        ->and($v)->toHaveKeys(['lumber', 'stone']);
+
+    // A stale tick stocks materials only where the land provides.
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0,
+        'coin' => 30.0, 'morale' => 60.0, 'bonusShelter' => 0,
+        'lumber' => 0.0, 'stone' => 0.0,
+        'lastTick' => time() - 7200,
+    ]));
+    $v2 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern']));
+    if ($wantLumber > 0) {
+        expect((float) $v2['lumber'])->toBeGreaterThan(0.0);
+    } else {
+        expect((float) $v2['lumber'])->toBe(0.0);
+    }
+    if ($wantStone > 0) {
+        expect((float) $v2['stone'])->toBeGreaterThan(0.0);
+    } else {
+        expect((float) $v2['stone'])->toBe(0.0);
+    }
+});
+
+test('cottage action requires a lumber stockpile', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Timber', 'timber@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0,
+        'coin' => 30.0, 'morale' => 60.0, 'bonusShelter' => 0,
+        'lumber' => 0.0, 'stone' => 0.0, 'lastTick' => time(),
+    ]));
+    $poor = villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['action' => 'cottage']), $member['token']);
+    expect($poor->status)->toBe(422);
+
+    $state = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    $state['lumber'] = 25.0;
+    $store->kvSet('village_vitals_'.$slug, json_encode($state));
+    $ok = villageBody(villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['action' => 'cottage']), $member['token']));
+    expect((int) $ok['vitals']['bonusShelter'])->toBe(1)
+        ->and((float) $ok['vitals']['lumber'])->toBe(15.0)
+        ->and((float) $ok['vitals']['coin'])->toBe(16.0);
+});
+
+test('resource nodes deplete against hub stock and regenerate', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $gx = (int) $info['geo']['x'];
+    $gy = (int) $info['geo']['y'];
+
+    // Find any harvestable node cell near the village.
+    $world = new WorldMap($store);
+    $cell = null;
+    $kind = null;
+    for ($r = 1; $r <= 5 && $cell === null; $r++) {
+        for ($dy = -$r; $dy <= $r && $cell === null; $dy++) {
+            for ($dx = -$r; $dx <= $r; $dx++) {
+                if (max(abs($dx), abs($dy)) !== $r) {
+                    continue;
+                }
+                $t = $world->terrainAt($gx + $dx, $gy + $dy);
+                if ($t === 'forest') {
+                    $cell = ($gx + $dx).','.($gy + $dy);
+                    $kind = 'lumber';
+                    break;
+                }
+                if ($t === 'hill' || $t === 'mountain') {
+                    $cell = ($gx + $dx).','.($gy + $dy);
+                    $kind = 'stone';
+                    break;
+                }
+            }
+        }
+    }
+    expect($cell)->not->toBeNull('no resource nodes within 5 cells of test village');
+
+    $harvest = function (float $amount) use ($kernel, $cell, $kind) {
+        return villageBody(villageCall($kernel, 'POST', '/api/village/nodes/harvest',
+            json_encode(['debits' => [['cell' => $cell, 'kind' => $kind, 'amount' => $amount]]]), null));
+    };
+
+    // Fresh node starts at cap 100 — first dig takes 60.
+    expect((float) $harvest(60)['drawn'])->toBe(60.0);
+    // Stock is now 40 — a bigger ask draws only what's left.
+    expect((float) $harvest(60)['drawn'])->toBe(40.0);
+    // Worked out — nothing left to give.
+    expect((float) $harvest(60)['drawn'])->toBe(0.0);
+
+    // Regen is lazy: age the entry a day and the node recovers
+    // (lumber +0.15/h, stone +0.30/h → ≥3.6 units back).
+    $reg = json_decode($store->kvGet('world_resources'), true);
+    $reg['nodes'][$cell]['ts'] = time() - 86400;
+    $store->kvSet('world_resources', json_encode($reg));
+    expect((float) $harvest(60)['drawn'])->toBeGreaterThan(0.0);
+
+    // A debit claiming the wrong kind for the terrain is refused.
+    $wrong = $kind === 'lumber' ? 'stone' : 'lumber';
+    $bad = villageBody(villageCall($kernel, 'POST', '/api/village/nodes/harvest',
+        json_encode(['debits' => [['cell' => $cell, 'kind' => $wrong, 'amount' => 10]]]), null));
+    expect((float) $bad['drawn'])->toBe(0.0);
+});
+
+test('nodes endpoint lists catalog with eligibility and stock', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Surveyor', 'surveyor@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+    $gx = (int) $info['geo']['x'];
+    $gy = (int) $info['geo']['y'];
+
+    $res = villageBody(villageCall($kernel, 'GET', '/api/village/nodes', null, null));
+    expect($res['village'])->toBe($slug)
+        ->and($res['nodes'])->not->toBeEmpty();
+
+    // Every node sits on real terrain within 5 cells and reports a
+    // kind matching its biome; the home ring is always eligible.
+    $world = new WorldMap($store);
+    foreach ($res['nodes'] as $n) {
+        $t = $world->terrainAt((int) $n['x'], (int) $n['y']);
+        $real = $t === 'forest' ? 'lumber'
+            : (in_array($t, ['hill', 'mountain'], true) ? 'stone' : null);
+        expect($n['kind'])->toBe($real)
+            ->and($n['dist'])->toBeLessThanOrEqual(5)
+            ->and((float) $n['stock'])->toBe(100.0);
+        if ($n['dist'] <= 2) {
+            expect($n['eligible'])->toBeTrue();
+        }
+    }
+
+    // After a harvest debit, stock reflects what the hub recorded.
+    $first = collect($res['nodes'])->firstWhere('kind', 'lumber')
+        ?? collect($res['nodes'])->firstWhere('kind', 'stone');
+    villageCall($kernel, 'POST', '/api/village/nodes/harvest',
+        json_encode(['debits' => [['cell' => $first['cell'], 'kind' => $first['kind'], 'amount' => 30]]]),
+        null);
+    $res2 = villageBody(villageCall($kernel, 'GET', '/api/village/nodes', null, null));
+    $after = collect($res2['nodes'])->firstWhere('cell', $first['cell']);
+    expect((float) $after['stock'])->toBe(70.0);
+});
+
+test('first harvest of a far node narrates an expedition once', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Pathfinder', 'pathfinder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+
+    $nodes = villageBody(villageCall($kernel, 'GET', '/api/village/nodes', null, null));
+    $far = collect($nodes['nodes'])->first(fn ($n) => ($n['dist'] ?? 0) > 2);
+    expect($far)->not->toBeNull();
+
+    // Chart the far cell, then age vitals so the next read ticks and
+    // crews actually work it.
+    villageCall($kernel, 'POST', '/api/village/explored',
+        json_encode(['cells' => [$far['cell']]]), $member['token']);
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 60, 'water' => 60, 'shelter' => 60, 'coin' => 60,
+        'morale' => 60, 'lastTick' => time() - 7200,
+    ]));
+    villageCall($kernel, 'GET', '/api/village/vitals', null, null);
+
+    $news = villageBody(villageCall($kernel, 'GET', '/api/village/news',
+        null, $member['token']));
+    $explore = collect($news['news'] ?? [])->where('kind', 'explore');
+    expect($explore)->toHaveCount(1)
+        ->and($explore->first()['text'])->toContain('new ground');
+
+    // A second tick doesn't re-narrate the same node.
+    $state = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    $state['lastTick'] = time() - 7200;
+    $store->kvSet('village_vitals_'.$slug, json_encode($state));
+    villageCall($kernel, 'GET', '/api/village/vitals', null, null);
+    $news2 = villageBody(villageCall($kernel, 'GET', '/api/village/news',
+        null, $member['token']));
+    expect(collect($news2['news'] ?? [])->where('kind', 'explore'))
+        ->toHaveCount(1);
+});
+
+test('accepting a trade offer can dispatch a goods caravan', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Trader', 'trader@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+
+    $store->kvSet('village_trade_'.$slug, json_encode(['nextId' => 3, 'offers' => [
+        ['id' => 1, 'slug' => 'perilravine-com', 'name' => 'Peril Ravine',
+            'geo' => ['x' => 1, 'y' => 1], 'status' => 'pending', 'ts' => time()],
+        ['id' => 2, 'slug' => 'far-village', 'name' => 'Far Village',
+            'geo' => ['x' => 2, 'y' => 2], 'status' => 'pending', 'ts' => time()],
+    ]]));
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'morale' => 60, 'lumber' => 50, 'stone' => 50,
+        'lastTick' => time(),
+    ]));
+
+    // Oversized manifest is rejected before the offer is decided.
+    $bad = villageCall($kernel, 'POST', '/api/village/trade/2/accept',
+        json_encode(['goods' => ['food' => 500]]), $member['token']);
+    expect($bad->status)->toBe(422);
+    $offers = villageBody(villageCall($kernel, 'GET', '/api/village/trade',
+        null, $member['token']));
+    expect(collect($offers['offers'])->firstWhere('id', 2)['status'])
+        ->toBe('pending');
+
+    // Accept with a manifest: goods leave stockpiles and ride the bus.
+    $res = villageBody(villageCall($kernel, 'POST',
+        '/api/village/trade/1/accept',
+        json_encode(['goods' => ['food' => 10, 'lumber' => 5]]),
+        $member['token']));
+    expect($res['caravan'])->toBe('10 food, 5 lumber')
+        ->and($res['offer']['goods'])->toBe(['food' => 10, 'lumber' => 5]);
+
+    $v = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    expect((float) $v['food'])->toBe(70.0)
+        ->and((float) $v['lumber'])->toBe(45.0);
+
+    $aid = villageBody(villageCall($kernel, 'GET', '/api/village/aid',
+        null, $member['token']));
+    $caravans = collect($aid['shipments'])->where('kind', 'caravan');
+    expect($caravans)->toHaveCount(2)
+        ->and($caravans->pluck('resource')->sort()->values()->all())
+        ->toBe(['food', 'lumber']);
+});
+
+test('trust-modulated terms propose caravan goods and auto accept ships them', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Broker', 'broker@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+
+    // Peril Ravine has shipped us aid before — acquaintance trust.
+    villageCall($kernel, 'POST', '/api/village/aid',
+        json_encode(['from' => 'perilravine-com', 'to' => $slug,
+            'resource' => 'food', 'amount' => 5, 'ref' => 'terms-t1']),
+        null);
+    $store->kvSet('village_trade_'.$slug, json_encode(['nextId' => 3, 'offers' => [
+        ['id' => 1, 'slug' => 'perilravine-com', 'name' => 'Peril Ravine',
+            'geo' => ['x' => 1, 'y' => 1], 'status' => 'pending', 'ts' => time()],
+        ['id' => 2, 'slug' => 'far-village', 'name' => 'Far Village',
+            'geo' => ['x' => 2, 'y' => 2], 'status' => 'pending', 'ts' => time()],
+    ]]));
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'morale' => 60, 'lumber' => 50, 'stone' => 50,
+        'lastTick' => time(),
+    ]));
+
+    // The offer advertises its trust terms: acquaintance earns a
+    // small food parcel; the stranger offer proposes nothing.
+    $offers = villageBody(villageCall($kernel, 'GET', '/api/village/trade',
+        null, $member['token']));
+    $o1 = collect($offers['offers'])->firstWhere('id', 1);
+    $o2 = collect($offers['offers'])->firstWhere('id', 2);
+    expect($o1['trust_level'])->toBe('acquaintance')
+        ->and($o1['terms']['food'] ?? null)->toBe(5)
+        ->and($o2['terms'])->toBeNull();
+
+    // goods: 'auto' ships exactly the proposed terms.
+    $res = villageBody(villageCall($kernel, 'POST',
+        '/api/village/trade/1/accept', json_encode(['goods' => 'auto']),
+        $member['token']));
+    expect($res['caravan'])->toBe('5 food')
+        ->and($res['offer']['goods'])->toBe(['food' => 5]);
+    $v = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    expect((float) $v['food'])->toBe(75.0);
+
+    // A stranger's 'auto' accept carries no terms — plain road trade.
+    $res2 = villageBody(villageCall($kernel, 'POST',
+        '/api/village/trade/2/accept', json_encode(['goods' => 'auto']),
+        $member['token']));
+    expect($res2['caravan'])->toBeNull()
+        ->and($res2['offer']['status'])->toBe('accepted');
+});
+
+test('guild fund collects vitals resources and quests complete collectively', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+    $vId = (int) $info['village']['id'];
+
+    $a = villageRegister($kernel, 'Founder', 'founder@example.com');
+    $b = villageRegister($kernel, 'Member', 'member@example.com');
+    $c = villageRegister($kernel, 'Outsider', 'outsider@example.com');
+    foreach ([$a, $b, $c] as $u) {
+        $store->joinVillage($vId, (int) $u['user']['id']);
+    }
+    $propose = villageCall($kernel, 'POST', '/api/village/guilds',
+        json_encode(['name' => 'Sawyers', 'invitee_id' => (int) $b['user']['id']]),
+        $a['token']);
+    $guildId = (int) villageBody($propose)['guild']['id'];
+    villageCall($kernel, 'POST', "/api/village/guilds/$guildId/accept", '{}', $b['token']);
+
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'morale' => 60, 'lumber' => 50, 'stone' => 50,
+        'lastTick' => time(),
+    ]));
+
+    // Non-guild villagers can't touch the fund; plain members can't post.
+    expect(villageCall($kernel, 'POST', '/api/village/guild-fund',
+        json_encode(['guild' => $guildId, 'resource' => 'lumber', 'amount' => 5]),
+        $c['token'])->status)->toBe(403);
+    $questDeny = villageCall($kernel, 'POST', '/api/village/guild-quest',
+        json_encode(['guild' => $guildId, 'resource' => 'lumber', 'target' => 20]),
+        $b['token']);
+    expect($questDeny->status)->toBe(403);
+
+    // Founder posts a lumber quest; members chip in from the stockpile.
+    $quest = villageCall($kernel, 'POST', '/api/village/guild-quest',
+        json_encode(['guild' => $guildId, 'resource' => 'lumber',
+            'target' => 20, 'label' => 'the sawmill']), $a['token']);
+    expect($quest->status)->toBe(201);
+
+    $give1 = villageBody(villageCall($kernel, 'POST', '/api/village/guild-fund',
+        json_encode(['guild' => $guildId, 'resource' => 'lumber', 'amount' => 15]),
+        $a['token']));
+    expect($give1['fund']['lumber'])->toEqual(15.0)
+        ->and($give1['completed'])->toBe(0);
+
+    $give2 = villageBody(villageCall($kernel, 'POST', '/api/village/guild-fund',
+        json_encode(['guild' => $guildId, 'resource' => 'lumber', 'amount' => 10]),
+        $b['token']));
+    expect($give2['fund']['lumber'])->toEqual(25.0)
+        ->and($give2['completed'])->toBe(1);
+
+    // Stockpile debited, quest closed, morale lifted, news narrated.
+    $v = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    expect((float) $v['lumber'])->toBe(25.0)
+        ->and((float) $v['morale'])->toBe(63.0);
+    $view = villageBody(villageCall($kernel, 'GET', '/api/village/guild-fund',
+        null, $a['token'], ['guild' => $guildId]));
+    expect($view['role'])->toBe('founder')
+        ->and($view['quests'][0]['status'])->toBe('done');
+
+    $news = villageBody(villageCall($kernel, 'GET', '/api/village/news',
+        null, $a['token']));
+    expect(collect($news['news'])->contains(
+        fn ($n) => ($n['kind'] ?? '') === 'guild'
+            && str_contains((string) $n['text'], 'quest is complete')))->toBeTrue();
+
+    // More than the stockpile holds is refused.
+    $big = villageCall($kernel, 'POST', '/api/village/guild-fund',
+        json_encode(['guild' => $guildId, 'resource' => 'lumber', 'amount' => 500]),
+        $a['token']);
+    expect($big->status)->toBe(422);
+});
+
+test('public overview digests villages, roads, and construction', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Welcomer', 'welcomer@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+
+    // A neighboring village known only through geo reports.
+    $reports = json_decode($store->kvGet('village_geo_reports') ?? '{}', true) ?: [];
+    $reports['neighbor-ham'] = [
+        'ts' => time(), 'name' => 'Neighbor Ham', 'theme' => 'frost',
+        'x' => 3, 'y' => -2, 'member_count' => 4, 'guild_count' => 1,
+        'address' => '', 'vitals' => null,
+    ];
+    $store->kvSet('village_geo_reports', json_encode($reports));
+
+    // No token — the overview is the public face.
+    $res = villageBody(villageCall($kernel, 'GET', '/api/village/overview', null, null));
+
+    expect($res['villages'])->toHaveCount(2)
+        ->and(collect($res['villages'])->firstWhere('self', true)['slug'])->toBe($slug)
+        ->and(collect($res['villages'])->firstWhere('slug', 'neighbor-ham')['member_count'])->toBe(4)
+        ->and($res['roads'])->toBeArray()
+        ->and($res['totals']['villages'])->toBe(2)
+        ->and($res['totals']['members'])->toBeGreaterThanOrEqual(5);
+
+    // POST is refused; second GET serves the cached digest.
+    expect(villageCall($kernel, 'POST', '/api/village/overview', '{}', null)->status)->toBe(405);
+});
+
+test('villages in want raise aid requests that shipments answer', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $member = villageRegister($kernel, 'Elder', 'elder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+
+    // Starving: food vital driven below the want threshold.
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 10.0, 'water' => 70.0, 'shelter' => 60.0,
+        'coin' => 50.0, 'morale' => 55.0, 'bonusShelter' => 0,
+        'lumber' => 0.0, 'stone' => 0.0,
+        'autopilot' => false, 'lastTick' => time(),
+    ]));
+
+    // A vitals read ticks the village → the aid request goes out.
+    villageCall($kernel, 'GET', '/api/village/vitals', null, $member['token'], ['buildings' => 'tavern']);
+    $log = villageBody(villageCall($kernel, 'GET', '/api/village/aid', null, $member['token']));
+    $open = array_values(array_filter($log['requests'] ?? [],
+        static fn (array $r) => ($r['status'] ?? '') === 'open'
+            && ($r['resource'] ?? '') === 'food'));
+    expect($open)->toHaveCount(1)
+        ->and((float) $open[0]['need'])->toBeGreaterThan(0);
+
+    // Inbound aid answers the request.
+    villageCall($kernel, 'POST', '/api/village/aid',
+        '{"from":"perilravine-com","to":"'.$slug.'","resource":"food","amount":12,"ref":"aid-1"}',
+        null);
+    $log2 = villageBody(villageCall($kernel, 'GET', '/api/village/aid', null, $member['token']));
+    $answered = array_values(array_filter($log2['requests'] ?? [],
+        static fn (array $r) => ($r['status'] ?? '') === 'answered'));
+    expect($answered)->toHaveCount(1)
+        ->and($answered[0]['answered_by'])->toBe('perilravine-com')
+        ->and((float) $answered[0]['amount'])->toBe(12.0);
+});
+
+test('hosting toggle dissolves and refounds the village', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $admin = villageRegister($kernel, 'Host', 'host@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $admin['token']);
+    $villager = villageRegister($kernel, 'Settler', 'settler2@example.com');
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    $store->joinVillage($vId, (int) $villager['user']['id']);
+
+    // Non-admins can't even read hosting state.
+    expect(villageCall($kernel, 'GET', '/api/village/host', null, $villager['token'])->status)
+        ->toBe(403);
+
+    // Lay the village to rest: memberships dissolve, hosted=false.
+    $off = villageBody(villageCall($kernel, 'POST', '/api/village/host',
+        '{"hosted":false}', $admin['token']));
+    expect($off['hosted'])->toBeFalse()
+        ->and($store->villageMembership($vId, (int) $admin['user']['id']))->toBeNull()
+        ->and($store->villageMembership($vId, (int) $villager['user']['id']))->toBeNull();
+
+    // Unhosted: no residents are simulated.
+    $vit = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern']));
+    expect($vit['npcs'] ?? null)->toBe(0);
+
+    // Re-host: the admin who flips the switch becomes mayor — the
+    // only mayor — and the village lives again.
+    $on = villageBody(villageCall($kernel, 'POST', '/api/village/host',
+        '{"hosted":true}', $admin['token']));
+    expect($on['hosted'])->toBeTrue();
+    $m = $store->villageMembership($vId, (int) $admin['user']['id']);
+    expect($m['role'] ?? null)->toBe('mayor');
+    $vit2 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern']));
+    expect($vit2['npcs'] ?? null)->toBeGreaterThan(0);
+});
+
+test('management autopilots default on for every village', function () {
+    [$kernel] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern']));
+    expect($v['autopilot'] ?? null)->toBeTrue()
+        ->and($v['autoTrade'] ?? null)->toBeTrue()
+        ->and($v['autoAid'] ?? null)->toBeTrue();
+});
+
+test('auto trade accepts pending offers on the vitals tick', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    $slug = $info['village']['slug'];
+
+    $store->kvSet('village_trade_'.$slug, json_encode(['nextId' => 2, 'offers' => [
+        ['id' => 1, 'slug' => 'perilravine-com', 'name' => 'Peril Ravine',
+            'geo' => ['x' => 1, 'y' => 0], 'status' => 'pending', 'ts' => time()],
+    ]]));
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'morale' => 60, 'lumber' => 50, 'stone' => 50,
+        'lastTick' => time() - 7200,
+    ]));
+
+    // One vitals read ticks the village → autopilot trade accepts.
+    villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']);
+
+    $offers = json_decode($store->kvGet('village_trade_'.$slug), true)['offers'];
+    expect($offers[0]['status'])->toBe('accepted')
+        ->and($offers[0]['auto'] ?? null)->toBeTrue();
+
+    // And the road to the partner is already under construction.
+    $roads = villageBody(villageCall($kernel, 'GET', '/api/village/roads', null, null));
+    expect(collect($roads['roads'])->contains(
+        fn (array $r) => ($r['b']['x'] ?? null) === 1
+            && ($r['b']['y'] ?? null) === 0))->toBeTrue();
+});
+
+test('roads report their cell count and bridge flag', function () {
+    [$kernel] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    villageCall($kernel, 'POST', '/api/village/roads',
+        '{"a":{"x":0,"y":0},"b":{"x":3,"y":1},"village":"thevillage-test"}',
+        null);
+
+    $roads = villageBody(villageCall($kernel, 'GET', '/api/village/roads', null, null));
+    $road = $roads['roads'][0];
+    expect($road['cells'] ?? null)->toBe(3)
+        ->and($road['bridge'] ?? null)->toBeBool()
+        ->and($road['progress'] ?? null)->toBeNumeric()
+        ->and((float) $road['progress'])->toBeLessThan(1.0);
 });

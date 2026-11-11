@@ -968,11 +968,16 @@ final class Kernel
                 return Response::json(['error' => 'No site configured for this host'], 404);
             }
 
+            // HTML shells carry the ?v= cache-bust for WASM assets, but the
+            // shell itself must never be heuristically cached — otherwise a
+            // stale shell pins browsers to an old bundle URL.
+            $shellHeaders = ['Cache-Control' => 'no-cache, must-revalidate'];
+
             if (str_starts_with($path, '/dashboard')) {
-                return Response::html(SiteShell::dashboard($config, $schemeHost), 200, $headOnly);
+                return Response::html(SiteShell::dashboard($config, $schemeHost), 200, $headOnly, $shellHeaders);
             }
 
-            return Response::html(SiteShell::frontend($config, $schemeHost), 200, $headOnly);
+            return Response::html(SiteShell::frontend($config, $schemeHost), 200, $headOnly, $shellHeaders);
         }
 
         return Response::json(['error' => 'Not found'], 404);

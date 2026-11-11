@@ -748,6 +748,19 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_resources ON village_resources (village_id, status)');
+        // Commons claims — who has taken a shared item/service.
+        $cols = array_column(
+            $this->db->query('PRAGMA table_info(village_resources)')->fetchAll(PDO::FETCH_ASSOC),
+            'name');
+        foreach ([
+            'claimed_by_user_id' => 'INTEGER',
+            'claimed_by_name' => 'TEXT',
+            'claimed_at' => 'TEXT',
+        ] as $col => $type) {
+            if (! in_array($col, $cols, true)) {
+                $this->db->exec("ALTER TABLE village_resources ADD COLUMN {$col} {$type}");
+            }
+        }
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS guild_listings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4380,6 +4393,13 @@ final class ContentStore
             ->execute(['role' => $role, 'id' => $membershipId]);
     }
 
+    /** Remove a membership entirely — e.g. a villager fleeing starvation. */
+    public function removeVillageMembership(int $membershipId): void
+    {
+        $this->db->prepare('DELETE FROM village_memberships WHERE id = :id')
+            ->execute(['id' => $membershipId]);
+    }
+
     /**
      * Adjust a member's contextual village reputation. Returns the new score.
      */
@@ -4753,6 +4773,53 @@ final class ContentStore
         $stmt->execute(['id' => $id]);
 
         return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<string, mixed>|null */
+    public function villageResource(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM village_resources WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatVillageRow($row);
+    }
+
+    /** Mark a commons listing claimed by a villager. */
+    public function claimVillageResource(int $id, int $userId, string $name): ?array
+    {
+        $this->db->prepare(
+            "UPDATE village_resources SET status = 'claimed',
+                claimed_by_user_id = :u, claimed_by_name = :n,
+                claimed_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = :id AND status = 'published'"
+        )->execute(['u' => $userId, 'n' => $name, 'id' => $id]);
+
+        return $this->villageResource($id);
+    }
+
+    /** Return a claimed listing to the commons. */
+    public function releaseVillageResource(int $id): ?array
+    {
+        $this->db->prepare(
+            "UPDATE village_resources SET status = 'published',
+                claimed_by_user_id = NULL, claimed_by_name = NULL,
+                claimed_at = NULL, updated_at = datetime('now')
+             WHERE id = :id AND status = 'claimed'"
+        )->execute(['id' => $id]);
+
+        return $this->villageResource($id);
+    }
+
+    /** Remove a listing — author or elder+. Soft delete via status. */
+    public function removeVillageResource(int $id): ?array
+    {
+        $this->db->prepare(
+            "UPDATE village_resources SET status = 'removed',
+                updated_at = datetime('now') WHERE id = :id"
+        )->execute(['id' => $id]);
+
+        return $this->villageResource($id);
     }
 
     /** @return array<int, array<string, mixed>> */
