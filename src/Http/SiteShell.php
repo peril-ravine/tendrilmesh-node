@@ -16,23 +16,23 @@ final class SiteShell
     /**
      * @param  array<string, mixed>  $siteConfig
      */
-    public static function frontend(array $siteConfig, string $schemeHost): string
+    public static function frontend(array $siteConfig, string $schemeHost, string $storagePath): string
     {
-        return self::render('frontend', $siteConfig, $schemeHost, 'Trellis Site');
+        return self::render('frontend', $siteConfig, $schemeHost, 'Trellis Site', $storagePath);
     }
 
     /**
      * @param  array<string, mixed>  $siteConfig
      */
-    public static function dashboard(array $siteConfig, string $schemeHost): string
+    public static function dashboard(array $siteConfig, string $schemeHost, string $storagePath): string
     {
-        return self::render('dashboard', $siteConfig, $schemeHost, 'Trellis Dashboard');
+        return self::render('dashboard', $siteConfig, $schemeHost, 'Trellis Dashboard', $storagePath);
     }
 
     /**
      * @param  array<string, mixed>  $siteConfig
      */
-    private static function render(string $app, array $siteConfig, string $schemeHost, string $fallbackTitle): string
+    private static function render(string $app, array $siteConfig, string $schemeHost, string $fallbackTitle, string $storagePath): string
     {
         $site = $siteConfig['site'] ?? [];
         $seo = $site['seo'] ?? [];
@@ -53,8 +53,16 @@ final class SiteShell
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
         $wsUrl = self::e(self::reverbWsUrl());
         // Cache-bust WASM/CSS on every deploy — filemtime changes per build.
-        $wasmFile = dirname(__DIR__, 2)."/storage/wasm/{$app}/main.wasm";
+        $wasmFile = rtrim($storagePath, '/')."/wasm/{$app}/main.wasm";
         $wasmV = is_file($wasmFile) ? '?v='.filemtime($wasmFile) : '';
+
+        // Optional per-site theme layer (e.g. TPR's noir/CRT). Lives at
+        // {storage}/wasm/{app}/site.css and loads after trellis.css so it can
+        // override shared rules without polluting every node.
+        $siteCssFile = rtrim($storagePath, '/')."/wasm/{$app}/site.css";
+        $siteCss = is_file($siteCssFile)
+            ? '<link rel="stylesheet" href="/wasm/'.$app.'/site.css'.$wasmV.'">'
+            : '';
 
         $stylesheets = $app === 'dashboard'
             ? <<<HTML
@@ -70,10 +78,12 @@ final class SiteShell
             />
             <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
             <link rel="stylesheet" href="/wasm/dashboard/dashboard.css{$wasmV}">
+            {$siteCss}
             HTML
             : <<<HTML
             <link rel="stylesheet" href="/wasm/frontend/styles.css{$wasmV}">
             <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
+            {$siteCss}
             HTML;
 
         return <<<HTML

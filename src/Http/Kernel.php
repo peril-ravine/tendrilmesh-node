@@ -988,10 +988,10 @@ final class Kernel
             $shellHeaders = ['Cache-Control' => 'no-cache, must-revalidate'];
 
             if (str_starts_with($path, '/dashboard')) {
-                return Response::html(SiteShell::dashboard($config, $schemeHost), 200, $headOnly, $shellHeaders);
+                return Response::html(SiteShell::dashboard($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);
             }
 
-            return Response::html(SiteShell::frontend($config, $schemeHost), 200, $headOnly, $shellHeaders);
+            return Response::html(SiteShell::frontend($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);
         }
 
         return Response::json(['error' => 'Not found'], 404);
