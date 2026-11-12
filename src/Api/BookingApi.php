@@ -102,6 +102,9 @@ final class BookingApi
         if (preg_match('#^/api/booking/appointments/(\d+)$#', $path, $m) === 1 && $method === 'GET') {
             return $this->showAppointment((int) $m[1], $actor);
         }
+        if (preg_match('#^/api/booking/appointments/(\d+)$#', $path, $m) === 1 && $method === 'PATCH') {
+            return $this->rescheduleAppointment((int) $m[1], $input, $actor);
+        }
         if (preg_match('#^/api/booking/appointments/(\d+)/cancel$#', $path, $m) === 1 && $method === 'POST') {
             return $this->cancelAppointment((int) $m[1], $actor);
         }
@@ -469,21 +472,10 @@ final class BookingApi
 
         // Re-check conflicts when the time moves.
         if (isset($patch['starts_at']) || isset($patch['ends_at'])) {
-            $newStart = $patch['starts_at'] ?? $appt['starts_at'];
-            $newEnd = $patch['ends_at'] ?? $appt['ends_at'];
-            $probe = $this->store->bookingAppointments([
-                'provider_id' => (int) $appt['provider_id'],
-                'from' => gmdate('Y-m-d H:i:s', strtotime((string) $newStart) - 1),
-                'to' => gmdate('Y-m-d H:i:s', strtotime((string) $newEnd) + 1),
-                'limit' => 100,
-            ]);
-            foreach ($probe as $other) {
-                if ((int) $other['id'] === $id || in_array($other['status'], ['cancelled', 'no_show'], true)) {
-                    continue;
-                }
-                if ((string) $other['starts_at'] < (string) $newEnd && (string) $other['ends_at'] > (string) $newStart) {
-                    return $this->error('New time conflicts with an existing appointment.', 409);
-                }
+            $newStart = (string) ($patch['starts_at'] ?? $appt['starts_at']);
+            $newEnd = (string) ($patch['ends_at'] ?? $appt['ends_at']);
+            if ($this->conflictsWithOthers((int) $appt['provider_id'], $newStart, $newEnd, $id)) {
+                return $this->error('New time conflicts with an existing appointment.', 409);
             }
         }
 
@@ -492,6 +484,91 @@ final class BookingApi
         }
 
         return $this->ok(['appointment' => $this->practitionerAppointment($this->store->findBookingAppointment($id))]);
+    }
+
+    /**
+     * Client reschedule: the appointment owner may move their own booked or
+     * confirmed appointment to a new time (conflict-checked).
+     *
+     * @param  array<string, mixed>  $input
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function rescheduleAppointment(int $id, array $input, array $actor): array
+    {
+        $appt = $this->store->findBookingAppointment($id);
+        if ($appt === null) {
+            return $this->error('Appointment not found.', 404);
+        }
+        if ((int) $appt['client_user_id'] !== (int) ($actor['user_id'] ?? 0)) {
+            return $this->error('Forbidden.', 403);
+        }
+        if (! in_array($appt['status'], ['booked', 'confirmed'], true)) {
+            return $this->error('This appointment cannot be rescheduled.', 409);
+        }
+
+        $patch = [];
+        if (isset($input['starts_at'])) {
+            $patch['starts_at'] = (string) $input['starts_at'];
+        }
+        if (isset($input['ends_at'])) {
+            $patch['ends_at'] = (string) $input['ends_at'];
+        }
+        if (isset($input['notes'])) {
+            $patch['notes'] = $input['notes'];
+        }
+        if ($patch === []) {
+            return $this->error('Nothing to update.');
+        }
+
+        // Default the end time from the service duration when only a new
+        // start was supplied.
+        if (isset($patch['starts_at']) && ! isset($patch['ends_at'])) {
+            $service = $appt['service_id'] !== null
+                ? $this->store->findBookingService((int) $appt['service_id'])
+                : null;
+            $duration = $service !== null ? (int) $service['duration_min'] : 60;
+            $patch['ends_at'] = gmdate('Y-m-d H:i:s', strtotime($patch['starts_at']) + $duration * 60);
+        }
+
+        $newStart = (string) ($patch['starts_at'] ?? $appt['starts_at']);
+        $newEnd = (string) ($patch['ends_at'] ?? $appt['ends_at']);
+        if ($this->conflictsWithOthers((int) $appt['provider_id'], $newStart, $newEnd, $id)) {
+            return $this->error('That time is no longer available.', 409);
+        }
+
+        if (! $this->store->updateBookingAppointment($id, $patch)) {
+            return $this->error('Appointment not found.', 404);
+        }
+
+        return $this->ok(['appointment' => $this->clientAppointment($this->store->findBookingAppointment($id))]);
+    }
+
+    /** Whether [start, end) overlaps another live appointment for the provider. */
+    private function conflictsWithOthers(int $providerId, string $start, string $end, int $excludeId): bool
+    {
+        // Normalize to the stored 'Y-m-d H:i:s' UTC form — callers may pass
+        // ISO-8601 with T/Z, which would corrupt the string comparisons below.
+        $start = gmdate('Y-m-d H:i:s', strtotime($start));
+        $end = gmdate('Y-m-d H:i:s', strtotime($end));
+
+        // The store filters on starts_at only, so widen the window well beyond
+        // the slot — an appointment that started earlier can still overlap.
+        $probe = $this->store->bookingAppointments([
+            'provider_id' => $providerId,
+            'from' => gmdate('Y-m-d H:i:s', strtotime($start) - 86400),
+            'to' => gmdate('Y-m-d H:i:s', strtotime($end) + 86400),
+            'limit' => 100,
+        ]);
+        foreach ($probe as $other) {
+            if ((int) $other['id'] === $excludeId || in_array($other['status'], ['cancelled', 'no_show'], true)) {
+                continue;
+            }
+            if ((string) $other['starts_at'] < $end && (string) $other['ends_at'] > $start) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @param array<string, mixed> $query */
