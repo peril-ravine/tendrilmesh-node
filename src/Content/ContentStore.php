@@ -6240,6 +6240,68 @@ final class ContentStore
         ]);
     }
 
+    /**
+     * Delete health records past their retention_until. Document files on
+     * disk are removed with their rows; note revisions go with their note.
+     * The audit log is retained (it holds metadata only, no content).
+     *
+     * @return array{notes: int, revisions: int, intake: int, documents: int, files: int}
+     */
+    public function purgeExpiredHealthRecords(bool $dryRun = false): array
+    {
+        $now = gmdate('Y-m-d H:i:s');
+        $counts = ['notes' => 0, 'revisions' => 0, 'intake' => 0, 'documents' => 0, 'files' => 0];
+
+        // Expired revisions (including those of notes that expired).
+        $revIds = $this->db->query(
+            "SELECT id FROM treatment_note_revisions WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $counts['revisions'] = count($revIds);
+        if (! $dryRun && $revIds !== []) {
+            $in = implode(',', array_map('intval', $revIds));
+            $this->db->exec("DELETE FROM treatment_note_revisions WHERE id IN ({$in})");
+        }
+
+        $noteIds = $this->db->query(
+            "SELECT id FROM treatment_notes WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $counts['notes'] = count($noteIds);
+        if (! $dryRun && $noteIds !== []) {
+            $in = implode(',', array_map('intval', $noteIds));
+            $this->db->exec("DELETE FROM treatment_note_revisions WHERE note_id IN ({$in})");
+            $this->db->exec("DELETE FROM treatment_notes WHERE id IN ({$in})");
+        }
+
+        $intakeIds = $this->db->query(
+            "SELECT id FROM booking_intake_forms WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $counts['intake'] = count($intakeIds);
+        if (! $dryRun && $intakeIds !== []) {
+            $in = implode(',', array_map('intval', $intakeIds));
+            $this->db->exec("DELETE FROM booking_intake_forms WHERE id IN ({$in})");
+        }
+
+        $docs = $this->db->query(
+            "SELECT id, storage_path FROM booking_documents WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
+        )->fetchAll(PDO::FETCH_ASSOC);
+        $counts['documents'] = count($docs);
+        if (! $dryRun) {
+            foreach ($docs as $doc) {
+                $path = $this->documentsDir().'/'.$doc['storage_path'];
+                if (is_file($path)) {
+                    unlink($path);
+                    $counts['files']++;
+                }
+            }
+            if ($docs !== []) {
+                $in = implode(',', array_map('intval', array_column($docs, 'id')));
+                $this->db->exec("DELETE FROM booking_documents WHERE id IN ({$in})");
+            }
+        }
+
+        return $counts;
+    }
+
     /** @param array<string, mixed> $filters */
     public function auditEvents(array $filters = []): array
     {
