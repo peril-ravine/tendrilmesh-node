@@ -54,7 +54,7 @@ final class BookingApi
      * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}|null  $actor
      * @return array{status: int, body: mixed}
      */
-    public function handle(string $method, string $path, array $query, array $input, ?array $actor): array
+    public function handle(string $method, string $path, array $query, array $input, ?array $actor, array $files = []): array
     {
         // ---- Public -------------------------------------------------
         if ($method === 'GET' && $path === '/api/booking/providers') {
@@ -117,13 +117,19 @@ final class BookingApi
         if ($method === 'POST' && $path === '/api/booking/intake/mine/submit') {
             return $this->saveIntake($input, $userId, submit: true);
         }
+        if ($method === 'GET' && $path === '/api/booking/documents/mine') {
+            return $this->myDocuments($userId);
+        }
+        if (preg_match('#^/api/booking/documents/(\d+)/download$#', $path, $m) === 1 && $method === 'GET') {
+            return $this->downloadDocument((int) $m[1], $actor);
+        }
 
         // ---- Practitioner ---------------------------------------------
         if (! str_starts_with($path, '/api/booking/admin/')) {
             return $this->error('Not found.', 404);
         }
 
-        return $this->practitioner($method, substr($path, strlen('/api/booking/admin')), $query, $input, $actor);
+        return $this->practitioner($method, substr($path, strlen('/api/booking/admin')), $query, $input, $actor, $files);
     }
 
     // ------------------------------------------------------------------
@@ -248,7 +254,7 @@ final class BookingApi
      * @param  array<string, mixed>  $input
      * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
      */
-    private function practitioner(string $method, string $path, array $query, array $input, array $actor): array
+    private function practitioner(string $method, string $path, array $query, array $input, array $actor, array $files = []): array
     {
         // providers
         if ($method === 'GET' && $path === '/providers') {
@@ -339,6 +345,20 @@ final class BookingApi
         // clients
         if ($method === 'GET' && $path === '/clients') {
             return $this->clients($query, $actor);
+        }
+
+        // documents
+        if ($method === 'GET' && $path === '/documents') {
+            return $this->adminDocuments($query, $actor);
+        }
+        if ($method === 'POST' && $path === '/documents') {
+            return $this->uploadDocument($input, $files, $actor);
+        }
+        if (preg_match('#^/documents/(\d+)$#', $path, $m) === 1 && $method === 'PUT') {
+            return $this->updateDocument((int) $m[1], $input, $actor);
+        }
+        if (preg_match('#^/documents/(\d+)$#', $path, $m) === 1 && $method === 'DELETE') {
+            return $this->deleteDocument((int) $m[1], $actor);
         }
 
         return $this->error('Not found.', 404);
@@ -569,6 +589,231 @@ final class BookingApi
         }
 
         return false;
+    }
+
+    // ------------------------------------------------------------------
+    // Documents — practitioner uploads; clients see shared ones only
+    // ------------------------------------------------------------------
+
+    private const DOCUMENT_MIMES = [
+        'application/pdf' => 'pdf',
+        'image/jpeg' => 'jpg',
+        'image/png' => 'png',
+        'image/webp' => 'webp',
+        'image/gif' => 'gif',
+        'text/plain' => 'txt',
+        'application/msword' => 'doc',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document' => 'docx',
+        'application/vnd.ms-excel' => 'xls',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' => 'xlsx',
+    ];
+
+    private const DOCUMENT_MAX_BYTES = 15 * 1024 * 1024;
+
+    /** Provider ids the client has (or had) appointments with. */
+    private function clientProviderIds(int $userId): array
+    {
+        $ids = [];
+        foreach ($this->store->bookingAppointments(['client_user_id' => $userId, 'limit' => 500]) as $a) {
+            $ids[(int) $a['provider_id']] = true;
+        }
+
+        return array_keys($ids);
+    }
+
+    /** Whether the client may see/download this document. */
+    private function clientCanAccessDocument(array $doc, int $userId): bool
+    {
+        if ((int) ($doc['shared_with_client'] ?? 0) !== 1) {
+            return false;
+        }
+        if ($doc['client_user_id'] !== null && (int) $doc['client_user_id'] !== $userId) {
+            return false;
+        }
+
+        return in_array((int) $doc['provider_id'], $this->clientProviderIds($userId), true);
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function canManageDocument(array $doc, array $actor): bool
+    {
+        return $this->isProviderOwner((int) $doc['provider_id'], $actor) || $this->isAdmin($actor);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function myDocuments(int $userId): array
+    {
+        $providerIds = $this->clientProviderIds($userId);
+        if ($providerIds === []) {
+            return $this->ok(['documents' => []]);
+        }
+        $docs = [];
+        foreach ($providerIds as $pid) {
+            foreach ($this->store->bookingDocuments([
+                'provider_id' => $pid,
+                'shared_with_client' => true,
+                'limit' => 200,
+            ]) as $doc) {
+                if ($doc['client_user_id'] === null || (int) $doc['client_user_id'] === $userId) {
+                    $docs[] = $this->publicDocument($doc);
+                }
+            }
+        }
+        usort($docs, static fn ($a, $b) => strcmp((string) $b['created_at'], (string) $a['created_at']));
+
+        return $this->ok(['documents' => $docs]);
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function downloadDocument(int $id, array $actor): array
+    {
+        $doc = $this->store->findBookingDocument($id);
+        if ($doc === null) {
+            return $this->error('Document not found.', 404);
+        }
+        $userId = (int) ($actor['user_id'] ?? 0);
+        $allowed = $this->canManageDocument($doc, $actor)
+            || ($userId > 0 && $this->clientCanAccessDocument($doc, $userId));
+        if (! $allowed) {
+            return $this->error('Forbidden.', 403);
+        }
+        $path = $this->store->documentsDir().'/'.$doc['storage_path'];
+        if (! is_file($path)) {
+            return $this->error('Document file is missing.', 404);
+        }
+
+        return [
+            'status' => 200,
+            'file' => ['path' => $path, 'mime' => (string) $doc['mime']],
+            'body' => null,
+        ];
+    }
+
+    /** @param array<string, mixed> $query */
+    private function adminDocuments(array $query, array $actor): array
+    {
+        $providerId = (int) ($query['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            $providerId = $this->actorProviderId($actor);
+        }
+        if ($providerId <= 0 || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
+            return $this->error('Forbidden.', 403);
+        }
+        $filters = ['provider_id' => $providerId, 'limit' => 500];
+        if (isset($query['client_user_id']) && $query['client_user_id'] !== '') {
+            $filters['client_user_id'] = (int) $query['client_user_id'];
+        }
+
+        return $this->ok(['documents' => array_map(
+            $this->publicDocument(...),
+            $this->store->bookingDocuments($filters)
+        )]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $files
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function uploadDocument(array $input, array $files, array $actor): array
+    {
+        $providerId = (int) ($input['provider_id'] ?? 0);
+        if ($providerId <= 0 || $this->store->findBookingProvider($providerId) === null) {
+            return $this->error('provider_id is required and must reference a provider.');
+        }
+        if (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+        $clientUserId = isset($input['client_user_id']) && $input['client_user_id'] !== ''
+            ? (int) $input['client_user_id'] : null;
+
+        $file = $files['file'] ?? [];
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
+            return $this->error('No file uploaded.');
+        }
+        $mime = (string) ($file['type'] ?? '');
+        $ext = self::DOCUMENT_MIMES[$mime] ?? null;
+        $size = (int) ($file['size'] ?? 0);
+        if ($ext === null || $size <= 0 || $size > self::DOCUMENT_MAX_BYTES
+            || ! is_uploaded_file((string) $file['tmp_name'])) {
+            return $this->error('Unsupported file type or size (max 15MB; PDF, image, text, Office docs).');
+        }
+
+        $filename = 'doc-'.bin2hex(random_bytes(8)).'.'.$ext;
+        $dir = $this->store->documentsDir();
+        if (! move_uploaded_file((string) $file['tmp_name'], $dir.'/'.$filename)) {
+            return $this->error('Could not store the file.', 500);
+        }
+
+        $doc = $this->store->createBookingDocument([
+            'provider_id' => $providerId,
+            'client_user_id' => $clientUserId,
+            'title' => trim((string) ($input['title'] ?? '')) !== ''
+                ? trim((string) $input['title'])
+                : (string) ($file['name'] ?? 'document'),
+            'filename' => (string) ($file['name'] ?? $filename),
+            'mime' => $mime,
+            'size_bytes' => $size,
+            'storage_path' => $filename,
+            'shared_with_client' => ! empty($input['shared_with_client']),
+            'uploaded_by' => $actor['user_id'] ?? null,
+        ]);
+
+        return $this->ok(['document' => $this->publicDocument($doc)], 201);
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function updateDocument(int $id, array $input, array $actor): array
+    {
+        $doc = $this->store->findBookingDocument($id);
+        if ($doc === null) {
+            return $this->error('Document not found.', 404);
+        }
+        if (! $this->canManageDocument($doc, $actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+        $patch = array_intersect_key($input, array_flip(['title', 'client_user_id', 'shared_with_client']));
+        $this->store->updateBookingDocument($id, $patch);
+
+        return $this->ok(['document' => $this->publicDocument($this->store->findBookingDocument($id))]);
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function deleteDocument(int $id, array $actor): array
+    {
+        $doc = $this->store->findBookingDocument($id);
+        if ($doc === null) {
+            return $this->error('Document not found.', 404);
+        }
+        if (! $this->canManageDocument($doc, $actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+        $path = $this->store->documentsDir().'/'.$doc['storage_path'];
+        if (is_file($path)) {
+            unlink($path);
+        }
+        $this->store->deleteBookingDocument($id);
+
+        return $this->ok(['ok' => true]);
+    }
+
+    /** @param array<string, mixed> $doc */
+    private function publicDocument(array $doc): array
+    {
+        return [
+            'id' => (int) $doc['id'],
+            'provider_id' => (int) $doc['provider_id'],
+            'client_user_id' => $doc['client_user_id'] !== null ? (int) $doc['client_user_id'] : null,
+            'title' => $doc['title'],
+            'filename' => $doc['filename'],
+            'mime' => $doc['mime'],
+            'size_bytes' => (int) $doc['size_bytes'],
+            'shared_with_client' => (bool) $doc['shared_with_client'],
+            'created_at' => $doc['created_at'],
+        ];
     }
 
     /** @param array<string, mixed> $query */

@@ -383,6 +383,8 @@ final class MessagingApi
             'comments_enabled' => (bool) ($p['comments_enabled'] ?? true),
             'contacts_enabled' => (bool) ($p['contacts_enabled'] ?? true),
             'messages_enabled' => (bool) ($p['messages_enabled'] ?? true),
+            'booking_enabled' => (bool) ($p['booking_enabled'] ?? true),
+            'booking_reminders_enabled' => (bool) ($p['booking_reminders_enabled'] ?? true),
         ];
     }
 }

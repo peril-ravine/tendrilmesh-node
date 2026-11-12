@@ -564,8 +564,15 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->booking->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization)
+                $this->auth?->actor($authorization), $files
             );
+
+            if (isset($result['file']) && is_array($result['file'])) {
+                return Response::file(
+                    (string) $result['file']['path'],
+                    (string) ($result['file']['mime'] ?? 'application/octet-stream')
+                );
+            }
 
             return Response::json($result['body'], $result['status']);
         }

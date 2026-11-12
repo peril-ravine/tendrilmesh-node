@@ -23,8 +23,11 @@ final class ContentStore
 {
     private PDO $db;
 
+    private string $dbPath;
+
     public function __construct(string $dbPath)
     {
+        $this->dbPath = $dbPath;
         $dir = dirname($dbPath);
         if (! is_dir($dir)) {
             mkdir($dir, 0755, true);
@@ -490,6 +493,27 @@ final class ContentStore
             )
         SQL);
 
+        // Practitioner↔client documents (intake scans, home-care sheets,
+        // shared resources). Files live on disk under documentsDir(); this
+        // table holds metadata only. client_user_id NULL = practice-wide.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS booking_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL,
+                client_user_id INTEGER,
+                title TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                storage_path TEXT NOT NULL,
+                shared_with_client INTEGER NOT NULL DEFAULT 0,
+                uploaded_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_docs_provider ON booking_documents (provider_id, client_user_id)');
+
         // Messaging & notifications — ported from PerilRavine's
         // conversations/messages/participants + notifications tables.
         $this->db->exec(<<<'SQL'
@@ -560,10 +584,22 @@ final class ContentStore
                 comments_enabled INTEGER NOT NULL DEFAULT 1,
                 contacts_enabled INTEGER NOT NULL DEFAULT 1,
                 messages_enabled INTEGER NOT NULL DEFAULT 1,
+                booking_enabled INTEGER NOT NULL DEFAULT 1,
+                booking_reminders_enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+        $prefCols = array_column(
+            $this->db->query('PRAGMA table_info(notification_preferences)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('booking_enabled', $prefCols, true)) {
+            $this->db->exec('ALTER TABLE notification_preferences ADD COLUMN booking_enabled INTEGER NOT NULL DEFAULT 1');
+        }
+        if (! in_array('booking_reminders_enabled', $prefCols, true)) {
+            $this->db->exec('ALTER TABLE notification_preferences ADD COLUMN booking_reminders_enabled INTEGER NOT NULL DEFAULT 1');
+        }
 
         // Commerce (light model): no payment processing — sales and
         // donations are recorded locally and settled via external
@@ -3296,6 +3332,8 @@ final class ContentStore
                 'comments_enabled' => 1,
                 'contacts_enabled' => 1,
                 'messages_enabled' => 1,
+                'booking_enabled' => 1,
+                'booking_reminders_enabled' => 1,
             ];
         }
 
@@ -3305,7 +3343,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function upsertNotificationPreferences(int $userId, array $input): array
     {
-        $cols = ['in_app_enabled', 'email_enabled', 'push_enabled', 'comments_enabled', 'contacts_enabled', 'messages_enabled'];
+        $cols = ['in_app_enabled', 'email_enabled', 'push_enabled', 'comments_enabled', 'contacts_enabled', 'messages_enabled', 'booking_enabled', 'booking_reminders_enabled'];
         $values = [];
         foreach ($cols as $col) {
             if (array_key_exists($col, $input)) {
@@ -5813,6 +5851,113 @@ final class ContentStore
         }
 
         return $this->bookingIntakeForClient($clientUserId);
+    }
+
+    // ------------------------------------------------------------------
+    // Booking documents (metadata; files live under documentsDir())
+    // ------------------------------------------------------------------
+
+    /** Directory for private document files — beside the content DB. */
+    public function documentsDir(): string
+    {
+        $dir = dirname($this->dbPath).'/documents';
+        if (! is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+
+        return $dir;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createBookingDocument(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO booking_documents
+             (provider_id, client_user_id, title, filename, mime, size_bytes, storage_path, shared_with_client, uploaded_by)
+             VALUES (:pid, :cid, :title, :filename, :mime, :size, :path, :shared, :uid)'
+        )->execute([
+            'pid' => (int) $input['provider_id'],
+            'cid' => $input['client_user_id'] ?? null,
+            'title' => (string) $input['title'],
+            'filename' => (string) $input['filename'],
+            'mime' => (string) $input['mime'],
+            'size' => (int) ($input['size_bytes'] ?? 0),
+            'path' => (string) $input['storage_path'],
+            'shared' => ! empty($input['shared_with_client']) ? 1 : 0,
+            'uid' => $input['uploaded_by'] ?? null,
+        ]);
+
+        return $this->findBookingDocument((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $filters */
+    public function bookingDocuments(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM booking_documents WHERE 1=1';
+        $params = [];
+        if (! empty($filters['provider_id'])) {
+            $sql .= ' AND provider_id = :pid';
+            $params['pid'] = (int) $filters['provider_id'];
+        }
+        if (array_key_exists('client_user_id', $filters)) {
+            if ($filters['client_user_id'] === null) {
+                $sql .= ' AND client_user_id IS NULL';
+            } else {
+                $sql .= ' AND client_user_id = :cid';
+                $params['cid'] = (int) $filters['client_user_id'];
+            }
+        }
+        if (! empty($filters['shared_with_client'])) {
+            $sql .= ' AND shared_with_client = 1';
+        }
+        $sql .= ' ORDER BY id DESC LIMIT :limit';
+        $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
+        $stmt = $this->db->prepare($sql);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
+        }
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function findBookingDocument(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM booking_documents WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateBookingDocument(int $id, array $input): bool
+    {
+        $allowed = ['title', 'client_user_id', 'shared_with_client'];
+        $fields = [];
+        $params = ['id' => $id];
+        foreach ($allowed as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $col === 'shared_with_client'
+                    ? (! empty($input[$col]) ? 1 : 0)
+                    : $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return true;
+        }
+        $fields[] = "updated_at = datetime('now')";
+
+        return $this->db->prepare(
+            'UPDATE booking_documents SET '.implode(', ', $fields).' WHERE id = :id'
+        )->execute($params);
+    }
+
+    public function deleteBookingDocument(int $id): bool
+    {
+        return $this->db->prepare('DELETE FROM booking_documents WHERE id = :id')
+            ->execute(['id' => $id]);
     }
 
     private function normalizeUtc(string $value): ?string
