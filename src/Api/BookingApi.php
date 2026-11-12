@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Api;
 
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Site\SiteConfigStore;
 
 /**
  * Booking & scheduling API — generic appointment engine.
@@ -49,8 +50,11 @@ use Trellis\Node\Content\ContentStore;
  */
 final class BookingApi
 {
+    private ?string $requestHost = null;
+
     public function __construct(
         private readonly ContentStore $store,
+        private readonly ?SiteConfigStore $sites = null,
     ) {}
 
     /**
@@ -59,8 +63,10 @@ final class BookingApi
      * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}|null  $actor
      * @return array{status: int, body: mixed}
      */
-    public function handle(string $method, string $path, array $query, array $input, ?array $actor, array $files = []): array
+    public function handle(string $method, string $path, array $query, array $input, ?array $actor, array $files = [], ?string $host = null): array
     {
+        $this->requestHost = $host;
+
         // ---- Public -------------------------------------------------
         if ($method === 'GET' && $path === '/api/booking/providers') {
             return $this->ok(array_map($this->publicProvider(...), $this->store->bookingProviders(activeOnly: true)));
@@ -240,6 +246,7 @@ final class BookingApi
         $row = $this->store->upsertBookingIntake($clientUserId, [
             'payload' => $payload,
             'status' => $submit ? 'submitted' : 'draft',
+            'policy_version' => $submit ? $this->currentPolicyVersion() : null,
         ]);
         if ($submit) {
             // Mark pending appointments as intake-complete — booked and
@@ -875,6 +882,7 @@ final class BookingApi
             'size_bytes' => (int) $doc['size_bytes'],
             'shared_with_client' => (bool) $doc['shared_with_client'],
             'created_at' => $doc['created_at'],
+            'retention_until' => $doc['retention_until'] ?? null,
         ];
     }
 
@@ -1093,6 +1101,7 @@ final class BookingApi
             'visibility' => $note['visibility'],
             'created_at' => $note['created_at'],
             'updated_at' => $note['updated_at'],
+            'retention_until' => $note['retention_until'] ?? null,
         ];
     }
 
@@ -1135,6 +1144,31 @@ final class BookingApi
             'client_name' => $client['name'] ?? 'Client #'.$clientUserId,
             'intake' => $this->publicIntake($this->store->bookingIntakeForClient($clientUserId)),
         ]);
+    }
+
+    /**
+     * Content hash of the site's policies page — bumps automatically when
+     * policy sections are edited, so intake submissions record exactly
+     * which version the client accepted.
+     */
+    private function currentPolicyVersion(): ?string
+    {
+        if ($this->sites === null || $this->requestHost === null) {
+            return null;
+        }
+        try {
+            $config = $this->sites->forDomain($this->requestHost);
+            foreach (($config['pages'] ?? []) as $page) {
+                if (($page['slug'] ?? $page['path'] ?? null) === 'policies'
+                    || ($page['path'] ?? null) === '/policies') {
+                    return 'polv_'.substr(sha1(json_encode($page)), 0, 12);
+                }
+            }
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return null;
     }
 
     /**
@@ -1282,6 +1316,8 @@ final class BookingApi
             'status' => $row['status'],
             'payload' => $row['payload'] !== null ? json_decode((string) $row['payload'], true) : null,
             'submitted_at' => $row['submitted_at'],
+            'policy_version' => $row['policy_version'] ?? null,
+            'retention_until' => $row['retention_until'] ?? null,
         ];
     }
 

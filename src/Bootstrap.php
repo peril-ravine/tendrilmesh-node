@@ -108,7 +108,8 @@ final class Bootstrap
         $this->content = new ContentStore(
             $this->config->contentDbPath
                 ?? rtrim($this->config->storagePath, '/').'/content.sqlite',
-            FieldEncryptor::fromEnv()
+            FieldEncryptor::fromEnv(),
+            (int) (getenv('TRELLIS_RECORD_RETENTION_YEARS') ?: 10)
         );
         $this->auth = new ApiAuth($this->content, $this->config->adminToken);
         $this->authService = new AuthService($this->content);
@@ -125,7 +126,7 @@ final class Bootstrap
         $this->timeline = new TimelineApi($this->content);
         $this->messaging = new MessagingApi($this->content);
         $this->commerce = new CommerceApi($this->content);
-        $this->booking = new BookingApi($this->content);
+        $this->booking = new BookingApi($this->content, $this->sites);
         $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->kernel = new Kernel(

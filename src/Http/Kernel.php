@@ -564,7 +564,7 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->booking->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization), $files
+                $this->auth?->actor($authorization), $files, $host
             );
 
             if (isset($result['file']) && is_array($result['file'])) {

@@ -26,8 +26,11 @@ final class ContentStore
 
     private string $dbPath;
 
-    public function __construct(string $dbPath, private readonly ?FieldEncryptor $encryptor = null)
-    {
+    public function __construct(
+        string $dbPath,
+        private readonly ?FieldEncryptor $encryptor = null,
+        private readonly int $recordRetentionYears = 10,
+    ) {
         $this->dbPath = $dbPath;
         $dir = dirname($dbPath);
         if (! is_dir($dir)) {
@@ -572,6 +575,25 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_audit_client ON health_audit_log (client_user_id, created_at)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_audit_record ON health_audit_log (record_type, record_id)');
+
+        // Retention + policy versioning (added after initial rollout —
+        // idempotent ALTERs for existing databases).
+        foreach ([
+            'treatment_notes' => ['retention_until' => 'TEXT'],
+            'treatment_note_revisions' => ['retention_until' => 'TEXT'],
+            'booking_intake_forms' => ['retention_until' => 'TEXT', 'policy_version' => 'TEXT'],
+            'booking_documents' => ['retention_until' => 'TEXT'],
+        ] as $table => $cols) {
+            $existing = array_column(
+                $this->db->query("PRAGMA table_info({$table})")->fetchAll(PDO::FETCH_ASSOC),
+                'name'
+            );
+            foreach ($cols as $col => $type) {
+                if (! in_array($col, $existing, true)) {
+                    $this->db->exec("ALTER TABLE {$table} ADD COLUMN {$col} {$type}");
+                }
+            }
+        }
 
         // Messaging & notifications — ported from PerilRavine's
         // conversations/messages/participants + notifications tables.
@@ -5884,6 +5906,14 @@ final class ContentStore
     }
 
     /** @param array<string, mixed> $input */
+    /** UTC timestamp when health records created now may be purged. */
+    private function retentionUntil(): string
+    {
+        return (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))
+            ->modify('+'.$this->recordRetentionYears.' years')
+            ->format('Y-m-d H:i:s');
+    }
+
     public function upsertBookingIntake(int $clientUserId, array $input): array
     {
         $existing = $this->bookingIntakeForClient($clientUserId);
@@ -5892,17 +5922,21 @@ final class ContentStore
             : null;
         if ($existing === null) {
             $this->db->prepare(
-                'INSERT INTO booking_intake_forms (client_user_id, appointment_id, status, payload) VALUES (:uid, :appt, :status, :payload)'
+                'INSERT INTO booking_intake_forms (client_user_id, appointment_id, status, payload, retention_until, policy_version)
+                 VALUES (:uid, :appt, :status, :payload, :ret, :pol)'
             )->execute([
                 'uid' => $clientUserId,
                 'appt' => $input['appointment_id'] ?? null,
                 'status' => (string) ($input['status'] ?? 'draft'),
                 'payload' => $payload,
+                'ret' => $this->retentionUntil(),
+                'pol' => $input['policy_version'] ?? null,
             ]);
         } else {
             $this->db->prepare(
                 "UPDATE booking_intake_forms SET appointment_id = COALESCE(:appt, appointment_id),
                  status = :status, payload = COALESCE(:payload, payload),
+                 policy_version = COALESCE(:pol, policy_version),
                  submitted_at = CASE WHEN :status2 = 'submitted' AND submitted_at IS NULL THEN datetime('now') ELSE submitted_at END,
                  updated_at = datetime('now')
                  WHERE client_user_id = :uid"
@@ -5911,6 +5945,7 @@ final class ContentStore
                 'status' => (string) ($input['status'] ?? $existing['status']),
                 'status2' => (string) ($input['status'] ?? $existing['status']),
                 'payload' => $payload,
+                'pol' => $input['policy_version'] ?? null,
                 'uid' => $clientUserId,
             ]);
         }
@@ -5938,8 +5973,8 @@ final class ContentStore
     {
         $this->db->prepare(
             'INSERT INTO booking_documents
-             (provider_id, client_user_id, title, filename, mime, size_bytes, storage_path, shared_with_client, uploaded_by)
-             VALUES (:pid, :cid, :title, :filename, :mime, :size, :path, :shared, :uid)'
+             (provider_id, client_user_id, title, filename, mime, size_bytes, storage_path, shared_with_client, uploaded_by, retention_until)
+             VALUES (:pid, :cid, :title, :filename, :mime, :size, :path, :shared, :uid, :ret)'
         )->execute([
             'pid' => (int) $input['provider_id'],
             'cid' => $input['client_user_id'] ?? null,
@@ -5950,6 +5985,7 @@ final class ContentStore
             'path' => (string) $input['storage_path'],
             'shared' => ! empty($input['shared_with_client']) ? 1 : 0,
             'uid' => $input['uploaded_by'] ?? null,
+            'ret' => $this->retentionUntil(),
         ]);
 
         return $this->findBookingDocument((int) $this->db->lastInsertId());
@@ -6045,8 +6081,8 @@ final class ContentStore
     {
         $this->db->prepare(
             'INSERT INTO treatment_notes
-             (provider_id, client_user_id, appointment_id, author_user_id, body, visibility)
-             VALUES (:pid, :cid, :aid, :uid, :body, :vis)'
+             (provider_id, client_user_id, appointment_id, author_user_id, body, visibility, retention_until)
+             VALUES (:pid, :cid, :aid, :uid, :body, :vis, :ret)'
         )->execute([
             'pid' => (int) $input['provider_id'],
             'cid' => (int) $input['client_user_id'],
@@ -6054,6 +6090,7 @@ final class ContentStore
             'uid' => $input['author_user_id'] ?? null,
             'body' => $this->encField((string) $input['body']),
             'vis' => ($input['visibility'] ?? 'practitioner') === 'client_summary' ? 'client_summary' : 'practitioner',
+            'ret' => $this->retentionUntil(),
         ]);
 
         return $this->findTreatmentNote((int) $this->db->lastInsertId());
@@ -6153,8 +6190,8 @@ final class ContentStore
         )->fetchColumn();
         $this->db->prepare(
             'INSERT INTO treatment_note_revisions
-             (note_id, revision_no, body, visibility, appointment_id, author_user_id)
-             VALUES (:nid, :rev, :body, :vis, :aid, :uid)'
+             (note_id, revision_no, body, visibility, appointment_id, author_user_id, retention_until)
+             VALUES (:nid, :rev, :body, :vis, :aid, :uid, :ret)'
         )->execute([
             'nid' => (int) $note['id'],
             'rev' => $next,
@@ -6162,6 +6199,7 @@ final class ContentStore
             'vis' => (string) $note['visibility'],
             'aid' => $note['appointment_id'] ?? null,
             'uid' => $note['author_user_id'] ?? null,
+            'ret' => $note['retention_until'] ?? null,
         ]);
     }
 
