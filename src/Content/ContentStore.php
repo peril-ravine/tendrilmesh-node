@@ -399,6 +399,97 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_song_projects_project ON song_projects (project_slug)');
 
+        // Booking & scheduling — generic appointment engine (providers,
+        // services, availability blocks, appointments, intake forms).
+        // Reusable by any node that needs bookable time (clinics, studios,
+        // consultants). All timestamps stored UTC; provider timezone lives
+        // on the provider row.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS booking_providers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                name TEXT NOT NULL,
+                timezone TEXT NOT NULL DEFAULT 'America/Vancouver',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_providers_user ON booking_providers (user_id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS booking_services (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                duration_min INTEGER NOT NULL DEFAULT 60,
+                price_cents INTEGER,
+                color TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_services_provider ON booking_services (provider_id, active)');
+
+        // Availability rules. kind 'open' = bookable time, 'off' = blocked.
+        // Recurring rules set weekday (0=Sun..6=Sat) with date NULL;
+        // one-off rules set date (YYYY-MM-DD) with weekday NULL.
+        // start_min/end_min are minutes since midnight in the provider's
+        // timezone. service_id NULL means the block accepts any service.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS booking_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'open',
+                service_id INTEGER,
+                weekday INTEGER,
+                date TEXT,
+                start_min INTEGER NOT NULL,
+                end_min INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_blocks_provider ON booking_blocks (provider_id, active)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS booking_appointments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL,
+                client_user_id INTEGER NOT NULL,
+                service_id INTEGER,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'booked',
+                price_cents INTEGER,
+                manage_token TEXT,
+                intake_status TEXT NOT NULL DEFAULT 'none',
+                notes TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_provider ON booking_appointments (provider_id, starts_at)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
+        $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS booking_intake_forms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_user_id INTEGER NOT NULL,
+                appointment_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'draft',
+                payload TEXT,
+                submitted_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(client_user_id)
+            )
+        SQL);
+
         // Messaging & notifications — ported from PerilRavine's
         // conversations/messages/participants + notifications tables.
         $this->db->exec(<<<'SQL'
@@ -5162,6 +5253,576 @@ final class ContentStore
         }
 
         return $row;
+    }
+
+    // ------------------------------------------------------------------
+    // Booking & scheduling
+    // ------------------------------------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function bookingProviders(bool $activeOnly = false): array
+    {
+        $sql = 'SELECT * FROM booking_providers'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY name ASC';
+
+        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findBookingProvider(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM booking_providers WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createBookingProvider(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO booking_providers (user_id, name, timezone, active) VALUES (:user_id, :name, :timezone, :active)'
+        )->execute([
+            'user_id' => $input['user_id'] ?? null,
+            'name' => trim((string) ($input['name'] ?? '')),
+            'timezone' => (string) ($input['timezone'] ?? 'America/Vancouver'),
+            'active' => ! empty($input['active']) ? 1 : 0,
+        ]);
+
+        return $this->findBookingProvider((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateBookingProvider(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['user_id', 'name', 'timezone', 'active'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $col === 'active' ? (! empty($input[$col]) ? 1 : 0) : $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return $this->findBookingProvider($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE booking_providers SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findBookingProvider($id) !== null;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function bookingServices(?int $providerId = null, bool $activeOnly = false): array
+    {
+        $sql = 'SELECT * FROM booking_services WHERE 1=1';
+        $params = [];
+        if ($providerId !== null) {
+            $sql .= ' AND provider_id = :provider_id';
+            $params['provider_id'] = $providerId;
+        }
+        if ($activeOnly) {
+            $sql .= ' AND active = 1';
+        }
+        $sql .= ' ORDER BY name ASC';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findBookingService(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM booking_services WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createBookingService(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO booking_services (provider_id, name, description, duration_min, price_cents, color, active)
+             VALUES (:provider_id, :name, :description, :duration_min, :price_cents, :color, :active)'
+        )->execute([
+            'provider_id' => (int) $input['provider_id'],
+            'name' => trim((string) ($input['name'] ?? '')),
+            'description' => $input['description'] ?? null,
+            'duration_min' => max(5, (int) ($input['duration_min'] ?? 60)),
+            'price_cents' => isset($input['price_cents']) ? (int) $input['price_cents'] : null,
+            'color' => $input['color'] ?? null,
+            'active' => ! isset($input['active']) || ! empty($input['active']) ? 1 : 0,
+        ]);
+
+        return $this->findBookingService((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateBookingService(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['provider_id', 'name', 'description', 'duration_min', 'price_cents', 'color', 'active'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $col === 'active' ? (! empty($input[$col]) ? 1 : 0) : $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return $this->findBookingService($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE booking_services SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findBookingService($id) !== null;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function bookingBlocks(int $providerId, ?string $kind = null): array
+    {
+        $sql = 'SELECT * FROM booking_blocks WHERE provider_id = :provider_id';
+        $params = ['provider_id' => $providerId];
+        if ($kind !== null) {
+            $sql .= ' AND kind = :kind';
+            $params['kind'] = $kind;
+        }
+        $sql .= ' ORDER BY weekday IS NULL, weekday, date, start_min';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findBookingBlock(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM booking_blocks WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function createBookingBlock(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO booking_blocks (provider_id, kind, service_id, weekday, date, start_min, end_min, active)
+             VALUES (:provider_id, :kind, :service_id, :weekday, :date, :start_min, :end_min, :active)'
+        )->execute([
+            'provider_id' => (int) $input['provider_id'],
+            'kind' => (string) ($input['kind'] ?? 'open'),
+            'service_id' => $input['service_id'] ?? null,
+            'weekday' => $input['weekday'] ?? null,
+            'date' => $input['date'] ?? null,
+            'start_min' => (int) $input['start_min'],
+            'end_min' => (int) $input['end_min'],
+            'active' => ! isset($input['active']) || ! empty($input['active']) ? 1 : 0,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+        $stmt = $this->db->prepare('SELECT * FROM booking_blocks WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateBookingBlock(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['provider_id', 'kind', 'service_id', 'weekday', 'date', 'start_min', 'end_min', 'active'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $col === 'active' ? (! empty($input[$col]) ? 1 : 0) : $input[$col];
+            }
+        }
+        if ($fields === []) {
+            $stmt = $this->db->prepare('SELECT id FROM booking_blocks WHERE id = :id');
+            $stmt->execute(['id' => $id]);
+
+            return $stmt->fetch() !== false;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE booking_blocks SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deleteBookingBlock(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM booking_blocks WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Compute bookable windows for a provider over a date range.
+     *
+     * Works in provider-local minutes per day: open rules minus off rules
+     * minus booked appointments, then converts surviving windows back to
+     * UTC 'Y-m-d H:i:s'. A block with service_id set only opens for that
+     * service; NULL opens for any.
+     *
+     * @return array{provider: array<string, mixed>, timezone: string, dates: array<int, array{date: string, windows: array<int, array{start: string, end: string}>}>}
+     */
+    public function bookingAvailability(int $providerId, ?int $serviceId, string $fromDate, string $toDate): array
+    {
+        $provider = $this->findBookingProvider($providerId);
+        if ($provider === null) {
+            return ['provider' => null, 'timezone' => 'UTC', 'dates' => []];
+        }
+        $tzName = (string) ($provider['timezone'] ?: 'America/Vancouver');
+        try {
+            $tz = new \DateTimeZone($tzName);
+        } catch (\Exception) {
+            $tz = new \DateTimeZone('UTC');
+            $tzName = 'UTC';
+        }
+
+        $from = new \DateTimeImmutable($fromDate.' 00:00:00', $tz);
+        $to = new \DateTimeImmutable($toDate.' 00:00:00', $tz);
+        if ($to < $from || $from->diff($to)->days > 62) {
+            return ['provider' => $provider, 'timezone' => $tzName, 'dates' => []];
+        }
+
+        $blocks = $this->bookingBlocks($providerId);
+        $opens = array_values(array_filter($blocks, static fn ($b) => $b['kind'] === 'open' && (int) $b['active'] === 1));
+        $offs = array_values(array_filter($blocks, static fn ($b) => $b['kind'] === 'off' && (int) $b['active'] === 1));
+
+        // Busy intervals per local day, in provider-local minutes.
+        $dayStartUtc = $from->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+        $dayEndUtc = $to->modify('+1 day')->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+        $busyStmt = $this->db->prepare(
+            "SELECT starts_at, ends_at FROM booking_appointments
+             WHERE provider_id = :pid AND status NOT IN ('cancelled','no_show')
+               AND starts_at < :end AND ends_at > :start"
+        );
+        $busyStmt->execute(['pid' => $providerId, 'start' => $dayStartUtc, 'end' => $dayEndUtc]);
+        $busyRows = $busyStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $dates = [];
+        for ($day = $from; $day <= $to; $day = $day->modify('+1 day')) {
+            $dateStr = $day->format('Y-m-d');
+            $dow = (int) $day->format('w');
+
+            $openIntervals = [];
+            foreach ($opens as $rule) {
+                if ($rule['service_id'] !== null && $serviceId !== null && (int) $rule['service_id'] !== $serviceId) {
+                    continue;
+                }
+                if ($rule['service_id'] !== null && $serviceId === null) {
+                    continue;
+                }
+                $matches = ($rule['weekday'] !== null && (int) $rule['weekday'] === $dow)
+                    || ($rule['date'] !== null && (string) $rule['date'] === $dateStr);
+                if ($matches) {
+                    $openIntervals[] = [(int) $rule['start_min'], (int) $rule['end_min']];
+                }
+            }
+            if ($openIntervals === []) {
+                $dates[] = ['date' => $dateStr, 'windows' => []];
+
+                continue;
+            }
+
+            $closed = [];
+            foreach ($offs as $rule) {
+                $matches = ($rule['weekday'] !== null && (int) $rule['weekday'] === $dow)
+                    || ($rule['date'] !== null && (string) $rule['date'] === $dateStr);
+                if ($matches) {
+                    $closed[] = [(int) $rule['start_min'], (int) $rule['end_min']];
+                }
+            }
+            foreach ($busyRows as $appt) {
+                $s = new \DateTimeImmutable((string) $appt['starts_at'], new \DateTimeZone('UTC'));
+                $e = new \DateTimeImmutable((string) $appt['ends_at'], new \DateTimeZone('UTC'));
+                if ($s->setTimezone($tz)->format('Y-m-d') !== $dateStr) {
+                    continue;
+                }
+                $closed[] = [
+                    (int) ($s->setTimezone($tz)->format('H') * 60 + (int) $s->setTimezone($tz)->format('i')),
+                    (int) ($e->setTimezone($tz)->format('H') * 60 + (int) $e->setTimezone($tz)->format('i')),
+                ];
+            }
+
+            $windows = $this->subtractMinuteIntervals($openIntervals, $closed);
+            $dates[] = [
+                'date' => $dateStr,
+                'windows' => array_map(
+                    fn (array $w) => [
+                        'start' => $this->localMinutesToUtc($day, $w[0], $tz),
+                        'end' => $this->localMinutesToUtc($day, $w[1], $tz),
+                    ],
+                    $windows
+                ),
+            ];
+        }
+
+        return ['provider' => $provider, 'timezone' => $tzName, 'dates' => $dates];
+    }
+
+    /**
+     * Subtract [start,end) minute intervals (busy/off) from open intervals.
+     *
+     * @param  array<int, array{0: int, 1: int}>  $opens
+     * @param  array<int, array{0: int, 1: int}>  $closed
+     * @return array<int, array{0: int, 1: int}>
+     */
+    private function subtractMinuteIntervals(array $opens, array $closed): array
+    {
+        $result = [];
+        foreach ($opens as [$os, $oe]) {
+            $pieces = [[$os, $oe]];
+            foreach ($closed as [$cs, $ce]) {
+                $next = [];
+                foreach ($pieces as [$ps, $pe]) {
+                    if ($ce <= $ps || $cs >= $pe) {
+                        $next[] = [$ps, $pe];
+
+                        continue;
+                    }
+                    if ($cs > $ps) {
+                        $next[] = [$ps, min($cs, $pe)];
+                    }
+                    if ($ce < $pe) {
+                        $next[] = [max($ce, $ps), $pe];
+                    }
+                }
+                $pieces = $next;
+            }
+            foreach ($pieces as [$ps, $pe]) {
+                if ($pe > $ps) {
+                    $result[] = [$ps, $pe];
+                }
+            }
+        }
+        usort($result, static fn ($a, $b) => $a[0] <=> $b[0]);
+
+        return $result;
+    }
+
+    private function localMinutesToUtc(\DateTimeImmutable $day, int $minutes, \DateTimeZone $tz): string
+    {
+        $local = $day->setTime(0, 0)->modify('+'.intdiv($minutes, 60).' hours +'.($minutes % 60).' minutes');
+
+        return $local->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    }
+
+    /**
+     * Create an appointment after an atomic overlap check.
+     *
+     * @param  array<string, mixed>  $input  provider_id, client_user_id, service_id?,
+     *                                       starts_at, ends_at (UTC), status?, price_cents?, notes?
+     *
+     * @throws \RuntimeException on scheduling conflict
+     */
+    public function createBookingAppointment(array $input): array
+    {
+        $starts = $this->normalizeUtc((string) $input['starts_at']);
+        $ends = $this->normalizeUtc((string) $input['ends_at']);
+        if ($starts === null || $ends === null || $ends <= $starts) {
+            throw new \InvalidArgumentException('Invalid appointment time range.');
+        }
+
+        $this->db->beginTransaction();
+        try {
+            $conflict = $this->db->prepare(
+                "SELECT id FROM booking_appointments
+                 WHERE provider_id = :pid AND status NOT IN ('cancelled','no_show')
+                   AND starts_at < :new_end AND ends_at > :new_start"
+            );
+            $conflict->execute([
+                'pid' => (int) $input['provider_id'],
+                'new_start' => $starts,
+                'new_end' => $ends,
+            ]);
+            if ($conflict->fetch() !== false) {
+                $this->db->rollBack();
+                throw new \RuntimeException('Time slot is no longer available.');
+            }
+
+            $intakeStatus = 'none';
+            if (! empty($input['intake_required'])) {
+                $intakeStatus = 'required';
+            }
+
+            $this->db->prepare(
+                'INSERT INTO booking_appointments
+                 (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes)
+                 VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes)'
+            )->execute([
+                'provider_id' => (int) $input['provider_id'],
+                'client_user_id' => (int) $input['client_user_id'],
+                'service_id' => $input['service_id'] ?? null,
+                'starts_at' => $starts,
+                'ends_at' => $ends,
+                'status' => (string) ($input['status'] ?? 'booked'),
+                'price_cents' => $input['price_cents'] ?? null,
+                'manage_token' => bin2hex(random_bytes(24)),
+                'intake_status' => $intakeStatus,
+                'notes' => $input['notes'] ?? null,
+            ]);
+            $id = (int) $this->db->lastInsertId();
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $e;
+        }
+
+        return $this->findBookingAppointment($id);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findBookingAppointment(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM booking_appointments WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findBookingAppointmentByToken(string $token): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM booking_appointments WHERE manage_token = :token');
+        $stmt->execute(['token' => $token]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * @param  array{provider_id?: int, client_user_id?: int, status?: string, from?: string, to?: string, limit?: int}  $filters
+     * @return array<int, array<string, mixed>>
+     */
+    public function bookingAppointments(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM booking_appointments WHERE 1=1';
+        $params = [];
+        if (! empty($filters['provider_id'])) {
+            $sql .= ' AND provider_id = :provider_id';
+            $params['provider_id'] = (int) $filters['provider_id'];
+        }
+        if (! empty($filters['client_user_id'])) {
+            $sql .= ' AND client_user_id = :client_user_id';
+            $params['client_user_id'] = (int) $filters['client_user_id'];
+        }
+        if (! empty($filters['status'])) {
+            $sql .= ' AND status = :status';
+            $params['status'] = (string) $filters['status'];
+        }
+        if (! empty($filters['from'])) {
+            $sql .= ' AND starts_at >= :from';
+            $params['from'] = $this->normalizeUtc((string) $filters['from']) ?? (string) $filters['from'];
+        }
+        if (! empty($filters['to'])) {
+            $sql .= ' AND starts_at <= :to';
+            $params['to'] = $this->normalizeUtc((string) $filters['to']) ?? (string) $filters['to'];
+        }
+        $sql .= ' ORDER BY starts_at ASC LIMIT :limit';
+        $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
+        $stmt = $this->db->prepare($sql);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
+        }
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateBookingAppointment(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['provider_id', 'client_user_id', 'service_id', 'status', 'price_cents', 'manage_token', 'intake_status', 'notes'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        foreach (['starts_at', 'ends_at'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $normalized = $this->normalizeUtc((string) $input[$col]);
+                if ($normalized === null) {
+                    return false;
+                }
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $normalized;
+            }
+        }
+        if ($fields === []) {
+            return $this->findBookingAppointment($id) !== null;
+        }
+        $fields[] = "updated_at = datetime('now')";
+        $stmt = $this->db->prepare('UPDATE booking_appointments SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0 || $this->findBookingAppointment($id) !== null;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function bookingIntakeForClient(int $clientUserId): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM booking_intake_forms WHERE client_user_id = :uid');
+        $stmt->execute(['uid' => $clientUserId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function upsertBookingIntake(int $clientUserId, array $input): array
+    {
+        $existing = $this->bookingIntakeForClient($clientUserId);
+        $payload = isset($input['payload']) ? json_encode($input['payload']) : null;
+        if ($existing === null) {
+            $this->db->prepare(
+                'INSERT INTO booking_intake_forms (client_user_id, appointment_id, status, payload) VALUES (:uid, :appt, :status, :payload)'
+            )->execute([
+                'uid' => $clientUserId,
+                'appt' => $input['appointment_id'] ?? null,
+                'status' => (string) ($input['status'] ?? 'draft'),
+                'payload' => $payload,
+            ]);
+        } else {
+            $this->db->prepare(
+                "UPDATE booking_intake_forms SET appointment_id = COALESCE(:appt, appointment_id),
+                 status = :status, payload = COALESCE(:payload, payload),
+                 submitted_at = CASE WHEN :status2 = 'submitted' AND submitted_at IS NULL THEN datetime('now') ELSE submitted_at END,
+                 updated_at = datetime('now')
+                 WHERE client_user_id = :uid"
+            )->execute([
+                'appt' => $input['appointment_id'] ?? $existing['appointment_id'],
+                'status' => (string) ($input['status'] ?? $existing['status']),
+                'status2' => (string) ($input['status'] ?? $existing['status']),
+                'payload' => $payload,
+                'uid' => $clientUserId,
+            ]);
+        }
+
+        return $this->bookingIntakeForClient($clientUserId);
+    }
+
+    private function normalizeUtc(string $value): ?string
+    {
+        $ts = strtotime($value);
+        if ($ts === false) {
+            return null;
+        }
+
+        return gmdate('Y-m-d H:i:s', $ts);
     }
 
     /** @param array<string, mixed> $item */

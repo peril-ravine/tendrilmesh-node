@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
+use Trellis\Node\Api\BookingApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
@@ -63,6 +64,7 @@ final class Kernel
         private readonly ?DiagnosticsApi $diagnostics = null,
         private readonly ?ControlClient $control = null,
         private readonly ?VillageApi $village = null,
+        private readonly ?BookingApi $booking = null,
     ) {}
 
     /**
@@ -554,6 +556,18 @@ final class Kernel
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
             }
+        }
+
+        // Booking & scheduling API: /api/booking/* (public catalog +
+        // client appointments + practitioner admin; auth enforced inside)
+        if ($this->booking !== null && str_starts_with($path, '/api/booking/')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->booking->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->auth?->actor($authorization)
+            );
+
+            return Response::json($result['body'], $result['status']);
         }
 
         // Reputation & trust API: /api/reputation/* + /api/trust/*

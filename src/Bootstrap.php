@@ -8,6 +8,7 @@ use GuzzleHttp\Client;
 use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
+use Trellis\Node\Api\BookingApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
@@ -84,6 +85,8 @@ final class Bootstrap
 
     public CommerceApi $commerce;
 
+    public BookingApi $booking;
+
     public VillageApi $village;
 
     public Kernel $kernel;
@@ -120,6 +123,7 @@ final class Bootstrap
         $this->timeline = new TimelineApi($this->content);
         $this->messaging = new MessagingApi($this->content);
         $this->commerce = new CommerceApi($this->content);
+        $this->booking = new BookingApi($this->content);
         $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->kernel = new Kernel(
@@ -148,6 +152,7 @@ final class Bootstrap
             $this->diagnostics,
             $this->control,
             $this->village,
+            $this->booking,
         );
     }
 }

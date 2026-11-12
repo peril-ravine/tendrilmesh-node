@@ -1,0 +1,667 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Content\ContentStore;
+
+/**
+ * Booking & scheduling API — generic appointment engine.
+ *
+ * Providers offer services inside availability blocks (recurring weekly
+ * rules and one-off date rules, optionally restricted to a service).
+ * Clients book appointments; practitioners manage their calendar.
+ *
+ * Public surface (no auth):
+ *   GET /api/booking/providers
+ *   GET /api/booking/services?provider_id=
+ *   GET /api/booking/availability?provider_id=&service_id=&from=&to=
+ *
+ * Client surface (any authenticated user — bookings are always for self):
+ *   GET  /api/booking/appointments/mine
+ *   POST /api/booking/appointments
+ *   GET  /api/booking/appointments/{id}
+ *   POST /api/booking/appointments/{id}/cancel
+ *   GET  /api/booking/intake/mine
+ *   PUT  /api/booking/intake/mine
+ *   POST /api/booking/intake/mine/submit
+ *
+ * Practitioner surface (provider owner or admin):
+ *   GET    /api/booking/admin/providers
+ *   POST   /api/booking/admin/providers
+ *   PUT    /api/booking/admin/providers/{id}
+ *   GET    /api/booking/admin/services?provider_id=
+ *   POST   /api/booking/admin/services
+ *   PUT    /api/booking/admin/services/{id}
+ *   GET    /api/booking/admin/blocks?provider_id=
+ *   POST   /api/booking/admin/blocks
+ *   PUT    /api/booking/admin/blocks/{id}
+ *   DELETE /api/booking/admin/blocks/{id}
+ *   GET    /api/booking/admin/calendar?provider_id=&from=&to=
+ *   PATCH  /api/booking/admin/appointments/{id}
+ *   GET    /api/booking/admin/clients?provider_id=
+ */
+final class BookingApi
+{
+    public function __construct(
+        private readonly ContentStore $store,
+    ) {}
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @param  array<string, mixed>  $input
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}|null  $actor
+     * @return array{status: int, body: mixed}
+     */
+    public function handle(string $method, string $path, array $query, array $input, ?array $actor): array
+    {
+        // ---- Public -------------------------------------------------
+        if ($method === 'GET' && $path === '/api/booking/providers') {
+            return $this->ok(array_map($this->publicProvider(...), $this->store->bookingProviders(activeOnly: true)));
+        }
+        if ($method === 'GET' && $path === '/api/booking/services') {
+            $providerId = isset($query['provider_id']) ? (int) $query['provider_id'] : null;
+
+            return $this->ok(array_map($this->publicService(...), $this->store->bookingServices($providerId, activeOnly: true)));
+        }
+        if ($method === 'GET' && $path === '/api/booking/availability') {
+            $providerId = (int) ($query['provider_id'] ?? 0);
+            if ($providerId <= 0) {
+                return $this->error('provider_id is required.');
+            }
+            $serviceId = isset($query['service_id']) && $query['service_id'] !== '' ? (int) $query['service_id'] : null;
+            $from = (string) ($query['from'] ?? '');
+            $to = (string) ($query['to'] ?? '');
+            if ($from === '' || $to === '') {
+                return $this->error('from and to dates (YYYY-MM-DD) are required.');
+            }
+            $result = $this->store->bookingAvailability($providerId, $serviceId, $from, $to);
+            if ($result['provider'] === null) {
+                return $this->error('Provider not found.', 404);
+            }
+
+            return $this->ok($result);
+        }
+
+        // ---- Client (authenticated) ---------------------------------
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $userId = (int) ($actor['user_id'] ?? 0);
+
+        if ($method === 'GET' && $path === '/api/booking/appointments/mine') {
+            return $this->ok(array_map(
+                fn (array $a) => $this->clientAppointment($a),
+                $this->store->bookingAppointments(['client_user_id' => $userId, 'limit' => 200])
+            ));
+        }
+        if ($method === 'POST' && $path === '/api/booking/appointments') {
+            return $this->book($input, $userId);
+        }
+        if (preg_match('#^/api/booking/appointments/(\d+)$#', $path, $m) === 1 && $method === 'GET') {
+            return $this->showAppointment((int) $m[1], $actor);
+        }
+        if (preg_match('#^/api/booking/appointments/(\d+)/cancel$#', $path, $m) === 1 && $method === 'POST') {
+            return $this->cancelAppointment((int) $m[1], $actor);
+        }
+        if ($method === 'GET' && $path === '/api/booking/intake/mine') {
+            return $this->ok(['intake' => $this->publicIntake($this->store->bookingIntakeForClient($userId))]);
+        }
+        if ($method === 'PUT' && $path === '/api/booking/intake/mine') {
+            return $this->saveIntake($input, $userId, submit: false);
+        }
+        if ($method === 'POST' && $path === '/api/booking/intake/mine/submit') {
+            return $this->saveIntake($input, $userId, submit: true);
+        }
+
+        // ---- Practitioner ---------------------------------------------
+        if (! str_starts_with($path, '/api/booking/admin/')) {
+            return $this->error('Not found.', 404);
+        }
+
+        return $this->practitioner($method, substr($path, strlen('/api/booking/admin')), $query, $input, $actor);
+    }
+
+    // ------------------------------------------------------------------
+    // Client flows
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input */
+    private function book(array $input, int $clientUserId): array
+    {
+        $providerId = (int) ($input['provider_id'] ?? 0);
+        $provider = $this->store->findBookingProvider($providerId);
+        if ($provider === null || (int) $provider['active'] !== 1) {
+            return $this->error('Provider not found.', 404);
+        }
+
+        $serviceId = isset($input['service_id']) && $input['service_id'] !== '' ? (int) $input['service_id'] : null;
+        $service = null;
+        if ($serviceId !== null) {
+            $service = $this->store->findBookingService($serviceId);
+            if ($service === null || (int) $service['provider_id'] !== $providerId || (int) $service['active'] !== 1) {
+                return $this->error('Service not found for this provider.', 404);
+            }
+        }
+
+        $startsAt = (string) ($input['starts_at'] ?? '');
+        $endsAt = (string) ($input['ends_at'] ?? '');
+        if ($startsAt === '' || $endsAt === '') {
+            // Default length from the service when the client only picked a start.
+            if ($endsAt === '' && $service !== null && strtotime($startsAt) !== false) {
+                $endsAt = gmdate('Y-m-d H:i:s', strtotime($startsAt) + ((int) $service['duration_min'] * 60));
+            } else {
+                return $this->error('starts_at and ends_at are required.');
+            }
+        }
+
+        $intake = $this->store->bookingIntakeForClient($clientUserId);
+        $intakeDone = $intake !== null && $intake['status'] === 'submitted';
+
+        try {
+            $appt = $this->store->createBookingAppointment([
+                'provider_id' => $providerId,
+                'client_user_id' => $clientUserId,
+                'service_id' => $serviceId,
+                'starts_at' => $startsAt,
+                'ends_at' => $endsAt,
+                'price_cents' => $service['price_cents'] ?? null,
+                'notes' => $input['notes'] ?? null,
+                'intake_required' => ! $intakeDone,
+            ]);
+        } catch (\RuntimeException $e) {
+            return $this->error($e->getMessage(), 409);
+        } catch (\InvalidArgumentException $e) {
+            return $this->error($e->getMessage());
+        }
+
+        return $this->ok(['appointment' => $this->clientAppointment($appt)], 201);
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function showAppointment(int $id, array $actor): array
+    {
+        $appt = $this->store->findBookingAppointment($id);
+        if ($appt === null) {
+            return $this->error('Appointment not found.', 404);
+        }
+        if (! $this->canSeeAppointment($appt, $actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+
+        return $this->ok(['appointment' => $this->practitionerAppointment($appt)]);
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function cancelAppointment(int $id, array $actor): array
+    {
+        $appt = $this->store->findBookingAppointment($id);
+        if ($appt === null) {
+            return $this->error('Appointment not found.', 404);
+        }
+        if (! $this->canSeeAppointment($appt, $actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+        if (in_array($appt['status'], ['cancelled', 'completed', 'no_show'], true)) {
+            return $this->error('Appointment cannot be cancelled.', 409);
+        }
+        $this->store->updateBookingAppointment($id, ['status' => 'cancelled']);
+
+        return $this->ok(['appointment' => $this->practitionerAppointment($this->store->findBookingAppointment($id))]);
+    }
+
+    /** @param array<string, mixed> $input */
+    private function saveIntake(array $input, int $clientUserId, bool $submit): array
+    {
+        $payload = $input['payload'] ?? $input;
+        if (! is_array($payload)) {
+            return $this->error('payload must be an object.');
+        }
+        // Empty payload (e.g. a bare submit) preserves the stored draft.
+        $payload = $payload === [] ? null : $payload;
+        $row = $this->store->upsertBookingIntake($clientUserId, [
+            'payload' => $payload,
+            'status' => $submit ? 'submitted' : 'draft',
+        ]);
+        if ($submit) {
+            // Mark pending appointments as intake-complete.
+            foreach ($this->store->bookingAppointments(['client_user_id' => $clientUserId, 'status' => 'booked']) as $appt) {
+                if ($appt['intake_status'] !== 'submitted') {
+                    $this->store->updateBookingAppointment((int) $appt['id'], ['intake_status' => 'submitted']);
+                }
+            }
+        }
+
+        return $this->ok(['intake' => $this->publicIntake($row)]);
+    }
+
+    // ------------------------------------------------------------------
+    // Practitioner surface
+    // ------------------------------------------------------------------
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @param  array<string, mixed>  $input
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function practitioner(string $method, string $path, array $query, array $input, array $actor): array
+    {
+        // providers
+        if ($method === 'GET' && $path === '/providers') {
+            return $this->ok(array_map($this->publicProvider(...), $this->store->bookingProviders()));
+        }
+        if ($method === 'POST' && $path === '/providers') {
+            $name = trim((string) ($input['name'] ?? ''));
+            if ($name === '') {
+                return $this->error('name is required.');
+            }
+
+            return $this->ok(['provider' => $this->publicProvider(
+                $this->store->createBookingProvider([
+                    'user_id' => $this->isAdmin($actor)
+                        ? ($input['user_id'] ?? $actor['user_id'] ?? null)
+                        : $actor['user_id'],
+                    'name' => $name,
+                    'timezone' => $input['timezone'] ?? 'America/Vancouver',
+                    'active' => $input['active'] ?? 1,
+                ])
+            )], 201);
+        }
+        if (preg_match('#^/providers/(\d+)$#', $path, $m) === 1 && $method === 'PUT') {
+            $id = (int) $m[1];
+            if (! $this->isProviderOwner($id, $actor) && ! $this->isAdmin($actor)) {
+                return $this->error('Forbidden.', 403);
+            }
+            $this->store->updateBookingProvider($id, $input);
+
+            return $this->ok(['provider' => $this->publicProvider($this->store->findBookingProvider($id))]);
+        }
+
+        // services
+        if ($method === 'GET' && $path === '/services') {
+            $providerId = isset($query['provider_id']) ? (int) $query['provider_id'] : null;
+
+            return $this->ok(array_map($this->publicService(...), $this->store->bookingServices($providerId)));
+        }
+        if ($method === 'POST' && $path === '/services') {
+            return $this->saveService($input, null, $actor);
+        }
+        if (preg_match('#^/services/(\d+)$#', $path, $m) === 1 && $method === 'PUT') {
+            return $this->saveService($input, (int) $m[1], $actor);
+        }
+
+        // availability blocks
+        if ($method === 'GET' && $path === '/blocks') {
+            $providerId = (int) ($query['provider_id'] ?? 0);
+            if ($providerId <= 0) {
+                return $this->error('provider_id is required.');
+            }
+            if (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor)) {
+                return $this->error('Forbidden.', 403);
+            }
+
+            return $this->ok($this->store->bookingBlocks($providerId));
+        }
+        if ($method === 'POST' && $path === '/blocks') {
+            return $this->saveBlock($input, null, $actor);
+        }
+        if (preg_match('#^/blocks/(\d+)$#', $path, $m) === 1 && $method === 'PUT') {
+            return $this->saveBlock($input, (int) $m[1], $actor);
+        }
+        if (preg_match('#^/blocks/(\d+)$#', $path, $m) === 1 && $method === 'DELETE') {
+            $block = $this->store->findBookingBlock((int) $m[1]);
+            if ($block === null) {
+                return $this->error('Block not found.', 404);
+            }
+            if (! $this->isProviderOwner((int) $block['provider_id'], $actor) && ! $this->isAdmin($actor)) {
+                return $this->error('Forbidden.', 403);
+            }
+
+            return $this->store->deleteBookingBlock((int) $m[1])
+                ? $this->ok(['ok' => true])
+                : $this->error('Block not found.', 404);
+        }
+
+        // calendar
+        if ($method === 'GET' && $path === '/calendar') {
+            return $this->calendar($query, $actor);
+        }
+
+        // appointment management
+        if (preg_match('#^/appointments/(\d+)$#', $path, $m) === 1 && $method === 'PATCH') {
+            return $this->updateAppointment((int) $m[1], $input, $actor);
+        }
+
+        // clients
+        if ($method === 'GET' && $path === '/clients') {
+            return $this->clients($query, $actor);
+        }
+
+        return $this->error('Not found.', 404);
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function saveService(array $input, ?int $id, array $actor): array
+    {
+        $providerId = (int) ($input['provider_id'] ?? 0);
+        if ($providerId <= 0 || $this->store->findBookingProvider($providerId) === null) {
+            return $this->error('provider_id is required and must reference a provider.');
+        }
+        if ($id !== null) {
+            $service = $this->store->findBookingService($id);
+            if ($service === null) {
+                return $this->error('Service not found.', 404);
+            }
+            $providerId = (int) $service['provider_id'];
+        }
+        if (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+        if (trim((string) ($input['name'] ?? '')) === '') {
+            return $this->error('name is required.');
+        }
+        if ($id === null) {
+            return $this->ok(['service' => $this->publicService($this->store->createBookingService($input))], 201);
+        }
+        unset($input['id']);
+        $this->store->updateBookingService($id, $input);
+
+        return $this->ok(['service' => $this->publicService($this->store->findBookingService($id))]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function saveBlock(array $input, ?int $id, array $actor): array
+    {
+        $existing = null;
+        if ($id !== null) {
+            $existing = $this->store->findBookingBlock($id);
+            if ($existing === null) {
+                return $this->error('Block not found.', 404);
+            }
+        }
+        $providerId = (int) ($input['provider_id'] ?? $existing['provider_id'] ?? 0);
+        if ($providerId <= 0 || $this->store->findBookingProvider($providerId) === null) {
+            return $this->error('provider_id is required and must reference a provider.');
+        }
+        if (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+        $kind = (string) ($input['kind'] ?? $existing['kind'] ?? 'open');
+        if (! in_array($kind, ['open', 'off'], true)) {
+            return $this->error("kind must be 'open' or 'off'.");
+        }
+        $weekday = $input['weekday'] ?? $existing['weekday'] ?? null;
+        $date = $input['date'] ?? $existing['date'] ?? null;
+        $hasWeekday = $weekday !== null && $weekday !== '';
+        $hasDate = $date !== null && trim((string) $date) !== '';
+        if ($hasWeekday === $hasDate) {
+            return $this->error('Exactly one of weekday (recurring) or date (one-off) is required.');
+        }
+        $startMin = $input['start_min'] ?? $existing['start_min'] ?? null;
+        $endMin = $input['end_min'] ?? $existing['end_min'] ?? null;
+        if ($startMin === null || $endMin === null
+            || (int) $startMin < 0 || (int) $endMin > 1440
+            || (int) $endMin <= (int) $startMin) {
+            return $this->error('start_min/end_min must satisfy 0 <= start < end <= 1440.');
+        }
+        $blockInput = [
+            'kind' => $kind,
+            'service_id' => $input['service_id'] ?? $existing['service_id'] ?? null,
+            'weekday' => $hasWeekday ? (int) $weekday : null,
+            'date' => $hasDate ? (string) $date : null,
+            'start_min' => (int) $startMin,
+            'end_min' => (int) $endMin,
+            'active' => $input['active'] ?? $existing['active'] ?? 1,
+        ];
+        if ($id === null) {
+            $blockInput['provider_id'] = $providerId;
+
+            return $this->ok(['block' => $this->store->createBookingBlock($blockInput)], 201);
+        }
+        $this->store->updateBookingBlock($id, $blockInput);
+
+        return $this->ok(['block' => $this->store->findBookingBlock($id)]);
+    }
+
+    /** @param array<string, mixed> $query */
+    private function calendar(array $query, array $actor): array
+    {
+        $providerId = (int) ($query['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            // Default to the actor's own provider.
+            $providerId = $this->actorProviderId($actor);
+        }
+        if ($providerId <= 0 || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
+            return $this->error('Forbidden.', 403);
+        }
+        $filters = ['provider_id' => $providerId, 'limit' => 500];
+        if (! empty($query['from'])) {
+            $filters['from'] = (string) $query['from'];
+        }
+        if (! empty($query['to'])) {
+            $filters['to'] = (string) $query['to'];
+        }
+        $appts = array_map(fn (array $a) => $this->practitionerAppointment($a), $this->store->bookingAppointments($filters));
+
+        return $this->ok(['appointments' => $appts]);
+    }
+
+    /** @param array<string, mixed> $input */
+    private function updateAppointment(int $id, array $input, array $actor): array
+    {
+        $appt = $this->store->findBookingAppointment($id);
+        if ($appt === null) {
+            return $this->error('Appointment not found.', 404);
+        }
+        if (! $this->isProviderOwner((int) $appt['provider_id'], $actor) && ! $this->isAdmin($actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+
+        $allowed = ['status', 'starts_at', 'ends_at', 'service_id', 'price_cents', 'notes', 'intake_status'];
+        $patch = array_intersect_key($input, array_flip($allowed));
+
+        // Re-check conflicts when the time moves.
+        if (isset($patch['starts_at']) || isset($patch['ends_at'])) {
+            $newStart = $patch['starts_at'] ?? $appt['starts_at'];
+            $newEnd = $patch['ends_at'] ?? $appt['ends_at'];
+            $probe = $this->store->bookingAppointments([
+                'provider_id' => (int) $appt['provider_id'],
+                'from' => gmdate('Y-m-d H:i:s', strtotime((string) $newStart) - 1),
+                'to' => gmdate('Y-m-d H:i:s', strtotime((string) $newEnd) + 1),
+                'limit' => 100,
+            ]);
+            foreach ($probe as $other) {
+                if ((int) $other['id'] === $id || in_array($other['status'], ['cancelled', 'no_show'], true)) {
+                    continue;
+                }
+                if ((string) $other['starts_at'] < (string) $newEnd && (string) $other['ends_at'] > (string) $newStart) {
+                    return $this->error('New time conflicts with an existing appointment.', 409);
+                }
+            }
+        }
+
+        if (! $this->store->updateBookingAppointment($id, $patch)) {
+            return $this->error('Appointment not found.', 404);
+        }
+
+        return $this->ok(['appointment' => $this->practitionerAppointment($this->store->findBookingAppointment($id))]);
+    }
+
+    /** @param array<string, mixed> $query */
+    private function clients(array $query, array $actor): array
+    {
+        $providerId = (int) ($query['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            $providerId = $this->actorProviderId($actor);
+        }
+        if ($providerId <= 0 || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
+            return $this->error('Forbidden.', 403);
+        }
+        $appts = $this->store->bookingAppointments(['provider_id' => $providerId, 'limit' => 500]);
+        $byClient = [];
+        foreach ($appts as $a) {
+            $cid = (int) $a['client_user_id'];
+            if (! isset($byClient[$cid])) {
+                $byClient[$cid] = [
+                    'client_user_id' => $cid,
+                    'name' => $this->store->findUser($cid)['name'] ?? 'Client #'.$cid,
+                    'appointments' => 0,
+                    'last_visit' => null,
+                    'next_visit' => null,
+                ];
+            }
+            $byClient[$cid]['appointments']++;
+            if ($a['status'] === 'completed') {
+                $byClient[$cid]['last_visit'] = max($byClient[$cid]['last_visit'] ?? '', (string) $a['starts_at']);
+            }
+            if (in_array($a['status'], ['booked', 'confirmed'], true)) {
+                $next = (string) $a['starts_at'];
+                if ($byClient[$cid]['next_visit'] === null || $next < $byClient[$cid]['next_visit']) {
+                    $byClient[$cid]['next_visit'] = $next;
+                }
+            }
+        }
+        usort($byClient, static fn ($a, $b) => strcmp($a['name'], $b['name']));
+
+        return $this->ok(['clients' => array_values($byClient)]);
+    }
+
+    // ------------------------------------------------------------------
+    // Authorization helpers
+    // ------------------------------------------------------------------
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function isAdmin(array $actor): bool
+    {
+        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function actorProviderId(array $actor): int
+    {
+        foreach ($this->store->bookingProviders(activeOnly: true) as $p) {
+            if ((int) ($p['user_id'] ?? 0) === (int) ($actor['user_id'] ?? 0)) {
+                return (int) $p['id'];
+            }
+        }
+
+        return 0;
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function isProviderOwner(int $providerId, array $actor): bool
+    {
+        $provider = $this->store->findBookingProvider($providerId);
+
+        return $provider !== null
+            && (int) ($provider['user_id'] ?? 0) === (int) ($actor['user_id'] ?? 0)
+            && (int) ($actor['user_id'] ?? 0) > 0;
+    }
+
+    /**
+     * @param  array<string, mixed>  $appt
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function canSeeAppointment(array $appt, array $actor): bool
+    {
+        if ($this->isAdmin($actor)) {
+            return true;
+        }
+        if ((int) $appt['client_user_id'] === (int) ($actor['user_id'] ?? 0)) {
+            return true;
+        }
+
+        return $this->isProviderOwner((int) $appt['provider_id'], $actor);
+    }
+
+    // ------------------------------------------------------------------
+    // Response shaping
+    // ------------------------------------------------------------------
+
+    private function publicProvider(array $p): array
+    {
+        return [
+            'id' => (int) $p['id'],
+            'name' => $p['name'],
+            'timezone' => $p['timezone'],
+        ];
+    }
+
+    private function publicService(array $s): array
+    {
+        return [
+            'id' => (int) $s['id'],
+            'provider_id' => (int) $s['provider_id'],
+            'name' => $s['name'],
+            'description' => $s['description'],
+            'duration_min' => (int) $s['duration_min'],
+            'price_cents' => $s['price_cents'] !== null ? (int) $s['price_cents'] : null,
+            'color' => $s['color'],
+        ];
+    }
+
+    /** @param array<string, mixed> $a */
+    private function clientAppointment(array $a): array
+    {
+        return [
+            'id' => (int) $a['id'],
+            'provider_id' => (int) $a['provider_id'],
+            'service_id' => $a['service_id'] !== null ? (int) $a['service_id'] : null,
+            'starts_at' => $a['starts_at'],
+            'ends_at' => $a['ends_at'],
+            'status' => $a['status'],
+            'price_cents' => $a['price_cents'] !== null ? (int) $a['price_cents'] : null,
+            'intake_status' => $a['intake_status'],
+        ];
+    }
+
+    /** @param array<string, mixed> $a */
+    private function practitionerAppointment(array $a): array
+    {
+        $client = $this->store->findUser((int) $a['client_user_id']);
+        $service = $a['service_id'] !== null ? $this->store->findBookingService((int) $a['service_id']) : null;
+
+        return $this->clientAppointment($a) + [
+            'client_user_id' => (int) $a['client_user_id'],
+            'client_name' => $client['name'] ?? 'Client #'.$a['client_user_id'],
+            'client_email' => $client['email'] ?? null,
+            'service_name' => $service['name'] ?? null,
+            'manage_token' => $a['manage_token'],
+            'notes' => $a['notes'],
+            'created_at' => $a['created_at'],
+        ];
+    }
+
+    private function publicIntake(?array $row): ?array
+    {
+        if ($row === null) {
+            return null;
+        }
+
+        return [
+            'id' => (int) $row['id'],
+            'status' => $row['status'],
+            'payload' => $row['payload'] !== null ? json_decode((string) $row['payload'], true) : null,
+            'submitted_at' => $row['submitted_at'],
+        ];
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function ok(mixed $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+}
