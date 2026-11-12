@@ -34,6 +34,7 @@ use Trellis\Node\Http\Kernel;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Reporting\ControlClient;
 use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\Security\FieldEncryptor;
 
 /**
  * Wires the node's collaborators together. Deliberately tiny — no container,
@@ -106,7 +107,8 @@ final class Bootstrap
         $this->sites = new SiteConfigStore($this->config);
         $this->content = new ContentStore(
             $this->config->contentDbPath
-                ?? rtrim($this->config->storagePath, '/').'/content.sqlite'
+                ?? rtrim($this->config->storagePath, '/').'/content.sqlite',
+            FieldEncryptor::fromEnv()
         );
         $this->auth = new ApiAuth($this->content, $this->config->adminToken);
         $this->authService = new AuthService($this->content);

@@ -726,6 +726,11 @@ final class BookingApi
             return $this->error('Document file is missing.', 404);
         }
 
+        $this->audit($actor, 'document.download', 'document', $id, [
+            'client_user_id' => (int) $doc['client_user_id'],
+            'provider_id' => (int) $doc['provider_id'],
+        ]);
+
         return [
             'status' => 200,
             'file' => ['path' => $path, 'mime' => (string) $doc['mime']],
@@ -802,6 +807,10 @@ final class BookingApi
             'shared_with_client' => ! empty($input['shared_with_client']),
             'uploaded_by' => $actor['user_id'] ?? null,
         ]);
+        $this->audit($actor, 'document.upload', 'document', (int) $doc['id'], [
+            'client_user_id' => $clientUserId,
+            'provider_id' => $providerId,
+        ]);
 
         return $this->ok(['document' => $this->publicDocument($doc)], 201);
     }
@@ -821,6 +830,11 @@ final class BookingApi
         }
         $patch = array_intersect_key($input, array_flip(['title', 'client_user_id', 'shared_with_client']));
         $this->store->updateBookingDocument($id, $patch);
+        $this->audit($actor, 'document.update', 'document', $id, [
+            'client_user_id' => (int) $doc['client_user_id'],
+            'provider_id' => (int) $doc['provider_id'],
+            'fields' => array_keys($patch),
+        ]);
 
         return $this->ok(['document' => $this->publicDocument($this->store->findBookingDocument($id))]);
     }
@@ -839,6 +853,10 @@ final class BookingApi
         if (is_file($path)) {
             unlink($path);
         }
+        $this->audit($actor, 'document.delete', 'document', $id, [
+            'client_user_id' => (int) $doc['client_user_id'],
+            'provider_id' => (int) $doc['provider_id'],
+        ]);
         $this->store->deleteBookingDocument($id);
 
         return $this->ok(['ok' => true]);
@@ -928,6 +946,10 @@ final class BookingApi
             }
         }
         usort($notes, static fn ($a, $b) => strcmp((string) $b['created_at'], (string) $a['created_at']));
+        $this->audit(['user_id' => $userId, 'role' => 'client'], 'notes.client_view', 'note', null, [
+            'client_user_id' => $userId,
+            'count' => count($notes),
+        ]);
 
         return $this->ok(['notes' => $notes]);
     }
@@ -942,6 +964,10 @@ final class BookingApi
         if ($providerId <= 0 || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
             return $this->error('Forbidden.', 403);
         }
+        $this->audit($actor, 'notes.list', 'note', null, [
+            'provider_id' => $providerId,
+            'client_user_id' => $query['client_user_id'] ?? null,
+        ]);
         $filters = ['provider_id' => $providerId, 'limit' => 500];
         if (isset($query['client_user_id']) && $query['client_user_id'] !== '') {
             $filters['client_user_id'] = (int) $query['client_user_id'];
@@ -1005,12 +1031,26 @@ final class BookingApi
                 'body' => $body,
                 'visibility' => $input['visibility'] ?? 'practitioner',
             ]);
+            $this->store->recordNoteRevision($note);
+            $this->audit($actor, 'note.create', 'note', (int) $note['id'], [
+                'client_user_id' => $clientUserId,
+                'provider_id' => $providerId,
+            ]);
 
             return $this->ok(['note' => $this->publicNote($note)], 201);
         }
 
         $patch = array_intersect_key($input, array_flip(['body', 'visibility', 'appointment_id', 'client_user_id']));
         $this->store->updateTreatmentNote($id, $patch);
+        $updated = $this->store->findTreatmentNote($id);
+        if ($updated !== null) {
+            $this->store->recordNoteRevision($updated);
+        }
+        $this->audit($actor, 'note.update', 'note', $id, [
+            'client_user_id' => (int) $updated['client_user_id'],
+            'provider_id' => (int) $updated['provider_id'],
+            'fields' => array_keys($patch),
+        ]);
 
         return $this->ok(['note' => $this->publicNote($this->store->findTreatmentNote($id))]);
     }
@@ -1025,6 +1065,10 @@ final class BookingApi
         if (! $this->isProviderOwner((int) $note['provider_id'], $actor) && ! $this->isAdmin($actor)) {
             return $this->error('Forbidden.', 403);
         }
+        $this->audit($actor, 'note.delete', 'note', $id, [
+            'client_user_id' => (int) $note['client_user_id'],
+            'provider_id' => (int) $note['provider_id'],
+        ]);
         $this->store->deleteTreatmentNote($id);
 
         return $this->ok(['ok' => true]);
@@ -1081,12 +1125,41 @@ final class BookingApi
             return $this->error('Client has no appointments with this provider.', 404);
         }
         $client = $this->store->findUser($clientUserId);
+        $this->audit($actor, 'intake.view', 'intake', null, [
+            'client_user_id' => $clientUserId,
+            'provider_id' => $providerId,
+        ]);
 
         return $this->ok([
             'client_user_id' => $clientUserId,
             'client_name' => $client['name'] ?? 'Client #'.$clientUserId,
             'intake' => $this->publicIntake($this->store->bookingIntakeForClient($clientUserId)),
         ]);
+    }
+
+    /**
+     * Append a health-record audit event. Never throws — auditing must not
+     * break the request path.
+     *
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     * @param  array<string, mixed>  $detail
+     */
+    private function audit(array $actor, string $action, string $recordType, ?int $recordId, array $detail = []): void
+    {
+        try {
+            $this->store->recordAuditEvent([
+                'actor_user_id' => $actor['user_id'] ?? null,
+                'actor_role' => $actor['role'] ?? null,
+                'action' => $action,
+                'record_type' => $recordType,
+                'record_id' => $recordId,
+                'client_user_id' => $detail['client_user_id'] ?? null,
+                'provider_id' => $detail['provider_id'] ?? null,
+                'detail' => array_diff_key($detail, array_flip(['client_user_id', 'provider_id'])),
+            ]);
+        } catch (\Throwable) {
+            // Audit failures are logged nowhere sensitive — swallow.
+        }
     }
 
     // ------------------------------------------------------------------

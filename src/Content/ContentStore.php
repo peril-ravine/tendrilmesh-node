@@ -6,6 +6,7 @@ namespace Trellis\Node\Content;
 
 use PDO;
 use stdClass;
+use Trellis\Node\Security\FieldEncryptor;
 
 /**
  * SQLite-backed content store for the node.
@@ -25,7 +26,7 @@ final class ContentStore
 
     private string $dbPath;
 
-    public function __construct(string $dbPath)
+    public function __construct(string $dbPath, private readonly ?FieldEncryptor $encryptor = null)
     {
         $this->dbPath = $dbPath;
         $dir = dirname($dbPath);
@@ -534,6 +535,43 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_client ON treatment_notes (provider_id, client_user_id)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_appointment ON treatment_notes (appointment_id)');
+
+        // Append-only revision history for treatment notes — every body
+        // version is preserved (encrypted like the live row).
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS treatment_note_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                revision_no INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                visibility TEXT NOT NULL,
+                appointment_id INTEGER,
+                author_user_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(note_id, revision_no)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_note_revisions_note ON treatment_note_revisions (note_id)');
+
+        // Health-record audit log — append-only record of who viewed or
+        // modified sensitive data. detail holds metadata only (field
+        // names, counts), never record content.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS health_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_user_id INTEGER,
+                actor_role TEXT,
+                action TEXT NOT NULL,
+                record_type TEXT NOT NULL,
+                record_id INTEGER,
+                client_user_id INTEGER,
+                provider_id INTEGER,
+                detail TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_audit_client ON health_audit_log (client_user_id, created_at)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_audit_record ON health_audit_log (record_type, record_id)');
 
         // Messaging & notifications — ported from PerilRavine's
         // conversations/messages/participants + notifications tables.
@@ -5837,15 +5875,21 @@ final class ContentStore
         $stmt = $this->db->prepare('SELECT * FROM booking_intake_forms WHERE client_user_id = :uid');
         $stmt->execute(['uid' => $clientUserId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['payload'] = $this->decField($row['payload']);
 
-        return $row === false ? null : $row;
+        return $row;
     }
 
     /** @param array<string, mixed> $input */
     public function upsertBookingIntake(int $clientUserId, array $input): array
     {
         $existing = $this->bookingIntakeForClient($clientUserId);
-        $payload = isset($input['payload']) ? json_encode($input['payload']) : null;
+        $payload = isset($input['payload'])
+            ? $this->encField((string) json_encode($input['payload']))
+            : null;
         if ($existing === null) {
             $this->db->prepare(
                 'INSERT INTO booking_intake_forms (client_user_id, appointment_id, status, payload) VALUES (:uid, :appt, :status, :payload)'
@@ -5899,7 +5943,7 @@ final class ContentStore
         )->execute([
             'pid' => (int) $input['provider_id'],
             'cid' => $input['client_user_id'] ?? null,
-            'title' => (string) $input['title'],
+            'title' => $this->encField((string) $input['title']),
             'filename' => (string) $input['filename'],
             'mime' => (string) $input['mime'],
             'size' => (int) ($input['size_bytes'] ?? 0),
@@ -5938,8 +5982,13 @@ final class ContentStore
             $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
         $stmt->execute();
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['title'] = $this->decField($row['title']);
+        }
+        unset($row);
 
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $rows;
     }
 
     public function findBookingDocument(int $id): ?array
@@ -5947,8 +5996,12 @@ final class ContentStore
         $stmt = $this->db->prepare('SELECT * FROM booking_documents WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['title'] = $this->decField($row['title']);
 
-        return $row === false ? null : $row;
+        return $row;
     }
 
     /** @param array<string, mixed> $input */
@@ -5960,9 +6013,11 @@ final class ContentStore
         foreach ($allowed as $col) {
             if (array_key_exists($col, $input)) {
                 $fields[] = "{$col} = :{$col}";
-                $params[$col] = $col === 'shared_with_client'
-                    ? (! empty($input[$col]) ? 1 : 0)
-                    : $input[$col];
+                $params[$col] = match ($col) {
+                    'shared_with_client' => ! empty($input[$col]) ? 1 : 0,
+                    'title' => $this->encField((string) $input[$col]),
+                    default => $input[$col],
+                };
             }
         }
         if ($fields === []) {
@@ -5997,7 +6052,7 @@ final class ContentStore
             'cid' => (int) $input['client_user_id'],
             'aid' => $input['appointment_id'] ?? null,
             'uid' => $input['author_user_id'] ?? null,
-            'body' => (string) $input['body'],
+            'body' => $this->encField((string) $input['body']),
             'vis' => ($input['visibility'] ?? 'practitioner') === 'client_summary' ? 'client_summary' : 'practitioner',
         ]);
 
@@ -6032,8 +6087,13 @@ final class ContentStore
             $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
         $stmt->execute();
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['body'] = $this->decField($row['body']);
+        }
+        unset($row);
 
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $rows;
     }
 
     public function findTreatmentNote(int $id): ?array
@@ -6041,8 +6101,12 @@ final class ContentStore
         $stmt = $this->db->prepare('SELECT * FROM treatment_notes WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['body'] = $this->decField($row['body']);
 
-        return $row === false ? null : $row;
+        return $row;
     }
 
     /** @param array<string, mixed> $input */
@@ -6054,9 +6118,11 @@ final class ContentStore
         foreach ($allowed as $col) {
             if (array_key_exists($col, $input)) {
                 $fields[] = "{$col} = :{$col}";
-                $params[$col] = $col === 'visibility'
-                    ? (($input[$col] ?? '') === 'client_summary' ? 'client_summary' : 'practitioner')
-                    : $input[$col];
+                $params[$col] = match ($col) {
+                    'visibility' => ($input[$col] ?? '') === 'client_summary' ? 'client_summary' : 'practitioner',
+                    'body' => $this->encField((string) $input[$col]),
+                    default => $input[$col],
+                };
             }
         }
         if ($fields === []) {
@@ -6073,6 +6139,106 @@ final class ContentStore
     {
         return $this->db->prepare('DELETE FROM treatment_notes WHERE id = :id')
             ->execute(['id' => $id]);
+    }
+
+    /**
+     * Snapshot a note version into the append-only revision log.
+     *
+     * @param  array<string, mixed>  $note  decrypted note row
+     */
+    public function recordNoteRevision(array $note): void
+    {
+        $next = (int) $this->db->query(
+            'SELECT COALESCE(MAX(revision_no), 0) + 1 FROM treatment_note_revisions WHERE note_id = '.(int) $note['id']
+        )->fetchColumn();
+        $this->db->prepare(
+            'INSERT INTO treatment_note_revisions
+             (note_id, revision_no, body, visibility, appointment_id, author_user_id)
+             VALUES (:nid, :rev, :body, :vis, :aid, :uid)'
+        )->execute([
+            'nid' => (int) $note['id'],
+            'rev' => $next,
+            'body' => $this->encField((string) $note['body']),
+            'vis' => (string) $note['visibility'],
+            'aid' => $note['appointment_id'] ?? null,
+            'uid' => $note['author_user_id'] ?? null,
+        ]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function noteRevisions(int $noteId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM treatment_note_revisions WHERE note_id = :nid ORDER BY revision_no ASC');
+        $stmt->execute(['nid' => $noteId]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['body'] = $this->decField($row['body']);
+        }
+        unset($row);
+
+        return $rows;
+    }
+
+    // ------------------------------------------------------------------
+    // Health-record audit log (append-only)
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $event */
+    public function recordAuditEvent(array $event): void
+    {
+        $this->db->prepare(
+            'INSERT INTO health_audit_log
+             (actor_user_id, actor_role, action, record_type, record_id, client_user_id, provider_id, detail)
+             VALUES (:uid, :role, :action, :rtype, :rid, :cid, :pid, :detail)'
+        )->execute([
+            'uid' => $event['actor_user_id'] ?? null,
+            'role' => $event['actor_role'] ?? null,
+            'action' => (string) $event['action'],
+            'rtype' => (string) $event['record_type'],
+            'rid' => $event['record_id'] ?? null,
+            'cid' => $event['client_user_id'] ?? null,
+            'pid' => $event['provider_id'] ?? null,
+            'detail' => isset($event['detail']) ? json_encode($event['detail']) : null,
+        ]);
+    }
+
+    /** @param array<string, mixed> $filters */
+    public function auditEvents(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM health_audit_log WHERE 1=1';
+        $params = [];
+        $intCols = ['client_user_id', 'provider_id', 'actor_user_id'];
+        foreach (['client_user_id', 'provider_id', 'record_type', 'actor_user_id'] as $col) {
+            if (! empty($filters[$col])) {
+                $sql .= " AND {$col} = :{$col}";
+                $params[$col] = in_array($col, $intCols, true)
+                    ? (int) $filters[$col]
+                    : (string) $filters[$col];
+            }
+        }
+        $sql .= ' ORDER BY id DESC LIMIT :limit';
+        $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
+        $stmt = $this->db->prepare($sql);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
+        }
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // Field-level encryption (health-record data at rest)
+    // ------------------------------------------------------------------
+
+    private function encField(?string $value): ?string
+    {
+        return $this->encryptor?->encrypt($value) ?? $value;
+    }
+
+    private function decField(?string $value): ?string
+    {
+        return $this->encryptor?->decrypt($value) ?? $value;
     }
 
     private function normalizeUtc(string $value): ?string
