@@ -26,9 +26,244 @@ body {
   line-height: 1.6;
 }
 
-/* Header section */
+/* Header/footer site sections rendered inside dashboard pages — restyle
+   the public chrome as admin chrome so it matches the neutral dashboard
+   palette instead of the public site's light/dark mix. */
 .header-section {
   background: var(--surface);
+  border-bottom-color: var(--border);
+}
+
+.header-section .header-logo h1 {
+  color: var(--text);
+}
+
+.header-section .nav-link {
+  color: var(--text-light);
+}
+
+.header-section .nav-link:hover {
+  color: var(--primary);
+}
+
+.footer-section {
+  background: var(--surface);
+  color: var(--text-light);
+  border-top-color: var(--border);
+}
+
+.footer-section a {
+  color: var(--text-light);
+}
+
+.footer-section a:hover {
+  color: var(--primary);
+}
+
+/* Normalize header auth controls — the public theme gives .auth-link and
+   .auth-button different padding, which looks broken side by side. */
+.header-section .header-auth {
+  align-items: center;
+}
+
+.header-section .auth-link,
+.header-section .auth-button {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  padding: 0 1rem;
+  box-sizing: border-box;
+}
+
+.header-section .auth-button {
+  font-family: inherit;
+}
+
+/* Header cart icon + count badge (public themes style these; dashboards
+   must not depend on site.css being loaded). */
+.header-section .header-cart {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-light);
+  margin-left: 0.75rem;
+  align-self: center;
+  height: 36px;
+}
+
+.header-section .header-cart:hover {
+  color: var(--primary);
+}
+
+.header-section .header-cart-badge {
+  position: absolute;
+  top: 2px;
+  right: -6px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--primary);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+/* Noir-variant footer — the markup comes from footer_section.dart but its
+   styles live in perilravine's public site.css, which dashboards don't
+   load. Restyle with the neutral admin palette so it isn't raw HTML. */
+.footer-noir {
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  margin-top: auto;
+  padding: 2rem 1rem;
+  color: var(--text-light);
+}
+
+.footer-noir-grid {
+  max-width: 80rem;
+  margin: 0 auto 2rem;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2rem;
+}
+
+@media (min-width: 768px) {
+  .footer-noir-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+.footer-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+  margin-bottom: 0.75rem;
+}
+
+.footer-brand img {
+  height: 1.75rem;
+  width: 1.75rem;
+  object-fit: contain;
+}
+
+.footer-brand-tagline,
+.footer-newsletter-text,
+.footer-newsletter-status,
+.footer-copyright {
+  color: var(--text-light);
+}
+
+.footer-brand-tagline,
+.footer-newsletter-text {
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  margin: 0 0 0.75rem;
+}
+
+.footer-newsletter-title {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text);
+  margin: 0 0 0.75rem;
+}
+
+.footer-newsletter-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.footer-newsletter-input {
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 0.875rem;
+}
+
+.footer-newsletter-input:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.footer-newsletter-button {
+  width: 100%;
+  padding: 0.5rem 1rem;
+  background: var(--primary);
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.footer-newsletter-button:hover {
+  background: #0055aa;
+}
+
+.footer-newsletter-status {
+  font-size: 0.75rem;
+  margin-top: 0.5rem;
+  min-height: 1em;
+}
+
+.footer-bottom {
+  max-width: 80rem;
+  margin: 0 auto;
+  border-top: 1px solid var(--border);
+  padding-top: 1.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+@media (min-width: 640px) {
+  .footer-bottom {
+    flex-direction: row;
+  }
+}
+
+.footer-copyright {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+  margin: 0;
+}
+
+.footer-copyright img {
+  height: 1rem;
+  width: 1rem;
+  object-fit: contain;
+}
+
+.footer-bottom-links {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  font-size: 0.75rem;
+}
+
+.footer-bottom-links a {
+  color: var(--text-light);
+  text-decoration: none;
+}
+
+.footer-bottom-links a:hover {
+  color: var(--primary);
 }
 
 /* Login/Register Container */
