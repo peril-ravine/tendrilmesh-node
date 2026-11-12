@@ -242,9 +242,11 @@ final class BookingApi
             'status' => $submit ? 'submitted' : 'draft',
         ]);
         if ($submit) {
-            // Mark pending appointments as intake-complete.
-            foreach ($this->store->bookingAppointments(['client_user_id' => $clientUserId, 'status' => 'booked']) as $appt) {
-                if ($appt['intake_status'] !== 'submitted') {
+            // Mark pending appointments as intake-complete — booked and
+            // already-confirmed visits alike.
+            foreach ($this->store->bookingAppointments(['client_user_id' => $clientUserId, 'limit' => 200]) as $appt) {
+                if ($appt['intake_status'] === 'required'
+                    && in_array($appt['status'], ['booked', 'confirmed'], true)) {
                     $this->store->updateBookingAppointment((int) $appt['id'], ['intake_status' => 'submitted']);
                 }
             }
@@ -514,6 +516,23 @@ final class BookingApi
 
         $allowed = ['status', 'starts_at', 'ends_at', 'service_id', 'price_cents', 'notes', 'intake_status'];
         $patch = array_intersect_key($input, array_flip($allowed));
+
+        // First-visit intake enforcement: an appointment that required
+        // intake can't be confirmed or completed until the client submits
+        // the form or the practitioner waives it (print-and-bring fallback).
+        if (isset($patch['status'])
+            && in_array($patch['status'], ['confirmed', 'completed'], true)
+            && $appt['intake_status'] === 'required'
+            && ! in_array($patch['intake_status'] ?? '', ['submitted', 'waived'], true)) {
+            return $this->error(
+                'Intake required before confirming — the client must submit their intake form, or mark it waived for print-and-bring.',
+                409
+            );
+        }
+        if (isset($patch['intake_status'])
+            && ! in_array($patch['intake_status'], ['none', 'required', 'submitted', 'waived'], true)) {
+            return $this->error('intake_status must be one of: none, required, submitted, waived.');
+        }
 
         // Re-check conflicts when the time moves.
         if (isset($patch['starts_at']) || isset($patch['ends_at'])) {
