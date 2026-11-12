@@ -610,10 +610,13 @@ final class BookingApi
     /** @param array<string, mixed> $a */
     private function clientAppointment(array $a): array
     {
+        $service = $a['service_id'] !== null ? $this->store->findBookingService((int) $a['service_id']) : null;
+
         return [
             'id' => (int) $a['id'],
             'provider_id' => (int) $a['provider_id'],
             'service_id' => $a['service_id'] !== null ? (int) $a['service_id'] : null,
+            'service_name' => $service['name'] ?? null,
             'starts_at' => $a['starts_at'],
             'ends_at' => $a['ends_at'],
             'status' => $a['status'],
