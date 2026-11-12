@@ -26,6 +26,7 @@ use Trellis\Node\Content\ContentStore;
  *   GET  /api/booking/intake/mine
  *   PUT  /api/booking/intake/mine
  *   POST /api/booking/intake/mine/submit
+ *   GET  /api/booking/notes/mine
  *
  * Practitioner surface (provider owner or admin):
  *   GET    /api/booking/admin/providers
@@ -41,6 +42,10 @@ use Trellis\Node\Content\ContentStore;
  *   GET    /api/booking/admin/calendar?provider_id=&from=&to=
  *   PATCH  /api/booking/admin/appointments/{id}
  *   GET    /api/booking/admin/clients?provider_id=
+ *   GET    /api/booking/admin/notes?provider_id=&client_user_id=&appointment_id=
+ *   POST   /api/booking/admin/notes
+ *   PUT    /api/booking/admin/notes/{id}
+ *   DELETE /api/booking/admin/notes/{id}
  */
 final class BookingApi
 {
@@ -122,6 +127,9 @@ final class BookingApi
         }
         if (preg_match('#^/api/booking/documents/(\d+)/download$#', $path, $m) === 1 && $method === 'GET') {
             return $this->downloadDocument((int) $m[1], $actor);
+        }
+        if ($method === 'GET' && $path === '/api/booking/notes/mine') {
+            return $this->myNotes($userId);
         }
 
         // ---- Practitioner ---------------------------------------------
@@ -359,6 +367,20 @@ final class BookingApi
         }
         if (preg_match('#^/documents/(\d+)$#', $path, $m) === 1 && $method === 'DELETE') {
             return $this->deleteDocument((int) $m[1], $actor);
+        }
+
+        // treatment notes
+        if ($method === 'GET' && $path === '/notes') {
+            return $this->adminNotes($query, $actor);
+        }
+        if ($method === 'POST' && $path === '/notes') {
+            return $this->saveNote($input, null, $actor);
+        }
+        if (preg_match('#^/notes/(\d+)$#', $path, $m) === 1 && $method === 'PUT') {
+            return $this->saveNote($input, (int) $m[1], $actor);
+        }
+        if (preg_match('#^/notes/(\d+)$#', $path, $m) === 1 && $method === 'DELETE') {
+            return $this->deleteNote((int) $m[1], $actor);
         }
 
         return $this->error('Not found.', 404);
@@ -853,6 +875,153 @@ final class BookingApi
         usort($byClient, static fn ($a, $b) => strcmp($a['name'], $b['name']));
 
         return $this->ok(['clients' => array_values($byClient)]);
+    }
+
+    // ------------------------------------------------------------------
+    // Treatment notes — practitioner records; clients see client_summary only
+    // ------------------------------------------------------------------
+
+    /** Client view: only notes explicitly shared as client summaries. */
+    private function myNotes(int $userId): array
+    {
+        $providerIds = $this->clientProviderIds($userId);
+        if ($providerIds === []) {
+            return $this->ok(['notes' => []]);
+        }
+        $notes = [];
+        foreach ($providerIds as $pid) {
+            foreach ($this->store->treatmentNotes([
+                'provider_id' => $pid,
+                'client_user_id' => $userId,
+                'visibility' => 'client_summary',
+                'limit' => 200,
+            ]) as $n) {
+                $notes[] = $this->publicNote($n);
+            }
+        }
+        usort($notes, static fn ($a, $b) => strcmp((string) $b['created_at'], (string) $a['created_at']));
+
+        return $this->ok(['notes' => $notes]);
+    }
+
+    /** @param array<string, mixed> $query */
+    private function adminNotes(array $query, array $actor): array
+    {
+        $providerId = (int) ($query['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            $providerId = $this->actorProviderId($actor);
+        }
+        if ($providerId <= 0 || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
+            return $this->error('Forbidden.', 403);
+        }
+        $filters = ['provider_id' => $providerId, 'limit' => 500];
+        if (isset($query['client_user_id']) && $query['client_user_id'] !== '') {
+            $filters['client_user_id'] = (int) $query['client_user_id'];
+        }
+        if (isset($query['appointment_id']) && $query['appointment_id'] !== '') {
+            $filters['appointment_id'] = (int) $query['appointment_id'];
+        }
+
+        return $this->ok(['notes' => array_map(
+            $this->publicNote(...),
+            $this->store->treatmentNotes($filters)
+        )]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function saveNote(array $input, ?int $id, array $actor): array
+    {
+        $existing = null;
+        if ($id !== null) {
+            $existing = $this->store->findTreatmentNote($id);
+            if ($existing === null) {
+                return $this->error('Note not found.', 404);
+            }
+        }
+        $providerId = (int) ($input['provider_id'] ?? $existing['provider_id'] ?? 0);
+        if ($providerId <= 0 || $this->store->findBookingProvider($providerId) === null) {
+            return $this->error('provider_id is required and must reference a provider.');
+        }
+        if (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+
+        $clientUserId = (int) ($input['client_user_id'] ?? $existing['client_user_id'] ?? 0);
+        if ($clientUserId <= 0 || $this->store->findUser($clientUserId) === null) {
+            return $this->error('client_user_id is required and must reference a user.');
+        }
+        // The client must have (or have had) an appointment with this provider.
+        $known = false;
+        foreach ($this->store->bookingAppointments(['provider_id' => $providerId, 'client_user_id' => $clientUserId, 'limit' => 5]) as $a) {
+            $known = true;
+            break;
+        }
+        if (! $known && $id === null) {
+            return $this->error('Client has no appointments with this provider.', 422);
+        }
+
+        $body = trim((string) ($input['body'] ?? $existing['body'] ?? ''));
+        if ($body === '') {
+            return $this->error('body is required.');
+        }
+
+        if ($id === null) {
+            $note = $this->store->createTreatmentNote([
+                'provider_id' => $providerId,
+                'client_user_id' => $clientUserId,
+                'appointment_id' => $input['appointment_id'] ?? null,
+                'author_user_id' => $actor['user_id'] ?? null,
+                'body' => $body,
+                'visibility' => $input['visibility'] ?? 'practitioner',
+            ]);
+
+            return $this->ok(['note' => $this->publicNote($note)], 201);
+        }
+
+        $patch = array_intersect_key($input, array_flip(['body', 'visibility', 'appointment_id', 'client_user_id']));
+        $this->store->updateTreatmentNote($id, $patch);
+
+        return $this->ok(['note' => $this->publicNote($this->store->findTreatmentNote($id))]);
+    }
+
+    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    private function deleteNote(int $id, array $actor): array
+    {
+        $note = $this->store->findTreatmentNote($id);
+        if ($note === null) {
+            return $this->error('Note not found.', 404);
+        }
+        if (! $this->isProviderOwner((int) $note['provider_id'], $actor) && ! $this->isAdmin($actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+        $this->store->deleteTreatmentNote($id);
+
+        return $this->ok(['ok' => true]);
+    }
+
+    /** @param array<string, mixed> $note */
+    private function publicNote(array $note): array
+    {
+        $client = $this->store->findUser((int) $note['client_user_id']);
+        $appt = $note['appointment_id'] !== null
+            ? $this->store->findBookingAppointment((int) $note['appointment_id'])
+            : null;
+
+        return [
+            'id' => (int) $note['id'],
+            'provider_id' => (int) $note['provider_id'],
+            'client_user_id' => (int) $note['client_user_id'],
+            'client_name' => $client['name'] ?? 'Client #'.$note['client_user_id'],
+            'appointment_id' => $note['appointment_id'] !== null ? (int) $note['appointment_id'] : null,
+            'appointment_starts_at' => $appt['starts_at'] ?? null,
+            'body' => $note['body'],
+            'visibility' => $note['visibility'],
+            'created_at' => $note['created_at'],
+            'updated_at' => $note['updated_at'],
+        ];
     }
 
     // ------------------------------------------------------------------

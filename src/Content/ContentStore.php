@@ -514,6 +514,27 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_docs_provider ON booking_documents (provider_id, client_user_id)');
 
+        // Treatment notes — practitioner-authored session records linked to
+        // a client and optionally an appointment. visibility='practitioner'
+        // is the default; 'client_summary' opts the note into the client
+        // portal. Dedicated table (not a content collection) per the
+        // health-record hardening plan.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS treatment_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL,
+                client_user_id INTEGER NOT NULL,
+                appointment_id INTEGER,
+                author_user_id INTEGER,
+                body TEXT NOT NULL,
+                visibility TEXT NOT NULL DEFAULT 'practitioner',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_client ON treatment_notes (provider_id, client_user_id)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_appointment ON treatment_notes (appointment_id)');
+
         // Messaging & notifications — ported from PerilRavine's
         // conversations/messages/participants + notifications tables.
         $this->db->exec(<<<'SQL'
@@ -5957,6 +5978,100 @@ final class ContentStore
     public function deleteBookingDocument(int $id): bool
     {
         return $this->db->prepare('DELETE FROM booking_documents WHERE id = :id')
+            ->execute(['id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Treatment notes
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input */
+    public function createTreatmentNote(array $input): array
+    {
+        $this->db->prepare(
+            'INSERT INTO treatment_notes
+             (provider_id, client_user_id, appointment_id, author_user_id, body, visibility)
+             VALUES (:pid, :cid, :aid, :uid, :body, :vis)'
+        )->execute([
+            'pid' => (int) $input['provider_id'],
+            'cid' => (int) $input['client_user_id'],
+            'aid' => $input['appointment_id'] ?? null,
+            'uid' => $input['author_user_id'] ?? null,
+            'body' => (string) $input['body'],
+            'vis' => ($input['visibility'] ?? 'practitioner') === 'client_summary' ? 'client_summary' : 'practitioner',
+        ]);
+
+        return $this->findTreatmentNote((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $filters */
+    public function treatmentNotes(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM treatment_notes WHERE 1=1';
+        $params = [];
+        if (! empty($filters['provider_id'])) {
+            $sql .= ' AND provider_id = :pid';
+            $params['pid'] = (int) $filters['provider_id'];
+        }
+        if (! empty($filters['client_user_id'])) {
+            $sql .= ' AND client_user_id = :cid';
+            $params['cid'] = (int) $filters['client_user_id'];
+        }
+        if (! empty($filters['appointment_id'])) {
+            $sql .= ' AND appointment_id = :aid';
+            $params['aid'] = (int) $filters['appointment_id'];
+        }
+        if (! empty($filters['visibility'])) {
+            $sql .= ' AND visibility = :vis';
+            $params['vis'] = (string) $filters['visibility'];
+        }
+        $sql .= ' ORDER BY id DESC LIMIT :limit';
+        $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
+        $stmt = $this->db->prepare($sql);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
+        }
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function findTreatmentNote(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM treatment_notes WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateTreatmentNote(int $id, array $input): bool
+    {
+        $allowed = ['body', 'visibility', 'appointment_id'];
+        $fields = [];
+        $params = ['id' => $id];
+        foreach ($allowed as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $col === 'visibility'
+                    ? (($input[$col] ?? '') === 'client_summary' ? 'client_summary' : 'practitioner')
+                    : $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return true;
+        }
+        $fields[] = "updated_at = datetime('now')";
+
+        return $this->db->prepare(
+            'UPDATE treatment_notes SET '.implode(', ', $fields).' WHERE id = :id'
+        )->execute($params);
+    }
+
+    public function deleteTreatmentNote(int $id): bool
+    {
+        return $this->db->prepare('DELETE FROM treatment_notes WHERE id = :id')
             ->execute(['id' => $id]);
     }
 
