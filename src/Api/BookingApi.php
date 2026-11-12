@@ -354,6 +354,9 @@ final class BookingApi
         if ($method === 'GET' && $path === '/clients') {
             return $this->clients($query, $actor);
         }
+        if ($method === 'GET' && $path === '/intake') {
+            return $this->adminIntake($query, $actor);
+        }
 
         // documents
         if ($method === 'GET' && $path === '/documents') {
@@ -872,6 +875,12 @@ final class BookingApi
                 }
             }
         }
+        foreach ($byClient as &$c) {
+            $intake = $this->store->bookingIntakeForClient((int) $c['client_user_id']);
+            $c['intake_status'] = $intake['status'] ?? 'none';
+            $c['intake_submitted_at'] = $intake['submitted_at'] ?? null;
+        }
+        unset($c);
         usort($byClient, static fn ($a, $b) => strcmp($a['name'], $b['name']));
 
         return $this->ok(['clients' => array_values($byClient)]);
@@ -1022,6 +1031,43 @@ final class BookingApi
             'created_at' => $note['created_at'],
             'updated_at' => $note['updated_at'],
         ];
+    }
+
+    /**
+     * Practitioner view of a client's intake form. The client must have an
+     * appointment history with the resolved provider.
+     *
+     * @param  array<string, mixed>  $query
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function adminIntake(array $query, array $actor): array
+    {
+        $providerId = (int) ($query['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            $providerId = $this->actorProviderId($actor);
+        }
+        if ($providerId <= 0 || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
+            return $this->error('Forbidden.', 403);
+        }
+        $clientUserId = (int) ($query['client_user_id'] ?? 0);
+        if ($clientUserId <= 0) {
+            return $this->error('client_user_id is required.');
+        }
+        $linked = $this->store->bookingAppointments([
+            'provider_id' => $providerId,
+            'client_user_id' => $clientUserId,
+            'limit' => 1,
+        ]);
+        if ($linked === []) {
+            return $this->error('Client has no appointments with this provider.', 404);
+        }
+        $client = $this->store->findUser($clientUserId);
+
+        return $this->ok([
+            'client_user_id' => $clientUserId,
+            'client_name' => $client['name'] ?? 'Client #'.$clientUserId,
+            'intake' => $this->publicIntake($this->store->bookingIntakeForClient($clientUserId)),
+        ]);
     }
 
     // ------------------------------------------------------------------
