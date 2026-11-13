@@ -1203,7 +1203,7 @@ final class ContentStore
     public function validateToken(string $token): ?array
     {
         $stmt = $this->db->prepare(
-            "SELECT t.id, t.name, t.kind, t.user_id, u.role
+            "SELECT t.id, t.name, t.kind, t.user_id, u.role, u.name AS user_name
              FROM api_tokens t LEFT JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = :hash
                AND t.kind IN ('access', 'service')
@@ -1219,8 +1219,10 @@ final class ContentStore
         $this->db->prepare('UPDATE api_tokens SET last_used_at = datetime(\'now\') WHERE id = :id')
             ->execute(['id' => $row['id']]);
 
+        $userName = trim((string) ($row['user_name'] ?? ''));
+
         return [
-            'name' => (string) $row['name'],
+            'name' => $userName !== '' ? $userName : (string) $row['name'],
             'user_id' => $row['user_id'] === null ? null : (int) $row['user_id'],
             'role' => (string) ($row['role'] ?? 'service'),
             'kind' => (string) $row['kind'],
