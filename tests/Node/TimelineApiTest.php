@@ -29,8 +29,8 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function timelineKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-timeline-sqlite.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-timeline-test';
+    @unlink(sys_get_temp_dir().'/trellis-node-timeline-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-timeline-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/timeline.dev.json", json_encode([
         'site' => ['title' => 'Timeline', 'domain' => 'timeline.dev'],
@@ -47,7 +47,7 @@ function timelineKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-timeline-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-timeline-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);

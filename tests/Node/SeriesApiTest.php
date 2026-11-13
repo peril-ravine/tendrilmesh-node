@@ -24,8 +24,8 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function seriesKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-series-sqlite.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-series-test';
+    @unlink(sys_get_temp_dir().'/trellis-node-series-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-series-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/series.dev.json", json_encode([
         'site' => ['title' => 'Series', 'domain' => 'series.dev'],
@@ -42,7 +42,7 @@ function seriesKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-series-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-series-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);

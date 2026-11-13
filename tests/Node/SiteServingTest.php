@@ -13,7 +13,7 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function nodeTestConfig(?string $defaultSite = null, ?string $publicPath = null): NodeConfig
 {
-    $storage = sys_get_temp_dir().'/trellis-node-site-test';
+    $storage = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid();
 
     return new NodeConfig(
         controlUrl: 'http://control.test',
@@ -31,7 +31,7 @@ function nodeTestConfig(?string $defaultSite = null, ?string $publicPath = null)
 
 function seedSiteDefinition(): void
 {
-    $dir = sys_get_temp_dir().'/trellis-node-site-test/site-definitions';
+    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
     is_dir($dir) or mkdir($dir, 0755, true);
 
     file_put_contents("{$dir}/test.dev.json", json_encode([
@@ -191,7 +191,7 @@ test('kernel answers CORS preflight requests', function () {
 });
 
 test('api responses preserve empty JSON objects', function () {
-    $dir = sys_get_temp_dir().'/trellis-node-site-test/site-definitions';
+    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
     is_dir($dir) or mkdir($dir, 0755, true);
     file_put_contents("{$dir}/emptyobj.dev.json", json_encode([
         'site' => ['title' => 'EmptyObj', 'domain' => 'emptyobj.dev'],
@@ -212,7 +212,7 @@ test('api responses preserve empty JSON objects', function () {
 
 test('kernel serves real files from the public directory', function () {
     seedSiteDefinition();
-    $public = sys_get_temp_dir().'/trellis-node-public-test';
+    $public = sys_get_temp_dir().'/trellis-node-public-test-'.getmypid();
     is_dir("{$public}/brand") or mkdir("{$public}/brand", 0755, true);
     file_put_contents("{$public}/brand/logo.png", 'fake-png-bytes');
     file_put_contents("{$public}/favicon.ico", 'fake-ico');
@@ -232,7 +232,7 @@ test('kernel serves real files from the public directory', function () {
 
 test('kernel falls back to the SPA shell for missing public paths', function () {
     seedSiteDefinition();
-    $public = sys_get_temp_dir().'/trellis-node-public-test';
+    $public = sys_get_temp_dir().'/trellis-node-public-test-'.getmypid();
     is_dir($public) or mkdir($public, 0755, true);
 
     $kernel = testKernel(publicPath: $public);

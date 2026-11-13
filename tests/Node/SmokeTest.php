@@ -23,7 +23,7 @@ use Trellis\Node\Site\SiteConfigStore;
 function smokeConfig(): array
 {
     static $booted = false;
-    $dir = sys_get_temp_dir().'/trellis-node-smoke';
+    $dir = sys_get_temp_dir().'/trellis-node-smoke-'.getmypid();
     $siteDir = "{$dir}/site-definitions";
     is_dir($siteDir) or mkdir($siteDir, 0755, true);
 

@@ -15,7 +15,7 @@ function testConfig(): NodeConfig
         address: 'http://node.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-test',
+        storagePath: sys_get_temp_dir().'/trellis-node-test-'.getmypid(),
     );
 }
 
@@ -26,7 +26,7 @@ test('content-addressed path rejects non-sha256 input', function () {
 });
 
 test('content-addressed path returns a stored asset', function () {
-    $dir = sys_get_temp_dir().'/trellis-node-test/assets';
+    $dir = sys_get_temp_dir().'/trellis-node-test-'.getmypid().'/assets';
     is_dir($dir) or mkdir($dir, 0755, true);
     $content = 'hello world';
     $hash = hash('sha256', $content);
@@ -39,7 +39,7 @@ test('content-addressed path returns a stored asset', function () {
 });
 
 test('checksum verification detects tampering', function () {
-    $dir = sys_get_temp_dir().'/trellis-node-test/assets';
+    $dir = sys_get_temp_dir().'/trellis-node-test-'.getmypid().'/assets';
     is_dir($dir) or mkdir($dir, 0755, true);
     $path = "{$dir}/sample.bin";
     file_put_contents($path, 'original');

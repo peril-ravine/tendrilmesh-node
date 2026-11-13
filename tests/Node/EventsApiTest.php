@@ -25,8 +25,8 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function eventsKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-events-sqlite.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-events-test';
+    @unlink(sys_get_temp_dir().'/trellis-node-events-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-events-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/events.dev.json", json_encode([
         'site' => ['title' => 'Events', 'domain' => 'events.dev'],
@@ -43,7 +43,7 @@ function eventsKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-events-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-events-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);

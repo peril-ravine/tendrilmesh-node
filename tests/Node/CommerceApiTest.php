@@ -28,8 +28,8 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function commerceKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-commerce-sqlite.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-commerce-test';
+    @unlink(sys_get_temp_dir().'/trellis-node-commerce-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-commerce-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/commerce.dev.json", json_encode([
         'site' => ['title' => 'Commerce', 'domain' => 'commerce.dev'],
@@ -46,7 +46,7 @@ function commerceKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-commerce-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-commerce-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);

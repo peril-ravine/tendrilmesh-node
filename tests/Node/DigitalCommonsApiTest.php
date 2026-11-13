@@ -21,7 +21,7 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function commonsKernel(): array
 {
-    $storage = sys_get_temp_dir().'/trellis-node-commons-test';
+    $storage = sys_get_temp_dir().'/trellis-node-commons-test-'.getmypid();
     @unlink($storage.'/content.sqlite');
     foreach (glob($storage.'/dc-files/*') ?: [] as $f) {
         unlink($f);

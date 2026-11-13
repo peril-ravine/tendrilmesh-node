@@ -27,8 +27,8 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function messagingKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-msg-sqlite.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-msg-test';
+    @unlink(sys_get_temp_dir().'/trellis-node-msg-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-msg-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/msg.dev.json", json_encode([
         'site' => ['title' => 'Msg', 'domain' => 'msg.dev'],
@@ -45,7 +45,7 @@ function messagingKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-msg-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-msg-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);

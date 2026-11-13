@@ -8,7 +8,6 @@ use Monolog\Logger;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -21,7 +20,7 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function reputationKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-reputation-test.sqlite');
+    @unlink(sys_get_temp_dir().'/trellis-node-reputation-test-'.getmypid().'.sqlite');
     if (function_exists('seedSiteDefinition')) {
         seedSiteDefinition();
     }
@@ -33,9 +32,9 @@ function reputationKernel(): array
         address: 'http://node.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-site-test',
+        storagePath: sys_get_temp_dir().'/trellis-node-site-test-'.getmypid(),
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-reputation-test.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-reputation-test-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $authService = new AuthService($store);

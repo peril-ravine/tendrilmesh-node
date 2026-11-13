@@ -19,7 +19,7 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function observabilityKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-observability-test.sqlite');
+    @unlink(sys_get_temp_dir().'/trellis-node-observability-test-'.getmypid().'.sqlite');
     seedSiteDefinition();
     $config = new NodeConfig(
         controlUrl: 'http://control.test',
@@ -29,9 +29,9 @@ function observabilityKernel(): array
         address: 'http://node.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-site-test',
+        storagePath: sys_get_temp_dir().'/trellis-node-site-test-'.getmypid(),
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-observability-test.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-observability-test-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $authService = new AuthService($store);

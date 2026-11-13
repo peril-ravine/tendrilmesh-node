@@ -23,8 +23,8 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function communityKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-community-sqlite.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-community-test';
+    @unlink(sys_get_temp_dir().'/trellis-node-community-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-community-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/community.dev.json", json_encode([
         'site' => ['title' => 'Community', 'domain' => 'community.dev'],
@@ -41,7 +41,7 @@ function communityKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-community-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-community-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);

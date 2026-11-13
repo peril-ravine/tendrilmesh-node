@@ -31,8 +31,8 @@ use Trellis\Node\World\WorldMap;
 
 function villageKernel(?ControlClient $control = null): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-village-sqlite.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-village-test';
+    @unlink(sys_get_temp_dir().'/trellis-node-village-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-village-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/thevillage.test.json", json_encode([
         'site' => ['title' => 'The Village', 'domain' => 'thevillage.test'],
@@ -50,7 +50,7 @@ function villageKernel(?ControlClient $control = null): array
         storagePath: $storage,
         defaultSite: 'thevillage.test',
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-village-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-village-sqlite-'.getmypid().'.sqlite');
     // First registered user becomes admin — seed one so test registrations
     // are ordinary 'user' role and actually pass through role gates.
     $store->createUser('System', 'system@thevillage.test', 'x', 'admin');
@@ -347,7 +347,7 @@ test('village reputation erodes after inactivity grace period', function () {
 
     // Backdate last_activity 30 days → 23 days past the 7-day grace at
     // 0.5/day = 11.5 erosion owed.
-    $pdo = new PDO('sqlite:'.sys_get_temp_dir().'/trellis-node-village-sqlite.sqlite');
+    $pdo = new PDO('sqlite:'.sys_get_temp_dir().'/trellis-node-village-sqlite-'.getmypid().'.sqlite');
     $pdo->exec("UPDATE village_memberships SET last_activity = datetime('now', '-30 days') WHERE id = ".(int) $m['id']);
 
     $changed = $store->decayVillageReputations();
@@ -478,7 +478,7 @@ test('presence federates remote villagers from peer nodes', function () {
         address: 'http://village.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test-'.getmypid(),
         defaultSite: 'thevillage.test',
     );
     $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
@@ -514,7 +514,7 @@ test('admin sets geo coordinates; atlas lists self and peer villages', function 
         address: 'http://village.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test-'.getmypid(),
         defaultSite: 'thevillage.test',
     );
     $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
@@ -784,7 +784,7 @@ test('explorer discovery creates trade offer; mayor acceptance builds a road', f
         address: 'http://village.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test-'.getmypid(),
         defaultSite: 'thevillage.test',
     );
     $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
@@ -1184,7 +1184,7 @@ test('atlas keeps geo-report villages when the peer list is empty', function () 
         address: 'http://village.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-village-test',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test-'.getmypid(),
         defaultSite: 'thevillage.test',
     );
     $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));

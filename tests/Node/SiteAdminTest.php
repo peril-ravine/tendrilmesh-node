@@ -20,7 +20,7 @@ use Trellis\Node\Site\SiteConfigStore;
 
 function adminTestStorage(): string
 {
-    $storage = sys_get_temp_dir().'/trellis-node-admin-test';
+    $storage = sys_get_temp_dir().'/trellis-node-admin-test-'.getmypid();
     $dir = "{$storage}/site-definitions";
     is_dir($dir) or mkdir($dir, 0755, true);
     foreach (glob("{$dir}/*.json") ?: [] as $stale) {
@@ -46,7 +46,7 @@ function adminTestStorage(): string
 
 function adminKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-admin-sqlite.sqlite');
+    @unlink(sys_get_temp_dir().'/trellis-node-admin-sqlite-'.getmypid().'.sqlite');
     $storage = adminTestStorage();
     $config = new NodeConfig(
         controlUrl: 'http://control.test',
@@ -58,7 +58,7 @@ function adminKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-admin-sqlite.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-admin-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);
@@ -128,7 +128,7 @@ test('site-config show and partial update persist to the definition file', funct
     expect($public['site']['description'])->toBe('updated');
 
     // And it is on disk
-    $raw = json_decode(file_get_contents(sys_get_temp_dir().'/trellis-node-admin-test/site-definitions/admin.dev.json'), true);
+    $raw = json_decode(file_get_contents(sys_get_temp_dir().'/trellis-node-admin-test-'.getmypid().'/site-definitions/admin.dev.json'), true);
     expect($raw['site']['description'])->toBe('updated');
 });
 
