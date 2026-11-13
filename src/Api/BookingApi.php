@@ -179,6 +179,10 @@ final class BookingApi
             }
         }
 
+        if (! $this->store->bookingSlotWithinAvailability($providerId, $serviceId, $startsAt, $endsAt)) {
+            return $this->error('That time is outside the provider\'s available hours.', 409);
+        }
+
         $intake = $this->store->bookingIntakeForClient($clientUserId);
         $intakeDone = $intake !== null && $intake['status'] === 'submitted';
 
@@ -605,6 +609,13 @@ final class BookingApi
         $newEnd = (string) ($patch['ends_at'] ?? $appt['ends_at']);
         if ($this->conflictsWithOthers((int) $appt['provider_id'], $newStart, $newEnd, $id)) {
             return $this->error('That time is no longer available.', 409);
+        }
+        if ((isset($patch['starts_at']) || isset($patch['ends_at']))
+            && ! $this->store->bookingSlotWithinAvailability(
+                (int) $appt['provider_id'],
+                $appt['service_id'] !== null ? (int) $appt['service_id'] : null,
+                $newStart, $newEnd, $id)) {
+            return $this->error('That time is outside the provider\'s available hours.', 409);
         }
 
         if (! $this->store->updateBookingAppointment($id, $patch)) {

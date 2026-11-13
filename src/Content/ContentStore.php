@@ -5594,7 +5594,7 @@ final class ContentStore
      *
      * @return array{provider: array<string, mixed>, timezone: string, dates: array<int, array{date: string, windows: array<int, array{start: string, end: string}>}>}
      */
-    public function bookingAvailability(int $providerId, ?int $serviceId, string $fromDate, string $toDate): array
+    public function bookingAvailability(int $providerId, ?int $serviceId, string $fromDate, string $toDate, ?int $excludeAppointmentId = null): array
     {
         $provider = $this->findBookingProvider($providerId);
         if ($provider === null) {
@@ -5622,11 +5622,16 @@ final class ContentStore
         $dayStartUtc = $from->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
         $dayEndUtc = $to->modify('+1 day')->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
         $busyStmt = $this->db->prepare(
-            "SELECT starts_at, ends_at FROM booking_appointments
+            "SELECT id, starts_at, ends_at FROM booking_appointments
              WHERE provider_id = :pid AND status NOT IN ('cancelled','no_show')
                AND starts_at < :end AND ends_at > :start"
+            .($excludeAppointmentId !== null ? ' AND id != :exid' : '')
         );
-        $busyStmt->execute(['pid' => $providerId, 'start' => $dayStartUtc, 'end' => $dayEndUtc]);
+        $busyParams = ['pid' => $providerId, 'start' => $dayStartUtc, 'end' => $dayEndUtc];
+        if ($excludeAppointmentId !== null) {
+            $busyParams['exid'] = $excludeAppointmentId;
+        }
+        $busyStmt->execute($busyParams);
         $busyRows = $busyStmt->fetchAll(PDO::FETCH_ASSOC);
 
         $dates = [];
@@ -5735,6 +5740,72 @@ final class ContentStore
         $local = $day->setTime(0, 0)->modify('+'.intdiv($minutes, 60).' hours +'.($minutes % 60).' minutes');
 
         return $local->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    }
+
+    /**
+     * Whether [startsAt, endsAt) (UTC 'Y-m-d H:i:s') fits entirely inside
+     * the provider's bookable windows — open blocks minus off-blocks and
+     * existing appointments, in the provider's timezone.
+     */
+    public function bookingSlotWithinAvailability(int $providerId, ?int $serviceId, string $startsAt, string $endsAt, ?int $excludeAppointmentId = null): bool
+    {
+        $provider = $this->findBookingProvider($providerId);
+        if ($provider === null) {
+            return false;
+        }
+        $utc = new \DateTimeZone('UTC');
+        try {
+            $startTs = (new \DateTimeImmutable($startsAt, $utc))->getTimestamp();
+            $endTs = (new \DateTimeImmutable($endsAt, $utc))->getTimestamp();
+        } catch (\Exception) {
+            return false;
+        }
+        if ($endTs <= $startTs) {
+            return false;
+        }
+
+        try {
+            $tz = new \DateTimeZone((string) ($provider['timezone'] ?: 'America/Vancouver'));
+        } catch (\Exception) {
+            $tz = new \DateTimeZone('UTC');
+        }
+        $from = (new \DateTimeImmutable('@'.$startTs))->setTimezone($tz)->format('Y-m-d');
+        $to = (new \DateTimeImmutable('@'.$endTs))->setTimezone($tz)->format('Y-m-d');
+
+        $result = $this->bookingAvailability($providerId, $serviceId, $from, $to, $excludeAppointmentId);
+
+        // Merge window boundaries, then require the slot inside one window.
+        $bounds = [];
+        foreach ($result['dates'] as $date) {
+            foreach ($date['windows'] as $w) {
+                try {
+                    $ws = (new \DateTimeImmutable((string) $w['start'], $utc))->getTimestamp();
+                    $we = (new \DateTimeImmutable((string) $w['end'], $utc))->getTimestamp();
+                } catch (\Exception) {
+                    continue;
+                }
+                if ($we > $ws) {
+                    $bounds[] = [$ws, $we];
+                }
+            }
+        }
+        usort($bounds, static fn (array $a, array $b) => $a[0] <=> $b[0]);
+        $merged = [];
+        foreach ($bounds as [$ws, $we]) {
+            $last = count($merged) - 1;
+            if ($last >= 0 && $ws <= $merged[$last][1]) {
+                $merged[$last][1] = max($merged[$last][1], $we);
+            } else {
+                $merged[] = [$ws, $we];
+            }
+        }
+        foreach ($merged as [$ws, $we]) {
+            if ($startTs >= $ws && $endTs <= $we) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
