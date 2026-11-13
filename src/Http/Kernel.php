@@ -295,7 +295,7 @@ final class Kernel
         // receive the peer list, then gossip peer_discovery to peers.
         // Admin-only — joining the mesh is an operator action.
         if ($method === 'POST' && $path === '/api/p2p/join') {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null
                 || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
@@ -376,7 +376,7 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->siteAdmin->content(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization)
+                $this->resolveActor($authorization, $proxyActor)
             );
             if ($method !== 'GET' && $result['status'] < 300) {
                 $this->broadcastConfigUpdated($host);
@@ -439,7 +439,7 @@ final class Kernel
             }
             if ($method === 'POST' && $path === '/api/comments') {
                 $input = json_decode($rawBody, true);
-                $actor = $this->auth?->actor($authorization);
+                $actor = $this->resolveActor($authorization, $proxyActor);
                 $result = $this->community->commentCreate(
                     is_array($input) ? $input : [], $ip, $actor['user_id'] ?? null
                 );
@@ -550,7 +550,7 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->digitalCommons->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization),
+                $this->resolveActor($authorization, $proxyActor),
                 $files
             );
             if ($result !== null) {
@@ -564,7 +564,7 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->booking->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization), $files, $host
+                $this->resolveActor($authorization, $proxyActor), $files, $host
             );
 
             if (isset($result['file']) && is_array($result['file'])) {
@@ -584,7 +584,7 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->reputation->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization)
+                $this->resolveActor($authorization, $proxyActor)
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
@@ -668,7 +668,7 @@ final class Kernel
         // Mesh peer trust toggle (admin): PUT /api/admin/peers/{peerId}/trust
         // {"trusted": bool, "level"?: float} — manual trust relationships.
         if ($method === 'PUT' && preg_match('#^/api/admin/peers/([^/]+)/trust$#', $path, $m)) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -689,7 +689,7 @@ final class Kernel
 
         // Diagnostics API: /api/admin/diagnostics (admin only)
         if ($this->diagnostics !== null && $path === '/api/admin/diagnostics') {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -702,7 +702,7 @@ final class Kernel
         // Observability API: /api/dashboard/logs + /api/admin/* (admin only)
         if ($this->observability !== null
             && ($path === '/api/dashboard/logs' || str_starts_with($path, '/api/admin/'))) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -714,7 +714,7 @@ final class Kernel
 
         // Site admin API: /api/admin/{site-config,pages,design-tokens}
         if ($this->siteAdmin !== null && str_starts_with($path, '/api/admin/')) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -734,7 +734,7 @@ final class Kernel
         // Support tickets: /api/support/tickets (any authenticated user may
         // submit; admins see all tickets + triage fields, users see their own)
         if ($path === '/api/support/tickets') {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -798,7 +798,7 @@ final class Kernel
 
         // Support ticket updates (admin): /api/support/tickets/{id}
         if ($method === 'PUT' && str_starts_with($path, '/api/support/tickets/')) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -818,7 +818,7 @@ final class Kernel
             && (str_starts_with($path, '/api/admin/fans')
                 || str_starts_with($path, '/api/admin/comments')
                 || str_starts_with($path, '/api/admin/fan-groups'))) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -836,7 +836,7 @@ final class Kernel
             && (str_starts_with($path, '/api/admin/series')
                 || str_starts_with($path, '/api/admin/series-sections')
                 || str_starts_with($path, '/api/admin/series-items'))) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -851,7 +851,7 @@ final class Kernel
 
         // Venues admin API: /api/admin/venues
         if ($this->events !== null && str_starts_with($path, '/api/admin/venues')) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -869,7 +869,7 @@ final class Kernel
             && (str_starts_with($path, '/api/admin/song-tracks')
                 || str_starts_with($path, '/api/admin/milestones')
                 || str_starts_with($path, '/api/admin/song-projects'))) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -884,7 +884,7 @@ final class Kernel
 
         // Timeline admin API: /api/admin/timeline-entries
         if ($this->timeline !== null && str_starts_with($path, '/api/admin/timeline-entries')) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -902,7 +902,7 @@ final class Kernel
             && (str_starts_with($path, '/api/admin/merch-sales')
                 || str_starts_with($path, '/api/admin/donations')
                 || str_starts_with($path, '/api/admin/payment-settings'))) {
-            $actor = $this->auth?->actor($authorization);
+            $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null) {
                 return Response::json(['error' => 'Unauthenticated'], 401);
             }
@@ -926,7 +926,7 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->messaging->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
-                $this->auth?->actor($authorization)
+                $this->resolveActor($authorization, $proxyActor)
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
@@ -1325,5 +1325,33 @@ final class Kernel
         $bare = preg_replace('/:\d+$/', '', $host);
 
         return "{$scheme}://{$bare}{$port}";
+    }
+
+    /**
+     * Resolve the request actor, falling back to a Control-plane proxy
+     * identity when it carries an admin role. The proxy signature is
+     * only minted by Trellis-Control for authenticated dashboard users,
+     * so an admin/superAdmin claim here is trusted for node admin APIs
+     * (users, analytics, site admin) exactly like a local admin token.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function resolveActor(?string $authorization, ?array $proxyActor): ?array
+    {
+        $actor = $this->auth?->actor($authorization);
+        if ($actor !== null) {
+            return $actor;
+        }
+        if ($proxyActor !== null
+            && in_array($proxyActor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+            return [
+                'user_id' => $proxyActor['uid'] ?? null,
+                'email' => $proxyActor['email'] ?? null,
+                'name' => $proxyActor['name'] ?? null,
+                'role' => $proxyActor['role'],
+            ];
+        }
+
+        return null;
     }
 }

@@ -28,6 +28,9 @@ final class NodeConfig
         public readonly ?string $publicPath = null,
         // / Hub node that collates village gap reports (The Village).
         public readonly ?string $villageHubUrl = null,
+        // Opt-in to remote administration from Trellis-Control — set by
+        // any site definition carrying "remote_admin": true.
+        public readonly bool $remoteAdmin = false,
     ) {}
 
     public static function fromEnv(): self
@@ -39,6 +42,9 @@ final class NodeConfig
             throw new \RuntimeException('TRELLIS_SIGNING_KEY is required — it must match the control server signing key.');
         }
 
+        $storagePath = (string) $env('TRELLIS_STORAGE_PATH', dirname(__DIR__, 2).'/storage');
+        $remoteAdmin = self::remoteAdminEnabled($storagePath);
+
         return new self(
             controlUrl: rtrim((string) $env('TRELLIS_CONTROL_URL', 'http://localhost:8000'), '/'),
             publicKey: (string) $env('TRELLIS_NODE_PUBLIC_KEY', ''),
@@ -47,7 +53,7 @@ final class NodeConfig
             address: (string) $env('TRELLIS_NODE_ADDRESS', 'http://localhost:3000'),
             port: (int) $env('PORT', '3000'),
             region: $env('TRELLIS_NODE_REGION'),
-            storagePath: (string) $env('TRELLIS_STORAGE_PATH', dirname(__DIR__, 2).'/storage'),
+            storagePath: $storagePath,
             defaultSite: $env('TRELLIS_SITE_DOMAIN'),
             contentDbPath: $env('TRELLIS_CONTENT_DB')
                 ? (string) $env('TRELLIS_CONTENT_DB')
@@ -55,6 +61,26 @@ final class NodeConfig
             adminToken: $env('TRELLIS_ADMIN_TOKEN'),
             publicPath: (string) $env('TRELLIS_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
             villageHubUrl: ($hub = $env('TRELLIS_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
+            remoteAdmin: $remoteAdmin,
         );
+    }
+
+    /**
+     * Remote-admin opt-in: any site definition in
+     * storage/site-definitions carrying `"remote_admin": true` (or the
+     * camelCase `remoteAdmin`) advertises the capability to Control in
+     * the P2P hello metadata.
+     */
+    private static function remoteAdminEnabled(string $storagePath): bool
+    {
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $json = (string) @file_get_contents($file);
+            if (preg_match('/"remote_?[aA]dmin"\s*:\s*true/', $json) === 1) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

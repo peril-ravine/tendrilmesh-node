@@ -40,6 +40,9 @@ final class ControlClient
                     'display_name' => $this->config->displayName,
                     'port' => $this->config->port,
                     'geographic_region' => $this->config->region,
+                    'metadata' => $this->config->remoteAdmin
+                        ? ['remote_admin' => true]
+                        : null,
                 ],
                 'timeout' => 10,
             ]);
