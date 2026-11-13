@@ -331,7 +331,10 @@ final class BookingApi
                 return $this->error('Forbidden.', 403);
             }
 
-            return $this->ok($this->store->bookingBlocks($providerId));
+            return $this->ok(array_map(
+                $this->publicBlock(...),
+                $this->store->bookingBlocks($providerId)
+            ));
         }
         if ($method === 'POST' && $path === '/blocks') {
             return $this->saveBlock($input, null, $actor);
@@ -472,9 +475,27 @@ final class BookingApi
             || (int) $endMin <= (int) $startMin) {
             return $this->error('start_min/end_min must satisfy 0 <= start < end <= 1440.');
         }
+        // service_ids (multi-skill JSON list) supersedes the legacy single
+        // service_id. An empty list means "all services" → stored as NULL.
+        $serviceIds = null;
+        $serviceId = $input['service_id'] ?? $existing['service_id'] ?? null;
+        if (array_key_exists('service_ids', $input)) {
+            $raw = $input['service_ids'];
+            $ids = is_array($raw) ? $raw : [];
+            $ids = array_values(array_unique(array_map('intval', $ids)));
+            $serviceIds = $ids === [] ? null : json_encode($ids);
+            $serviceId = null;
+        } elseif ($id !== null && ($existing['service_ids'] ?? null) !== null
+            && ! array_key_exists('service_id', $input)) {
+            // Partial update that doesn't touch skills — keep existing JSON.
+            $serviceIds = $existing['service_ids'];
+        } else {
+            $serviceIds = null;
+        }
         $blockInput = [
             'kind' => $kind,
-            'service_id' => $input['service_id'] ?? $existing['service_id'] ?? null,
+            'service_id' => $serviceId,
+            'service_ids' => $serviceIds,
             'weekday' => $hasWeekday ? (int) $weekday : null,
             'date' => $hasDate ? (string) $date : null,
             'start_min' => (int) $startMin,
@@ -483,12 +504,23 @@ final class BookingApi
         ];
         if ($id === null) {
             $blockInput['provider_id'] = $providerId;
+            $created = $this->store->createBookingBlock($blockInput);
 
-            return $this->ok(['block' => $this->store->createBookingBlock($blockInput)], 201);
+            return $this->ok(['block' => $this->publicBlock($created)], 201);
         }
         $this->store->updateBookingBlock($id, $blockInput);
 
-        return $this->ok(['block' => $this->store->findBookingBlock($id)]);
+        return $this->ok(['block' => $this->publicBlock($this->store->findBookingBlock($id))]);
+    }
+
+    /** Decode service_ids JSON for API consumers. @param array<string, mixed> $b */
+    private function publicBlock(array $b): array
+    {
+        $b['service_ids'] = isset($b['service_ids']) && $b['service_ids'] !== null && $b['service_ids'] !== ''
+            ? json_decode((string) $b['service_ids'], true)
+            : null;
+
+        return $b;
     }
 
     /** @param array<string, mixed> $query */

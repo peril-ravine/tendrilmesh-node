@@ -451,6 +451,7 @@ final class ContentStore
                 provider_id INTEGER NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'open',
                 service_id INTEGER,
+                service_ids TEXT,
                 weekday INTEGER,
                 date TEXT,
                 start_min INTEGER NOT NULL,
@@ -583,6 +584,7 @@ final class ContentStore
             'treatment_note_revisions' => ['retention_until' => 'TEXT'],
             'booking_intake_forms' => ['retention_until' => 'TEXT', 'policy_version' => 'TEXT'],
             'booking_documents' => ['retention_until' => 'TEXT'],
+            'booking_blocks' => ['service_ids' => 'TEXT'],
         ] as $table => $cols) {
             $existing = array_column(
                 $this->db->query("PRAGMA table_info({$table})")->fetchAll(PDO::FETCH_ASSOC),
@@ -5533,12 +5535,13 @@ final class ContentStore
     public function createBookingBlock(array $input): array
     {
         $this->db->prepare(
-            'INSERT INTO booking_blocks (provider_id, kind, service_id, weekday, date, start_min, end_min, active)
-             VALUES (:provider_id, :kind, :service_id, :weekday, :date, :start_min, :end_min, :active)'
+            'INSERT INTO booking_blocks (provider_id, kind, service_id, service_ids, weekday, date, start_min, end_min, active)
+             VALUES (:provider_id, :kind, :service_id, :service_ids, :weekday, :date, :start_min, :end_min, :active)'
         )->execute([
             'provider_id' => (int) $input['provider_id'],
             'kind' => (string) ($input['kind'] ?? 'open'),
             'service_id' => $input['service_id'] ?? null,
+            'service_ids' => $input['service_ids'] ?? null,
             'weekday' => $input['weekday'] ?? null,
             'date' => $input['date'] ?? null,
             'start_min' => (int) $input['start_min'],
@@ -5557,7 +5560,7 @@ final class ContentStore
     {
         $fields = [];
         $params = ['id' => $id];
-        foreach (['provider_id', 'kind', 'service_id', 'weekday', 'date', 'start_min', 'end_min', 'active'] as $col) {
+        foreach (['provider_id', 'kind', 'service_id', 'service_ids', 'weekday', 'date', 'start_min', 'end_min', 'active'] as $col) {
             if (array_key_exists($col, $input)) {
                 $fields[] = "{$col} = :{$col}";
                 $params[$col] = $col === 'active' ? (! empty($input[$col]) ? 1 : 0) : $input[$col];
@@ -5641,11 +5644,20 @@ final class ContentStore
 
             $openIntervals = [];
             foreach ($opens as $rule) {
-                if ($rule['service_id'] !== null && $serviceId !== null && (int) $rule['service_id'] !== $serviceId) {
-                    continue;
-                }
-                if ($rule['service_id'] !== null && $serviceId === null) {
-                    continue;
+                // Multi-skill restriction (service_ids JSON) wins over the
+                // legacy single service_id. Empty/absent = all services.
+                $svcIds = $this->blockServiceIds($rule);
+                if ($svcIds !== null) {
+                    if ($serviceId === null || ! in_array($serviceId, $svcIds, true)) {
+                        continue;
+                    }
+                } else {
+                    if ($rule['service_id'] !== null && $serviceId !== null && (int) $rule['service_id'] !== $serviceId) {
+                        continue;
+                    }
+                    if ($rule['service_id'] !== null && $serviceId === null) {
+                        continue;
+                    }
                 }
                 $matches = ($rule['weekday'] !== null && (int) $rule['weekday'] === $dow)
                     || ($rule['date'] !== null && (string) $rule['date'] === $dateStr);
@@ -5706,6 +5718,27 @@ final class ContentStore
         }
 
         return ['provider' => $provider, 'timezone' => $tzName, 'dates' => $dates];
+    }
+
+    /**
+     * Decode a block's service_ids JSON into a list of ints, or null when
+     * the block isn't skill-restricted (NULL/empty = all services).
+     *
+     * @param  array<string, mixed>  $rule
+     * @return array<int, int>|null
+     */
+    private function blockServiceIds(array $rule): ?array
+    {
+        $raw = $rule['service_ids'] ?? null;
+        if ($raw === null || $raw === '') {
+            return null;
+        }
+        $decoded = is_array($raw) ? $raw : json_decode((string) $raw, true);
+        if (! is_array($decoded) || $decoded === []) {
+            return null;
+        }
+
+        return array_values(array_map('intval', $decoded));
     }
 
     /**
