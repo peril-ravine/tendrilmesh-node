@@ -5680,6 +5680,19 @@ final class ContentStore
             }
 
             $windows = $this->subtractMinuteIntervals($openIntervals, $closed);
+
+            // Never offer slots in the past — clip today's intervals to
+            // the next quarter-hour in the provider's timezone.
+            $nowLocal = new \DateTimeImmutable('now', $tz);
+            if ($dateStr === $nowLocal->format('Y-m-d')) {
+                $nowMin = (int) $nowLocal->format('H') * 60 + (int) $nowLocal->format('i');
+                $nowMin = (int) (ceil($nowMin / 15) * 15);
+                $windows = array_values(array_filter(array_map(
+                    static fn (array $w) => [max($w[0], $nowMin), $w[1]],
+                    $windows
+                ), static fn (array $w) => $w[1] > $w[0]));
+            }
+
             $dates[] = [
                 'date' => $dateStr,
                 'windows' => array_map(
