@@ -110,6 +110,7 @@ final class VillageApi
             $rest === 'host' => $this->host($method, $query, $input, $actor),
             $rest === 'invite' => $this->invite($method, $query, $input, $actor),
             $rest === 'prefs' => $this->prefs($method, $query, $input, $actor),
+            $rest === 'password' => $this->password($method, $input, $actor),
             $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
             $rest === 'atlas' => $this->atlas($method, $query),
             $rest === 'world' => $this->world($method, $query),
@@ -391,7 +392,10 @@ final class VillageApi
 
         return $this->ok([
             'village' => $village['slug'],
-            'member' => $membership,
+            'member' => $membership === null ? null : $membership + [
+                'email' => $actor['email'] ?? null,
+                'name' => $actor['name'] ?? $membership['name'] ?? null,
+            ],
             'role_rank' => $membership !== null ? self::ROLE_RANK[$membership['role']] ?? 0 : 0,
             'petition' => $membership === null
                 ? $this->store->petitionForUser((int) $village['id'], (int) $actor['user_id'])
@@ -2933,6 +2937,48 @@ final class VillageApi
         $this->store->kvSet('village_prefs_'.$key, json_encode($prefs));
 
         return $this->ok(['prefs' => $prefs]);
+    }
+
+    /**
+     * Set the actor's node login password. Proxy shadow accounts —
+     * created by Control's signed identity assertion with the '!proxy!'
+     * placeholder hash — have no password yet; they set one here so
+     * they can log in to this node directly (e.g. the village hub).
+     * Real accounts must confirm with their current password.
+     */
+    private function password(string $method, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $password = (string) ($input['password'] ?? '');
+        if (strlen($password) < 8) {
+            return $this->error('Password must be at least 8 characters.', 422);
+        }
+
+        $user = $this->store->findUser((int) $actor['user_id']);
+        if ($user === null) {
+            return $this->error('User not found', 404);
+        }
+        $email = (string) ($user['email'] ?? '');
+        $creds = $email !== '' ? $this->store->credentialsForEmail($email) : null;
+        $hash = (string) ($creds['password_hash'] ?? '');
+        if ($hash !== '!proxy!') {
+            $current = (string) ($input['current_password'] ?? '');
+            if ($current === '' || $creds === null
+                || ! password_verify($current, $hash)) {
+                return $this->error('Current password required.', 403);
+            }
+        }
+
+        $this->store->updateUser((int) $actor['user_id'], [
+            'password_hash' => password_hash($password, PASSWORD_DEFAULT),
+        ]);
+
+        return $this->ok(['updated' => true]);
     }
 
     /** @return array{appearance?: array, behaviour?: array} */

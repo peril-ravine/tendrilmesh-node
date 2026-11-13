@@ -728,6 +728,42 @@ test('proxy claims map control superadmin to village mayor', function () {
     expect($user)->not->toBeNull()->and($user['role'])->toBe('admin');
 });
 
+test('proxy shadow user sets village password, then can log in', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $claims = ['email' => 'boss@control.test', 'name' => 'Boss', 'role' => 'superAdmin'];
+    $kernel->handle('POST', '/api/village/join', '{}',
+        'thevillage.test', [], null, null, [], null, $claims);
+    expect($store->findUserByEmail('boss@control.test')['role'])->toBe('admin');
+
+    // Unauthenticated callers cannot set a password.
+    $denied = $kernel->handle('POST', '/api/village/password',
+        '{"password":"newpassword1"}', 'thevillage.test');
+    expect($denied->status)->toBe(401);
+
+    // Shadow account ('!proxy!' hash) sets a password with no current one.
+    $set = $kernel->handle('POST', '/api/village/password',
+        '{"password":"newpassword1"}', 'thevillage.test', [], null, null,
+        [], null, $claims);
+    expect($set->status)->toBe(200);
+
+    // The shadow user can now log in to the node directly.
+    $login = $kernel->handle('POST', '/api/auth/login',
+        '{"email":"boss@control.test","password":"newpassword1"}',
+        'thevillage.test');
+    expect($login->status)->toBe(200)
+        ->and(json_decode($login->body, true)['user']['email'] ?? null)
+        ->toBe('boss@control.test');
+
+    // Real accounts must confirm the current password.
+    $member = villageRegister($kernel, 'Real', 'real@example.com');
+    $bad = $kernel->handle('POST', '/api/village/password',
+        '{"password":"anotherpass1","current_password":"wrong"}',
+        'thevillage.test', [], null, $member['token']);
+    expect($bad->status)->toBe(403);
+});
+
 test('explorer discovery creates trade offer; mayor acceptance builds a road', function () {
     $http = villageRoutedClient([
         '/api/p2p/peers' => new Response(200, [], json_encode(['peers' => [
