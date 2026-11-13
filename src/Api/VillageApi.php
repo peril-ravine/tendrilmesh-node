@@ -1897,15 +1897,16 @@ final class VillageApi
      */
     private function firstFreeSpiralCell(array $others, int $maxRing = 14): ?array
     {
+        $world = new WorldMap($this->store);
         foreach ($this->spiralCells($maxRing) as $c) {
             $clear = true;
             foreach ($others as $o) {
-                if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < 3) {
+                if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < self::VILLAGE_MIN_GAP) {
                     $clear = false;
                     break;
                 }
             }
-            if ($clear) {
+            if ($clear && ! in_array($world->terrainAt($c[0], $c[1]), self::VILLAGE_WATER_TERRAINS, true)) {
                 return $c;
             }
         }
@@ -1914,8 +1915,8 @@ final class VillageApi
     }
 
     /**
-     * Nearest atlas cell at least 3 Chebyshev units from every other
-     * village (room for the rural ring), or null when the current cell
+     * Nearest atlas cell at least VILLAGE_MIN_GAP Chebyshev units from
+     * every other village on dry land, or null when the current cell
      * already qualifies. Searches a spiral outward from the village's
      * own cell — position-dependent, so two crowded villages can't
      * lockstep onto the same escape cell the way a shared global
@@ -1924,16 +1925,61 @@ final class VillageApi
      * @param  array<int, array{0: int, 1: int}>  $others
      * @return array{0: int, 1: int}|null
      */
+    /** Minimum Chebyshev gap between village settlements — they need
+     *  room to grow. */
+    private const VILLAGE_MIN_GAP = 6;
+
+    /** Terrain cells villages may not claim. */
+    private const VILLAGE_WATER_TERRAINS = ['river'];
+
+    /**
+     * A mostly-random free atlas cell: shuffled candidates across a wide
+     * ring, keeping VILLAGE_MIN_GAP spacing from [others] and dry land.
+     * Falls back to a tighter gap only when the map is genuinely crowded.
+     *
+     * @param  array<int, array{0: int, 1: int}>  $others
+     * @return array{0: int, 1: int}|null
+     */
+    private function freeGeoCellRandom(array $others, int $gap = self::VILLAGE_MIN_GAP): ?array
+    {
+        $candidates = $this->spiralCells(22);
+        shuffle($candidates);
+        $world = new WorldMap($this->store);
+        foreach ([self::VILLAGE_MIN_GAP, 3] as $tryGap) {
+            if ($tryGap > $gap) {
+                continue;
+            }
+            foreach ($candidates as $c) {
+                $clear = true;
+                foreach ($others as $o) {
+                    if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < $tryGap) {
+                        $clear = false;
+                        break;
+                    }
+                }
+                if ($clear && ! in_array($world->terrainAt($c[0], $c[1]), self::VILLAGE_WATER_TERRAINS, true)) {
+                    return $c;
+                }
+            }
+        }
+
+        return null;
+    }
+
     private function freeGeoCell(int $x, int $y, array $others): ?array
     {
         $clear = function (int $cx, int $cy) use ($others): bool {
             foreach ($others as $o) {
-                if (max(abs($cx - $o[0]), abs($cy - $o[1])) < 3) {
+                if (max(abs($cx - $o[0]), abs($cy - $o[1])) < self::VILLAGE_MIN_GAP) {
                     return false;
                 }
             }
 
-            return true;
+            return ! in_array(
+                (new WorldMap($this->store))->terrainAt($cx, $cy),
+                self::VILLAGE_WATER_TERRAINS,
+                true
+            );
         };
         if ($clear($x, $y)) {
             return null;
@@ -2166,9 +2212,9 @@ final class VillageApi
             }
         }
 
-        // First spiral-ordered cell at least 3 Chebyshev units from
-        // every village/claim — the world grows outward from the
-        // center in a spiral as villages join.
+        // First spiral-ordered cell at least VILLAGE_MIN_GAP Chebyshev
+        // units from every village/claim on dry land — the world grows
+        // outward from the center in a spiral as villages join.
         $cell = $this->firstFreeSpiralCell($others);
         if ($cell === null) {
             return $this->error('No free atlas cells remain', 409);
@@ -2741,25 +2787,15 @@ final class VillageApi
             if (($membership['role'] ?? '') !== 'mayor') {
                 $this->store->setMembershipRole((int) $membership['id'], 'mayor');
             }
-            // Land: claim the nearest free atlas cell if the village
-            // doesn't already hold one — same 3-cell rural-ring
-            // spacing the reseed assignment uses.
+            // Land: claim a mostly-random free atlas cell if the village
+            // doesn't already hold one — 6-tile spacing, dry land only.
             if (! isset($cfg['geo_x']) || ! isset($cfg['geo_y'])) {
                 $others = $this->occupiedGeoCells($slug);
-                foreach ($this->spiralCells(14) as $c) {
-                    $clear = true;
-                    foreach ($others as $o) {
-                        if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1])) < 3) {
-                            $clear = false;
-                            break;
-                        }
-                    }
-                    if ($clear) {
-                        $cfg['geo_x'] = $c[0];
-                        $cfg['geo_y'] = $c[1];
-                        $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
-                        break;
-                    }
+                $free = $this->freeGeoCellRandom($others);
+                if ($free !== null) {
+                    $cfg['geo_x'] = $free[0];
+                    $cfg['geo_y'] = $free[1];
+                    $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
                 }
             }
             $this->recordNews($slug, 'member',
@@ -3175,34 +3211,14 @@ final class VillageApi
         mt_srand($seed);
         shuffle($slugs);
 
-        // Spiral order from the origin: reseeded villages repopulate
-        // the map as a compact growing spiral. Prefer the atlas's
-        // 3-cell rural-ring spacing, relaxing only when the spiral
-        // fragment is exhausted.
-        $candidates = $this->spiralCells(14);
-
+        // Mostly-random placement: shuffled candidates across a wide
+        // ring (deterministic per seed via mt_srand), keeping the
+        // VILLAGE_MIN_GAP spacing and dry land. Villages repopulate
+        // scattered rather than as a compact spiral.
         $out = [];
         $taken = [];
         foreach ($slugs as $slug) {
-            $cell = null;
-            foreach ([3, 2, 1] as $gap) {
-                foreach ($candidates as $c) {
-                    $clear = true;
-                    foreach ($taken as $t) {
-                        if (max(abs($c[0] - $t[0]), abs($c[1] - $t[1])) < $gap) {
-                            $clear = false;
-                            break;
-                        }
-                    }
-                    if ($clear) {
-                        $cell = $c;
-                        break;
-                    }
-                }
-                if ($cell !== null) {
-                    break;
-                }
-            }
+            $cell = $this->freeGeoCellRandom($taken);
             $cell ??= [0, 0];
             $out[$slug] = $cell;
             $taken[] = $cell;
