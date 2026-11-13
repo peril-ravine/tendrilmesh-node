@@ -113,6 +113,17 @@ test('admin can list create update role and delete users', function () {
         'test.dev', [], null, $adminToken);
     expect(json_decode($role->body, true)['role'])->toBe('admin');
 
+    // superAdmin is a Trellis-Control (network) role — nodes reject it
+    // on both create and update.
+    $superCreate = $kernel->handle('POST', '/api/users',
+        '{"name":"Net","email":"net@test.dev","password":"password123","role":"superAdmin"}',
+        'test.dev', [], null, $adminToken);
+    expect($superCreate->status)->toBe(400);
+    $superRole = $kernel->handle('PUT', "/api/users/{$boId}/role", '{"role":"superAdmin"}',
+        'test.dev', [], null, $adminToken);
+    expect($superRole->status)->toBe(400)
+        ->and($store->findUser($boId)['role'])->toBe('admin');
+
     // Update profile fields
     $update = $kernel->handle('PUT', "/api/users/{$boId}", '{"name":"Bobby"}',
         'test.dev', [], null, $adminToken);

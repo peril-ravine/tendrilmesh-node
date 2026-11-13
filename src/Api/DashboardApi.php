@@ -17,7 +17,9 @@ use Trellis\Node\Content\ContentStore;
  */
 final class DashboardApi
 {
-    private const ALLOWED_ROLES = ['user', 'admin', 'superAdmin'];
+    // Node roles are user|admin only — superAdmin is a Trellis-Control
+    // (network admin) role and is never assigned on a node.
+    private const ALLOWED_ROLES = ['user', 'admin'];
 
     private const AVATAR_MIMES = [
         'image/jpeg' => 'jpg',
