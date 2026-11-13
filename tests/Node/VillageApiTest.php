@@ -543,6 +543,24 @@ test('admin sets geo coordinates; atlas lists self and peer villages', function 
         ->and($peer['address'])->toBe('http://tpr.test:3100');
 });
 
+test('atlas never assigns a geo cell to an unhosted village', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // Lay the village to rest — dormant villages hold no land.
+    $store->kvSet('village_cfg_thevillage-test', json_encode(['hosted' => false]));
+
+    $atlas = villageBody(villageCall($kernel, 'GET', '/api/village/atlas', null, null));
+    $self = collect($atlas['villages'])->firstWhere('self', true);
+    expect($self['hosted'])->toBeFalse()
+        ->and($self['geo'])->toBe(['x' => 0, 'y' => 0]);
+
+    // Regression: the atlas spacing nudge must not resurrect the cell
+    // the host toggle released — every poll would re-claim it at (0,0).
+    $cfg = json_decode((string) $store->kvGet('village_cfg_thevillage-test'), true);
+    expect(isset($cfg['geo_x']) || isset($cfg['geo_y']))->toBeFalse();
+});
+
 test('positions: avatar reports store, read back, and prune', function () {
     [$kernel] = villageKernel();
 

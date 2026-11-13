@@ -1807,13 +1807,18 @@ final class VillageApi
             $g = $v['geo'] ?? [];
             $others[] = [(int) ($g['x'] ?? 0), (int) ($g['y'] ?? 0)];
         }
-        $free = $this->freeGeoCell((int) $self['geo']['x'], (int) $self['geo']['y'], $others);
-        if ($free !== null) {
-            $cfg['geo_x'] = $free[0];
-            $cfg['geo_y'] = $free[1];
-            $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
-            $self['geo'] = ['x' => $free[0], 'y' => $free[1]];
-            $villages[0] = $self;
+        // Unhosted villages hold no land — never persist a cell for
+        // them, or every atlas poll would resurrect the claim the
+        // host toggle just released.
+        if ($self['hosted'] === true) {
+            $free = $this->freeGeoCell((int) $self['geo']['x'], (int) $self['geo']['y'], $others);
+            if ($free !== null) {
+                $cfg['geo_x'] = $free[0];
+                $cfg['geo_y'] = $free[1];
+                $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
+                $self['geo'] = ['x' => $free[0], 'y' => $free[1]];
+                $villages[0] = $self;
+            }
         }
 
         // Report this village's atlas position to the hub (throttled)
