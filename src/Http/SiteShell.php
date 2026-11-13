@@ -108,7 +108,7 @@ final class SiteShell
             <meta name="domain" content="{$host}">
             {$stylesheets}
         </head>
-        <body>
+        <body class="app-{$app}">
             <div id="app"></div>
             <script type="module">
                 import { compileStreaming } from '/wasm/{$app}/main.mjs{$wasmV}';
