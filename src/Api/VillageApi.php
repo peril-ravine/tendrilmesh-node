@@ -2117,7 +2117,7 @@ final class VillageApi
      */
     private function firstFreeSpiralCell(array $others, int $maxRing = 14): ?array
     {
-        $world = new WorldMap($this->store);
+        $world = $this->worldMap();
         foreach ($this->spiralCells($maxRing) as $c) {
             $clear = true;
             foreach ($others as $o) {
@@ -2162,7 +2162,7 @@ final class VillageApi
      */
     private function freeGeoCellRandom(array $others, int $gap = self::VILLAGE_MIN_GAP): ?array
     {
-        $world = new WorldMap($this->store);
+        $world = $this->worldMap();
         // Cluster-spiral placement first: villages settle inside
         // world clusters (village + countryside sites) rather than
         // anywhere on the map.
@@ -2270,7 +2270,7 @@ final class VillageApi
             }
 
             return ! in_array(
-                (new WorldMap($this->store))->terrainAt($cx, $cy),
+                ($this->worldMap())->terrainAt($cx, $cy),
                 self::VILLAGE_WATER_TERRAINS,
                 true
             );
@@ -2366,7 +2366,7 @@ final class VillageApi
             }
         }
 
-        return $this->ok((new WorldMap($this->store))->data());
+        return $this->ok(($this->worldMap())->data());
     }
 
     /**
@@ -2517,15 +2517,15 @@ final class VillageApi
 
         // Grow the world map so the village tile plus its rural ring
         // are covered by authoritative terrain.
-        (new WorldMap($this->store))->ensureCoverage($gx, $gy, 2);
-        $world = (new WorldMap($this->store))->data();
+        ($this->worldMap())->ensureCoverage($gx, $gy, 2);
+        $world = ($this->worldMap())->data();
 
         // Relevant geography: terrain within Chebyshev distance 2.
         $features = [];
         for ($dy = -2; $dy <= 2; $dy++) {
             for ($dx = -2; $dx <= 2; $dx++) {
                 $features[($gx + $dx).','.(($gy + $dy))]
-                    = (new WorldMap($this->store))->terrainAt($gx + $dx, $gy + $dy);
+                    = ($this->worldMap())->terrainAt($gx + $dx, $gy + $dy);
             }
         }
 
@@ -2540,7 +2540,7 @@ final class VillageApi
 
         return $this->ok([
             'geo' => ['x' => $gx, 'y' => $gy],
-            'biome' => (new WorldMap($this->store))->terrainAt($gx, $gy),
+            'biome' => ($this->worldMap())->terrainAt($gx, $gy),
             'features' => $features,
             'world' => [
                 'min_x' => $world['min_x'],
@@ -3100,7 +3100,7 @@ final class VillageApi
             // growth. Re-hosting an already-hosted village doesn't
             // grow the map again.
             if (! $wasHosted) {
-                (new WorldMap($this->store))
+                ($this->worldMap())
                     ->expandClusters(WorldMap::CLUSTERS_PER_VILLAGE);
             }
             $this->recordNews($slug, 'member',
@@ -3564,7 +3564,7 @@ final class VillageApi
         }
 
         $seedOpt = $input['seed'] ?? null;
-        $world = new WorldMap($this->store);
+        $world = $this->worldMap();
         $newSeed = $world->regenerate(is_numeric($seedOpt) ? (int) $seedOpt : null);
 
         // Every village the hub knows: itself plus geo reports pushed
@@ -4207,7 +4207,7 @@ final class VillageApi
      */
     private function resourceNodeCatalog(int $gx, int $gy, int $radius = self::NODE_RADIUS): array
     {
-        $world = new WorldMap($this->store);
+        $world = $this->worldMap();
         $out = [];
         for ($dy = -$radius; $dy <= $radius; $dy++) {
             for ($dx = -$radius; $dx <= $radius; $dx++) {
@@ -4259,16 +4259,17 @@ final class VillageApi
      * quarter rate (the haul) and only once explored. Returns debit
      * orders for the hub (or local registry on the hub itself).
      *
+     * @param  array<int, array{cell: string, kind: string, dist: int}>|null  $catalog
      * @return array<int, array{cell: string, kind: string, amount: float}>
      */
-    private function planNodeHarvest(string $slug, string $kind, float $labor, float $hours): array
+    private function planNodeHarvest(string $slug, string $kind, float $labor, float $hours, ?array $catalog = null): array
     {
         $cfg = $this->villageConfig($slug);
         $gx = (int) ($cfg['geo_x'] ?? 0);
         $gy = (int) ($cfg['geo_y'] ?? 0);
         $explored = $this->exploredSet($slug);
         $nodes = [];
-        foreach ($this->resourceNodeCatalog($gx, $gy) as $n) {
+        foreach ($catalog ?? $this->resourceNodeCatalog($gx, $gy) as $n) {
             if ($n['kind'] !== $kind) {
                 continue;
             }
@@ -4348,7 +4349,7 @@ final class VillageApi
         $raw = $this->store->kvGet('world_resources');
         $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
         $reg = is_array($data['nodes'] ?? null) ? $data['nodes'] : [];
-        $world = new WorldMap($this->store);
+        $world = $this->worldMap();
         $now = time();
         $drawn = 0.0;
         $out = [];
@@ -4686,10 +4687,16 @@ final class VillageApi
         // less until they regenerate. The crew splits across kinds:
         // timber, stone, ore, fiber and grain each get a share.
         $labor = min(1.0, ((float) ($state['workers'] ?? 3)) / 4.0);
+        // One catalog scan serves every labor share — the terrain
+        // lookup is the expensive part, not the per-kind filtering.
+        $vcfg = $this->villageConfig($slug);
+        $catalog = $this->resourceNodeCatalog(
+            (int) ($vcfg['geo_x'] ?? 0), (int) ($vcfg['geo_y'] ?? 0));
         $debits = [];
         foreach (self::NODE_LABOR_SHARE as $kind => $share) {
             $debits = array_merge($debits,
-                $this->planNodeHarvest($slug, $kind, $labor * $share, $hours));
+                $this->planNodeHarvest($slug, $kind, $labor * $share, $hours,
+                    $catalog));
         }
         $drawn = $this->applyNodeHarvest($debits);
         foreach ($drawn as $kind => $amount) {
@@ -6466,7 +6473,7 @@ final class VillageApi
         // spans, quadrupled where it must bridge water. The builder
         // village's worker crew shaves time off the pace — a full
         // founding crew (3) paves ~28% faster than one hand.
-        $world = new WorldMap($this->store);
+        $world = $this->worldMap();
         foreach ($roads as &$r) {
             $ax = (int) ($r['a']['x'] ?? 0);
             $ay = (int) ($r['a']['y'] ?? 0);
@@ -6496,6 +6503,16 @@ final class VillageApi
     /** Atlas cells a road spans — Chebyshev steps between endpoints. */
     /** Lazily-built world map for terrain lookups. */
     private ?WorldMap $worldMap = null;
+
+    /**
+     * Shared world map for the request — the cell grid is large, so
+     * decoding it once beats re-reading the kv blob at every call
+     * site (catalogs, debits, terrain lookups all hit this).
+     */
+    private function worldMap(): WorldMap
+    {
+        return $this->worldMap ??= new WorldMap($this->store);
+    }
 
     /** @var array<string, bool> atlas cell => is water (no village) */
     private array $waterCellCache = [];
@@ -6527,9 +6544,8 @@ final class VillageApi
         }
         $key = $gx.','.$gz;
         if (! array_key_exists($key, $this->waterCellCache)) {
-            $this->worldMap ??= new WorldMap($this->store);
-            $this->worldMap->ensureCoverage($gx, $gz, 1);
-            $terrain = $this->worldMap->terrainAt($gx, $gz);
+            $this->worldMap()->ensureCoverage($gx, $gz, 1);
+            $terrain = $this->worldMap()->terrainAt($gx, $gz);
             $this->waterCellCache[$key] = $terrain === 'river'
                 || $terrain === 'marsh';
             if (count($this->waterCellCache) > 512) {
@@ -6614,7 +6630,7 @@ final class VillageApi
                 $trustScore = (int) ($this->trustMap($village)[$partnerSlug]['score'] ?? 0);
             }
         }
-        $world = new WorldMap($this->store);
+        $world = $this->worldMap();
         $road = [
             'a' => ['x' => $ax, 'y' => $ay],
             'b' => ['x' => $bx, 'y' => $by],
