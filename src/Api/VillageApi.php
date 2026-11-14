@@ -1729,8 +1729,10 @@ final class VillageApi
         }
         if (isset($input['geo_x']) || isset($input['geo_y'])) {
             $cfg = $this->villageConfig($slug);
-            $cfg['geo_x'] = max(-8, min(8, (int) ($input['geo_x'] ?? $cfg['geo_x'] ?? 0)));
-            $cfg['geo_y'] = max(-8, min(8, (int) ($input['geo_y'] ?? $cfg['geo_y'] ?? 0)));
+            // Cluster-spiral worlds reach well past the old ±8 core —
+            // allow claims anywhere the cluster lattice reaches.
+            $cfg['geo_x'] = max(-64, min(64, (int) ($input['geo_x'] ?? $cfg['geo_x'] ?? 0)));
+            $cfg['geo_y'] = max(-64, min(64, (int) ($input['geo_y'] ?? $cfg['geo_y'] ?? 0)));
             $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
         }
         $this->broadcastVillageUpdate('config', ['village' => $slug]);
@@ -1953,9 +1955,16 @@ final class VillageApi
      */
     private function freeGeoCellRandom(array $others, int $gap = self::VILLAGE_MIN_GAP): ?array
     {
+        $world = new WorldMap($this->store);
+        // Cluster-spiral placement first: villages settle inside
+        // world clusters (village + countryside sites) rather than
+        // anywhere on the map.
+        $clusterCell = $this->freeClusterCell($others, $world);
+        if ($clusterCell !== null) {
+            return $clusterCell;
+        }
         $candidates = $this->spiralCells(22);
         shuffle($candidates);
-        $world = new WorldMap($this->store);
         foreach ([self::VILLAGE_MIN_GAP, 3] as $tryGap) {
             if ($tryGap > $gap) {
                 continue;
@@ -1969,6 +1978,73 @@ final class VillageApi
                     }
                 }
                 if ($clear && ! in_array($world->terrainAt($c[0], $c[1]), self::VILLAGE_WATER_TERRAINS, true)) {
+                    return $c;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Pick a village site inside a free world cluster: shuffle the
+     * cluster list, skip any cluster already holding a settlement,
+     * grow terrain across the winner so placement sees real biomes,
+     * then take the nearest-to-centre dry cell that keeps
+     * VILLAGE_MIN_GAP from every other village. Returns null when no
+     * cluster can host — callers fall back to open-map placement.
+     *
+     * @param  array<int, array{0: int, 1: int}>  $others
+     * @return array{0: int, 1: int}|null
+     */
+    private function freeClusterCell(array $others, WorldMap $world): ?array
+    {
+        $clusters = $world->clusters();
+        shuffle($clusters);
+        foreach ($clusters as $cl) {
+            $cx = (int) $cl['x'];
+            $cy = (int) $cl['y'];
+            $holds = false;
+            foreach ($others as $o) {
+                if (max(abs($o[0] - $cx), abs($o[1] - $cy))
+                    <= WorldMap::CLUSTER_RADIUS) {
+                    $holds = true;
+                    break;
+                }
+            }
+            if ($holds) {
+                continue;
+            }
+            // Generate terrain across the whole cluster once so the
+            // site pick respects real biomes instead of off-map meadow.
+            $world->ensureCoverage(
+                $cx, $cy, WorldMap::CLUSTER_RADIUS + 1);
+            // Candidates jittered inside the village core (±5 of the
+            // 13-cell cluster), nearest-to-centre first after a shuffle
+            // so ties break randomly per placement.
+            $cells = [];
+            for ($dx = -5; $dx <= 5; $dx++) {
+                for ($dy = -5; $dy <= 5; $dy++) {
+                    $cells[] = [$cx + $dx, $cy + $dy];
+                }
+            }
+            shuffle($cells);
+            usort($cells, static fn (array $a, array $b) => max(abs($a[0] - $cx), abs($a[1] - $cy))
+                <=> max(abs($b[0] - $cx), abs($b[1] - $cy)));
+            foreach ($cells as $c) {
+                if (in_array($world->terrainAt($c[0], $c[1]),
+                    self::VILLAGE_WATER_TERRAINS, true)) {
+                    continue;
+                }
+                $clear = true;
+                foreach ($others as $o) {
+                    if (max(abs($c[0] - $o[0]), abs($c[1] - $o[1]))
+                        < self::VILLAGE_MIN_GAP) {
+                        $clear = false;
+                        break;
+                    }
+                }
+                if ($clear) {
                     return $c;
                 }
             }
@@ -2780,6 +2856,7 @@ final class VillageApi
         }
 
         $hosted = (bool) ($input['hosted'] ?? false);
+        $wasHosted = $this->villageHosted($slug);
         $cfg = $this->villageConfig($slug);
         $cfg['hosted'] = $hosted;
         $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
@@ -2808,6 +2885,14 @@ final class VillageApi
                     $cfg['geo_y'] = $free[1];
                     $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
                 }
+            }
+            // Each newly hosted village extends the world: five fresh
+            // clusters join the rim so settlement sites stay ahead of
+            // growth. Re-hosting an already-hosted village doesn't
+            // grow the map again.
+            if (! $wasHosted) {
+                (new WorldMap($this->store))
+                    ->expandClusters(WorldMap::CLUSTERS_PER_VILLAGE);
             }
             $this->recordNews($slug, 'member',
                 ($actor['name'] ?? 'The host')

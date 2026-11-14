@@ -2109,3 +2109,31 @@ test('world reset wipes village state for admins only', function () {
         ->and($store->kvGet('world_roads'))->toBeNull()
         ->and($store->kvGet('unrelated_key'))->toBe('keep-me');
 });
+
+test('world clusters spiral from the centre and grow per hosted village', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $world = new WorldMap($store);
+    $clusters = $world->clusters();
+    expect(count($clusters))->toBe(WorldMap::INITIAL_CLUSTERS)
+        ->and($clusters[0]['x'])->toBe(0)
+        ->and($clusters[0]['y'])->toBe(0)
+        ->and($clusters[0]['ring'])->toBe(0);
+    // Ring 1 is the six neighbours of the heart cluster.
+    $ring1 = array_filter($clusters, fn ($c) => $c['ring'] === 1);
+    expect(count($ring1))->toBe(6);
+    // Deterministic across instances (same persisted world).
+    expect((new WorldMap($store))->clusters())->toBe($clusters);
+
+    // Hosting a village appends five rim clusters — start unhosted so
+    // the transition actually fires (the fixture defaults hosted=true).
+    $store->kvSet('village_cfg_thevillage-test', json_encode(['hosted' => false]));
+    $admin = villageRegister($kernel, 'ClusterHost', 'clusterhost@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+    $on = villageCall($kernel, 'POST', '/api/village/host',
+        '{"hosted":true}', $admin['token']);
+    expect($on->status)->toBe(200);
+    expect(count((new WorldMap($store))->clusters()))
+        ->toBe(WorldMap::INITIAL_CLUSTERS + WorldMap::CLUSTERS_PER_VILLAGE);
+});

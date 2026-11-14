@@ -21,10 +21,33 @@ class WorldMap
     /** Grid radius in atlas cells — the map grows via expandTo(). */
     public const RADIUS = 8;
 
+    /**
+     * Cluster-spiral world structure: the atlas is tiled by clusters
+     * of ~13-cell diameter (a village plus its countryside). Clusters
+     * sit on a hex spiral outward from the centre; the world starts
+     * with [INITIAL_CLUSTERS] and gains [CLUSTERS_PER_VILLAGE] fresh
+     * rim clusters each time a village is hosted, so there is always
+     * room to randomize where the next settlement lands.
+     */
+    public const INITIAL_CLUSTERS = 15;
+
+    public const CLUSTERS_PER_VILLAGE = 5;
+
+    /** Chebyshev radius of a cluster — 2×6+1 = 13-cell diameter. */
+    public const CLUSTER_RADIUS = 6;
+
+    /** Atlas-cell spacing between neighbouring cluster centres. */
+    private const CLUSTER_STEP_X = 13.0;
+
+    private const CLUSTER_STEP_Y = 11.0;
+
     private const KV_KEY = 'village_world_v1';
 
     /** @var array<string, string>|null */
     private ?array $cells = null;
+
+    /** @var array<int, array{x: int, y: int, ring: int}>|null */
+    private ?array $clusters = null;
 
     private int $radius = self::RADIUS;
 
@@ -72,6 +95,7 @@ class WorldMap
         $this->seed = $seed ?? random_int(1, 2_000_000_000);
         $this->radius = self::RADIUS;
         $this->cells = null;
+        $this->clusters = null;
         $this->generate();
 
         return $this->seed;
@@ -199,11 +223,140 @@ class WorldMap
         if (is_array($saved) && is_int($saved['seed'] ?? null) && is_array($saved['cells'] ?? null)) {
             $this->seed = (int) $saved['seed'];
             $this->radius = max(self::RADIUS, (int) ($saved['radius'] ?? self::RADIUS));
+            $this->clusters = is_array($saved['clusters'] ?? null)
+                ? $saved['clusters']
+                : null;
 
             return $this->cells = $saved['cells'];
         }
 
         return $this->cells = $this->generate();
+    }
+
+    /**
+     * The world's settlement clusters in spiral order — each entry is
+     * a candidate village site: {x, y} atlas-cell centre and its spiral
+     * `ring` (0 = world heart). Lazily backfilled to
+     * [INITIAL_CLUSTERS] for worlds saved before clusters existed.
+     *
+     * @return array<int, array{x: int, y: int, ring: int}>
+     */
+    public function clusters(): array
+    {
+        $this->cells();
+        if ($this->clusters !== null && $this->clusters !== []) {
+            return $this->clusters;
+        }
+        $this->clusters = $this->spiralClusters(self::INITIAL_CLUSTERS);
+        $this->persist();
+
+        return $this->clusters;
+    }
+
+    /**
+     * Append [n] fresh clusters on the outer rim — the world grows five
+     * sites each time a village is hosted, keeping placement choices
+     * ahead of settlement. Returns the new cluster count.
+     */
+    public function expandClusters(int $n = self::CLUSTERS_PER_VILLAGE): int
+    {
+        $this->cells();
+        $have = $this->clusters === null ? 0 : count($this->clusters);
+        if ($have === 0) {
+            $this->clusters();
+            $have = count($this->clusters ?? []);
+        }
+        $fresh = array_slice($this->spiralClusterList($have + $n), $have);
+        foreach ($fresh as $f) {
+            $this->clusters[] = $f;
+        }
+        $this->persist();
+
+        return count($this->clusters ?? []);
+    }
+
+    /**
+     * The first [count] cluster centres of the hex spiral, mapped into
+     * atlas cells. The whole lattice is rotated/reflected by the world
+     * seed so each world deals a different spiral orientation.
+     *
+     * @return array<int, array{x: int, y: int, ring: int}>
+     */
+    private function spiralClusters(int $count): array
+    {
+        return array_slice($this->spiralClusterList($count), 0, $count);
+    }
+
+    /**
+     * @return array<int, array{x: int, y: int, ring: int}>
+     */
+    private function spiralClusterList(int $count): array
+    {
+        $axial = $this->spiralAxial($count);
+        $rot = $this->seed % 6;
+        $mirror = $this->hash(0, 0, $this->seed + 77) > 0.5;
+        $out = [];
+        foreach ($axial as $i => [$q, $r]) {
+            // Cube coords (x=q, z=r) → seed rotation + optional mirror.
+            $cx = $q;
+            $cz = $r;
+            $cy = -$cx - $cz;
+            if ($mirror) {
+                [$cx, $cz] = [$cz, $cx];
+                $cy = -$cx - $cz;
+            }
+            for ($k = 0; $k < $rot; $k++) {
+                [$cx, $cy, $cz] = [-$cz, -$cx, -$cy];
+            }
+            $ring = $this->axialRing($q, $r);
+            $out[] = [
+                'x' => (int) round(self::CLUSTER_STEP_X * ($cx + $cz / 2.0)),
+                'y' => (int) round(self::CLUSTER_STEP_Y * $cz),
+                'ring' => $ring,
+            ];
+        }
+
+        return $out;
+    }
+
+    /** Spiral ring index for an axial coordinate (Chebyshev-in-hex). */
+    private function axialRing(int $q, int $r): int
+    {
+        $s = -$q - $r;
+
+        return max(abs($q), abs($r), abs($s));
+    }
+
+    /**
+     * Hex spiral of axial (q, r) coordinates, centre-first: ring k
+     * contributes 6k cells, so the first 15 are the centre, its six
+     * neighbours, and eight cells of the next ring.
+     *
+     * @return array<int, array{0: int, 1: int}>
+     */
+    private function spiralAxial(int $count): array
+    {
+        $out = [[0, 0]];
+        // Cube neighbour directions, ordered so walking each side of a
+        // ring traces its perimeter without revisiting cells.
+        $dirs = [[1, -1, 0], [1, 0, -1], [0, 1, -1],
+            [-1, 1, 0], [-1, 0, 1], [0, -1, 1]];
+        for ($ring = 1; count($out) < $count; $ring++) {
+            // Ring starts at cube (-ring, 0, ring) → axial (q=-ring, r=ring).
+            $x = -$ring;
+            $y = 0;
+            $z = $ring;
+            for ($side = 0; $side < 6 && count($out) < $count; $side++) {
+                for ($step = 0; $step < $ring && count($out) < $count; $step++) {
+                    $out[] = [$x, $z];
+                    $x += $dirs[$side][0];
+                    $y += $dirs[$side][1];
+                    $z += $dirs[$side][2];
+                }
+            }
+        }
+
+        return $out;
     }
 
     private function persist(): void
@@ -212,6 +365,7 @@ class WorldMap
             'seed' => $this->seed,
             'radius' => $this->radius,
             'cells' => $this->cells,
+            'clusters' => $this->clusters ?? [],
         ]));
     }
 
