@@ -2106,6 +2106,51 @@ final class ContentStore
         )->execute(['key' => $key, 'value' => $value]);
     }
 
+    /**
+     * Delete every node_kv row whose key starts with $prefix.
+     * Returns the number of rows removed.
+     */
+    public function kvDeletePrefix(string $prefix): int
+    {
+        $stmt = $this->db->prepare('DELETE FROM node_kv WHERE `key` LIKE :p');
+        $stmt->execute(['p' => $prefix.'%']);
+
+        return $stmt->rowCount();
+    }
+
+    /**
+     * Wipe all village world state — settlements, memberships, vouches,
+     * petitions, posts, events, resources and guilds. The `villages`
+     * table itself is cleared too: the default village re-provisions
+     * on the next request and hosted villages must be re-hosted, which
+     * is exactly what a from-scratch world reset should do. Node-level
+     * commerce (guild_listings) and user accounts are untouched.
+     *
+     * @return array<string, int> table => rows deleted
+     */
+    public function resetVillageWorld(): array
+    {
+        $tables = [
+            'village_guild_members',
+            'village_guilds',
+            'village_resources',
+            'village_events',
+            'village_posts',
+            'village_petitions',
+            'vouches',
+            'village_memberships',
+            'villages',
+        ];
+        $deleted = [];
+        foreach ($tables as $table) {
+            $deleted[$table] = (int) $this->db
+                ->query("SELECT COUNT(*) FROM {$table}")->fetchColumn();
+            $this->db->exec("DELETE FROM {$table}");
+        }
+
+        return $deleted;
+    }
+
     // ------------------------------------------------------------------
     // Reputation & trust (P2P widgets)
     // ------------------------------------------------------------------

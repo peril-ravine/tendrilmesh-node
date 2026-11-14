@@ -2077,3 +2077,35 @@ test('layout reset clears explored map and construction for admins only', functi
         ->and($store->kvGet('village_construct_'.$slug))->toBe('')
         ->and(str_contains((string) $store->kvGet('village_vitals_'.$slug), 'coin'))->toBeTrue();
 });
+
+test('world reset wipes village state for admins only', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $slug = 'thevillage-test';
+    $store->kvSet('village_explored_'.$slug, '{"v:0,0":"Home"}');
+    $store->kvSet('village_vitals_'.$slug, '{"coin":50}');
+    $store->kvSet('world_roads', '[{"a":{"x":0,"y":0}}]');
+    $store->kvSet('unrelated_key', 'keep-me');
+
+    // Ordinary user is rejected.
+    $user = villageRegister($kernel, 'Wiper', 'wipe@example.com');
+    $denied = villageCall($kernel, 'POST', '/api/village/world-reset', '{}', $user['token']);
+    expect($denied->status)->toBe(403);
+
+    // Admin without confirmation is rejected.
+    $store->setUserRole((int) $user['user']['id'], 'admin');
+    $unconfirmed = villageCall($kernel, 'POST', '/api/village/world-reset', '{}', $user['token']);
+    expect($unconfirmed->status)->toBe(422);
+
+    // Confirmed reset clears every village_/world_ kv row and village
+    // tables; unrelated kv and user accounts survive.
+    $ok = villageCall($kernel, 'POST', '/api/village/world-reset',
+        '{"confirm":"reset-world"}', $user['token']);
+    expect($ok->status)->toBe(200)
+        ->and(villageBody($ok)['reset'])->toBeTrue();
+    expect($store->kvGet('village_explored_'.$slug))->toBeNull()
+        ->and($store->kvGet('village_vitals_'.$slug))->toBeNull()
+        ->and($store->kvGet('world_roads'))->toBeNull()
+        ->and($store->kvGet('unrelated_key'))->toBe('keep-me');
+});

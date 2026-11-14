@@ -129,6 +129,7 @@ final class VillageApi
             $rest === 'reset' => $this->resetWorld($method, $input, $actor),
             $rest === 'reseed' => $this->reseedWorld($method, $input, $actor),
             $rest === 'layout-reset' => $this->layoutReset($method, $input, $actor),
+            $rest === 'world-reset' => $this->worldReset($method, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
@@ -3164,6 +3165,45 @@ final class VillageApi
         ]);
 
         return $this->ok(['reset' => true, 'cleared' => $cleared]);
+    }
+
+    /**
+     * Global world reset — admin only, the "everything from scratch"
+     * button. Wipes every `village_*`/`world_*` kv row (geomap, roads,
+     * resources, vitals, explored maps, construction, trade, news,
+     * presence, geo reports/assignments, aid, guild state) and clears
+     * all village tables (villages, memberships, vouches, petitions,
+     * posts, events, resources, guilds). The default village
+     * re-provisions dormant on the next request; hosted villages must
+     * be re-hosted and everyone is a stranger again. User accounts,
+     * node commerce listings and site config are untouched. Peers
+     * keep their own state — propagate manually if needed.
+     */
+    private function worldReset(string $method, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may reset the world.', 403);
+        }
+        if (($input['confirm'] ?? '') !== 'reset-world') {
+            return $this->error('Confirmation required: send {"confirm":"reset-world"}', 422);
+        }
+
+        $kvCleared = $this->store->kvDeletePrefix('village_')
+            + $this->store->kvDeletePrefix('world_');
+        $tablesCleared = $this->store->resetVillageWorld();
+
+        $this->broadcastVillageUpdate('config', [
+            'village' => $this->defaultSlug(), 'world_reset' => true,
+        ]);
+
+        return $this->ok([
+            'reset' => true,
+            'kv_cleared' => $kvCleared,
+            'tables_cleared' => $tablesCleared,
+        ]);
     }
 
     /**
