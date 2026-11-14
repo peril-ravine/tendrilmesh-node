@@ -99,6 +99,8 @@ final class VillageApi
             $rest === 'news' => $this->news($method, $query, $actor),
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
             preg_match('#^resources/(\d+)/(claim|release|remove)$#', $rest, $m) === 1 => $this->resourceAction($method, (int) $m[1], $m[2], $query, $actor),
+            $rest === 'market' => $this->market($method, $query, $input, $actor),
+            preg_match('#^market/(\d+)$#', $rest, $m) === 1 => $this->marketDelete($method, (int) $m[1], $actor),
             $rest === 'guild' => $this->guild($method, $query, $input, $actor),
             $rest === 'guilds' => $this->guilds($method, $query, $input, $actor),
             $rest === 'guild-fund' => $this->guildFund($method, $query, $input, $actor),
@@ -232,6 +234,9 @@ final class VillageApi
             'theme' => $cfg['theme'] ?? 'meadow',
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => count($members),
+            // Node businesses on The Market — any active listing opens
+            // the village's Market building ahead of the member curve.
+            'market' => count($this->marketListings()['listings'] ?? []),
             // Published guild listings stand in for guilds until real
             // guild entities land — the Guild Hall only appears once
             // the village actually has a guild presence.
@@ -286,6 +291,7 @@ final class VillageApi
             'theme' => (string) ($cfg['theme'] ?? 'meadow'),
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => count($members),
+            'market' => count($this->marketListings()['listings'] ?? []),
             'guild_count' => count($this->store->guildListings((int) $village['id']))
                 + $this->store->countActiveGuilds((int) $village['id']),
             'population' => count($this->readPresence($slug)),
@@ -317,6 +323,7 @@ final class VillageApi
                 'theme' => (string) ($g['theme'] ?? 'meadow'),
                 'geo' => is_array($g['geo'] ?? null) ? $g['geo'] : ['x' => 0, 'y' => 0],
                 'member_count' => (int) ($g['member_count'] ?? 0),
+                'market' => (int) ($g['market'] ?? 0),
                 'guild_count' => (int) ($g['guild_count'] ?? 0),
                 'population' => $pop,
                 'construction' => [],
@@ -888,6 +895,92 @@ final class VillageApi
         $this->broadcastVillageUpdate('guild', ['village' => $village['slug'], 'listing' => $listing]);
 
         return $this->ok(['listing' => $listing], 201);
+    }
+
+    // ------------------------------------------------------------------
+    // The Market — node businesses advertise services and products.
+    // Listings are node-level (kv `market_listings`), public to read,
+    // admin-managed to write; any active listing opens the village's
+    // Market building ahead of the member curve.
+    // ------------------------------------------------------------------
+
+    /** @return array{listings: array<int, array<string, mixed>>} */
+    private function marketListings(): array
+    {
+        $raw = $this->store->kvGet('market_listings');
+        $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $listings = is_array($data['listings'] ?? null) ? $data['listings'] : [];
+
+        return ['listings' => array_values(array_filter(
+            $listings, 'is_array'))];
+    }
+
+    private function marketSave(array $listings): void
+    {
+        $this->store->kvSet('market_listings',
+            json_encode(['listings' => array_values($listings)]));
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function market(string $method, array $query, array $input,
+        ?array $actor): array
+    {
+        if ($method === 'GET') {
+            return $this->ok($this->marketListings());
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only admins may post to The Market.', 403);
+        }
+
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->error('title is required', 422);
+        }
+        $data = $this->marketListings();
+        $listings = $data['listings'];
+        $maxId = 0;
+        foreach ($listings as $l) {
+            $maxId = max($maxId, (int) ($l['id'] ?? 0));
+        }
+        $id = $maxId + 1;
+        $listing = [
+            'id' => $id,
+            'business' => trim((string) ($input['business'] ?? '')) ?: 'The village',
+            'title' => mb_substr($title, 0, 140),
+            'description' => trim((string) ($input['description'] ?? '')),
+            'price' => trim((string) ($input['price'] ?? '')),
+            'url' => trim((string) ($input['url'] ?? '')),
+            'category' => trim((string) ($input['category'] ?? '')) ?: 'general',
+            'created_at' => date('c'),
+        ];
+        $listings[] = $listing;
+        $this->marketSave($listings);
+
+        return $this->ok(['listing' => $listing], 201);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function marketDelete(string $method, int $id,
+        ?array $actor): array
+    {
+        if ($method !== 'DELETE') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only admins may edit The Market.', 403);
+        }
+        $data = $this->marketListings();
+        $kept = array_values(array_filter($data['listings'],
+            static fn (array $l) => (int) ($l['id'] ?? 0) !== $id));
+        if (count($kept) === count($data['listings'])) {
+            return $this->error('Listing not found', 404);
+        }
+        $this->marketSave($kept);
+
+        return $this->ok(['deleted' => true]);
     }
 
     // ------------------------------------------------------------------
@@ -1875,6 +1968,7 @@ final class VillageApi
             'theme' => (string) ($cfg['theme'] ?? 'meadow'),
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => $memberCount,
+            'market' => count($this->marketListings()['listings'] ?? []),
             'guild_count' => count($this->store->guildListings((int) $village['id']))
                 + $this->store->countActiveGuilds((int) $village['id']),
             'construction' => $this->unfinishedConstruction($slug),
@@ -1951,6 +2045,7 @@ final class VillageApi
             [
                 'theme' => (string) $self['theme'],
                 'member_count' => $memberCount,
+                'market' => (int) ($self['market'] ?? 0),
                 'address' => rtrim((string) $this->config->address, '/'),
                 'vitals' => $this->sanitizeVitals($this->vitalsState($slug)),
             ]
@@ -2666,6 +2761,7 @@ final class VillageApi
                 'theme' => (string) ($rep['theme'] ?? 'meadow'),
                 'geo' => ['x' => (int) ($rep['x'] ?? 0), 'y' => (int) ($rep['y'] ?? 0)],
                 'member_count' => (int) ($rep['member_count'] ?? 0),
+                'market' => (int) ($rep['market'] ?? 0),
                 'guild_count' => (int) ($rep['guild_count'] ?? 0),
                 'address' => (string) ($rep['address'] ?? ''),
                 'vitals' => is_array($rep['vitals'] ?? null) ? $rep['vitals'] : null,
@@ -2728,6 +2824,7 @@ final class VillageApi
                 'theme' => (string) ($info['theme'] ?? 'meadow'),
                 'geo' => ['x' => (int) ($geo['x'] ?? 0), 'y' => (int) ($geo['y'] ?? 0)],
                 'member_count' => (int) ($info['member_count'] ?? 0),
+                'market' => (int) ($info['market'] ?? 0),
                 'guild_count' => (int) ($info['guild_count'] ?? 0),
                 'construction' => is_array($info['construction'] ?? null)
                     ? $info['construction'] : [],

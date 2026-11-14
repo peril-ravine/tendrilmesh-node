@@ -1353,6 +1353,47 @@ test('guilds carry rules, a members-only discussion and classifieds', function (
         ->and($guild['classifieds'][0]['title'])->toBe('Exam prep tutoring');
 });
 
+test('the market lists node businesses and opens the market building', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    // Empty market, no admin rights to post.
+    expect(villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, null))['listings'])->toBe([]);
+    $user = villageRegister($kernel, 'Vendor', 'vendor@example.com');
+    $denied = villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Tinctures']), $user['token']);
+    expect($denied->status)->toBe(403);
+
+    // Admin posts a listing — info/atlas report the count.
+    $store->setUserRole((int) $user['user']['id'], 'admin');
+    $post = villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Herbal consultations',
+            'business' => 'Vollmer Wellness', 'price' => '$80/hr',
+            'url' => 'https://example.com/book', 'category' => 'health']),
+        $user['token']);
+    expect($post->status)->toBe(201);
+    $lid = (int) villageBody($post)['listing']['id'];
+
+    $market = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, null));
+    expect($market['listings'])->toHaveCount(1)
+        ->and($market['listings'][0]['title'])->toBe('Herbal consultations');
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    expect((int) $info['market'])->toBe(1);
+
+    // Second listing bumps the count; delete removes it.
+    villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Second']), $user['token']);
+    expect((int) villageBody(villageCall($kernel, 'GET', '/api/village/info',
+        null, null))['market'])->toBe(2);
+    $del = villageCall($kernel, 'DELETE', "/api/village/market/$lid", null,
+        $user['token']);
+    expect($del->status)->toBe(200)
+        ->and(villageBody(villageCall($kernel, 'GET', '/api/village/market',
+            null, null))['listings'])->toHaveCount(1);
+});
+
 test('starving villages lose their lowest-ranked members after a day of want', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
