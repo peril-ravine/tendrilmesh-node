@@ -2048,3 +2048,32 @@ test('roads report their cell count and bridge flag', function () {
         ->and($road['progress'] ?? null)->toBeNumeric()
         ->and((float) $road['progress'])->toBeLessThan(1.0);
 });
+
+test('layout reset clears explored map and construction for admins only', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $slug = 'thevillage-test';
+    $store->kvSet('village_explored_'.$slug, '{"v:0,0":"Home"}');
+    $store->kvSet('village_construct_'.$slug, '{"smithy":{"start":1}}');
+    $store->kvSet('village_vitals_'.$slug, '{"coin":50}');
+
+    // Ordinary user is rejected.
+    $user = villageRegister($kernel, 'Resetter', 'reset@example.com');
+    $denied = villageCall($kernel, 'POST', '/api/village/layout-reset', '{}', $user['token']);
+    expect($denied->status)->toBe(403);
+
+    // Admin without confirmation is rejected.
+    $store->setUserRole((int) $user['user']['id'], 'admin');
+    $unconfirmed = villageCall($kernel, 'POST', '/api/village/layout-reset', '{}', $user['token']);
+    expect($unconfirmed->status)->toBe(422);
+
+    // Confirmed reset clears layout keys, keeps vitals economy.
+    $ok = villageCall($kernel, 'POST', '/api/village/layout-reset',
+        '{"confirm":"reset-layout"}', $user['token']);
+    expect($ok->status)->toBe(200)
+        ->and(villageBody($ok)['reset'])->toBeTrue();
+    expect($store->kvGet('village_explored_'.$slug))->toBe('')
+        ->and($store->kvGet('village_construct_'.$slug))->toBe('')
+        ->and(str_contains((string) $store->kvGet('village_vitals_'.$slug), 'coin'))->toBeTrue();
+});

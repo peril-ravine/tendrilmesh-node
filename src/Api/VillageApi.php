@@ -128,6 +128,7 @@ final class VillageApi
             $rest === 'nodes/harvest' => $this->nodeHarvest($method, $input),
             $rest === 'reset' => $this->resetWorld($method, $input, $actor),
             $rest === 'reseed' => $this->reseedWorld($method, $input, $actor),
+            $rest === 'layout-reset' => $this->layoutReset($method, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
             $rest === 'tavern' => $this->tavern($method, $query),
             $rest === 'tavern-presence' => $this->tavernPresence($method, $query),
@@ -3123,6 +3124,43 @@ final class VillageApi
 
         $this->broadcastVillageUpdate('config', [
             'village' => $this->defaultSlug(), 'reset' => true,
+        ]);
+
+        return $this->ok(['reset' => true, 'cleared' => $cleared]);
+    }
+
+    /**
+     * Village-scoped layout reset — admin only. Clears this village's
+     * cumulative explored map and construction tracking so the next
+     * vitals tick rebuilds building progress from scratch (every
+     * reported structure restarts its build clock; cottage sites are
+     * re-derived from the NPC roster). Membership, config, vitals
+     * economy and the world geomap are untouched — this is the
+     * "regenerate my village" button, not the world reset.
+     */
+    private function layoutReset(string $method, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may reset the village layout.', 403);
+        }
+        if (($input['confirm'] ?? '') !== 'reset-layout') {
+            return $this->error('Confirmation required: send {"confirm":"reset-layout"}', 422);
+        }
+
+        $slug = $this->defaultSlug();
+        $cleared = [];
+        foreach (['village_explored_'.$slug, 'village_construct_'.$slug] as $key) {
+            if ($this->store->kvGet($key) !== null) {
+                $this->store->kvSet($key, '');
+                $cleared[] = $key;
+            }
+        }
+
+        $this->broadcastVillageUpdate('config', [
+            'village' => $slug, 'layout_reset' => true,
         ]);
 
         return $this->ok(['reset' => true, 'cleared' => $cleared]);
