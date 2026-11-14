@@ -985,6 +985,15 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_guild_listings_village ON guild_listings (village_id, status)');
+        // Guild depth: regulations on the guild row, a members-only
+        // discussion thread, and per-guild classifieds riding the
+        // existing listings table.
+        $lcols = array_column(
+            $this->db->query('PRAGMA table_info(guild_listings)')
+                ->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (! in_array('guild_id', $lcols, true)) {
+            $this->db->exec('ALTER TABLE guild_listings ADD COLUMN guild_id INTEGER');
+        }
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_guilds (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -995,6 +1004,22 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+        $gcols = array_column(
+            $this->db->query('PRAGMA table_info(village_guilds)')
+                ->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (! in_array('rules', $gcols, true)) {
+            $this->db->exec('ALTER TABLE village_guilds ADD COLUMN rules TEXT');
+        }
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_guild_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_posts_guild ON village_guild_posts (guild_id, id)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guilds_village ON village_guilds (village_id, status)');
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_guild_members (
@@ -5082,7 +5107,8 @@ final class ContentStore
     }
 
     /** @return array<int, array<string, mixed>> */
-    public function guildListings(int $villageId, ?string $status = 'published'): array
+    public function guildListings(int $villageId, ?string $status = 'published',
+        ?int $guildId = null): array
     {
         $sql = 'SELECT g.*, u.name AS author_name FROM guild_listings g
                 JOIN users u ON u.id = g.author_user_id
@@ -5091,6 +5117,10 @@ final class ContentStore
         if ($status !== null) {
             $sql .= ' AND g.status = :status';
             $params['status'] = $status;
+        }
+        if ($guildId !== null) {
+            $sql .= ' AND g.guild_id = :guild';
+            $params['guild'] = $guildId;
         }
         $sql .= ' ORDER BY g.id DESC';
 
@@ -5104,17 +5134,18 @@ final class ContentStore
     }
 
     /** @return array<string, mixed> */
-    public function createGuildListing(int $villageId, int $authorUserId, string $title, ?string $description, string $kind = 'showcase'): array
+    public function createGuildListing(int $villageId, int $authorUserId, string $title, ?string $description, string $kind = 'showcase', ?int $guildId = null): array
     {
         $this->db->prepare(
-            'INSERT INTO guild_listings (village_id, author_user_id, title, description, kind)
-             VALUES (:v, :u, :title, :description, :kind)'
+            'INSERT INTO guild_listings (village_id, author_user_id, title, description, kind, guild_id)
+             VALUES (:v, :u, :title, :description, :kind, :guild)'
         )->execute([
             'v' => $villageId,
             'u' => $authorUserId,
             'title' => $title,
             'description' => $description,
             'kind' => $kind,
+            'guild' => $guildId,
         ]);
         $id = (int) $this->db->lastInsertId();
 
@@ -5338,10 +5369,76 @@ final class ContentStore
 
     public function disbandGuild(int $guildId): void
     {
+        $this->db->prepare('DELETE FROM village_guild_posts WHERE guild_id = :g')
+            ->execute(['g' => $guildId]);
         $this->db->prepare('DELETE FROM village_guild_members WHERE guild_id = :g')
             ->execute(['g' => $guildId]);
         $this->db->prepare('DELETE FROM village_guilds WHERE id = :id')
             ->execute(['id' => $guildId]);
+    }
+
+    // ------------------------------------------------------------------
+    // Guild rules & discussions — regulations live on the guild row;
+    // the thread is members-only and newest-first.
+    // ------------------------------------------------------------------
+
+    /** Regulations/charter text, edited by founders and officers. */
+    public function setGuildRules(int $guildId, string $rules): void
+    {
+        $this->db->prepare('UPDATE village_guilds SET rules = :r WHERE id = :id')
+            ->execute(['r' => $rules === '' ? null : $rules, 'id' => $guildId]);
+    }
+
+    /**
+     * Discussion thread for a guild, newest first.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function guildPosts(int $guildId, int $limit = 50): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT p.*, u.name AS user_name FROM village_guild_posts p
+             JOIN users u ON u.id = p.user_id
+             WHERE p.guild_id = :g ORDER BY p.id DESC LIMIT :lim'
+        );
+        $stmt->bindValue('g', $guildId, PDO::PARAM_INT);
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return array_map(
+            fn (array $row) => $this->formatVillageRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed> */
+    public function createGuildPost(int $guildId, int $userId, string $body): array
+    {
+        $this->db->prepare(
+            'INSERT INTO village_guild_posts (guild_id, user_id, body)
+             VALUES (:g, :u, :body)'
+        )->execute(['g' => $guildId, 'u' => $userId, 'body' => $body]);
+        $id = (int) $this->db->lastInsertId();
+        $stmt = $this->db->prepare('SELECT * FROM village_guild_posts WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<string, mixed>|null */
+    public function guildPostById(int $postId): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM village_guild_posts WHERE id = :id');
+        $stmt->execute(['id' => $postId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($row) ? $this->formatVillageRow($row) : null;
+    }
+
+    public function deleteGuildPost(int $postId): void
+    {
+        $this->db->prepare('DELETE FROM village_guild_posts WHERE id = :id')
+            ->execute(['id' => $postId]);
     }
 
     /** Disband a forming guild that can no longer reach two members. */

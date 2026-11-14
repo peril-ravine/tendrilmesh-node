@@ -1265,6 +1265,94 @@ test('guilds form by consent: propose, accept, activate; decline disbands', func
     expect(collect($list['guilds'])->firstWhere('id', $guild2))->toBeNull();
 });
 
+test('guilds carry rules, a members-only discussion and classifieds', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    $a = villageRegister($kernel, 'Alice', 'alice@example.com');
+    $b = villageRegister($kernel, 'Bob', 'bob@example.com');
+    $c = villageRegister($kernel, 'Cid', 'cid@example.com');
+    $d = villageRegister($kernel, 'Dee', 'dee@example.com');
+    foreach ([$a, $b, $c, $d] as $u) {
+        $store->joinVillage($vId, (int) $u['user']['id']);
+    }
+    $propose = villageCall($kernel, 'POST', '/api/village/guilds',
+        json_encode(['name' => 'College', 'invitee_id' => (int) $b['user']['id']]),
+        $a['token']);
+    $guildId = (int) villageBody($propose)['guild']['id'];
+    villageCall($kernel, 'POST', "/api/village/guilds/$guildId/accept", '{}', $b['token']);
+
+    // Rules: officers edit, plain members cannot. Cid isn't a member.
+    $denyRules = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/rules",
+        json_encode(['rules' => 'Be kind.']), $b['token']);
+    expect($denyRules->status)->toBe(403);
+    $denyRules2 = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/rules",
+        json_encode(['rules' => 'Be kind.']), $c['token']);
+    expect($denyRules2->status)->toBe(403);
+    $rules = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/rules",
+        json_encode(['rules' => 'Code of conduct: be kind.']), $a['token']);
+    expect($rules->status)->toBe(200)
+        ->and(villageBody($rules)['rules'])->toBe('Code of conduct: be kind.');
+
+    // Discussion: members post and read; outsiders are refused.
+    $denyPost = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/posts",
+        json_encode(['body' => 'hello?']), $c['token']);
+    expect($denyPost->status)->toBe(403);
+    $post = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/posts",
+        json_encode(['body' => 'First general meeting Friday.']), $b['token']);
+    expect($post->status)->toBe(201);
+    $postId = (int) villageBody($post)['post']['id'];
+    $thread = villageBody(villageCall($kernel, 'GET',
+        "/api/village/guilds/$guildId/posts", null, $a['token']));
+    expect($thread['posts'])->toHaveCount(1)
+        ->and($thread['posts'][0]['user_name'])->toBe('Bob');
+
+    // Delete: officers moderate any post; plain members only their
+    // own. Cid joins as a plain member for the 403 case.
+    villageCall($kernel, 'POST', "/api/village/guilds/$guildId/invite",
+        json_encode(['user_id' => (int) $c['user']['id']]), $a['token']);
+    villageCall($kernel, 'POST', "/api/village/guilds/$guildId/accept", '{}', $c['token']);
+    $officerDel = villageCall($kernel, 'DELETE',
+        "/api/village/guilds/$guildId/posts/$postId", null, $a['token']);
+    expect($officerDel->status)->toBe(200);
+    $post2 = villageCall($kernel, 'POST', "/api/village/guilds/$guildId/posts",
+        json_encode(['body' => 'Second post.']), $b['token']);
+    $post2Id = (int) villageBody($post2)['post']['id'];
+    $denyDel = villageCall($kernel, 'DELETE',
+        "/api/village/guilds/$guildId/posts/$post2Id", null, $c['token']);
+    expect($denyDel->status)->toBe(403);
+    $del = villageCall($kernel, 'DELETE',
+        "/api/village/guilds/$guildId/posts/$post2Id", null, $b['token']);
+    expect($del->status)->toBe(200);
+
+    // The guilds payload embeds rules, posts and classifieds; the
+    // viewer's role rides along.
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/guilds', null, $a['token']));
+    $guild = collect($list['guilds'])->firstWhere('id', $guildId);
+    expect($guild['rules'])->toBe('Code of conduct: be kind.')
+        ->and($guild['my_role'])->toBe('founder')
+        ->and($guild['posts'])->toBeEmpty();
+    $listD = villageBody(villageCall($kernel, 'GET', '/api/village/guilds', null, $d['token']));
+    expect(collect($listD['guilds'])->firstWhere('id', $guildId)['my_role'])->toBeNull();
+
+    // Classifieds: members post via the listings endpoint with a
+    // `guild` param; the kind is forced to 'classified'.
+    $denyClass = villageCall($kernel, 'POST', '/api/village/guild',
+        json_encode(['title' => 'Sell elixirs', 'guild' => $guildId]), $d['token']);
+    expect($denyClass->status)->toBe(403);
+    $class = villageCall($kernel, 'POST', '/api/village/guild',
+        json_encode(['title' => 'Exam prep tutoring', 'description' => 'Saturdays',
+            'guild' => $guildId]), $b['token']);
+    expect($class->status)->toBe(201)
+        ->and(villageBody($class)['listing']['kind'])->toBe('classified')
+        ->and((int) villageBody($class)['listing']['guild_id'])->toBe($guildId);
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/guilds', null, null));
+    $guild = collect($list['guilds'])->firstWhere('id', $guildId);
+    expect($guild['classifieds'])->toHaveCount(1)
+        ->and($guild['classifieds'][0]['title'])->toBe('Exam prep tutoring');
+});
+
 test('starving villages lose their lowest-ranked members after a day of want', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);

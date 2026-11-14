@@ -103,7 +103,8 @@ final class VillageApi
             $rest === 'guilds' => $this->guilds($method, $query, $input, $actor),
             $rest === 'guild-fund' => $this->guildFund($method, $query, $input, $actor),
             $rest === 'guild-quest' => $this->guildQuest($method, $query, $input, $actor),
-            preg_match('#^guilds/(\d+)/(accept|decline|invite|leave)$#', $rest, $m) === 1 => $this->guildAction($method, (int) $m[1], $m[2], $query, $input, $actor),
+            preg_match('#^guilds/(\d+)/posts(?:/(\d+))?$#', $rest, $m) === 1 => $this->guildPosts($method, (int) $m[1], ($m[2] ?? '') !== '' ? (int) $m[2] : null, $query, $input, $actor),
+            preg_match('#^guilds/(\d+)/(accept|decline|invite|leave|rules)$#', $rest, $m) === 1 => $this->guildAction($method, (int) $m[1], $m[2], $query, $input, $actor),
             $rest === 'vouches' || $rest === 'vouch' => $this->vouches($method, $rest, $query, $input, $actor),
             $rest === 'presence' => $this->presence($method, $query, $input, $actor),
             $rest === 'config' => $this->config($method, $query, $input, $actor),
@@ -843,10 +844,29 @@ final class VillageApi
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
         }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
 
-        $gate = $this->requireRole($actor, $villageId, 'denizen', 'The guild hall is for denizens and above.');
-        if ($gate !== null) {
-            return $gate;
+        // A `guild` param files the listing as that guild's classified —
+        // joined members only, and it skips the denizen gate since a
+        // guild is its own commons.
+        $guildId = (int) ($input['guild'] ?? 0);
+        $guild = null;
+        if ($guildId > 0) {
+            $guild = $this->store->guildById($guildId);
+            if ($guild === null
+                || (int) $guild['village_id'] !== $villageId) {
+                return $this->error('Guild not found', 404);
+            }
+            if ($this->store->guildRole($guildId, (int) $actor['user_id']) === null) {
+                return $this->error('Only guild members may post classifieds.', 403);
+            }
+        } else {
+            $gate = $this->requireRole($actor, $villageId, 'denizen', 'The guild hall is for denizens and above.');
+            if ($gate !== null) {
+                return $gate;
+            }
         }
 
         $title = trim((string) ($input['title'] ?? ''));
@@ -859,7 +879,10 @@ final class VillageApi
             (int) $actor['user_id'],
             $title,
             isset($input['description']) ? (string) $input['description'] : null,
-            trim((string) ($input['kind'] ?? 'showcase')) ?: 'showcase',
+            $guild !== null
+                ? 'classified'
+                : (trim((string) ($input['kind'] ?? 'showcase')) ?: 'showcase'),
+            $guild !== null ? $guildId : null,
         );
         $this->awardRep($villageId, (int) $actor['user_id'], self::REP_GUILD);
         $this->broadcastVillageUpdate('guild', ['village' => $village['slug'], 'listing' => $listing]);
@@ -883,9 +906,25 @@ final class VillageApi
         $villageId = (int) $village['id'];
 
         if ($method === 'GET') {
+            $guilds = $this->store->villageGuilds($villageId);
+            // Enrich each guild: the viewer's role, the members-only
+            // discussion thread, and the guild's classifieds.
+            $myId = $actor['user_id'] ?? null;
+            foreach ($guilds as &$g) {
+                $gid = (int) $g['id'];
+                $role = $myId !== null
+                    ? $this->store->guildRole($gid, (int) $myId) : null;
+                $g['my_role'] = $role;
+                $g['posts'] = $role !== null
+                    ? $this->store->guildPosts($gid) : [];
+                $g['classifieds'] = $this->store->guildListings(
+                    $villageId, 'published', $gid);
+            }
+            unset($g);
+
             return $this->ok([
                 'village' => $village['slug'],
-                'guilds' => $this->store->villageGuilds($villageId),
+                'guilds' => $guilds,
                 'invitations' => $actor !== null && $actor['user_id'] !== null
                     ? $this->store->guildsInvitingUser($villageId, (int) $actor['user_id'])
                     : [],
@@ -990,9 +1029,82 @@ final class VillageApi
                 $this->broadcastVillageUpdate('guild', ['village' => $slug, 'guild_id' => $guildId]);
 
                 return $this->ok(['left' => true]);
+
+            case 'rules':
+                $role = $this->store->guildRole($guildId, $userId);
+                if ($role !== 'founder' && $role !== 'officer') {
+                    return $this->error('Only guild founders and officers may edit the rules.', 403);
+                }
+                $this->store->setGuildRules($guildId,
+                    trim((string) ($input['rules'] ?? '')));
+                $this->broadcastVillageUpdate('guild', ['village' => $slug, 'guild_id' => $guildId]);
+
+                return $this->ok(['rules' => $this->store->guildById($guildId)['rules'] ?? null]);
         }
 
         return $this->error('Unknown guild action', 404);
+    }
+
+    /**
+     * Guild discussion thread — members-only. GET lists the thread,
+     * POST appends, DELETE {postId} removes own posts (officers may
+     * remove any).
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function guildPosts(string $method, int $guildId, ?int $postId,
+        array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $guild = $this->store->guildById($guildId);
+        if ($guild === null
+            || (int) $guild['village_id'] !== (int) $village['id']) {
+            return $this->error('Guild not found', 404);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $userId = (int) $actor['user_id'];
+        $role = $this->store->guildRole($guildId, $userId);
+        if ($role === null) {
+            return $this->error('Only guild members may read the discussion.', 403);
+        }
+
+        if ($method === 'GET') {
+            return $this->ok(['posts' => $this->store->guildPosts($guildId)]);
+        }
+        if ($method === 'POST' && $postId === null) {
+            $body = trim((string) ($input['body'] ?? ''));
+            if ($body === '') {
+                return $this->error('body is required', 422);
+            }
+            $post = $this->store->createGuildPost($guildId, $userId,
+                mb_substr($body, 0, 2000));
+            $this->broadcastVillageUpdate('guild',
+                ['village' => $village['slug'], 'guild_id' => $guildId]);
+
+            return $this->ok(['post' => $post], 201);
+        }
+        if ($method === 'DELETE' && $postId !== null) {
+            $post = $this->store->guildPostById($postId);
+            if ($post === null || (int) $post['guild_id'] !== $guildId) {
+                return $this->error('Post not found', 404);
+            }
+            $officer = $role === 'founder' || $role === 'officer';
+            if (! $officer && (int) $post['user_id'] !== $userId) {
+                return $this->error('Only the author or an officer may delete', 403);
+            }
+            $this->store->deleteGuildPost($postId);
+            $this->broadcastVillageUpdate('guild',
+                ['village' => $village['slug'], 'guild_id' => $guildId]);
+
+            return $this->ok(['deleted' => true]);
+        }
+
+        return $this->error('Method not allowed', 405);
     }
 
     // ------------------------------------------------------------------
