@@ -3565,6 +3565,9 @@ final class VillageApi
             // report them.
             $state['lumber'] = (float) ($state['lumber'] ?? 0.0);
             $state['stone'] = (float) ($state['stone'] ?? 0.0);
+            $state['ore'] = (float) ($state['ore'] ?? 0.0);
+            $state['fiber'] = (float) ($state['fiber'] ?? 0.0);
+            $state['grain'] = (float) ($state['grain'] ?? 0.0);
             $state['extractable'] = $this->accessibleNodes($slug);
             $state['construction'] = $construction;
             $state['npcs'] = $npcPop;
@@ -3576,18 +3579,21 @@ final class VillageApi
             $state['tents'] = min(12, max(0, $npcPop - $cottages));
             $unfinished = array_filter($construction,
                 static fn (array $c) => empty($c['done']));
-            $nodes = $state['extractable'] ?? ['lumber' => 0, 'stone' => 0];
-            // The worker crew splits between the woodlots and the
-            // quarries — spare hands roll to whichever has ground.
-            $fellCrew = (int) ceil(((int) ($state['workers'] ?? 3)) / 2);
+            $nodes = $state['extractable'] ?? [];
+            // The worker crew splits between the diggings — spare
+            // hands roll to whichever ground the roster reaches.
+            $crew = (int) ($state['workers'] ?? 3);
+            $share = fn (string $k) => (int) round(
+                $crew * (self::NODE_LABOR_SHARE[$k] ?? 0)
+                / max(0.01, array_sum(self::NODE_LABOR_SHARE)));
             $state['work'] = [
                 'scouting' => (int) ($state['explorers'] ?? 1),
                 'tending' => 2,
-                'felling' => min($fellCrew, (int) ($nodes['lumber'] ?? 0)),
-                'quarrying' => min(
-                    (int) ($state['workers'] ?? 3) - $fellCrew
-                        + max(0, $fellCrew - (int) ($nodes['lumber'] ?? 0)),
-                    (int) ($nodes['stone'] ?? 0)),
+                'felling' => min($share('lumber'), (int) ($nodes['lumber'] ?? 0)),
+                'quarrying' => min($share('stone'), (int) ($nodes['stone'] ?? 0)),
+                'mining' => min($share('ore'), (int) ($nodes['ore'] ?? 0)),
+                'gathering' => min($share('fiber') + $share('grain'),
+                    (int) ($nodes['fiber'] ?? 0) + (int) ($nodes['grain'] ?? 0)),
                 'building' => count($unfinished),
             ];
             $state['population'] = $m + $npcPop;
@@ -3699,7 +3705,7 @@ final class VillageApi
         }
         $out = [];
         foreach (['food', 'water', 'shelter', 'coin', 'morale',
-            'lumber', 'stone'] as $k) {
+            'lumber', 'stone', 'ore', 'fiber', 'grain'] as $k) {
             if (isset($raw[$k]) && is_numeric($raw[$k])) {
                 $out[$k] = round(max(0.0, min(100.0, (float) $raw[$k])), 1);
             }
@@ -3873,6 +3879,7 @@ final class VillageApi
                 'food' => 60.0, 'water' => 70.0, 'shelter' => 60.0,
                 'coin' => 20.0, 'morale' => 55.0, 'bonusShelter' => 0,
                 'lumber' => 0.0, 'stone' => 0.0,
+                'ore' => 0.0, 'fiber' => 0.0, 'grain' => 0.0,
                 'autopilot' => true, 'autoTrade' => true, 'autoAid' => true,
                 'lastTick' => time(),
             ];
@@ -3945,16 +3952,47 @@ final class VillageApi
 
     private const NODE_CAP = 100.0;
 
-    /** Stock regeneration per hour by kind — quarry faces run deep. */
-    private const NODE_REGEN = ['lumber' => 0.15, 'stone' => 0.30];
+    /** Stock regeneration per hour by kind — worked-out ground
+     *  recovers at its own pace: grain and fiber bounce back fast,
+     *  quarry faces and ore seams run deep. */
+    private const NODE_REGEN = [
+        'lumber' => 0.15, 'stone' => 0.30, 'ore' => 0.20,
+        'fiber' => 0.35, 'grain' => 0.60,
+    ];
+
+    /** Share of the worker crew's labour devoted to each node kind —
+     *  the crew splits across woodlots, quarries, mines and fields. */
+    private const NODE_LABOR_SHARE = [
+        'lumber' => 0.40, 'stone' => 0.22, 'ore' => 0.16,
+        'fiber' => 0.12, 'grain' => 0.10,
+    ];
 
     /** Furthest atlas-cell distance a village can work without roads. */
     private const NODE_RADIUS = 5;
 
     /**
+     * Terrain → resource kind. Forest yields lumber, hills stone,
+     * mountains ore, marshes fiber and — only on generated ground —
+     * meadows grain (off-map cells read as meadow but aren't real
+     * farmland). Shared by the node catalog and debit validation so
+     * both agree on what a cell yields.
+     */
+    private function nodeKindFor(string $terrain, bool $generated): ?string
+    {
+        return match (true) {
+            $terrain === 'forest' => 'lumber',
+            $terrain === 'hill' => 'stone',
+            $terrain === 'mountain' => 'ore',
+            $terrain === 'marsh' => 'fiber',
+            $terrain === 'meadow' && $generated => 'grain',
+            default => null,
+        };
+    }
+
+    /**
      * Deterministic node catalog around an atlas cell: every
-     * forest/hill/mountain cell out to [radius] is a potential
-     * woodlot or quarry, nearest first.
+     * resource-bearing cell out to [radius] is a potential node,
+     * nearest first.
      *
      * @return array<int, array{cell: string, kind: string, dist: int}>
      */
@@ -3968,8 +4006,8 @@ final class VillageApi
                     continue; // the village cell itself
                 }
                 $t = $world->terrainAt($gx + $dx, $gy + $dy);
-                $kind = $t === 'forest' ? 'lumber'
-                    : (in_array($t, ['hill', 'mountain'], true) ? 'stone' : null);
+                $kind = $this->nodeKindFor($t,
+                    $world->hasCell($gx + $dx, $gy + $dy));
                 if ($kind === null) {
                     continue;
                 }
@@ -3992,7 +4030,7 @@ final class VillageApi
         $gx = (int) ($cfg['geo_x'] ?? 0);
         $gy = (int) ($cfg['geo_y'] ?? 0);
         $explored = $this->exploredSet($slug);
-        $out = ['lumber' => 0, 'stone' => 0];
+        $out = array_fill_keys(array_keys(self::NODE_REGEN), 0);
         foreach ($this->resourceNodeCatalog($gx, $gy) as $n) {
             // The home ring is common knowledge; farther ground must
             // be charted on the village's explored map first.
@@ -4062,11 +4100,12 @@ final class VillageApi
      * than asked, or nothing.
      *
      * @param  array<int, array{cell: string, kind: string, amount: float}>  $debits
+     * @return array<string, float> kind => amount actually drawn
      */
-    private function applyNodeHarvest(array $debits): float
+    private function applyNodeHarvest(array $debits): array
     {
         if ($debits === []) {
-            return 0.0;
+            return [];
         }
         if (! $this->isHub() && $this->control !== null) {
             $hub = $this->config->villageHubUrl;
@@ -4075,13 +4114,15 @@ final class VillageApi
                     rtrim((string) $hub, '/').'/api/village/nodes/harvest',
                     ['debits' => $debits]);
 
-                return (float) ($data['drawn'] ?? 0.0);
+                $byKind = $data['by_kind'] ?? null;
+
+                return is_array($byKind) ? $byKind : [];
             } catch (\Throwable) {
-                return 0.0; // hub unreachable — crews stay home
+                return []; // hub unreachable — crews stay home
             }
         }
 
-        return $this->applyNodeDebits($debits)['drawn'];
+        return $this->applyNodeDebits($debits)['by_kind'];
     }
 
     /**
@@ -4091,7 +4132,7 @@ final class VillageApi
      * the kind its biome actually provides.
      *
      * @param  array<int, array{cell: string, kind: string, amount: float}>  $debits
-     * @return array{drawn: float, nodes: array<string, float>}
+     * @return array{drawn: float, nodes: array<string, float>, by_kind: array<string, float>}
      */
     private function applyNodeDebits(array $debits): array
     {
@@ -4102,13 +4143,14 @@ final class VillageApi
         $now = time();
         $drawn = 0.0;
         $out = [];
+        $byKind = [];
         $grew = false;
         foreach ($debits as $d) {
             $cell = (string) ($d['cell'] ?? '');
             $kind = (string) ($d['kind'] ?? '');
             $amount = min(200.0, (float) ($d['amount'] ?? 0));
             if ($cell === '' || $amount <= 0
-                || ! in_array($kind, ['lumber', 'stone'], true)) {
+                || ! isset(self::NODE_REGEN[$kind])) {
                 continue;
             }
             // Validate the claim against terrain: the cell must exist
@@ -4119,9 +4161,8 @@ final class VillageApi
                 $world->ensureCoverage($cx, $cy, 1);
                 $grew = true;
             }
-            $terrain = $world->terrainAt($cx, $cy);
-            $realKind = $terrain === 'forest' ? 'lumber'
-                : (in_array($terrain, ['hill', 'mountain'], true) ? 'stone' : null);
+            $realKind = $this->nodeKindFor(
+                $world->terrainAt($cx, $cy), $world->hasCell($cx, $cy));
             if ($realKind !== $kind) {
                 continue;
             }
@@ -4140,13 +4181,16 @@ final class VillageApi
             $reg[$cell] = $entry;
             $drawn += $take;
             $out[$cell] = ($out[$cell] ?? 0.0) + $take;
+            $byKind[$kind] = ($byKind[$kind] ?? 0.0) + $take;
         }
         if ($drawn > 0 || $grew) {
             $this->store->kvSet('world_resources',
                 json_encode(['nodes' => $reg]));
         }
 
-        return ['drawn' => round($drawn, 3), 'nodes' => $out];
+        return ['drawn' => round($drawn, 3), 'nodes' => $out,
+            'by_kind' => array_map(
+                static fn (float $v) => round($v, 3), $byKind)];
     }
 
     /**
@@ -4277,7 +4321,8 @@ final class VillageApi
             json_encode(array_values(array_keys($seenSet + $new))));
         $counts = array_count_values($new);
         $parts = [];
-        foreach (['lumber' => 'woodlots', 'stone' => 'quarries'] as $k => $label) {
+        foreach (['lumber' => 'woodlots', 'stone' => 'quarries',
+            'ore' => 'mines', 'fiber' => 'reedbeds', 'grain' => 'fields'] as $k => $label) {
             $c = $counts[$k] ?? 0;
             if ($c > 0) {
                 $parts[] = $c.' '.$label;
@@ -4426,22 +4471,50 @@ final class VillageApi
             ((float) ($state['morale'] ?? 55)) - $moraleRate * $hours)), 2);
 
         // Materials come from resource nodes, not the market: crews
-        // work woodlots and quarries the village can reach — the home
-        // ring at full rate, explored ground farther out at a haul
-        // discount — and the hub debits real stock, so worked-out
-        // nodes yield less until they regenerate.
-        // Workers are the resource crew — they fell timber and break
-        // stone at the woodlots and quarries. Four hands fill a full
-        // crew's output.
+        // work the ground the village can reach — the home ring at
+        // full rate, explored ground farther out at a haul discount —
+        // and the hub debits real stock, so worked-out nodes yield
+        // less until they regenerate. The crew splits across kinds:
+        // timber, stone, ore, fiber and grain each get a share.
         $labor = min(1.0, ((float) ($state['workers'] ?? 3)) / 4.0);
-        $lumberDebits = $this->planNodeHarvest($slug, 'lumber', $labor, $hours);
-        $stoneDebits = $this->planNodeHarvest($slug, 'stone', $labor, $hours);
-        $state['lumber'] = min(100.0, round($state['lumber']
-            + $this->applyNodeHarvest($lumberDebits), 2));
-        $state['stone'] = min(100.0, round($state['stone']
-            + $this->applyNodeHarvest($stoneDebits), 2));
-        $this->maybeExpeditionNews($slug,
-            array_merge($lumberDebits, $stoneDebits));
+        $debits = [];
+        foreach (self::NODE_LABOR_SHARE as $kind => $share) {
+            $debits = array_merge($debits,
+                $this->planNodeHarvest($slug, $kind, $labor * $share, $hours));
+        }
+        $drawn = $this->applyNodeHarvest($debits);
+        foreach ($drawn as $kind => $amount) {
+            $state[$kind] = min(100.0, round(
+                ((float) ($state[$kind] ?? 0.0)) + $amount, 2));
+        }
+        $this->maybeExpeditionNews($slug, $debits);
+
+        // Stockpile conversions — raw materials become village
+        // provisions when the right workshop or season applies.
+        // Smithy fires run on ore: a finished smithy turns ore into
+        // coin while the seam holds out. Grain feeds the granary;
+        // fiber keeps the tent camp warm and the roofs tight.
+        if ($has('smithy') && ((float) ($state['ore'] ?? 0)) > 0) {
+            $melt = min((float) $state['ore'], 1.2 * $hours);
+            $state['ore'] = round((float) $state['ore'] - $melt, 2);
+            $state['coin'] = round(min(100.0,
+                (float) $state['coin'] + $melt * 2.5), 2);
+        }
+        $grain = (float) ($state['grain'] ?? 0);
+        if ($grain > 0) {
+            $milled = min($grain, 3.0 * $hours);
+            $state['grain'] = round($grain - $milled, 2);
+            $state['food'] = round(min(100.0,
+                (float) $state['food'] + $milled * 0.9), 2);
+        }
+        $fiber = (float) ($state['fiber'] ?? 0);
+        if ($fiber > 0) {
+            $state['fiber'] = round(max(0.0, $fiber - 0.4 * $hours), 2);
+            $state['shelter'] = round(min(100.0,
+                (float) $state['shelter'] + 0.15 * $hours), 2);
+            $state['morale'] = round(min(100.0,
+                (float) $state['morale'] + 0.10 * $hours), 2);
+        }
 
         // Autopilot: once per tick, spend coin on the neediest vital.
         // Picks the cheapest action that addresses the lowest stat.

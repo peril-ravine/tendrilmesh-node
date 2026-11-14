@@ -1489,48 +1489,56 @@ test('village extracts lumber and stone from nearby terrain', function () {
     $gx = (int) $info['geo']['x'];
     $gy = (int) $info['geo']['y'];
 
-    // Expected extractable cells, computed the same way the backend does.
+    // Expected extractable counts per kind, computed the same way
+    // the catalog does: forest→lumber, hill→stone, mountain→ore,
+    // marsh→fiber, generated meadow→grain.
     $world = new WorldMap($store);
-    $wantLumber = 0;
-    $wantStone = 0;
+    $want = ['lumber' => 0, 'stone' => 0, 'ore' => 0,
+        'fiber' => 0, 'grain' => 0];
     for ($dy = -2; $dy <= 2; $dy++) {
         for ($dx = -2; $dx <= 2; $dx++) {
             if ($dx === 0 && $dy === 0) {
                 continue;
             }
-            $t = $world->terrainAt($gx + $dx, $gy + $dy);
-            if ($t === 'forest') {
-                $wantLumber++;
-            } elseif ($t === 'hill' || $t === 'mountain') {
-                $wantStone++;
+            $x = $gx + $dx;
+            $y = $gy + $dy;
+            $kind = match ($world->terrainAt($x, $y)) {
+                'forest' => 'lumber',
+                'hill' => 'stone',
+                'mountain' => 'ore',
+                'marsh' => 'fiber',
+                'meadow' => $world->hasCell($x, $y) ? 'grain' : null,
+                default => null,
+            };
+            if ($kind !== null) {
+                $want[$kind]++;
             }
         }
     }
 
     $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
         null, null, ['buildings' => 'tavern']));
-    expect($v['extractable']['lumber'])->toBe($wantLumber)
-        ->and($v['extractable']['stone'])->toBe($wantStone)
-        ->and($v)->toHaveKeys(['lumber', 'stone']);
+    foreach ($want as $kind => $count) {
+        expect($v['extractable'][$kind])->toBe($count);
+    }
+    expect($v)->toHaveKeys(['lumber', 'stone', 'ore', 'fiber', 'grain']);
 
     // A stale tick stocks materials only where the land provides.
     $store->kvSet('village_vitals_'.$slug, json_encode([
         'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0,
         'coin' => 30.0, 'morale' => 60.0, 'bonusShelter' => 0,
-        'lumber' => 0.0, 'stone' => 0.0,
+        'lumber' => 0.0, 'stone' => 0.0, 'ore' => 0.0,
+        'fiber' => 0.0, 'grain' => 0.0,
         'lastTick' => time() - 7200,
     ]));
     $v2 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
         null, null, ['buildings' => 'tavern']));
-    if ($wantLumber > 0) {
-        expect((float) $v2['lumber'])->toBeGreaterThan(0.0);
-    } else {
-        expect((float) $v2['lumber'])->toBe(0.0);
-    }
-    if ($wantStone > 0) {
-        expect((float) $v2['stone'])->toBeGreaterThan(0.0);
-    } else {
-        expect((float) $v2['stone'])->toBe(0.0);
+    foreach ($want as $kind => $count) {
+        if ($count > 0) {
+            expect((float) $v2[$kind])->toBeGreaterThan(0.0);
+        } else {
+            expect((float) $v2[$kind])->toBe(0.0);
+        }
     }
 });
 
@@ -1579,14 +1587,18 @@ test('resource nodes deplete against hub stock and regenerate', function () {
                     continue;
                 }
                 $t = $world->terrainAt($gx + $dx, $gy + $dy);
-                if ($t === 'forest') {
+                $k = match ($t) {
+                    'forest' => 'lumber',
+                    'hill' => 'stone',
+                    'mountain' => 'ore',
+                    'marsh' => 'fiber',
+                    'meadow' => $world->hasCell($gx + $dx, $gy + $dy)
+                        ? 'grain' : null,
+                    default => null,
+                };
+                if ($k !== null) {
                     $cell = ($gx + $dx).','.($gy + $dy);
-                    $kind = 'lumber';
-                    break;
-                }
-                if ($t === 'hill' || $t === 'mountain') {
-                    $cell = ($gx + $dx).','.($gy + $dy);
-                    $kind = 'stone';
+                    $kind = $k;
                     break;
                 }
             }
@@ -1640,8 +1652,14 @@ test('nodes endpoint lists catalog with eligibility and stock', function () {
     $world = new WorldMap($store);
     foreach ($res['nodes'] as $n) {
         $t = $world->terrainAt((int) $n['x'], (int) $n['y']);
-        $real = $t === 'forest' ? 'lumber'
-            : (in_array($t, ['hill', 'mountain'], true) ? 'stone' : null);
+        $real = match (true) {
+            $t === 'forest' => 'lumber',
+            $t === 'hill' => 'stone',
+            $t === 'mountain' => 'ore',
+            $t === 'marsh' => 'fiber',
+            $t === 'meadow' && $world->hasCell((int) $n['x'], (int) $n['y']) => 'grain',
+            default => null,
+        };
         expect($n['kind'])->toBe($real)
             ->and($n['dist'])->toBeLessThanOrEqual(5)
             ->and((float) $n['stock'])->toBe(100.0);

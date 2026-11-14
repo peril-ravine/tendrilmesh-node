@@ -107,6 +107,12 @@ class WorldMap
         return $this->cells()[$gx.','.$gy] ?? 'meadow';
     }
 
+    /** True when the cell is inside generated terrain (not off-map). */
+    public function hasCell(int $gx, int $gy): bool
+    {
+        return isset($this->cells()[$gx.','.$gy]);
+    }
+
     /**
      * Grow the map so atlas cell (gx, gy) plus [margin] cells around it
      * are covered by terrain. Existing cells are never rewritten —
