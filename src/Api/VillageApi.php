@@ -3768,7 +3768,11 @@ final class VillageApi
                 }
             }
             $cottages = $homes + $doneCottages;
-            $state = $this->tickVitals($slug, $vid, $m, $built, $npcPop, $cottages);
+            // One explored-map decode serves the vitals tick and the
+            // extractable report — the payload can hold thousands of
+            // cells, so don't parse it twice per read.
+            $explored = $this->exploredSet($slug);
+            $state = $this->tickVitals($slug, $vid, $m, $built, $npcPop, $cottages, $explored);
             // Materials + what the surrounding land can yield —
             // computed fresh per read so zero-elapsed ticks still
             // report them.
@@ -3777,7 +3781,7 @@ final class VillageApi
             $state['ore'] = (float) ($state['ore'] ?? 0.0);
             $state['fiber'] = (float) ($state['fiber'] ?? 0.0);
             $state['grain'] = (float) ($state['grain'] ?? 0.0);
-            $state['extractable'] = $this->accessibleNodes($slug);
+            $state['extractable'] = $this->accessibleNodes($slug, $explored);
             $state['construction'] = $construction;
             $state['npcs'] = $npcPop;
             $state['npc_roles'] = $this->npcStaffing($npcPop, $state);
@@ -4233,12 +4237,12 @@ final class VillageApi
     }
 
     /** Harvest-eligible node counts per kind — what `extractable` reports. */
-    private function accessibleNodes(string $slug): array
+    private function accessibleNodes(string $slug, ?array $explored = null): array
     {
         $cfg = $this->villageConfig($slug);
         $gx = (int) ($cfg['geo_x'] ?? 0);
         $gy = (int) ($cfg['geo_y'] ?? 0);
-        $explored = $this->exploredSet($slug);
+        $explored ??= $this->exploredSet($slug);
         $out = array_fill_keys(array_keys(self::NODE_REGEN), 0);
         foreach ($this->resourceNodeCatalog($gx, $gy) as $n) {
             // The home ring is common knowledge; farther ground must
@@ -4260,16 +4264,21 @@ final class VillageApi
      * orders for the hub (or local registry on the hub itself).
      *
      * @param  array<int, array{cell: string, kind: string, dist: int}>|null  $catalog
+     * @param  array<string, bool>|null  $explored
      * @return array<int, array{cell: string, kind: string, amount: float}>
      */
-    private function planNodeHarvest(string $slug, string $kind, float $labor, float $hours, ?array $catalog = null): array
+    private function planNodeHarvest(string $slug, string $kind, float $labor, float $hours, ?array $catalog = null, ?array $explored = null): array
     {
-        $cfg = $this->villageConfig($slug);
-        $gx = (int) ($cfg['geo_x'] ?? 0);
-        $gy = (int) ($cfg['geo_y'] ?? 0);
-        $explored = $this->exploredSet($slug);
+        // Geo coords are only needed to build a catalog from scratch —
+        // skip the config read when the caller already scanned.
+        if ($catalog === null) {
+            $cfg = $this->villageConfig($slug);
+            $catalog = $this->resourceNodeCatalog(
+                (int) ($cfg['geo_x'] ?? 0), (int) ($cfg['geo_y'] ?? 0));
+        }
+        $explored ??= $this->exploredSet($slug);
         $nodes = [];
-        foreach ($catalog ?? $this->resourceNodeCatalog($gx, $gy) as $n) {
+        foreach ($catalog as $n) {
             if ($n['kind'] !== $kind) {
                 continue;
             }
@@ -4605,7 +4614,7 @@ final class VillageApi
     }
 
     /** Advance vitals by elapsed time and persist. Returns the state. */
-    private function tickVitals(string $slug, int $vid, int $members, array $buildings, int $npcPop = 0, ?int $cottages = null): array
+    private function tickVitals(string $slug, int $vid, int $members, array $buildings, int $npcPop = 0, ?int $cottages = null, ?array $explored = null): array
     {
         $state = $this->vitalsState($slug);
         // Unhosted villages don't simulate — no decay, no production,
@@ -4692,11 +4701,14 @@ final class VillageApi
         $vcfg = $this->villageConfig($slug);
         $catalog = $this->resourceNodeCatalog(
             (int) ($vcfg['geo_x'] ?? 0), (int) ($vcfg['geo_y'] ?? 0));
+        // The explored map can hold thousands of cells — decode it
+        // once for all five labor shares, not once per kind.
+        $explored ??= $this->exploredSet($slug);
         $debits = [];
         foreach (self::NODE_LABOR_SHARE as $kind => $share) {
             $debits = array_merge($debits,
                 $this->planNodeHarvest($slug, $kind, $labor * $share, $hours,
-                    $catalog));
+                    $catalog, $explored));
         }
         $drawn = $this->applyNodeHarvest($debits);
         foreach ($drawn as $kind => $amount) {
