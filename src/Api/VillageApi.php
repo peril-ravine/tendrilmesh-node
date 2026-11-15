@@ -926,7 +926,16 @@ final class VillageApi
         ?array $actor): array
     {
         if ($method === 'GET') {
-            return $this->ok($this->marketListings());
+            $data = $this->marketListings();
+            // Federated feed: peer nodes' listings merge in (cached
+            // ~60s). ?federated=0 returns only local listings — peer
+            // fetches use it so federation never recurses.
+            if (($query['federated'] ?? '1') !== '0') {
+                $data['listings'] = $this->marketFederated(
+                    $data['listings']);
+            }
+
+            return $this->ok($data);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -981,6 +990,69 @@ final class VillageApi
         $this->marketSave($kept);
 
         return $this->ok(['deleted' => true]);
+    }
+
+    /**
+     * The Market across the mesh: this node's listings plus every
+     * reachable peer's, each remote listing tagged with its origin
+     * node. Cached ~60s in KV so browsers don't stampede peers;
+     * best-effort — unreachable peers contribute nothing.
+     *
+     * @param  array<int, array<string, mixed>>  $local
+     * @return array<int, array<string, mixed>>
+     */
+    private function marketFederated(array $local): array
+    {
+        if ($this->control === null) {
+            return $local;
+        }
+        $cacheKey = 'market_mesh';
+        $raw = $this->store->kvGet($cacheKey);
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (is_array($cached) && time() - (int) ($cached['ts'] ?? 0) < 60) {
+            return is_array($cached['remote'] ?? null)
+                ? array_merge($local, $cached['remote'])
+                : $local;
+        }
+
+        $self = rtrim((string) $this->config->address, '/');
+        $selfPort = (int) (parse_url($self, PHP_URL_PORT) ?: $this->config->port);
+        $remote = [];
+        foreach (array_slice($this->control->fetchPeers(false), 0, 6) as $peer) {
+            $address = $peer['address'] ?? null;
+            if (! is_string($address) || $address === '') {
+                continue;
+            }
+            // Skip self — exact address AND port, same guard as
+            // remotePresence (localhost/127.0.0.1 aliases would
+            // otherwise fetch our own endpoint and double-list).
+            $peerPort = (int) (parse_url($address, PHP_URL_PORT) ?: 0);
+            if (rtrim($address, '/') === $self
+                || ($peerPort !== 0 && $peerPort === $selfPort)) {
+                continue;
+            }
+            $origin = (string) ($peer['name'] ?? $peer['domain']
+                ?? $peer['display_name']
+                ?? parse_url($address, PHP_URL_HOST) ?? 'peer');
+            $data = $this->control->fetchRemoteJson(
+                $address.'/api/village/market?federated=0');
+            foreach (is_array($data['listings'] ?? null)
+                    ? $data['listings'] : [] as $l) {
+                if (! is_array($l)) {
+                    continue;
+                }
+                // Remote ids collide with local ones — namespace them
+                // so the admin delete route can never hit a peer's row.
+                $l['id'] = 'remote:'.$origin.':'.($l['id'] ?? '?');
+                $l['origin'] = $origin;
+                $remote[] = $l;
+            }
+        }
+        $remote = array_slice($remote, 0, 200);
+        $this->store->kvSet($cacheKey,
+            json_encode(['ts' => time(), 'remote' => $remote]));
+
+        return array_merge($local, $remote);
     }
 
     // ------------------------------------------------------------------

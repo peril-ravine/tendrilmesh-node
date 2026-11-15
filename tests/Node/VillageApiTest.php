@@ -1394,6 +1394,58 @@ test('the market lists node businesses and opens the market building', function 
             null, null))['listings'])->toHaveCount(1);
 });
 
+test('the market federates peer node listings without recursion', function () {
+    // Peers list, then each peer's non-federated market feed.
+    $http = villageRoutedClient([
+        '/api/p2p/peers' => new Response(200, [], json_encode(['peers' => [
+            ['id' => 'p1', 'name' => 'Perilous',
+                'address' => 'http://peer.test:3200'],
+        ]])),
+        '/api/village/market' => new Response(200, [], json_encode([
+            'listings' => [[
+                'id' => 7, 'business' => 'Peer Bakehouse',
+                'title' => 'Sourdough loaf', 'description' => '',
+                'price' => '$6', 'url' => 'https://peer.test/bake',
+                'category' => 'food', 'created_at' => '2025-01-01T00:00:00Z',
+            ]],
+        ])),
+    ]);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test-'.getmypid(),
+        defaultSite: 'thevillage.test',
+    );
+    $control = new ControlClient($config, $http,
+        new Logger('test', [new NullHandler]));
+
+    [$kernel, $store] = villageKernel($control);
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $admin = villageRegister($kernel, 'Vendor', 'vendor@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Local honey']), $admin['token']);
+
+    $market = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, null));
+    expect($market['listings'])->toHaveCount(2);
+    $remote = collect($market['listings'])->firstWhere('origin', 'Perilous');
+    expect($remote)->not->toBeNull()
+        ->and($remote['id'])->toBe('remote:Perilous:7')
+        ->and($remote['title'])->toBe('Sourdough loaf');
+
+    // ?federated=0 is the recursion guard peers use — local only.
+    $local = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, null, ['federated' => '0']));
+    expect($local['listings'])->toHaveCount(1)
+        ->and($local['listings'][0]['title'])->toBe('Local honey');
+});
+
 test('starving villages lose their lowest-ranked members after a day of want', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
