@@ -171,11 +171,12 @@ final class ControlClient
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      */
-    public function postRemoteJson(string $url, array $payload, int $timeout = 10): array
+    public function postRemoteJson(string $url, array $payload, int $timeout = 10, array $headers = []): array
     {
         try {
             $response = $this->http->post($url, [
                 'json' => $payload,
+                'headers' => $headers,
                 'timeout' => $timeout,
             ]);
             $body = json_decode((string) $response->getBody(), true);

@@ -131,7 +131,7 @@ final class VillageApi
             $rest === 'nodes' => $this->nodes($method, $query),
             $rest === 'nodes/harvest' => $this->nodeHarvest($method, $input),
             $rest === 'reset' => $this->resetWorld($method, $input, $actor),
-            $rest === 'reseed' => $this->reseedWorld($method, $input, $actor),
+            $rest === 'reseed' => $this->reseedWorld($method, $input, $actor, $proxyClaims),
             $rest === 'layout-reset' => $this->layoutReset($method, $input, $actor),
             $rest === 'world-reset' => $this->worldReset($method, $input, $actor),
             $rest === 'geo' => $this->geoReport($method, $input, $actor),
@@ -3802,7 +3802,7 @@ final class VillageApi
      * positions, explored maps and trade offers — a truly fresh map.
      * `bin/node village:reseed` wraps this for the hub operator.
      */
-    private function reseedWorld(string $method, array $input, ?array $actor): array
+    private function reseedWorld(string $method, array $input, ?array $actor, ?array $proxyClaims = null): array
     {
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -3816,8 +3816,29 @@ final class VillageApi
 
         if (! $this->isHub() && $this->control !== null) {
             $hub = $this->config->villageHubUrl;
+            // Re-assert the caller's signed proxy identity at the hub —
+            // its reseed endpoint applies the same admin check, and the
+            // shared proxy secret is the trust boundary between nodes.
+            $headers = [];
+            $claims = $proxyClaims;
+            if ($claims === null && isset($actor['email'], $actor['role'])
+                && in_array($actor['role'], ['admin', 'superAdmin'], true)) {
+                $claims = [
+                    'uid' => $actor['user_id'] ?? null,
+                    'email' => $actor['email'],
+                    'name' => $actor['name'] ?? '',
+                    'role' => $actor['role'],
+                ];
+            }
+            if (is_array($claims) && $this->config->proxySecret !== null) {
+                $encoded = base64_encode((string) json_encode($claims));
+                $headers = [
+                    'X-Village-Actor' => $encoded,
+                    'X-Village-Sig' => hash_hmac('sha256', $encoded, $this->config->proxySecret),
+                ];
+            }
             $resp = $this->control->postRemoteJson(
-                rtrim((string) $hub, '/').'/api/village/reseed', $input);
+                rtrim((string) $hub, '/').'/api/village/reseed', $input, 10, $headers);
 
             return $resp !== []
                 ? $this->ok($resp + ['hub' => true])

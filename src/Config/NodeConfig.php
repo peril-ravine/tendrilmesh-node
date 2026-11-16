@@ -31,6 +31,10 @@ final class NodeConfig
         // Opt-in to remote administration from Trellis-Control — set by
         // any site definition carrying "remote_admin": true.
         public readonly bool $remoteAdmin = false,
+        // Shared HMAC secret for signed proxy identity headers — used to
+        // re-assert the caller's identity when forwarding admin calls
+        // to the village hub.
+        public readonly ?string $proxySecret = null,
     ) {}
 
     public static function fromEnv(): self
@@ -62,6 +66,7 @@ final class NodeConfig
             publicPath: (string) $env('TRELLIS_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
             villageHubUrl: ($hub = $env('TRELLIS_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
             remoteAdmin: $remoteAdmin,
+            proxySecret: ($proxy = $env('TRELLIS_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
         );
     }
 
