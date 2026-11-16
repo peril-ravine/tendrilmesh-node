@@ -117,6 +117,7 @@ final class VillageApi
             $rest === 'password' => $this->password($method, $input, $actor),
             $rest === 'gaps' => $this->gaps($method, $query, $input, $actor),
             $rest === 'atlas' => $this->atlas($method, $query),
+            $rest === 'scene' => $this->scene($method, $input, $actor),
             $rest === 'world' => $this->world($method, $query),
             $rest === 'positions' => $this->positions($method, $query, $input, $actor),
             $rest === 'vitals' => $this->vitals($method, $query, $input, $actor),
@@ -2310,6 +2311,81 @@ final class VillageApi
      * village with its grid position, so clients can render the world as
      * adjacent tiles. Cached briefly — peer info changes rarely.
      */
+    /**
+     * Published village scene model (G.2).
+     *
+     * The deterministic scene is generated client-side by the shared
+     * Dart package (`domain/village_scene`); this endpoint stores and
+     * serves the last published snapshot so external tools and other
+     * clients can read/manipulate the same document the renderers use.
+     *
+     * GET    /api/village/scene  → stored document (404 when unpublished)
+     * PUT    /api/village/scene  → publish a scene document (admin)
+     * DELETE /api/village/scene  → unpublish (admin)
+     */
+    private function scene(string $method, array $input, ?array $actor): array
+    {
+        $key = 'village_scene_doc';
+
+        return match ($method) {
+            'GET' => $this->sceneGet($key),
+            'PUT' => $this->scenePut($key, $input, $actor),
+            'DELETE' => $this->sceneDelete($key, $actor),
+            default => $this->error('Method not allowed', 405),
+        };
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function sceneGet(string $key): array
+    {
+        $raw = $this->store->kvGet($key);
+        $doc = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+        if (! is_array($doc)) {
+            return $this->error('No scene published', 404);
+        }
+
+        return $this->ok($doc);
+    }
+
+    /** @param array<string, mixed> $input
+     * @param array{name: string, user_id: int|null, role: string, kind: string}|null $actor
+     * @return array{status: int, body: array<string, mixed>} */
+    private function scenePut(string $key, array $input, ?array $actor): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may publish the scene.', 403);
+        }
+        $version = $input['version'] ?? null;
+        $tiles = $input['tiles'] ?? null;
+        // Schema version mirrors VillageSceneModel.current in the
+        // shared Dart package — bump both together on breaking changes.
+        if ($version !== 1 || ! is_array($tiles)) {
+            return $this->error(
+                'Scene document must be {"version":1,"tiles":[...]}', 422);
+        }
+        $encoded = json_encode($input);
+        if ($encoded === false || strlen($encoded) > 4 * 1024 * 1024) {
+            return $this->error('Scene document too large (4MB max)', 413);
+        }
+        $doc = $input;
+        $doc['published_at'] = gmdate('c');
+        $this->store->kvSet($key, (string) json_encode($doc));
+
+        return $this->ok(['published' => true, 'tiles' => count($tiles)]);
+    }
+
+    /** @param array{name: string, user_id: int|null, role: string, kind: string}|null $actor
+     * @return array{status: int, body: array<string, mixed>} */
+    private function sceneDelete(string $key, ?array $actor): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Only a node admin may unpublish the scene.', 403);
+        }
+        $this->store->kvSet($key, '');
+
+        return $this->ok(['published' => false]);
+    }
+
     private function atlas(string $method, array $query): array
     {
         if ($method !== 'GET') {

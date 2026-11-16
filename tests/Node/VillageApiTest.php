@@ -2549,3 +2549,44 @@ test('world clusters spiral from the centre and grow per hosted village', functi
     expect(count((new WorldMap($store))->clusters()))
         ->toBe(WorldMap::INITIAL_CLUSTERS + WorldMap::CLUSTERS_PER_VILLAGE);
 });
+
+test('scene document publish/read is admin-gated and round-trips', function () {
+    [$kernel, $store] = villageKernel();
+
+    // Unpublished → 404.
+    expect(villageCall($kernel, 'GET', '/api/village/scene', null, null)->status)
+        ->toBe(404);
+
+    // Non-admin PUT → 403.
+    $user = villageRegister($kernel, 'Publisher', 'pub@example.com');
+    $put = villageCall($kernel, 'PUT', '/api/village/scene',
+        json_encode(['version' => 1, 'tiles' => []]), $user['token']);
+    expect($put->status)->toBe(403);
+
+    // Admin PUT → published; GET round-trips the document.
+    $store->setUserRole((int) $user['user']['id'], 'admin');
+    $doc = ['version' => 1, 'tiles' => [
+        ['gx' => 0, 'gy' => 0, 'name' => 'The Village', 'self' => true,
+            'members' => 3, 'guilds' => 0, 'market' => 0,
+            'theme' => 'meadow', 'streets' => [], 'entities' => []],
+    ]];
+    $put = villageCall($kernel, 'PUT', '/api/village/scene',
+        json_encode($doc), $user['token']);
+    expect($put->status)->toBe(200);
+
+    $got = villageBody(villageCall($kernel, 'GET', '/api/village/scene', null, null));
+    expect($got['version'])->toBe(1)
+        ->and($got['tiles'])->toHaveCount(1)
+        ->and($got['published_at'] ?? null)->not->toBeNull();
+
+    // Wrong schema version → 422.
+    $bad = villageCall($kernel, 'PUT', '/api/village/scene',
+        json_encode(['version' => 2, 'tiles' => []]), $user['token']);
+    expect($bad->status)->toBe(422);
+
+    // DELETE → unpublished again.
+    $del = villageCall($kernel, 'DELETE', '/api/village/scene', null, $user['token']);
+    expect($del->status)->toBe(200);
+    expect(villageCall($kernel, 'GET', '/api/village/scene', null, null)->status)
+        ->toBe(404);
+});
