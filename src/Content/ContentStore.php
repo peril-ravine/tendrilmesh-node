@@ -26,6 +26,9 @@ final class ContentStore
 
     private string $dbPath;
 
+    /** Bump when ensureSchema() changes — see constructor. */
+    private const SCHEMA_VERSION = 1;
+
     public function __construct(
         string $dbPath,
         private readonly ?FieldEncryptor $encryptor = null,
@@ -40,6 +43,23 @@ final class ContentStore
         $this->db = new PDO('sqlite:'.$dbPath, null, null, [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         ]);
+        // Schema DDL below is ~1000 lines of CREATE/ALTER and this store
+        // is rebuilt on every node request — gate it behind SQLite's
+        // user_version so steady-state requests skip it entirely.
+        // Bump SCHEMA_VERSION whenever ensureSchema() gains or changes
+        // a table/column/index.
+        if ((int) $this->db->query('PRAGMA user_version')->fetchColumn() < self::SCHEMA_VERSION) {
+            $this->ensureSchema();
+            $this->db->exec('PRAGMA user_version = '.self::SCHEMA_VERSION);
+        }
+    }
+
+    /**
+     * Create/upgrade every table, index, and column. Runs once per
+     * SCHEMA_VERSION bump, not per request.
+     */
+    private function ensureSchema(): void
+    {
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS content_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
