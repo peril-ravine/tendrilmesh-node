@@ -632,18 +632,18 @@ test('provision: hub assigns a free geo cell with local terrain', function () {
     expect($post2['geo'])->not->toBe(['x' => $gx, 'y' => $gy]);
 });
 
-test('village vitals tick lazily and actions spend coin', function () {
+test('village vitals tick lazily and actions run on cooldown', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
     $member = villageRegister($kernel, 'Vit', 'vit@example.com');
     $store->setUserRole((int) $member['user']['id'], 'admin');
     villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
 
-    // GET ticks from defaults and reports the needs.
+    // GET ticks from defaults and reports the needs — no coin vital.
     $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
         ['buildings' => 'tavern,smithy']));
     expect((float) $v['food'])->toBeGreaterThanOrEqual(0)
-        ->and((float) $v['coin'])->toBeGreaterThanOrEqual(0)
+        ->and($v)->not->toHaveKey('coin')
         ->and((float) $v['morale'])->toBeGreaterThanOrEqual(0)
         ->and($v['npcs'])->toBe(6) // founding roster: tavern pair + 3 workers + explorer
         ->and($v['population'])->toBe(7); // 1 member + 6 NPCs
@@ -654,24 +654,23 @@ test('village vitals tick lazily and actions spend coin', function () {
     expect($info['population'])->toBe(7)
         ->and($info['member_count'])->toBe(1);
 
-    // Force low coin, then a feast should fail; top up and it should pass.
+    // Seed a fresh state — a feast is communal effort, so it always
+    // runs once and then refuses until its cooldown elapses.
     $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
     $store->kvSet('village_vitals_'.$slug, json_encode([
         'food' => 50.0, 'water' => 50.0, 'shelter' => 50.0,
-        'coin' => 5.0, 'morale' => 50.0, 'bonusShelter' => 0,
+        'morale' => 50.0, 'bonusShelter' => 0,
         'lastTick' => time(),
     ]));
-    $poor = villageCall($kernel, 'POST', '/api/village/vitals',
-        json_encode(['action' => 'feast']), $member['token']);
-    expect($poor->status)->toBe(422);
-
-    $state = json_decode($store->kvGet('village_vitals_'.$slug), true);
-    $state['coin'] = 30.0;
-    $store->kvSet('village_vitals_'.$slug, json_encode($state));
     $feast = villageBody(villageCall($kernel, 'POST', '/api/village/vitals',
         json_encode(['action' => 'feast']), $member['token']));
-    expect((float) $feast['vitals']['coin'])->toBe(22.0)
-        ->and((float) $feast['vitals']['food'])->toBe(68.0);
+    expect((float) $feast['vitals']['food'])->toBeGreaterThan(50.0)
+        ->and((float) $feast['vitals']['morale'])->toBeGreaterThan(50.0)
+        ->and($feast['vitals'])->not->toHaveKey('coin');
+
+    $again = villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['action' => 'feast']), $member['token']);
+    expect($again->status)->toBe(429);
 });
 
 test('storehouse queues itself once stockpiles fill', function () {
@@ -808,7 +807,7 @@ test('npc population grows with the economic chain', function () {
     expect($npcs())->toBe(10);
 });
 
-test('village vitals autopilot spends coin on the neediest need', function () {
+test('village vitals autopilot runs an action on the neediest need', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
     $member = villageRegister($kernel, 'Auto', 'auto@example.com');
@@ -821,15 +820,16 @@ test('village vitals autopilot spends coin on the neediest need', function () {
         json_encode(['autopilot' => true]), $member['token']);
     $store->kvSet('village_vitals_'.$slug, json_encode([
         'food' => 20.0, 'water' => 80.0, 'shelter' => 80.0,
-        'coin' => 30.0, 'morale' => 70.0, 'bonusShelter' => 0,
+        'morale' => 70.0, 'bonusShelter' => 0,
         'autopilot' => true, 'lastTick' => time() - 7200,
     ]));
     $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
         ['buildings' => 'tavern']));
-    // Food was lowest → granary (12c) auto-applied on top of decay.
+    // Food was lowest → granary auto-run on top of decay, and no
+    // coin vital exists anywhere in the response.
     expect($v['autopilotAction'])->toBe('granary')
-        ->and((float) $v['coin'])->toBeLessThan(30.0)
-        ->and((float) $v['food'])->toBeGreaterThan(20.0);
+        ->and((float) $v['food'])->toBeGreaterThan(20.0)
+        ->and($v)->not->toHaveKey('coin');
 });
 
 test('proxy claims map control superadmin to village mayor', function () {
@@ -964,7 +964,7 @@ test('trade policy is member-readable and elder-writable per partner', function 
 
     // Elder sets per-partner policy; values clamp.
     $res = villageBody(villageCall($kernel, 'POST', '/api/village/trade-policy',
-        '{"partner":"perilravine-com","reserve_food":40,"reserve_water":20,"reserve_coin":150,"mutual_aid":true,"aid_threshold":250}', $member['token']));
+        '{"partner":"perilravine-com","reserve_food":40,"reserve_water":20,"mutual_aid":true,"aid_threshold":250}', $member['token']));
     expect($res['policy']['reserve_food'])->toBe(40)
         ->and($res['policy']['mutual_aid'])->toBeTrue()
         ->and($res['policy']['aid_threshold'])->toBe(100); // clamped
@@ -1050,7 +1050,7 @@ test('auto mutual aid ships to partners below their aid threshold', function () 
     villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
 
     villageCall($kernel, 'POST', '/api/village/geo',
-        '{"slug":"perilravine-com","name":"Peril Ravine","geo":{"x":1,"y":0},"vitals":{"food":10,"water":80,"coin":50}}',
+        '{"slug":"perilravine-com","name":"Peril Ravine","geo":{"x":1,"y":0},"vitals":{"food":10,"water":80}}',
         null);
     villageCall($kernel, 'POST', '/api/village/trade-policy',
         '{"partner":"perilravine-com","mutual_aid":true,"aid_threshold":30}',
@@ -1684,8 +1684,7 @@ test('starving villages lose their lowest-ranked members after a day of want', f
 
     // Critical shortage sustained >24h → departure on next tick.
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 5.0, 'water' => 80.0, 'shelter' => 80.0,
-        'coin' => 10.0, 'morale' => 30.0, 'bonusShelter' => 0,
+        'food' => 5.0, 'water' => 80.0, 'shelter' => 80.0, 'morale' => 30.0, 'bonusShelter' => 0,
         // Autopilots default on — disable them so the crisis isn't
         // autopiloted away before the departure check runs.
         'autopilot' => false, 'autoTrade' => false, 'autoAid' => false,
@@ -1859,8 +1858,7 @@ test('tavern happenings narrate village life on a lazy clock', function () {
 
     // Healthy vitals, long-stale tick → a hearth story is due.
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0,
-        'coin' => 30.0, 'morale' => 60.0, 'bonusShelter' => 0,
+        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0, 'morale' => 60.0, 'bonusShelter' => 0,
         'lastTick' => time() - 90000,
     ]));
     villageCall($kernel, 'GET', '/api/village/vitals', null, null,
@@ -1925,8 +1923,7 @@ test('village extracts lumber and stone from nearby terrain', function () {
 
     // A stale tick stocks materials only where the land provides.
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0,
-        'coin' => 30.0, 'morale' => 60.0, 'bonusShelter' => 0,
+        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0, 'morale' => 60.0, 'bonusShelter' => 0,
         'lumber' => 0.0, 'stone' => 0.0, 'ore' => 0.0,
         'fiber' => 0.0, 'grain' => 0.0,
         'lastTick' => time() - 7200,
@@ -1951,8 +1948,7 @@ test('cottage action requires a lumber stockpile', function () {
     $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
 
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0,
-        'coin' => 30.0, 'morale' => 60.0, 'bonusShelter' => 0,
+        'food' => 60.0, 'water' => 60.0, 'shelter' => 60.0, 'morale' => 60.0, 'bonusShelter' => 0,
         'lumber' => 0.0, 'stone' => 0.0, 'lastTick' => time(),
     ]));
     $poor = villageCall($kernel, 'POST', '/api/village/vitals',
@@ -1965,8 +1961,7 @@ test('cottage action requires a lumber stockpile', function () {
     $ok = villageBody(villageCall($kernel, 'POST', '/api/village/vitals',
         json_encode(['action' => 'cottage']), $member['token']));
     expect((int) $ok['vitals']['bonusShelter'])->toBe(1)
-        ->and((float) $ok['vitals']['lumber'])->toBe(15.0)
-        ->and((float) $ok['vitals']['coin'])->toBe(16.0);
+        ->and((float) $ok['vitals']['lumber'])->toBe(15.0);
 });
 
 test('resource nodes deplete against hub stock and regenerate', function () {
@@ -2098,7 +2093,7 @@ test('first harvest of a far node narrates an expedition once', function () {
     villageCall($kernel, 'POST', '/api/village/explored',
         json_encode(['cells' => [$far['cell']]]), $member['token']);
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 60, 'water' => 60, 'shelter' => 60, 'coin' => 60,
+        'food' => 60, 'water' => 60, 'shelter' => 60,
         'morale' => 60, 'lastTick' => time() - 7200,
     ]));
     villageCall($kernel, 'GET', '/api/village/vitals', null, null);
@@ -2137,7 +2132,7 @@ test('accepting a trade offer can dispatch a goods caravan', function () {
             'geo' => ['x' => 2, 'y' => 2], 'status' => 'pending', 'ts' => time()],
     ]]));
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'food' => 80, 'water' => 80, 'shelter' => 80,
         'morale' => 60, 'lumber' => 50, 'stone' => 50,
         'lastTick' => time(),
     ]));
@@ -2193,7 +2188,7 @@ test('trust-modulated terms propose caravan goods and auto accept ships them', f
             'geo' => ['x' => 2, 'y' => 2], 'status' => 'pending', 'ts' => time()],
     ]]));
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'food' => 80, 'water' => 80, 'shelter' => 80,
         'morale' => 60, 'lumber' => 50, 'stone' => 50,
         'lastTick' => time(),
     ]));
@@ -2245,7 +2240,7 @@ test('guild fund collects vitals resources and quests complete collectively', fu
     villageCall($kernel, 'POST', "/api/village/guilds/$guildId/accept", '{}', $b['token']);
 
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'food' => 80, 'water' => 80, 'shelter' => 80,
         'morale' => 60, 'lumber' => 50, 'stone' => 50,
         'lastTick' => time(),
     ]));
@@ -2343,8 +2338,7 @@ test('villages in want raise aid requests that shipments answer', function () {
 
     // Starving: food vital driven below the want threshold.
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 10.0, 'water' => 70.0, 'shelter' => 60.0,
-        'coin' => 50.0, 'morale' => 55.0, 'bonusShelter' => 0,
+        'food' => 10.0, 'water' => 70.0, 'shelter' => 60.0, 'morale' => 55.0, 'bonusShelter' => 0,
         'lumber' => 0.0, 'stone' => 0.0,
         'autopilot' => false, 'lastTick' => time(),
     ]));
@@ -2431,7 +2425,7 @@ test('auto trade accepts pending offers on the vitals tick', function () {
             'geo' => ['x' => 1, 'y' => 0], 'status' => 'pending', 'ts' => time()],
     ]]));
     $store->kvSet('village_vitals_'.$slug, json_encode([
-        'food' => 80, 'water' => 80, 'shelter' => 80, 'coin' => 80,
+        'food' => 80, 'water' => 80, 'shelter' => 80,
         'morale' => 60, 'lumber' => 50, 'stone' => 50,
         'lastTick' => time() - 7200,
     ]));
@@ -2474,7 +2468,7 @@ test('layout reset clears explored map and construction for admins only', functi
     $slug = 'thevillage-test';
     $store->kvSet('village_explored_'.$slug, '{"v:0,0":"Home"}');
     $store->kvSet('village_construct_'.$slug, '{"smithy":{"start":1}}');
-    $store->kvSet('village_vitals_'.$slug, '{"coin":50}');
+    $store->kvSet('village_vitals_'.$slug, '{"food":50}');
 
     // Ordinary user is rejected.
     $user = villageRegister($kernel, 'Resetter', 'reset@example.com');
@@ -2493,7 +2487,7 @@ test('layout reset clears explored map and construction for admins only', functi
         ->and(villageBody($ok)['reset'])->toBeTrue();
     expect($store->kvGet('village_explored_'.$slug))->toBe('')
         ->and($store->kvGet('village_construct_'.$slug))->toBe('')
-        ->and(str_contains((string) $store->kvGet('village_vitals_'.$slug), 'coin'))->toBeTrue();
+        ->and(str_contains((string) $store->kvGet('village_vitals_'.$slug), 'food'))->toBeTrue();
 });
 
 test('world reset wipes village state for admins only', function () {
@@ -2502,7 +2496,7 @@ test('world reset wipes village state for admins only', function () {
 
     $slug = 'thevillage-test';
     $store->kvSet('village_explored_'.$slug, '{"v:0,0":"Home"}');
-    $store->kvSet('village_vitals_'.$slug, '{"coin":50}');
+    $store->kvSet('village_vitals_'.$slug, '{"food":50}');
     $store->kvSet('world_roads', '[{"a":{"x":0,"y":0}}]');
     $store->kvSet('unrelated_key', 'keep-me');
 

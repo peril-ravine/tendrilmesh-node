@@ -1562,7 +1562,7 @@ final class VillageApi
 
         $resource = (string) ($input['resource'] ?? '');
         if (! in_array($resource, self::AID_RESOURCES, true)) {
-            return $this->error('resource must be food, water, coin, lumber or stone', 422);
+            return $this->error('resource must be food, water, lumber or stone', 422);
         }
         $amount = min(200.0, max(1.0, (float) ($input['amount'] ?? 10)));
 
@@ -1685,7 +1685,7 @@ final class VillageApi
 
         $resource = (string) ($input['resource'] ?? '');
         if (! in_array($resource, self::AID_RESOURCES, true)) {
-            return $this->error('resource must be food, water, coin, lumber or stone', 422);
+            return $this->error('resource must be food, water, lumber or stone', 422);
         }
         $target = (float) ($input['target'] ?? 0);
         if ($target < 5 || $target > 500) {
@@ -4051,8 +4051,8 @@ final class VillageApi
 
     // ------------------------------------------------------------------
     // Village vitals — the settlement-management game. Needs (food,
-    // water, shelter, coin, morale) tick lazily on read using elapsed
-    // time; members spend coin on actions that boost them. Civic
+    // water, shelter, morale) tick lazily on read using elapsed
+    // time; members pitch in on village actions that boost them. Civic
     // building bonuses arrive as a `buildings` list (the client derives
     // unlocks deterministically from member_count).
     // ------------------------------------------------------------------
@@ -4191,11 +4191,10 @@ final class VillageApi
             return $this->error('Only villagers may manage the village.', 403);
         }
 
-        $action = (string) ($input['action'] ?? '');
         $state = $this->vitalsState($slug);
 
-        // Autopilot toggle — when on, each vitals tick auto-spends coin
-        // on whichever need is lowest, so villages run themselves.
+        // Autopilot toggle — when on, each vitals tick auto-runs village
+        // actions on cooldown, so villages run themselves.
         if (array_key_exists('autopilot', $input)) {
             $state['autopilot'] = (bool) $input['autopilot'];
             $state['lastTick'] = time();
@@ -4229,31 +4228,18 @@ final class VillageApi
             return $this->ok(['vitals' => $state]);
         }
 
-        $cost = 0.0;
-        $fx = [];
-        switch ($action) {
-            case 'feast':
-                $cost = 8;
-                $fx = ['food' => 18, 'morale' => 8];
-                break;
-            case 'festival':
-                $cost = 15;
-                $fx = ['food' => 6, 'water' => 6, 'morale' => 15, 'coin' => 5];
-                break;
-            case 'granary':
-                $cost = 12;
-                $fx = ['food' => 25];
-                break;
-            case 'cottage':
-                $cost = 14;
-                $state['bonusShelter'] = ((int) ($state['bonusShelter'] ?? 0)) + 1;
-                break;
-            default:
-                return $this->error('Unknown action.', 422);
+        $action = (string) ($input['action'] ?? '');
+        if (! isset(self::ACTION_COOLDOWN[$action])) {
+            return $this->error('Unknown action.', 422);
         }
-
-        if (((float) $state['coin']) < $cost) {
-            return $this->error('Not enough coin.', 422);
+        // Village actions are communal effort on a cooldown — the crew
+        // needs time between a feast and the next one.
+        $wait = ((int) ($state['cd_'.$action] ?? 0))
+            + self::ACTION_COOLDOWN[$action] - time();
+        if ($wait > 0) {
+            return $this->error(
+                'The village needs time — try again in '
+                .max(1, (int) ceil($wait / 3600)).'h.', 429);
         }
         // A cottage is timber work — no lumber stockpile, no cottage.
         if ($action === 'cottage'
@@ -4261,13 +4247,15 @@ final class VillageApi
             return $this->error(
                 'Not enough lumber — the village needs timber for a cottage.', 422);
         }
-        $state['coin'] = round(((float) $state['coin']) - $cost, 2);
+        $state['cd_'.$action] = time();
         if ($action === 'cottage') {
+            $state['bonusShelter'] = ((int) ($state['bonusShelter'] ?? 0)) + 1;
             $state['lumber'] = round(
                 max(0.0, ((float) ($state['lumber'] ?? 0)) - 10), 2);
-        }
-        foreach ($fx as $k => $v) {
-            $state[$k] = min(100.0, ((float) ($state[$k] ?? 50)) + (float) $v);
+        } else {
+            foreach ($this->actionEffects($action) as $k => $v) {
+                $state[$k] = min(100.0, ((float) ($state[$k] ?? 50)) + $v);
+            }
         }
         $state['lastTick'] = time();
         $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
@@ -4283,7 +4271,7 @@ final class VillageApi
             return null;
         }
         $out = [];
-        foreach (['food', 'water', 'shelter', 'coin', 'morale',
+        foreach (['food', 'water', 'shelter', 'morale',
             'lumber', 'stone', 'ore', 'fiber', 'grain'] as $k) {
             if (isset($raw[$k]) && is_numeric($raw[$k])) {
                 $out[$k] = round(max(0.0, min(100.0, (float) $raw[$k])), 1);
@@ -4323,6 +4311,28 @@ final class VillageApi
         'chapel' => 'The Chapel', 'cottage' => 'A Cottage',
         'storehouse' => 'The Storehouse',
     ];
+
+    /**
+     * Village actions are communal effort, not purchases — each has a
+     * cooldown (seconds) so the same boost can't be spammed every
+     * tick. The crew needs time to prepare a feast or raise a cottage.
+     */
+    private const ACTION_COOLDOWN = [
+        'feast' => 14400, 'festival' => 28800,
+        'granary' => 21600, 'cottage' => 43200,
+    ];
+
+    /** Vital effects of a village action (cottage is handled apart —
+     *  it costs lumber and grants shelter directly). */
+    private function actionEffects(string $action): array
+    {
+        return match ($action) {
+            'feast' => ['food' => 18.0, 'morale' => 8.0],
+            'festival' => ['food' => 6.0, 'water' => 6.0, 'morale' => 15.0],
+            'granary' => ['food' => 25.0],
+            default => [],
+        };
+    }
 
     /** Worker housing sites are numbered cottage, cottage-2, … */
     private function constructionKind(string $id): string
@@ -4457,7 +4467,7 @@ final class VillageApi
         if (! is_array($state)) {
             $state = [
                 'food' => 60.0, 'water' => 70.0, 'shelter' => 60.0,
-                'coin' => 20.0, 'morale' => 55.0, 'bonusShelter' => 0,
+                'morale' => 55.0, 'bonusShelter' => 0,
                 'lumber' => 0.0, 'stone' => 0.0,
                 'ore' => 0.0, 'fiber' => 0.0, 'grain' => 0.0,
                 'autopilot' => true, 'autoTrade' => true, 'autoAid' => true,
@@ -5087,8 +5097,7 @@ final class VillageApi
      * of villagers are homesteaders — hunters, fishers, foragers and
      * millers who work the land and water; the rest (tavern staff,
      * civic crews, wagon drivers, road crews) work trades that earn
-     * coin. Because only providers grow food, a village that swells
-     * through trade and roads grows hungrier per coin earned — it
+     * through trade and roads grows hungrier per job held — it
      * must build market/mill or keep homesteaders fed.
      *
      * @return array{providers: int, workers: int}
@@ -5142,7 +5151,7 @@ final class VillageApi
         // Per-hour flows (positive = gain). NPCs are residents: they
         // eat, drink, and need roof — and their labour produces, split
         // by role: homesteaders grow food and draw water, trade
-        // workers earn coin.
+        // workers earn their keep.
         $staff = $this->npcStaffing($npcPop, $state);
         $foodRate = (0.4 + ($has('market') ? 1.4 : 0.0)
             + ($has('mill') ? 0.3 : 0.0) + $staff['providers'] * 0.45)
@@ -5152,7 +5161,7 @@ final class VillageApi
             - $members * 0.14 - $npcPop * 0.10;
         // Every founding villager has a cottage of their own — the
         // tavern staff, the workers, the explorer — plus any bought
-        // with coin or raised by the crew for newcomers. Cottages
+        // or raised by the crew for newcomers. Cottages
         // beyond the roster house newcomers; overflow sleeps in the
         // tent camp.
         $cottages ??= 2 + (int) ($state['workers'] ?? 3)
@@ -5166,10 +5175,6 @@ final class VillageApi
             - ($capacity
                 + min($npcPop, $this->tentCapacity($members + $npcPop))));
         $shelterRate = $homeless > 0 ? -1.6 : 0.6;
-        $coinRate = (0.15 * $members + $staff['workers'] * 0.35
-            + ($has('shop') ? 1.1 : 0.0)
-            + ($has('market') ? 0.7 : 0.0)
-            + ($has('chapel') ? 0.2 : 0.0)) - 0.35;
         // Morale drifts toward a target set by current needs.
         $target = 50.0
             + (((float) $state['food']) > 30 ? 12 : -15)
@@ -5182,7 +5187,7 @@ final class VillageApi
 
         foreach ([
             'food' => $foodRate, 'water' => $waterRate,
-            'shelter' => $shelterRate, 'coin' => $coinRate,
+            'shelter' => $shelterRate,
         ] as $k => $r) {
             $state[$k] = round(min(100.0, max(0.0,
                 ((float) ($state[$k] ?? 50)) + $r * $hours)), 2);
@@ -5223,15 +5228,8 @@ final class VillageApi
 
         // Stockpile conversions — raw materials become village
         // provisions when the right workshop or season applies.
-        // Smithy fires run on ore: a finished smithy turns ore into
-        // coin while the seam holds out. Grain feeds the granary;
-        // fiber keeps the tent camp warm and the roofs tight.
-        if ($has('smithy') && ((float) ($state['ore'] ?? 0)) > 0) {
-            $melt = min((float) $state['ore'], 1.2 * $hours);
-            $state['ore'] = round((float) $state['ore'] - $melt, 2);
-            $state['coin'] = round(min(100.0,
-                (float) $state['coin'] + $melt * 2.5), 2);
-        }
+        // Grain feeds the granary; fiber keeps the tent camp warm and
+        // the roofs tight.
         $grain = (float) ($state['grain'] ?? 0);
         if ($grain > 0) {
             $milled = min($grain, 3.0 * $hours);
@@ -5248,8 +5246,10 @@ final class VillageApi
                 (float) $state['morale'] + 0.10 * $hours), 2);
         }
 
-        // Autopilot: once per tick, spend coin on the neediest vital.
-        // Picks the cheapest action that addresses the lowest stat.
+        // Autopilot: once per tick, run the village action that best
+        // addresses the neediest vital — actions are communal effort
+        // on cooldown, so the autopilot respects the same timers a
+        // member would.
         unset($state['autopilotAction']);
         if (! empty($state['autopilot']) && $hours >= 0.25) {
             $need = 'food';
@@ -5258,38 +5258,40 @@ final class VillageApi
                     $need = $k;
                 }
             }
-            $coin = (float) $state['coin'];
-            [$act, $cost, $fx] = match ($need) {
-                'food' => $coin >= 12 ? ['granary', 12.0, ['food' => 25]]
-                    : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
-                        : ['', 0.0, []]),
-                'water' => $coin >= 15 ? ['festival', 15.0,
-                    ['food' => 6, 'water' => 6, 'morale' => 15, 'coin' => 5]]
-                    : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
-                        : ['', 0.0, []]),
-                'shelter' => $coin >= 14
-                    && ((float) ($state['lumber'] ?? 0)) >= 10
-                    ? ['cottage', 14.0, []]
-                    : ($coin >= 8 ? ['feast', 8.0, ['food' => 18, 'morale' => 8]]
-                        : ['', 0.0, []]),
-                default => ((float) $state['morale']) < 60
-                    ? ($coin >= 15 ? ['festival', 15.0,
-                        ['food' => 6, 'water' => 6, 'morale' => 15, 'coin' => 5]]
-                        : ($coin >= 8 ? ['feast', 8.0,
-                            ['food' => 18, 'morale' => 8]] : ['', 0.0, []]))
-                    : ['', 0.0, []],
+            // Candidate actions per need, best fit first. A candidate
+            // only fires when its cooldown has elapsed (and a cottage
+            // has timber to work with).
+            $candidates = match ($need) {
+                'food' => ['granary', 'feast'],
+                'water' => ['festival'],
+                'shelter' => ['cottage'],
+                default => ['festival', 'feast'],
             };
-            if ($act !== '') {
-                $state['coin'] = round($coin - $cost, 2);
-                foreach ($fx as $k => $v) {
-                    $state[$k] = min(100.0, ((float) ($state[$k] ?? 50)) + (float) $v);
+            $now = time();
+            foreach ($candidates as $act) {
+                $cd = (int) ($state['cd_'.$act] ?? 0)
+                    + self::ACTION_COOLDOWN[$act];
+                if ($now < $cd) {
+                    continue;
                 }
+                if ($act === 'cottage'
+                    && ((float) ($state['lumber'] ?? 0)) < 10) {
+                    continue;
+                }
+                $state['cd_'.$act] = $now;
                 if ($act === 'cottage') {
-                    $state['bonusShelter'] = ((int) ($state['bonusShelter'] ?? 0)) + 1;
+                    $state['bonusShelter'] =
+                        ((int) ($state['bonusShelter'] ?? 0)) + 1;
                     $state['lumber'] = round(max(0.0,
                         ((float) ($state['lumber'] ?? 0)) - 10), 2);
+                } else {
+                    foreach ($this->actionEffects($act) as $k => $v) {
+                        $state[$k] = min(100.0,
+                            ((float) ($state[$k] ?? 50)) + $v);
+                    }
                 }
                 $state['autopilotAction'] = $act;
+                break;
             }
 
             // Staffing: the autopilot also manages the crew. Thin
@@ -5299,7 +5301,6 @@ final class VillageApi
             $explorers = (int) ($state['explorers'] ?? 1);
             $lumber = (float) ($state['lumber'] ?? 0);
             $stone = (float) ($state['stone'] ?? 0);
-            $coin = (float) ($state['coin'] ?? 0);
             $pendingOffers = 0;
             foreach (($this->tradeOffers($slug)['offers'] ?? []) as $o) {
                 if (($o['status'] ?? '') === 'pending') {
@@ -5307,19 +5308,16 @@ final class VillageApi
                 }
             }
             $staffChanged = false;
-            if (($lumber < 25 || $stone < 25) && $workers < 8 && $coin >= 8) {
+            if (($lumber < 25 || $stone < 25) && $workers < 8) {
                 $state['workers'] = ++$workers;
-                $state['coin'] = round($coin - 8, 2);
-                $coin -= 8;
                 $staffChanged = true;
             } elseif ($lumber > 70 && $stone > 70 && $workers > 3) {
                 $state['workers'] = --$workers;
                 $staffChanged = true;
             }
             $targetExplorers = min(4, max(1, 1 + $pendingOffers));
-            if ($explorers < $targetExplorers && $coin >= 5) {
+            if ($explorers < $targetExplorers) {
                 $state['explorers'] = ++$explorers;
-                $state['coin'] = round($coin - 5, 2);
                 $staffChanged = true;
             } elseif ($explorers > $targetExplorers && $explorers > 1) {
                 $state['explorers'] = --$explorers;
@@ -5727,7 +5725,6 @@ final class VillageApi
         $partners[$partner] = [
             'reserve_food' => max(0, min(100, (int) ($input['reserve_food'] ?? 0))),
             'reserve_water' => max(0, min(100, (int) ($input['reserve_water'] ?? 0))),
-            'reserve_coin' => max(0, min(1000, (int) ($input['reserve_coin'] ?? 0))),
             'mutual_aid' => (bool) ($input['mutual_aid'] ?? false),
             'aid_threshold' => max(0, min(100, (int) ($input['aid_threshold'] ?? 30))),
         ];
@@ -5762,7 +5759,7 @@ final class VillageApi
     // reports, so auto-aid sees need the same way the atlas does.
     // ------------------------------------------------------------------
 
-    private const AID_RESOURCES = ['food', 'water', 'coin', 'lumber', 'stone'];
+    private const AID_RESOURCES = ['food', 'water', 'lumber', 'stone'];
 
     /** @return array{nextId?: int, shipments?: array<int, array<string, mixed>>} */
     private function aidShipments(string $slug): array
@@ -5833,8 +5830,8 @@ final class VillageApi
                 $dirty = true;
             }
         }
-        // Requests cover survival needs only — materials and coin
-        // move through trade caravans, and stockpiles legitimately
+        // Requests cover survival needs only — materials move through
+        // trade caravans, and stockpiles legitimately
         // sit low early on.
         foreach (['food', 'water'] as $res) {
             $level = (float) ($state[$res] ?? 50);
@@ -6017,7 +6014,7 @@ final class VillageApi
         }
         $resource = (string) ($input['resource'] ?? 'food');
         if (! in_array($resource, self::AID_RESOURCES, true)) {
-            return $this->error('resource must be food, water, or coin', 422);
+            return $this->error('resource must be food, water, lumber or stone', 422);
         }
         $amount = min(200.0, max(1.0, (float) ($input['amount'] ?? 10)));
 
@@ -6300,13 +6297,12 @@ final class VillageApi
         return $toSlug;
     }
 
-    /** Reserve held back per resource; coin reserves are coin units. */
+    /** Reserve held back per resource. */
     private function aidReserve(array $policy, string $resource): float
     {
         return match ($resource) {
             'food' => (float) ($policy['reserve_food'] ?? 0),
             'water' => (float) ($policy['reserve_water'] ?? 0),
-            'coin' => ((float) ($policy['reserve_coin'] ?? 0)) / 10.0,
             'lumber' => (float) ($policy['reserve_lumber'] ?? 0),
             'stone' => (float) ($policy['reserve_stone'] ?? 0),
             default => 0.0,
@@ -6818,7 +6814,7 @@ final class VillageApi
         foreach ($raw as $res => $amt) {
             $res = (string) $res;
             if (! in_array($res, self::AID_RESOURCES, true)) {
-                return ['error' => 'goods must use food, water, coin, lumber or stone'];
+                return ['error' => 'goods must use food, water, lumber or stone'];
             }
             $amt = (float) $amt;
             if ($amt < 1 || $amt > 200) {
@@ -6860,7 +6856,7 @@ final class VillageApi
         $base = match ($level) {
             'acquaintance' => ['food' => 5.0],
             'trusted' => ['food' => 10.0, 'water' => 5.0],
-            'ally' => ['food' => 15.0, 'water' => 8.0, 'coin' => 5.0],
+            'ally' => ['food' => 15.0, 'water' => 8.0],
             default => null,
         };
         if ($base === null) {
