@@ -416,3 +416,19 @@ test('community market: scoped listings stay out of the global market', function
         ['village' => $slug]);
     expect($inq->status)->toBe(201);
 });
+
+test('geo villages expose community surfaces but keep petition joins', function () {
+    [$kernel, $store] = socialKernel();
+    $a = socialRegister($kernel, 'Uma', 'uma@example.com');
+    $store->createVillage('hometown', 'Hometown', 'A geo settlement');
+
+    // Geo villages expose community surfaces — detail/feed work,
+    // but join stays on the petition flow.
+    $detail = socialBody(socialCall($kernel, 'GET',
+        '/api/social/communities/hometown', null, $a['token']));
+    expect($detail['community']['kind'])->toBe('geo');
+
+    $join = socialCall($kernel, 'POST',
+        '/api/social/communities/hometown/join', '{}', $a['token']);
+    expect($join->status)->toBe(422);
+});

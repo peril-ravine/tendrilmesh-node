@@ -416,10 +416,11 @@ final class SocialApi
         array $input, ?int $userId, array $query = []): ?array
     {
         $village = $this->store->villageBySlug($slug);
-        if ($village === null || ($village['kind'] ?? 'geo') !== 'topic') {
+        if ($village === null) {
             return $this->error('Community not found', 404);
         }
         $vid = (int) $village['id'];
+        $isTopic = ($village['kind'] ?? 'geo') === 'topic';
 
         if ($action === 'feed') {
             if ($method !== 'GET') {
@@ -453,6 +454,11 @@ final class SocialApi
         if ($action === 'join' || $action === 'leave') {
             if ($method !== 'POST') {
                 return $this->error('Method not allowed', 405);
+            }
+            if (! $isTopic) {
+                // Geo villages keep their petition/vouch join flow.
+                return $this->error(
+                    'Join through the village page — membership here is by petition.', 422);
             }
             $user = $this->requireUser($userId);
             if ($user === null) {
@@ -507,7 +513,7 @@ final class SocialApi
             return $this->error('Method not allowed', 405);
         }
         $village = $this->store->villageBySlug($slug);
-        if ($village === null || ($village['kind'] ?? 'geo') !== 'topic') {
+        if ($village === null) {
             return $this->error('Community not found', 404);
         }
         $vid = (int) $village['id'];
