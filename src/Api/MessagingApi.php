@@ -111,7 +111,23 @@ final class MessagingApi
         $status = isset($query['status']) ? (string) $query['status'] : 'active';
         $rows = $this->store->conversationsForUser($userId, $status === 'all' ? null : $status);
 
-        return $this->ok(['data' => array_map(fn (array $c) => $this->publicConversation($c), $rows)]);
+        $out = [];
+        foreach ($rows as $c) {
+            $pub = $this->publicConversation($c);
+            // Direct threads title themselves by the other participant.
+            if (($c['type'] ?? '') === 'direct') {
+                foreach ($this->store->conversationParticipants((int) $c['id']) as $p) {
+                    if ((int) $p['user_id'] !== $userId) {
+                        $pub['peer_name'] = $p['name'];
+                        $pub['peer_id'] = (int) $p['user_id'];
+                        break;
+                    }
+                }
+            }
+            $out[] = $pub;
+        }
+
+        return $this->ok(['data' => $out]);
     }
 
     /** @param array<string, mixed> $input */

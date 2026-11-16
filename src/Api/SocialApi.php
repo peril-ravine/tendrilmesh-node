@@ -58,6 +58,10 @@ final class SocialApi
             $rest === 'follows' => $this->follows($method, $query, $userId),
             $rest === 'feed' => $this->feed($method, $query, $userId),
             $rest === 'posts' => $this->posts($method, $input, $userId),
+            preg_match('#^posts/(\d+)$#', $rest, $m) === 1 => $this->postById($method, (int) $m[1], $userId),
+            preg_match('#^posts/(\d+)/report$#', $rest, $m) === 1 => $this->reportPost($method, (int) $m[1], $input, $userId),
+            preg_match('#^block/(\d+)$#', $rest, $m) === 1 => $this->blockUser($method, (int) $m[1], $userId),
+            $rest === 'block' => $this->blocks($method, $userId),
             $rest === 'communities' => $this->communities($method, $input, $userId),
             preg_match('#^communities/([a-z0-9-]+)/(feed|join|leave)$#', $rest, $m) === 1 => $this->community($method, $m[1], $m[2], $input, $userId, $query),
             preg_match('#^communities/([a-z0-9-]+)/posts/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolvePost($method, $m[1], (int) $m[2], $userId),
@@ -167,12 +171,39 @@ final class SocialApi
             return $this->ok(['users' => []]);
         }
         $users = $this->store->searchUsers($q, $userId, 20);
-        foreach ($users as &$u) {
+        $blocked = $this->store->blockedUserIds($userId);
+        $out = [];
+        foreach ($users as $u) {
+            if (in_array((int) $u['id'], $blocked, true)) {
+                continue;
+            }
             $u['villages'] = $this->store->userVillages((int) $u['id']);
             $u['follow_status'] = $this->store->socialFollowStatus($userId, (int) $u['id']);
+            $out[] = $u;
         }
 
-        return $this->ok(['users' => $users]);
+        return $this->ok(['users' => $out]);
+    }
+
+    /** GET /api/social/block — users I have blocked. */
+    private function blocks(string $method, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $out = [];
+        foreach ($this->store->blockedUserIds($userId) as $id) {
+            $u = $this->store->findUser($id);
+            if ($u !== null) {
+                $out[] = $this->store->publicUser($u);
+            }
+        }
+
+        return $this->ok(['blocked' => $out]);
     }
 
     /** Friend suggestions: people sharing a village, not yet connected. */
@@ -186,7 +217,11 @@ final class SocialApi
             return $this->error('Unauthenticated', 401);
         }
         $out = [];
+        $blocked = $this->store->blockedUserIds($userId);
         foreach ($this->store->villageCoMembers($userId) as $u) {
+            if (in_array((int) $u['id'], $blocked, true)) {
+                continue;
+            }
             $status = $this->store->socialFollowStatus($userId, (int) $u['id']);
             if ($status !== null) {
                 continue;
@@ -288,10 +323,13 @@ final class SocialApi
             'user' => $this->store->publicUser($target),
             'villages' => $villages,
             'friend_count' => count($friends),
-            'posts' => $this->store->socialPostsByAuthor($profileId, 20),
+            'posts' => $this->annotatePostPermissions(
+                $this->store->socialPostsByAuthor($profileId, 20), $userId),
             'follow_status' => $me !== null
                 ? $this->store->socialFollowStatus($userId, $profileId) : null,
             'is_self' => $me !== null && (int) $me['id'] === $profileId,
+            'blocked' => $me !== null && $userId !== $profileId
+                && $this->store->isUserBlocked($userId, $profileId),
         ]);
     }
 
@@ -331,15 +369,56 @@ final class SocialApi
                 return $this->error('Unknown kind', 422);
             }
         }
-        $posts = $this->store->socialPosts($authors, $limit, null, $kinds);
+        $before = isset($query['before']) ? (int) $query['before'] : null;
+        $blocked = $userId !== null ? $this->store->blockedUserIds($userId) : [];
+        $posts = $this->store->socialPosts($authors, $limit, null, $kinds,
+            $before, $blocked);
         foreach ($posts as &$p) {
             $p['degree'] = $degree[(int) $p['author_user_id']] ?? 2;
         }
+        unset($p);
+        $posts = $this->annotatePostPermissions($posts, $userId);
 
         return $this->ok([
             'posts' => $posts,
             'counts' => ['friends' => count($friends), 'reachable' => count($authors)],
         ]);
+    }
+
+    /**
+     * Annotate posts with viewer-relative action flags so clients
+     * don't re-derive permissions: `can_delete` (author, community
+     * mayor, or node admin), `can_report` (non-author), `can_moderate`
+     * (mayor/admin — circle resolve).
+     *
+     * @param  array<int, array<string, mixed>>  $posts
+     * @return array<int, array<string, mixed>>
+     */
+    private function annotatePostPermissions(array $posts, ?int $userId): array
+    {
+        $user = $userId !== null ? $this->store->findUser($userId) : null;
+        $isAdmin = $user !== null
+            && in_array($user['role'] ?? '', ['admin', 'superadmin'], true);
+        $mayorCache = [];
+        foreach ($posts as &$p) {
+            $authorId = (int) ($p['author_user_id'] ?? 0);
+            $cid = isset($p['community_id']) ? (int) $p['community_id'] : null;
+            $isMayor = false;
+            if ($cid !== null && $userId !== null) {
+                if (! array_key_exists($cid, $mayorCache)) {
+                    $m = $this->store->villageMembership($cid, $userId);
+                    $mayorCache[$cid] = ($m['role'] ?? null) === 'mayor';
+                }
+                $isMayor = $mayorCache[$cid];
+            }
+            $p['can_delete'] = $userId !== null
+                && ($authorId === $userId || $isAdmin || $isMayor);
+            $p['can_report'] = $userId !== null && $authorId !== $userId;
+            $p['can_moderate'] = $userId !== null && ($isAdmin || $isMayor);
+        }
+        unset($p);
+
+        return $posts;
     }
 
     private function posts(string $method, array $input, ?int $userId): ?array
@@ -350,6 +429,11 @@ final class SocialApi
         $user = $this->requireUser($userId);
         if ($user === null) {
             return $this->error('Unauthenticated', 401);
+        }
+        // Generous hourly cap per author — social posting shouldn't
+        // be spammable.
+        if ($this->store->countSocialPostsSince($userId, '-1 hour') >= 60) {
+            return $this->error('Slow down — too many posts this hour', 429);
         }
         $body = trim((string) ($input['body'] ?? ''));
         if ($body === '' || mb_strlen($body) > 2000) {
@@ -462,10 +546,15 @@ final class SocialApi
             } else {
                 $kinds = ['post'];
             }
-            $posts = $this->store->socialPosts([], 100, $vid, $kinds);
+            $before = isset($query['before']) ? (int) $query['before'] : null;
+            $blocked = $userId !== null ? $this->store->blockedUserIds($userId) : [];
+            $posts = $this->store->socialPosts([], 100, $vid, $kinds,
+                $before, $blocked);
             foreach ($posts as &$p) {
                 $p['degree'] = 0;
             }
+            unset($p);
+            $posts = $this->annotatePostPermissions($posts, $userId);
 
             return $this->ok(['posts' => $posts, 'community' => $village]);
         }
@@ -600,6 +689,93 @@ final class SocialApi
         $bio = trim($raw);
 
         return mb_strlen($bio) > 500 ? mb_substr($bio, 0, 500) : $bio;
+    }
+
+    /**
+     * DELETE /api/social/posts/{id} — the author, a community mayor,
+     * or a node admin may remove a post.
+     */
+    private function postById(string $method, int $postId, ?int $userId): ?array
+    {
+        if ($method !== 'DELETE') {
+            return $this->error('Method not allowed', 405);
+        }
+        $post = $this->store->socialPostById($postId);
+        if ($post === null) {
+            return $this->error('Post not found', 404);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $isAuthor = (int) ($post['author_user_id'] ?? 0) === $userId;
+        $isAdmin = in_array($user['role'] ?? '', ['admin', 'superadmin'], true);
+        $isMayor = false;
+        $communityId = $post['community_id'] ?? null;
+        if (! $isAuthor && ! $isAdmin && $communityId !== null) {
+            $membership = $this->store->villageMembership((int) $communityId, $userId);
+            $isMayor = ($membership['role'] ?? null) === 'mayor';
+        }
+        if (! $isAuthor && ! $isAdmin && ! $isMayor) {
+            return $this->error('Not allowed', 403);
+        }
+        $this->store->deleteSocialPost($postId);
+
+        return $this->ok(['deleted' => true]);
+    }
+
+    /** POST /api/social/posts/{id}/report — flag a post for review. */
+    private function reportPost(string $method, int $postId,
+        array $input, ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $post = $this->store->socialPostById($postId);
+        if ($post === null) {
+            return $this->error('Post not found', 404);
+        }
+        if ((int) ($post['author_user_id'] ?? 0) === $userId) {
+            return $this->error('You cannot report your own post', 422);
+        }
+        $reason = trim((string) ($input['reason'] ?? ''));
+        $this->store->reportSocialPost($userId, $postId,
+            $reason === '' ? null : mb_substr($reason, 0, 500));
+
+        return $this->ok(['reported' => true]);
+    }
+
+    /**
+     * POST/DELETE /api/social/block/{userId} — block hides the user's
+     * posts from your feed and directory.
+     */
+    private function blockUser(string $method, int $blockedId, ?int $userId): ?array
+    {
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($blockedId === $userId) {
+            return $this->error('You cannot block yourself', 422);
+        }
+        if ($this->store->findUser($blockedId) === null) {
+            return $this->error('User not found', 404);
+        }
+        if ($method === 'POST') {
+            $this->store->blockUser($userId, $blockedId);
+            $blocked = true;
+        } elseif ($method === 'DELETE') {
+            $this->store->unblockUser($userId, $blockedId);
+            $blocked = false;
+        } else {
+            return $this->error('Method not allowed', 405);
+        }
+
+        return $this->ok(['blocked' => $blocked]);
     }
 
     private function slugify(string $name): string

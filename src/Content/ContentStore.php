@@ -1103,6 +1103,29 @@ final class ContentStore
         }
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_community ON social_posts (community_id, id)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_kind ON social_posts (community_id, kind, id)');
+
+        // Moderation: user blocks (hide their posts/directory rows)
+        // and post reports (admin review queue).
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS social_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                blocker_user_id INTEGER NOT NULL,
+                blocked_user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(blocker_user_id, blocked_user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_blocks_blocked ON social_blocks (blocked_user_id)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS social_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reporter_user_id INTEGER NOT NULL,
+                post_id INTEGER NOT NULL,
+                reason TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_post ON social_reports (post_id)');
     }
 
     /**
@@ -5865,6 +5888,71 @@ final class ContentStore
             ->execute(['r' => $resolvedAt, 'id' => $id]);
     }
 
+    public function deleteSocialPost(int $id): void
+    {
+        $this->db->prepare('DELETE FROM social_posts WHERE id = :id')
+            ->execute(['id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Social moderation — blocks + reports
+    // ------------------------------------------------------------------
+
+    public function blockUser(int $blockerId, int $blockedId): void
+    {
+        $this->db->prepare(
+            'INSERT OR IGNORE INTO social_blocks (blocker_user_id, blocked_user_id)
+             VALUES (:b, :u)'
+        )->execute(['b' => $blockerId, 'u' => $blockedId]);
+    }
+
+    public function unblockUser(int $blockerId, int $blockedId): void
+    {
+        $this->db->prepare(
+            'DELETE FROM social_blocks WHERE blocker_user_id = :b AND blocked_user_id = :u'
+        )->execute(['b' => $blockerId, 'u' => $blockedId]);
+    }
+
+    /** @return array<int, int> user ids I have blocked */
+    public function blockedUserIds(int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT blocked_user_id FROM social_blocks WHERE blocker_user_id = :u'
+        );
+        $stmt->execute(['u' => $userId]);
+
+        return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    public function isUserBlocked(int $blockerId, int $blockedId): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT 1 FROM social_blocks WHERE blocker_user_id = :b AND blocked_user_id = :u LIMIT 1'
+        );
+        $stmt->execute(['b' => $blockerId, 'u' => $blockedId]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** Posts authored since a SQL interval — per-user rate limiting. */
+    public function countSocialPostsSince(int $authorId, string $since): int
+    {
+        $stmt = $this->db->prepare(
+            "SELECT COUNT(*) FROM social_posts
+             WHERE author_user_id = :u AND created_at >= datetime('now', :s)"
+        );
+        $stmt->execute(['u' => $authorId, 's' => $since]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    public function reportSocialPost(int $reporterId, int $postId, ?string $reason): void
+    {
+        $this->db->prepare(
+            'INSERT INTO social_reports (reporter_user_id, post_id, reason) VALUES (:u, :p, :r)'
+        )->execute(['u' => $reporterId, 'p' => $postId, 'r' => $reason]);
+    }
+
     /**
      * Feed posts authored by any id in [$authorIds], newest first.
      * Optionally restricted to a community and/or post kinds
@@ -5875,7 +5963,8 @@ final class ContentStore
      * @return array<int, array<string, mixed>>
      */
     public function socialPosts(array $authorIds, int $limit = 50,
-        ?int $communityId = null, ?array $kinds = null): array
+        ?int $communityId = null, ?array $kinds = null,
+        ?int $beforeId = null, array $excludeAuthorIds = []): array
     {
         if ($authorIds === [] && $communityId === null) {
             return [];
@@ -5895,6 +5984,15 @@ final class ContentStore
             $kin = implode(',', array_fill(0, count($kinds), '?'));
             $sql .= " AND p.kind IN ($kin)";
             $params = array_merge($params, $kinds);
+        }
+        if ($beforeId !== null) {
+            $sql .= ' AND p.id < ?';
+            $params[] = $beforeId;
+        }
+        if ($excludeAuthorIds !== []) {
+            $ex = implode(',', array_fill(0, count($excludeAuthorIds), '?'));
+            $sql .= " AND p.author_user_id NOT IN ($ex)";
+            $params = array_merge($params, $excludeAuthorIds);
         }
         $sql .= ' ORDER BY p.id DESC LIMIT '.(int) $limit;
         $stmt = $this->db->prepare($sql);

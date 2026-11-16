@@ -469,3 +469,105 @@ test('bulletin board: global kind filtered through the 3-degree feed', function 
     $kinds = array_column($all['posts'], 'kind');
     expect($kinds)->toContain('bulletin')->toContain('post');
 });
+
+test('post delete: author and community mayor only', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Dee', 'dee@example.com');
+    $b = socialRegister($kernel, 'Eli', 'eli@example.com');
+    $c = socialRegister($kernel, 'Fay', 'fay@example.com');
+
+    $post = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Delete me please']), $a['token']));
+    $pid = $post['post']['id'];
+
+    // Stranger cannot delete.
+    expect(socialCall($kernel, 'DELETE', "/api/social/posts/{$pid}", null, $b['token'])->status)->toBe(403);
+    // Anonymous cannot delete.
+    expect(socialCall($kernel, 'DELETE', "/api/social/posts/{$pid}", null, null)->status)->toBe(401);
+    // Author can.
+    expect(socialCall($kernel, 'DELETE', "/api/social/posts/{$pid}", null, $a['token'])->status)->toBe(200);
+    expect(socialCall($kernel, 'DELETE', "/api/social/posts/{$pid}", null, $a['token'])->status)->toBe(404);
+
+    // Community mayor can delete member posts in their community.
+    $comm = socialBody(socialCall($kernel, 'POST', '/api/social/communities',
+        json_encode(['name' => 'Gardening']), $a['token']));
+    $cid = $comm['community']['id'];
+    socialCall($kernel, 'POST', "/api/social/communities/{$comm['community']['slug']}/join", '{}', $b['token']);
+    $memberPost = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Pest advice', 'community_id' => $cid]), $b['token']));
+    $mpid = $memberPost['post']['id'];
+
+    // Non-member cannot delete; mayor (creator) can.
+    expect(socialCall($kernel, 'DELETE', "/api/social/posts/{$mpid}", null, $c['token'])->status)->toBe(403);
+    expect(socialCall($kernel, 'DELETE', "/api/social/posts/{$mpid}", null, $a['token'])->status)->toBe(200);
+});
+
+test('report and block: reports queue, blocks hide posts and directory rows', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Gus', 'gus@example.com');
+    $b = socialRegister($kernel, 'Hal', 'hal@example.com');
+
+    // Connect so B sees A's posts in feed.
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'], '{}', $a['token']);
+    socialCall($kernel, 'POST', '/api/social/follow/'.$a['user']['id'].'/accept', '{}', $b['token']);
+    socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Spammy post']), $a['token']);
+
+    // Report A's post as B — need the post id from A's own feed.
+    $aFeed = socialBody(socialCall($kernel, 'GET', '/api/social/feed', null, $a['token']));
+    $pid = $aFeed['posts'][0]['id'];
+    expect(socialCall($kernel, 'POST', "/api/social/posts/{$pid}/report",
+        json_encode(['reason' => 'spam']), $b['token'])->status)->toBe(200);
+    // Cannot report own post.
+    expect(socialCall($kernel, 'POST', "/api/social/posts/{$pid}/report",
+        '{}', $a['token'])->status)->toBe(422);
+
+    // B blocks A: feed and directory drop A.
+    expect(socialCall($kernel, 'POST', '/api/social/block/'.$a['user']['id'], '{}', $b['token'])->status)->toBe(200);
+    $feed = socialBody(socialCall($kernel, 'GET', '/api/social/feed', null, $b['token']));
+    expect(array_filter($feed['posts'], fn ($p) => (int) $p['author_user_id'] === (int) $a['user']['id']))->toBeEmpty();
+    $dir = socialBody(socialCall($kernel, 'GET', '/api/social/directory', null, $b['token'], ['q' => 'Gus']));
+    expect($dir['users'])->toBeEmpty();
+    $blocks = socialBody(socialCall($kernel, 'GET', '/api/social/block', null, $b['token']));
+    expect($blocks['blocked'])->toHaveCount(1);
+    // Profile reports blocked state.
+    $prof = socialBody(socialCall($kernel, 'GET', '/api/social/profile/'.$a['user']['id'], null, $b['token']));
+    expect($prof['blocked'])->toBeTrue();
+
+    // Unblock restores.
+    expect(socialCall($kernel, 'DELETE', '/api/social/block/'.$a['user']['id'], null, $b['token'])->status)->toBe(200);
+    $prof2 = socialBody(socialCall($kernel, 'GET', '/api/social/profile/'.$a['user']['id'], null, $b['token']));
+    expect($prof2['blocked'])->toBeFalse();
+});
+
+test('feed pagination via before cursor and per-author post rate limit', function () {
+    [$kernel, $store] = socialKernel();
+    $a = socialRegister($kernel, 'Ivy', 'ivy@example.com');
+    $b = socialRegister($kernel, 'Jay', 'jay@example.com');
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'], '{}', $a['token']);
+    socialCall($kernel, 'POST', '/api/social/follow/'.$a['user']['id'].'/accept', '{}', $b['token']);
+
+    $ids = [];
+    for ($i = 0; $i < 5; $i++) {
+        $p = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+            json_encode(['body' => "post {$i}"]), $a['token']));
+        $ids[] = $p['post']['id'];
+    }
+    // First page limit 2, then before=oldest-of-page for the next.
+    $page1 = socialBody(socialCall($kernel, 'GET', '/api/social/feed', null, $b['token'], ['limit' => 2]));
+    expect($page1['posts'])->toHaveCount(2);
+    $cursor = end($page1['posts'])['id'];
+    $page2 = socialBody(socialCall($kernel, 'GET', '/api/social/feed', null, $b['token'],
+        ['limit' => 2, 'before' => $cursor]));
+    expect($page2['posts'])->toHaveCount(2)
+        ->and($page2['posts'][0]['id'])->toBeLessThan($cursor);
+
+    // Rate limit: 60 posts/hour per author — seed 59 directly, then one more API post hits the cap.
+    $uid = (int) $a['user']['id'];
+    for ($i = 0; $i < 54; $i++) {
+        $store->createSocialPost($uid, "filler {$i}");
+    }
+    // 5 via API + 54 seeded = 59; one more allowed, next rejected.
+    expect(socialCall($kernel, 'POST', '/api/social/posts', json_encode(['body' => 'x60']), $a['token'])->status)->toBe(201);
+    expect(socialCall($kernel, 'POST', '/api/social/posts', json_encode(['body' => 'x61']), $a['token'])->status)->toBe(429);
+});
