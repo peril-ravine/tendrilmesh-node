@@ -1493,6 +1493,56 @@ test('villagers post to the market and manage their own listings', function () {
             null, null))['listings'])->toBe([]);
 });
 
+test('market inquiries reach the author but stay private to others', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    $seller = villageRegister($kernel, 'Seller', 'seller@example.com');
+    $buyer = villageRegister($kernel, 'Buyer', 'buyer@example.com');
+    $busy = villageRegister($kernel, 'Busy', 'busy@example.com');
+    $stranger = villageRegister($kernel, 'Lost', 'lost@example.com');
+    $store->joinVillage($vId, (int) $seller['user']['id']);
+    $store->joinVillage($vId, (int) $buyer['user']['id']);
+    $store->joinVillage($vId, (int) $busy['user']['id']);
+
+    $post = villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Consultations']), $seller['token']);
+    $lid = (int) villageBody($post)['listing']['id'];
+
+    // Stranger cannot inquire; author cannot inquire on own listing.
+    expect(villageCall($kernel, 'POST', "/api/village/market/$lid/inquire",
+        json_encode(['message' => 'hi']), $stranger['token'])->status)
+        ->toBe(403);
+    expect(villageCall($kernel, 'POST', "/api/village/market/$lid/inquire",
+        json_encode(['message' => 'hi']), $seller['token'])->status)
+        ->toBe(422);
+
+    // Buyer inquires — 201, can_inquire flips off for them.
+    $inq = villageCall($kernel, 'POST', "/api/village/market/$lid/inquire",
+        json_encode(['message' => 'Is Saturday open?']), $buyer['token']);
+    expect($inq->status)->toBe(201);
+    $dup = villageCall($kernel, 'POST', "/api/village/market/$lid/inquire",
+        json_encode(['message' => 'again']), $buyer['token']);
+    expect($dup->status)->toBe(422);
+
+    // Public count, private contents: buyer sees count but no messages,
+    // a fellow member likewise; the author sees the message.
+    $buyerView = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, $buyer['token']))['listings'][0];
+    expect($buyerView['inquiry_count'])->toBe(1)
+        ->and($buyerView['can_inquire'])->toBeFalse()
+        ->and($buyerView)->not->toHaveKey('inquiries');
+    $busyView = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, $busy['token']))['listings'][0];
+    expect($busyView['can_inquire'])->toBeTrue()
+        ->and($busyView)->not->toHaveKey('inquiries');
+    $sellerView = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, $seller['token']))['listings'][0];
+    expect($sellerView['inquiries'][0]['from_name'])->toBe('Buyer')
+        ->and($sellerView['inquiries'][0]['message'])->toBe('Is Saturday open?');
+});
+
 test('starving villages lose their lowest-ranked members after a day of want', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);

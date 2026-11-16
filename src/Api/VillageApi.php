@@ -100,6 +100,7 @@ final class VillageApi
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
             preg_match('#^resources/(\d+)/(claim|release|remove)$#', $rest, $m) === 1 => $this->resourceAction($method, (int) $m[1], $m[2], $query, $actor),
             $rest === 'market' => $this->market($method, $query, $input, $actor),
+            preg_match('#^market/(\d+)/inquire$#', $rest, $m) === 1 => $this->marketInquire($method, (int) $m[1], $query, $input, $actor),
             preg_match('#^market/(\d+)$#', $rest, $m) === 1 => $this->marketDelete($method, (int) $m[1], $query, $actor),
             $rest === 'guild' => $this->guild($method, $query, $input, $actor),
             $rest === 'guilds' => $this->guilds($method, $query, $input, $actor),
@@ -901,7 +902,9 @@ final class VillageApi
     // The Market — node businesses and villagers advertise services and
     // products. Listings are node-level (kv `market_listings`), public
     // to read; villagers (any membership rank) and admins may post,
-    // and authors/leadership/admins may remove. Any active listing
+    // authors/leadership/admins may remove, and villagers may leave
+    // purchase inquiries (contents visible to author + leadership).
+    // Any active listing
     // opens the village's Market building ahead of the member curve.
     // ------------------------------------------------------------------
 
@@ -1048,6 +1051,78 @@ final class VillageApi
     }
 
     /**
+     * Purchase/booking interest: a villager inquires on a listing.
+     * Inquiries live on the listing itself — the count is public, the
+     * messages are visible to the author and village leadership.
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function marketInquire(string $method, int $id, array $query,
+        array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($actor === null || $actor['user_id'] === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $userId = (int) $actor['user_id'];
+        $membership = $this->store->villageMembership((int) $village['id'], $userId);
+        if (! $this->isAdmin($actor) && $membership === null) {
+            return $this->error('Only villagers may inquire at The Market.', 403);
+        }
+
+        $data = $this->marketListings();
+        $index = null;
+        foreach ($data['listings'] as $i => $l) {
+            if ((int) ($l['id'] ?? 0) === $id) {
+                $index = $i;
+                break;
+            }
+        }
+        if ($index === null) {
+            return $this->error('Listing not found', 404);
+        }
+        $listing = $data['listings'][$index];
+        if ((int) ($listing['author_user_id'] ?? 0) === $userId) {
+            return $this->error('That is your own listing.', 422);
+        }
+        $message = trim((string) ($input['message'] ?? ''));
+        if ($message === '') {
+            return $this->error('message is required', 422);
+        }
+        $inquiries = is_array($listing['inquiries'] ?? null)
+            ? $listing['inquiries'] : [];
+        foreach ($inquiries as $iq) {
+            if ((int) ($iq['from_user_id'] ?? 0) === $userId) {
+                return $this->error('You already inquired about this listing.', 422);
+            }
+        }
+        if (count($inquiries) >= 50) {
+            return $this->error('This listing has reached its inquiry limit.', 422);
+        }
+        $fromName = (string) ($this->store->findUser($userId)['name']
+            ?? $actor['name'] ?? 'A villager');
+        $inquiry = [
+            'from_user_id' => $userId,
+            'from_name' => $fromName,
+            'message' => mb_substr($message, 0, 1000),
+            'created_at' => date('c'),
+        ];
+        $inquiries[] = $inquiry;
+        $data['listings'][$index]['inquiries'] = $inquiries;
+        $this->marketSave($data['listings']);
+        $this->broadcastVillageUpdate('market',
+            ['id' => $id, 'inquiry' => true]);
+
+        return $this->ok(['inquiry' => $inquiry], 201);
+    }
+
+    /**
      * Flag each listing with `can_delete` for the viewer: admins, the
      * listing's author, and elder+ members of this village may remove.
      * Remote (federated) listings never qualify — their ids are
@@ -1064,23 +1139,42 @@ final class VillageApi
         }
         $userId = $actor['user_id'] ?? null;
         $isAdmin = $this->isAdmin($actor);
-        $elderPlus = false;
-        if (! $isAdmin && $userId !== null) {
+        $membership = null;
+        if ($userId !== null && ! $isAdmin) {
             $village = $this->village($query);
             $membership = $village !== null
                 ? $this->store->villageMembership((int) $village['id'], (int) $userId)
                 : null;
-            $elderPlus = $membership !== null
-                && (self::ROLE_RANK[$membership['role']] ?? 0)
-                    >= self::ROLE_RANK['elder'];
         }
+        $isMember = $isAdmin || $membership !== null;
+        $elderPlus = $membership !== null
+            && (self::ROLE_RANK[$membership['role']] ?? 0)
+                >= self::ROLE_RANK['elder'];
         foreach ($listings as &$l) {
-            // Federated ids are namespaced strings — never deletable
-            // through this node's route.
-            $l['can_delete'] = is_int($l['id'] ?? null) && ($isAdmin
-                || ($userId !== null
-                    && (int) ($l['author_user_id'] ?? 0) === (int) $userId)
-                || $elderPlus);
+            // Federated ids are namespaced strings — never manageable
+            // or inquireable through this node's routes.
+            $local = is_int($l['id'] ?? null);
+            $isAuthor = $userId !== null
+                && (int) ($l['author_user_id'] ?? 0) === (int) $userId;
+            $canManage = $local && ($isAdmin || $isAuthor || $elderPlus);
+            $l['can_delete'] = $canManage;
+            // Inquiries: the count is public; contents only for the
+            // author and village leadership.
+            $inquiries = is_array($l['inquiries'] ?? null)
+                ? $l['inquiries'] : [];
+            $l['inquiry_count'] = count($inquiries);
+            if (! $canManage) {
+                $alreadyInquired = false;
+                foreach ($inquiries as $iq) {
+                    if ((int) ($iq['from_user_id'] ?? 0) === (int) $userId) {
+                        $alreadyInquired = true;
+                        break;
+                    }
+                }
+                $l['can_inquire'] = $local && $isMember && ! $isAuthor
+                    && ! $alreadyInquired;
+                unset($l['inquiries']);
+            }
         }
         unset($l);
 
