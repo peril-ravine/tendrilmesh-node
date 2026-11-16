@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Realtime\ReverbBroadcaster;
 
 /**
  * Messaging & notifications API — ported from PerilRavine's
@@ -35,6 +37,8 @@ final class MessagingApi
 
     public function __construct(
         private readonly ContentStore $store,
+        private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     private function isAdmin(array $actor): bool
@@ -205,6 +209,7 @@ final class MessagingApi
         ]);
 
         $this->notifyParticipants($conversationId, $userId, $body);
+        $this->broadcastMessage($conversationId);
 
         return $this->ok(['ok' => true, 'message' => $this->publicMessage($message)], 201);
     }
@@ -318,6 +323,23 @@ final class MessagingApi
                 'preview' => mb_substr($body, 0, 140),
             ]);
         }
+    }
+
+    /**
+     * Push a lightweight ping so open chat surfaces refresh without
+     * waiting for their poll. The payload is deliberately thin —
+     * clients refetch the conversation rather than trusting pushed
+     * message bodies.
+     */
+    private function broadcastMessage(int $conversationId): void
+    {
+        if ($this->realtime === null) {
+            return;
+        }
+        $domain = (string) ($this->config?->defaultSite ?? 'social');
+        $this->realtime->broadcast('message.new',
+            ["social-updates.{$domain}"],
+            ['conversation_id' => $conversationId]);
     }
 
     // ------------------------------------------------------------------

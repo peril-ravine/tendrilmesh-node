@@ -571,3 +571,27 @@ test('feed pagination via before cursor and per-author post rate limit', functio
     expect(socialCall($kernel, 'POST', '/api/social/posts', json_encode(['body' => 'x60']), $a['token'])->status)->toBe(201);
     expect(socialCall($kernel, 'POST', '/api/social/posts', json_encode(['body' => 'x61']), $a['token'])->status)->toBe(429);
 });
+
+test('post edit: author only, validates body', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Kit', 'kit@example.com');
+    $b = socialRegister($kernel, 'Lou', 'lou@example.com');
+
+    $post = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Original text']), $a['token']));
+    $pid = $post['post']['id'];
+
+    // Stranger cannot edit.
+    expect(socialCall($kernel, 'PATCH', "/api/social/posts/{$pid}",
+        json_encode(['body' => 'hijack']), $b['token'])->status)->toBe(403);
+    // Anonymous cannot edit.
+    expect(socialCall($kernel, 'PATCH', "/api/social/posts/{$pid}",
+        json_encode(['body' => 'hijack']), null)->status)->toBe(401);
+    // Empty body rejected.
+    expect(socialCall($kernel, 'PATCH', "/api/social/posts/{$pid}",
+        json_encode(['body' => '  ']), $a['token'])->status)->toBe(422);
+    // Author edits.
+    $res = socialBody(socialCall($kernel, 'PATCH', "/api/social/posts/{$pid}",
+        json_encode(['body' => 'Edited text']), $a['token']));
+    expect($res['post']['body'])->toBe('Edited text');
+});

@@ -5894,6 +5894,12 @@ final class ContentStore
             ->execute(['id' => $id]);
     }
 
+    public function updateSocialPost(int $id, string $body): void
+    {
+        $this->db->prepare('UPDATE social_posts SET body = :b WHERE id = :id')
+            ->execute(['b' => $body, 'id' => $id]);
+    }
+
     // ------------------------------------------------------------------
     // Social moderation — blocks + reports
     // ------------------------------------------------------------------

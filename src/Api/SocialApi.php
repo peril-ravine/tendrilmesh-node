@@ -58,7 +58,7 @@ final class SocialApi
             $rest === 'follows' => $this->follows($method, $query, $userId),
             $rest === 'feed' => $this->feed($method, $query, $userId),
             $rest === 'posts' => $this->posts($method, $input, $userId),
-            preg_match('#^posts/(\d+)$#', $rest, $m) === 1 => $this->postById($method, (int) $m[1], $userId),
+            preg_match('#^posts/(\d+)$#', $rest, $m) === 1 => $this->postById($method, (int) $m[1], $input, $userId),
             preg_match('#^posts/(\d+)/report$#', $rest, $m) === 1 => $this->reportPost($method, (int) $m[1], $input, $userId),
             preg_match('#^block/(\d+)$#', $rest, $m) === 1 => $this->blockUser($method, (int) $m[1], $userId),
             $rest === 'block' => $this->blocks($method, $userId),
@@ -413,6 +413,7 @@ final class SocialApi
             }
             $p['can_delete'] = $userId !== null
                 && ($authorId === $userId || $isAdmin || $isMayor);
+            $p['can_edit'] = $userId !== null && $authorId === $userId;
             $p['can_report'] = $userId !== null && $authorId !== $userId;
             $p['can_moderate'] = $userId !== null && ($isAdmin || $isMayor);
         }
@@ -695,8 +696,12 @@ final class SocialApi
      * DELETE /api/social/posts/{id} — the author, a community mayor,
      * or a node admin may remove a post.
      */
-    private function postById(string $method, int $postId, ?int $userId): ?array
+    private function postById(string $method, int $postId, array $input,
+        ?int $userId): ?array
     {
+        if ($method === 'PATCH') {
+            return $this->editPost($postId, $input, $userId);
+        }
         if ($method !== 'DELETE') {
             return $this->error('Method not allowed', 405);
         }
@@ -722,6 +727,29 @@ final class SocialApi
         $this->store->deleteSocialPost($postId);
 
         return $this->ok(['deleted' => true]);
+    }
+
+    /** PATCH /api/social/posts/{id} — authors edit their own posts. */
+    private function editPost(int $postId, array $input, ?int $userId): ?array
+    {
+        $post = $this->store->socialPostById($postId);
+        if ($post === null) {
+            return $this->error('Post not found', 404);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ((int) ($post['author_user_id'] ?? 0) !== $userId) {
+            return $this->error('Only the author may edit a post', 403);
+        }
+        $body = trim((string) ($input['body'] ?? ''));
+        if ($body === '' || mb_strlen($body) > 2000) {
+            return $this->error('body must be 1–2000 characters', 422);
+        }
+        $this->store->updateSocialPost($postId, $body);
+
+        return $this->ok(['post' => $this->store->socialPostById($postId)]);
     }
 
     /** POST /api/social/posts/{id}/report — flag a post for review. */

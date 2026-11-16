@@ -1169,6 +1169,17 @@ final class VillageApi
         $this->marketSave($data['listings']);
         $this->broadcastVillageUpdate('market',
             ['id' => $id, 'inquiry' => true]);
+        // Let the seller know — the notifications surface lives in
+        // the messaging API.
+        $authorId = (int) ($listing['author_user_id'] ?? 0);
+        if ($authorId > 0 && $authorId !== $userId) {
+            $this->store->createNotification($authorId, 'market.inquiry', [
+                'listing_id' => $id,
+                'title' => (string) ($listing['title'] ?? 'listing'),
+                'from_name' => $fromName,
+                'preview' => mb_substr($message, 0, 140),
+            ]);
+        }
 
         return $this->ok(['inquiry' => $inquiry], 201);
     }
@@ -1367,6 +1378,11 @@ final class VillageApi
 
         $guild = $this->store->createGuild($villageId, $name, (int) $actor['user_id']);
         $this->store->inviteGuildMember((int) $guild['id'], $inviteeId);
+        $this->store->createNotification($inviteeId, 'guild.invite', [
+            'guild_id' => (int) $guild['id'],
+            'guild_name' => $name,
+            'village' => (string) $village['slug'],
+        ]);
         $this->broadcastVillageUpdate('guild', ['village' => $village['slug'], 'guild' => $guild]);
 
         return $this->ok(['guild' => $guild], 201);
@@ -1427,6 +1443,11 @@ final class VillageApi
                     return $this->error('user is already in this guild', 409);
                 }
                 $this->store->inviteGuildMember($guildId, $targetId);
+                $this->store->createNotification($targetId, 'guild.invite', [
+                    'guild_id' => $guildId,
+                    'guild_name' => (string) ($guild['name'] ?? 'a guild'),
+                    'village' => $slug,
+                ]);
                 $this->broadcastVillageUpdate('guild', ['village' => $slug, 'guild_id' => $guildId]);
 
                 return $this->ok(['invited' => true], 201);

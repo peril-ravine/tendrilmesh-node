@@ -127,10 +127,10 @@ final class Bootstrap
         $this->events = new EventsApi($this->content);
         $this->music = new MusicApi($this->content);
         $this->timeline = new TimelineApi($this->content);
-        $this->messaging = new MessagingApi($this->content);
+        $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
+        $this->messaging = new MessagingApi($this->content, $realtime, $this->config);
         $this->commerce = new CommerceApi($this->content);
         $this->booking = new BookingApi($this->content, $this->sites);
-        $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->social = new SocialApi($this->content);
         $this->kernel = new Kernel(
