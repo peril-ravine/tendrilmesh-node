@@ -3807,7 +3807,10 @@ final class VillageApi
         foreach ($this->store->villages() as $v) {
             $slug = (string) $v['slug'];
             foreach (['village_explored_', 'village_trade_',
-                'village_news_', 'village_construct_'] as $prefix) {
+                'village_news_', 'village_construct_', 'village_aid_',
+                'village_aid_req_', 'village_gaps_', 'village_overview_',
+                'village_atlas_', 'village_trust_', 'village_trade_policy_',
+                'village_vitals_'] as $prefix) {
                 $key = $prefix.$slug;
                 if ($this->store->kvGet($key) !== null) {
                     $this->store->kvSet($key, '');
@@ -3817,10 +3820,21 @@ final class VillageApi
         }
         foreach (['world_roads', 'village_roads_remote',
             'village_positions', 'village_positions_remote',
-            'village_geo_reports'] as $key) {
+            'village_geo_reports', 'village_geo_reported',
+            'village_presence', 'village_presence_mesh',
+            'village_evt_pending', 'village_evt_flushed',
+            'market_mesh', 'market_listings'] as $key) {
             if ($this->store->kvGet($key) !== null) {
                 $this->store->kvSet($key, '');
                 $cleared[] = $key;
+            }
+        }
+        // Ephemeral presence prefixes (tavern guests etc.) — they
+        // repopulate on the next heartbeat.
+        foreach (['village_presence', 'village_tavern_presence_'] as $prefix) {
+            $n = $this->store->kvDeletePrefix($prefix);
+            if ($n > 0) {
+                $cleared[] = $prefix.'* ('.$n.')';
             }
         }
 
@@ -3918,6 +3932,14 @@ final class VillageApi
             if ($this->store->kvGet($key) !== null) {
                 $this->store->kvSet($key, '');
                 $cleared[] = $key;
+            }
+        }
+        // Fresh world, fresh notice boards: journals (posts), events,
+        // petitions, resource claims and guild threads go with the old
+        // map. Villages, memberships, guilds and accounts survive.
+        foreach ($this->store->clearVillageCommunityContent() as $table => $n) {
+            if ($n > 0) {
+                $cleared[] = $table.' ('.$n.' rows)';
             }
         }
 

@@ -2196,6 +2196,34 @@ final class ContentStore
         return $deleted;
     }
 
+    /**
+     * Wipe village community content — posts (journals), events,
+     * petitions, resource claims and guild discussion threads — while
+     * keeping settlements, memberships, guild shells and user accounts.
+     * Used by geomap reseed: a fresh world shouldn't inherit the old
+     * map's notice boards, but the community itself survives.
+     *
+     * @return array<string, int> table => rows deleted
+     */
+    public function clearVillageCommunityContent(): array
+    {
+        $tables = [
+            'village_guild_posts',
+            'village_resources',
+            'village_events',
+            'village_posts',
+            'village_petitions',
+        ];
+        $deleted = [];
+        foreach ($tables as $table) {
+            $deleted[$table] = (int) $this->db
+                ->query("SELECT COUNT(*) FROM {$table}")->fetchColumn();
+            $this->db->exec("DELETE FROM {$table}");
+        }
+
+        return $deleted;
+    }
+
     // ------------------------------------------------------------------
     // Reputation & trust (P2P widgets)
     // ------------------------------------------------------------------
