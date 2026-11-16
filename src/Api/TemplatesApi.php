@@ -27,6 +27,14 @@ use Trellis\Node\Site\SiteConfigStore;
  *
  * 404 when nothing resolves — the WASM client then falls back to its
  * bundled templates so first-load and offline still render.
+ *
+ * Authoring surface:
+ *   GET    /api/templates            index of known template keys
+ *   PUT    /api/admin/templates/{k}  write storage/templates/{k}.html (admin)
+ *   DELETE /api/admin/templates/{k}  remove the file override (admin)
+ *
+ * Note: a site-definition `templates` override shadows file writes for
+ * that domain — overrides are deliberate per-site chrome.
  */
 final class TemplatesApi
 {
@@ -38,10 +46,8 @@ final class TemplatesApi
 
     private const FAILURE_DELTA = -2.0;
 
-    /**
-     * @param  (\Closure(string): array<string, mixed>)|null  $remoteFetch
-     *                                                                      Peer JSON fetch override — tests inject a stub instead of HTTP.
-     */
+    private const MAX_TEMPLATE_BYTES = 262144;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
@@ -51,19 +57,48 @@ final class TemplatesApi
     ) {}
 
     /**
+     * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
+     * @param  array<string, mixed>|null  $proxyClaims
      * @return array{status: int, body: mixed}|null null when the path is not ours
      */
-    public function handle(string $method, string $path, string $host): ?array
+    public function handle(
+        string $method,
+        string $path,
+        string $host,
+        ?array $actor = null,
+        ?array $proxyClaims = null,
+        string $rawBody = '',
+    ): ?array {
+        $actor ??= $this->actorFromProxyClaims($proxyClaims);
+
+        if ($path === '/api/templates') {
+            return $method === 'GET'
+                ? $this->index($host)
+                : $this->error('Method not allowed', 405);
+        }
+
+        if (preg_match('#^/api/templates/([a-z0-9][a-z0-9_-]*)$#', $path, $m) === 1) {
+            if ($method !== 'GET') {
+                return $this->error('Method not allowed', 405);
+            }
+
+            return $this->resolve($m[1], $host);
+        }
+
+        if (preg_match('#^/api/admin/templates/([a-z0-9][a-z0-9_-]*)$#', $path, $m) === 1) {
+            return $this->admin($method, $m[1], $actor, $rawBody);
+        }
+
+        return null;
+    }
+
+    // ------------------------------------------------------------------
+    // Public surface
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed} */
+    private function resolve(string $key, string $host): array
     {
-        if (preg_match('#^/api/templates/([a-z0-9][a-z0-9_-]*)$#', $path, $m) !== 1) {
-            return null;
-        }
-        if ($method !== 'GET') {
-            return ['status' => 405, 'body' => ['error' => 'Method not allowed']];
-        }
-
-        $key = $m[1];
-
         $override = $this->siteOverride($host, $key);
         if ($override !== null) {
             return $this->ok($this->payload($key, $override, 'site'));
@@ -101,8 +136,128 @@ final class TemplatesApi
             $this->store->adjustPeerReputation((string) $peer['peer_id'], self::FAILURE_DELTA);
         }
 
-        return ['status' => 404, 'body' => ['error' => 'Template not found']];
+        return $this->error('Template not found', 404);
     }
+
+    /**
+     * Index of template keys this node can serve locally (site-definition
+     * overrides + storage/templates files). Peer/cache-only keys aren't
+     * enumerable cheaply — clients fetch by key.
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function index(string $host): array
+    {
+        $keys = [];
+        foreach ($this->siteTemplateKeys($host) as $k) {
+            $keys[$k] = 'site';
+        }
+        foreach (glob($this->templatesDir().'/*.html') ?: [] as $file) {
+            $keys[pathinfo($file, PATHINFO_FILENAME)] = 'file';
+        }
+        ksort($keys);
+
+        return $this->ok(['templates' => $keys]);
+    }
+
+    // ------------------------------------------------------------------
+    // Admin authoring surface
+    // ------------------------------------------------------------------
+
+    /** @return array{status: int, body: mixed}|null */
+    private function admin(string $method, string $key, ?array $actor, string $rawBody): ?array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required', 403);
+        }
+
+        return match ($method) {
+            'PUT' => $this->writeTemplate($key, $rawBody),
+            'DELETE' => $this->deleteTemplate($key),
+            default => $this->error('Method not allowed', 405),
+        };
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function writeTemplate(string $key, string $rawBody): array
+    {
+        $decoded = json_decode($rawBody, true);
+        $html = is_array($decoded) && isset($decoded['html']) && is_string($decoded['html'])
+            ? $decoded['html']
+            : $rawBody;
+
+        if (trim($html) === '') {
+            return $this->error('Template html is required', 422);
+        }
+        if (strlen($html) > self::MAX_TEMPLATE_BYTES) {
+            return $this->error('Template exceeds 256KB', 422);
+        }
+
+        $dir = $this->templatesDir();
+        if (! is_dir($dir) && ! mkdir($dir, 0755, true)) {
+            return $this->error('Failed to create templates dir', 500);
+        }
+        $path = $dir.'/'.$key.'.html';
+        if (file_put_contents($path, $html) === false) {
+            return $this->error('Failed to write template', 500);
+        }
+        // Invalidate any peer-cached copy so the local file wins cleanly.
+        $this->store->kvSet('template:'.$key, '');
+
+        return $this->ok($this->payload($key, $html, 'file'));
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function deleteTemplate(string $key): array
+    {
+        $path = $this->templatesDir().'/'.$key.'.html';
+        if (is_file($path) && ! unlink($path)) {
+            return $this->error('Failed to delete template', 500);
+        }
+        $this->store->kvSet('template:'.$key, '');
+
+        return $this->ok(['key' => $key, 'deleted' => true]);
+    }
+
+    private function isAdmin(?array $actor): bool
+    {
+        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /**
+     * Resolve a proxy-claim actor into a local shadow user (same pattern
+     * as SocialApi) so remote-admin calls carry a role.
+     *
+     * @param  array<string, mixed>|null  $claims
+     * @return array{name: string, user_id: int|null, role: string, kind: string}|null
+     */
+    private function actorFromProxyClaims(?array $claims): ?array
+    {
+        if ($claims === null) {
+            return null;
+        }
+        $email = strtolower(trim((string) ($claims['email'] ?? '')));
+        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+        $privileged = in_array($claims['role'] ?? '', ['admin', 'superAdmin'], true);
+        $user = $this->store->ensureProxyUser(
+            $email,
+            trim((string) ($claims['name'] ?? '')),
+            $privileged
+        );
+
+        return [
+            'name' => (string) ($claims['name'] ?? $email),
+            'user_id' => $user['id'],
+            'role' => $user['role'],
+            'kind' => 'proxy',
+        ];
+    }
+
+    // ------------------------------------------------------------------
+    // Resolution helpers
+    // ------------------------------------------------------------------
 
     /**
      * @return array{key: string, html: string, v: string, source: string, origin?: string}
@@ -128,16 +283,7 @@ final class TemplatesApi
      */
     private function siteOverride(string $host, string $key): ?string
     {
-        try {
-            $config = $this->sites->forDomain($host);
-        } catch (\Throwable) {
-            return null;
-        }
-        $templates = $config['templates'] ?? null;
-        if (! is_array($templates) || ! isset($templates[$key])) {
-            return null;
-        }
-        $entry = $templates[$key];
+        $entry = $this->siteTemplates($host)[$key] ?? null;
         if (is_string($entry)) {
             return $entry;
         }
@@ -148,11 +294,30 @@ final class TemplatesApi
         return null;
     }
 
+    /** @return array<string, mixed> */
+    private function siteTemplates(string $host): array
+    {
+        try {
+            $config = $this->sites->forDomain($host);
+        } catch (\Throwable) {
+            return [];
+        }
+        $templates = $config['templates'] ?? null;
+
+        return is_array($templates) ? $templates : [];
+    }
+
+    /** @return array<int, string> */
+    private function siteTemplateKeys(string $host): array
+    {
+        return array_keys($this->siteTemplates($host));
+    }
+
     private function templateFile(string $key): ?string
     {
         // Key charset is already restricted by the route regex — safe to
         // interpolate into the path.
-        $path = rtrim($this->config->storagePath, '/').'/templates/'.$key.'.html';
+        $path = $this->templatesDir().'/'.$key.'.html';
         if (! is_file($path)) {
             return null;
         }
@@ -161,11 +326,16 @@ final class TemplatesApi
         return is_string($html) && $html !== '' ? $html : null;
     }
 
+    private function templatesDir(): string
+    {
+        return rtrim($this->config->storagePath, '/').'/templates';
+    }
+
     /** @return array{html: string, origin: string}|null */
     private function peerCache(string $key): ?array
     {
         $raw = $this->store->kvGet('template:'.$key);
-        if ($raw === null) {
+        if ($raw === null || $raw === '') {
             return null;
         }
         $data = json_decode($raw, true);
@@ -198,5 +368,11 @@ final class TemplatesApi
     private function ok(mixed $body, int $status = 200): array
     {
         return ['status' => $status, 'body' => $body];
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

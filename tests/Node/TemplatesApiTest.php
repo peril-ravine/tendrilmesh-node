@@ -160,3 +160,42 @@ test('peer-fetched templates are cached and served from cache', function () {
     expect(tplBody($second)['source'])->toBe('cache');
     expect($calls)->toBe(1);
 });
+
+test('template index lists site and file keys', function () {
+    [$kernel, , $storage] = tplKernel(siteTemplatesJson: '{"site_only":"<p>x</p>"}');
+    file_put_contents("{$storage}/templates/file_only.html", '<p>y</p>');
+
+    $response = $kernel->handle('GET', '/api/templates', '', 'tpl.test', [], null, null);
+    expect($response->status)->toBe(200);
+    $templates = tplBody($response)['templates'];
+    expect($templates['site_only'])->toBe('site')
+        ->and($templates['file_only'])->toBe('file');
+});
+
+test('admin can write and delete template files; non-admin cannot', function () {
+    [$kernel, , $storage] = tplKernel();
+    $admin = ['email' => 'boss@tpl.test', 'name' => 'Boss', 'role' => 'admin'];
+
+    // Non-admin (no actor) → 403.
+    $denied = $kernel->handle('PUT', '/api/admin/templates/new_card', '<p>hi</p>',
+        'tpl.test', [], null, null, [], null, null);
+    expect($denied->status)->toBe(403);
+
+    // Admin write → file appears and serves.
+    $written = $kernel->handle('PUT', '/api/admin/templates/new_card',
+        '{"html":"<p>admin wrote me</p>"}', 'tpl.test', [], null, null, [], null, $admin);
+    expect($written->status)->toBe(200);
+    expect(tplBody($written)['source'])->toBe('file');
+    expect(is_file("{$storage}/templates/new_card.html"))->toBeTrue();
+
+    $served = tplGet($kernel, 'new_card');
+    expect($served->status)->toBe(200);
+    expect(tplBody($served)['html'])->toBe('<p>admin wrote me</p>');
+
+    // Admin delete → file gone, endpoint 404s (no peers).
+    $deleted = $kernel->handle('DELETE', '/api/admin/templates/new_card', '',
+        'tpl.test', [], null, null, [], null, $admin);
+    expect($deleted->status)->toBe(200);
+    expect(is_file("{$storage}/templates/new_card.html"))->toBeFalse();
+    expect(tplGet($kernel, 'new_card')->status)->toBe(404);
+});

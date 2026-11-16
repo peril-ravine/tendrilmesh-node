@@ -622,10 +622,17 @@ final class Kernel
             }
         }
 
-        // Widget templates: /api/templates/{key} — server-driven chrome
-        // for dashboard widgets (G.1); public read, peer-shared.
-        if ($this->templates !== null && str_starts_with($path, '/api/templates/')) {
-            $result = $this->templates->handle($method, $path, (string) $host);
+        // Widget templates: /api/templates[/{key}] public read +
+        // /api/admin/templates/{key} admin authoring (G.1).
+        if ($this->templates !== null
+            && (str_starts_with($path, '/api/templates')
+                || str_starts_with($path, '/api/admin/templates'))) {
+            $result = $this->templates->handle(
+                $method, $path, (string) $host,
+                $this->auth?->actor($authorization),
+                $proxyActor,
+                $rawBody,
+            );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
             }
