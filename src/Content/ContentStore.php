@@ -116,6 +116,9 @@ final class ContentStore
         if (! in_array('avatar_path', $userColumns, true)) {
             $this->db->exec('ALTER TABLE users ADD COLUMN avatar_path TEXT');
         }
+        if (! in_array('bio', $userColumns, true)) {
+            $this->db->exec('ALTER TABLE users ADD COLUMN bio TEXT');
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS user_assets (
@@ -887,6 +890,13 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+        $villageColumns = array_column(
+            $this->db->query('PRAGMA table_info(villages)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('kind', $villageColumns, true)) {
+            $this->db->exec("ALTER TABLE villages ADD COLUMN kind TEXT NOT NULL DEFAULT 'geo'");
+        }
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_memberships (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1053,6 +1063,33 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_members_user ON village_guild_members (user_id, status)');
+
+        // Social graph: friend requests between users (pending →
+        // accepted). Either-direction accepted edges count as friends
+        // for the 3-degree feed.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS social_follows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                follower_user_id INTEGER NOT NULL,
+                followee_user_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(follower_user_id, followee_user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_follows_followee ON social_follows (followee_user_id, status)');
+        // Social posts: status updates (community_id NULL) or
+        // community-scoped posts when set.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS social_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author_user_id INTEGER NOT NULL,
+                community_id INTEGER,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_community ON social_posts (community_id, id)');
     }
 
     /**
@@ -1402,7 +1439,7 @@ final class ContentStore
     public function findUser(int $id): ?array
     {
         $stmt = $this->db->prepare(
-            'SELECT id, name, email, role, avatar_path, reputation_score, last_activity, preferences, created_at, updated_at FROM users WHERE id = :id'
+            'SELECT id, name, email, role, avatar_path, bio, reputation_score, last_activity, preferences, created_at, updated_at FROM users WHERE id = :id'
         );
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -1461,7 +1498,7 @@ final class ContentStore
      */
     public function updateUser(int $id, array $updates): void
     {
-        $allowed = ['name', 'email', 'password_hash', 'preferences'];
+        $allowed = ['name', 'email', 'password_hash', 'preferences', 'bio'];
         $sets = [];
         $params = ['id' => $id];
         foreach ($allowed as $col) {
@@ -4637,15 +4674,16 @@ final class ContentStore
             ->execute(['name' => $name, 'id' => $id]);
     }
 
-    public function createVillage(string $slug, string $name, ?string $description = null, ?string $guidelines = null): int
+    public function createVillage(string $slug, string $name, ?string $description = null, ?string $guidelines = null, string $kind = 'geo'): int
     {
         $this->db->prepare(
-            'INSERT INTO villages (slug, name, description, guidelines) VALUES (:slug, :name, :description, :guidelines)'
+            'INSERT INTO villages (slug, name, description, guidelines, kind) VALUES (:slug, :name, :description, :guidelines, :kind)'
         )->execute([
             'slug' => $slug,
             'name' => $name,
             'description' => $description,
             'guidelines' => $guidelines,
+            'kind' => $kind,
         ]);
 
         return (int) $this->db->lastInsertId();
@@ -5564,6 +5602,323 @@ final class ContentStore
                 $row[$int] = (int) $row[$int];
             }
         }
+
+        return $row;
+    }
+
+    // ------------------------------------------------------------------
+    // Social graph, profiles & topic communities (/api/social/*)
+    // ------------------------------------------------------------------
+
+    /**
+     * Public-safe user shape — never exposes email or credentials.
+     *
+     * @param  array<string, mixed>  $user
+     * @return array<string, mixed>
+     */
+    public function publicUser(array $user): array
+    {
+        return [
+            'id' => (int) ($user['id'] ?? 0),
+            'name' => (string) ($user['name'] ?? ''),
+            'avatar_path' => $user['avatar_path'] ?? null,
+            'bio' => $user['bio'] ?? null,
+        ];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function userVillages(int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT v.id, v.slug, v.name, v.kind, m.role
+             FROM village_memberships m JOIN villages v ON v.id = m.village_id
+             WHERE m.user_id = :u AND v.status != \'archived\'
+             ORDER BY v.kind, v.name'
+        );
+        $stmt->execute(['u' => $userId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $row['id'] = (int) $row['id'];
+            $out[] = $row;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Directory search — matches on display name, excludes the caller.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function searchUsers(string $query, int $excludeUserId, int $limit = 20): array
+    {
+        $like = '%'.str_replace(['%', '_'], ['\\%', '\\_'], $query).'%';
+        $stmt = $this->db->prepare(
+            "SELECT id, name, avatar_path, bio FROM users
+             WHERE name LIKE :q ESCAPE '\\' AND id != :me
+             ORDER BY name LIMIT :lim"
+        );
+        $stmt->bindValue('q', $like);
+        $stmt->bindValue('me', $excludeUserId, PDO::PARAM_INT);
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return array_map(fn (array $row) => $this->publicUser($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** All users sharing at least one village with [$userId]. */
+    public function villageCoMembers(int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT DISTINCT u.id, u.name, u.avatar_path, u.bio,
+                    (SELECT COUNT(*) FROM village_memberships m2
+                     JOIN village_memberships m3 ON m3.village_id = m2.village_id
+                     WHERE m2.user_id = :me AND m3.user_id = u.id) AS shared
+             FROM village_memberships m
+             JOIN village_memberships m2 ON m2.village_id = m.village_id AND m2.user_id != m.user_id
+             JOIN users u ON u.id = m2.user_id
+             WHERE m.user_id = :me2 AND u.id != :me3
+             ORDER BY shared DESC, u.name LIMIT 50'
+        );
+        $stmt->execute(['me' => $userId, 'me2' => $userId, 'me3' => $userId]);
+
+        return array_map(fn (array $row) => $this->publicUser($row) + [
+            'shared_villages' => (int) $row['shared'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<string, mixed>|null */
+    public function socialFollowBetween(int $followerId, int $followeeId): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM social_follows WHERE follower_user_id = :f AND followee_user_id = :t'
+        );
+        $stmt->execute(['f' => $followerId, 't' => $followeeId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatSocialFollow($row);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function socialFollows(int $userId, string $direction = 'following', ?string $status = null): array
+    {
+        // direction: 'following' = edges I initiated; 'followers' = edges to me.
+        $col = $direction === 'followers' ? 'followee_user_id' : 'follower_user_id';
+        $other = $direction === 'followers' ? 'follower_user_id' : 'followee_user_id';
+        $sql = "SELECT f.*, u.name, u.avatar_path, u.bio
+                FROM social_follows f JOIN users u ON u.id = f.{$other}
+                WHERE f.{$col} = :u";
+        $params = ['u' => $userId];
+        if ($status !== null) {
+            $sql .= ' AND f.status = :s';
+            $params['s'] = $status;
+        }
+        $sql .= ' ORDER BY f.id DESC LIMIT 200';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(function (array $row) {
+            $row['other'] = $this->publicUser($row);
+            unset($row['name'], $row['avatar_path'], $row['bio']);
+
+            return $this->formatSocialFollow($row);
+        }, $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Ids of accepted friends — users connected to [$userId] by an
+     * accepted edge in either direction.
+     *
+     * @return array<int, int>
+     */
+    public function friendIds(int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT followee_user_id AS id FROM social_follows
+             WHERE follower_user_id = :a AND status = 'accepted'
+             UNION
+             SELECT follower_user_id AS id FROM social_follows
+             WHERE followee_user_id = :b AND status = 'accepted'"
+        );
+        $stmt->execute(['a' => $userId, 'b' => $userId]);
+
+        return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /** Friend-of-friend ids (degree 2, excluding self and degree 1). */
+    public function friendOfFriendIds(int $userId): array
+    {
+        $friends = $this->friendIds($userId);
+        if ($friends === []) {
+            return [];
+        }
+        $in = implode(',', array_fill(0, count($friends), '?'));
+        $stmt = $this->db->prepare(
+            "SELECT DISTINCT fid FROM (
+                SELECT followee_user_id AS fid FROM social_follows
+                WHERE follower_user_id IN ($in) AND status = 'accepted'
+                UNION
+                SELECT follower_user_id AS fid FROM social_follows
+                WHERE followee_user_id IN ($in) AND status = 'accepted'
+            ) WHERE fid != ?"
+        );
+        $stmt->execute([...$friends, ...$friends, $userId]);
+        $deg2 = array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+
+        return array_values(array_diff($deg2, $friends, [$userId]));
+    }
+
+    /** @return array<string, mixed> */
+    public function createSocialFollow(int $followerId, int $followeeId): array
+    {
+        $this->db->prepare(
+            "INSERT INTO social_follows (follower_user_id, followee_user_id, status)
+             VALUES (:f, :t, 'pending')
+             ON CONFLICT(follower_user_id, followee_user_id)
+             DO UPDATE SET status = 'pending'"
+        )->execute(['f' => $followerId, 't' => $followeeId]);
+
+        return $this->socialFollowBetween($followerId, $followeeId);
+    }
+
+    public function acceptSocialFollow(int $followerId, int $followeeId): void
+    {
+        $this->db->prepare(
+            "UPDATE social_follows SET status = 'accepted'
+             WHERE follower_user_id = :f AND followee_user_id = :t AND status = 'pending'"
+        )->execute(['f' => $followerId, 't' => $followeeId]);
+    }
+
+    public function removeSocialFollow(int $followerId, int $followeeId): void
+    {
+        $this->db->prepare(
+            'DELETE FROM social_follows
+             WHERE (follower_user_id = :f AND followee_user_id = :t)
+                OR (follower_user_id = :t2 AND followee_user_id = :f2)'
+        )->execute(['f' => $followerId, 't' => $followeeId,
+            't2' => $followeeId, 'f2' => $followerId]);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function socialFollowStatus(int $userId, int $otherId): ?string
+    {
+        $mine = $this->socialFollowBetween($userId, $otherId);
+        $theirs = $this->socialFollowBetween($otherId, $userId);
+        if (($mine['status'] ?? null) === 'accepted' || ($theirs['status'] ?? null) === 'accepted') {
+            return 'friends';
+        }
+        if (($mine['status'] ?? null) === 'pending') {
+            return 'requested';
+        }
+        if (($theirs['status'] ?? null) === 'pending') {
+            return 'incoming';
+        }
+
+        return null;
+    }
+
+    /** @return array<string, mixed> */
+    public function createSocialPost(int $authorId, string $body, ?int $communityId = null): array
+    {
+        $this->db->prepare(
+            'INSERT INTO social_posts (author_user_id, community_id, body) VALUES (:u, :c, :b)'
+        )->execute(['u' => $authorId, 'c' => $communityId, 'b' => $body]);
+        $id = (int) $this->db->lastInsertId();
+
+        $stmt = $this->db->prepare(
+            'SELECT p.*, u.name, u.avatar_path, u.bio FROM social_posts p
+             JOIN users u ON u.id = p.author_user_id WHERE p.id = :id'
+        );
+        $stmt->execute(['id' => $id]);
+
+        return $this->formatSocialPost($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Feed posts authored by any id in [$authorIds], newest first.
+     * Optionally restricted to a community.
+     *
+     * @param  array<int, int>  $authorIds
+     * @return array<int, array<string, mixed>>
+     */
+    public function socialPosts(array $authorIds, int $limit = 50, ?int $communityId = null): array
+    {
+        if ($authorIds === [] && $communityId === null) {
+            return [];
+        }
+        $sql = 'SELECT p.*, u.name, u.avatar_path, u.bio FROM social_posts p
+                JOIN users u ON u.id = p.author_user_id WHERE 1=1';
+        $params = [];
+        if ($communityId !== null) {
+            $sql .= ' AND p.community_id = ?';
+            $params[] = $communityId;
+        } elseif ($authorIds !== []) {
+            $in = implode(',', array_fill(0, count($authorIds), '?'));
+            $sql .= " AND p.author_user_id IN ($in) AND p.community_id IS NULL";
+            $params = $authorIds;
+        }
+        $sql .= ' ORDER BY p.id DESC LIMIT '.(int) $limit;
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(fn (array $row) => $this->formatSocialPost($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** Recent posts by one author (profile page). */
+    public function socialPostsByAuthor(int $authorId, int $limit = 20): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT p.*, u.name, u.avatar_path, u.bio FROM social_posts p
+             JOIN users u ON u.id = p.author_user_id
+             WHERE p.author_user_id = :u ORDER BY p.id DESC LIMIT :lim'
+        );
+        $stmt->bindValue('u', $authorId, PDO::PARAM_INT);
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return array_map(fn (array $row) => $this->formatSocialPost($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** Topic communities — villages with kind='topic'. */
+    public function topicCommunities(): array
+    {
+        $rows = $this->db->query(
+            "SELECT v.*, (SELECT COUNT(*) FROM village_memberships m WHERE m.village_id = v.id) AS member_count
+             FROM villages v WHERE v.kind = 'topic' AND v.status != 'archived' ORDER BY v.name"
+        )->fetchAll(PDO::FETCH_ASSOC);
+
+        return array_map(function (array $row) {
+            $row['id'] = (int) $row['id'];
+            $row['member_count'] = (int) $row['member_count'];
+
+            return $row;
+        }, $rows);
+    }
+
+    /** @return array<string, mixed>|null */
+    private function formatSocialFollow(array $row): array
+    {
+        foreach (['id', 'follower_user_id', 'followee_user_id'] as $int) {
+            if (isset($row[$int])) {
+                $row[$int] = (int) $row[$int];
+            }
+        }
+
+        return $row;
+    }
+
+    /** @return array<string, mixed> */
+    private function formatSocialPost(array $row): array
+    {
+        $row['id'] = (int) $row['id'];
+        $row['author_user_id'] = (int) $row['author_user_id'];
+        $row['community_id'] = isset($row['community_id']) ? (int) $row['community_id'] : null;
+        $author = $this->publicUser($row);
+        unset($row['name'], $row['avatar_path'], $row['bio']);
+        $row['author'] = $author;
 
         return $row;
     }

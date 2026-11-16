@@ -18,6 +18,7 @@ use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
+use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Assets\AssetServer;
@@ -65,6 +66,7 @@ final class Kernel
         private readonly ?ControlClient $control = null,
         private readonly ?VillageApi $village = null,
         private readonly ?BookingApi $booking = null,
+        private readonly ?SocialApi $social = null,
     ) {}
 
     /**
@@ -585,6 +587,20 @@ final class Kernel
             $result = $this->reputation->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Social API: /api/social/* (profiles, friend graph, feed,
+        // topic communities) — the public social face.
+        if ($this->social !== null && str_starts_with($path, '/api/social/')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->social->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->auth?->actor($authorization),
+                $proxyActor
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);

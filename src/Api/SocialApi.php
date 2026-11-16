@@ -1,0 +1,537 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Content\ContentStore;
+
+/**
+ * /api/social/* — the public social face of the village.
+ *
+ * Conventional social-media surface, no game mechanics: profiles,
+ * friend graph (pending → accepted), a 3-degree-of-separation feed
+ * (self + friends + friends-of-friends), directory search for
+ * finding friends, onboarding, and topic communities — villages as
+ * arbitrary shared-interest containers, not only geo settlements.
+ *
+ * Geo villages keep their world sim in VillageApi; this API treats
+ * every `villages` row as a community container keyed by slug.
+ */
+final class SocialApi
+{
+    public function __construct(
+        private readonly ContentStore $store,
+    ) {}
+
+    /**
+     * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
+     * @return array{status: int, body: mixed}|null null when the path is not ours
+     */
+    public function handle(
+        string $method,
+        string $path,
+        array $query,
+        array $input,
+        ?array $actor,
+        ?array $proxyClaims = null,
+    ): ?array {
+        $actor ??= $this->actorFromProxyClaims($proxyClaims);
+        $rest = substr($path, strlen('/api/social/'));
+        $userId = $actor['user_id'] ?? null;
+
+        return match (true) {
+            $rest === 'me' => $this->me($method, $userId),
+            $rest === 'onboarding' => $this->onboarding($method, $input, $userId),
+            $rest === 'profile' => $this->updateProfile($method, $input, $userId),
+            $rest === 'directory' => $this->directory($method, $query, $userId),
+            $rest === 'suggestions' => $this->suggestions($method, $userId),
+            $rest === 'follows' => $this->follows($method, $query, $userId),
+            $rest === 'feed' => $this->feed($method, $query, $userId),
+            $rest === 'posts' => $this->posts($method, $input, $userId),
+            $rest === 'communities' => $this->communities($method, $input, $userId),
+            preg_match('#^communities/([a-z0-9-]+)(?:/(feed|join|leave))?$#', $rest, $m) === 1 => $this->community($method, $m[1], $m[2] ?? '', $input, $userId),
+            preg_match('#^follow/(\d+)(?:/(accept))?$#', $rest, $m) === 1 => $this->followAction($method, (int) $m[1], $m[2] ?? '', $userId),
+            preg_match('#^profile/(\d+)$#', $rest, $m) === 1 => $this->profile($method, (int) $m[1], $userId),
+            default => null,
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Identity & onboarding
+    // ------------------------------------------------------------------
+
+    private function me(string $method, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $friends = $this->store->friendIds($userId);
+
+        return $this->ok([
+            'user' => $this->store->publicUser($user),
+            'onboarded' => (bool) ($user['preferences']['social_onboarded'] ?? false),
+            'friend_count' => count($friends),
+            'villages' => $this->store->userVillages($userId),
+        ]);
+    }
+
+    /**
+     * First-run social onboarding: optional bio + friend picks.
+     * Marks the account onboarded so the flow doesn't reappear.
+     */
+    private function onboarding(string $method, array $input, ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $bio = $this->cleanBio($input['bio'] ?? null);
+        if ($bio !== null) {
+            $this->store->updateUser($userId, ['bio' => $bio]);
+        }
+        $requested = [];
+        foreach ((array) ($input['follow_ids'] ?? []) as $fid) {
+            $fid = (int) $fid;
+            if ($fid > 0 && $fid !== $userId && $this->store->findUser($fid) !== null) {
+                $edge = $this->store->socialFollowBetween($fid, $userId);
+                if (($edge['status'] ?? null) === 'pending') {
+                    // They already asked — accept instead of duplicating.
+                    $this->store->acceptSocialFollow($fid, $userId);
+                    $requested[] = ['user_id' => $fid, 'status' => 'friends'];
+                } else {
+                    $this->store->createSocialFollow($userId, $fid);
+                    $requested[] = ['user_id' => $fid, 'status' => 'requested'];
+                }
+            }
+        }
+        $prefs = $user['preferences'] ?? [];
+        $prefs['social_onboarded'] = true;
+        $this->store->updateUser($userId, ['preferences' => json_encode($prefs)]);
+
+        return $this->ok(['onboarded' => true, 'requests' => $requested]);
+    }
+
+    private function updateProfile(string $method, array $input, ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $bio = $this->cleanBio($input['bio'] ?? null);
+        if ($bio === null && ! array_key_exists('bio', $input)) {
+            return $this->error('Nothing to update', 422);
+        }
+        $this->store->updateUser($userId, ['bio' => $bio ?? '']);
+
+        return $this->ok(['user' => $this->store->publicUser(
+            $this->store->findUser($userId))]);
+    }
+
+    // ------------------------------------------------------------------
+    // Discovery — directory search, suggestions, follows
+    // ------------------------------------------------------------------
+
+    private function directory(string $method, array $query, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $q = trim((string) ($query['q'] ?? ''));
+        if (mb_strlen($q) < 2) {
+            return $this->ok(['users' => []]);
+        }
+        $users = $this->store->searchUsers($q, $userId, 20);
+        foreach ($users as &$u) {
+            $u['villages'] = $this->store->userVillages((int) $u['id']);
+            $u['follow_status'] = $this->store->socialFollowStatus($userId, (int) $u['id']);
+        }
+
+        return $this->ok(['users' => $users]);
+    }
+
+    /** Friend suggestions: people sharing a village, not yet connected. */
+    private function suggestions(string $method, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $out = [];
+        foreach ($this->store->villageCoMembers($userId) as $u) {
+            $status = $this->store->socialFollowStatus($userId, (int) $u['id']);
+            if ($status !== null) {
+                continue;
+            }
+            $out[] = $u + ['villages' => $this->store->userVillages((int) $u['id'])];
+            if (count($out) >= 20) {
+                break;
+            }
+        }
+
+        return $this->ok(['suggestions' => $out]);
+    }
+
+    private function follows(string $method, array $query, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $dir = ($query['dir'] ?? 'following') === 'followers' ? 'followers' : 'following';
+        $status = in_array($query['status'] ?? '', ['pending', 'accepted'], true)
+            ? $query['status'] : null;
+
+        return $this->ok([
+            'follows' => $this->store->socialFollows($userId, $dir, $status),
+            'counts' => [
+                'friends' => count($this->store->friendIds($userId)),
+                'pending_out' => count($this->store->socialFollows($userId, 'following', 'pending')),
+                'pending_in' => count($this->store->socialFollows($userId, 'followers', 'pending')),
+            ],
+        ]);
+    }
+
+    private function followAction(string $method, int $otherId, string $action, ?int $userId): ?array
+    {
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($otherId === $userId || $this->store->findUser($otherId) === null) {
+            return $this->error('User not found', 404);
+        }
+        if ($method === 'DELETE') {
+            $this->store->removeSocialFollow($userId, $otherId);
+
+            return $this->ok(['status' => null]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ($action === 'accept') {
+            // Only the followee can accept a pending request.
+            $edge = $this->store->socialFollowBetween($otherId, $userId);
+            if (($edge['status'] ?? null) !== 'pending') {
+                return $this->error('No pending request from this user', 422);
+            }
+            $this->store->acceptSocialFollow($otherId, $userId);
+
+            return $this->ok(['status' => 'friends']);
+        }
+        // Mutual pending requests become friends immediately.
+        $reverse = $this->store->socialFollowBetween($otherId, $userId);
+        if (($reverse['status'] ?? null) === 'pending') {
+            $this->store->acceptSocialFollow($otherId, $userId);
+            $this->store->acceptSocialFollow($userId, $otherId);
+
+            return $this->ok(['status' => 'friends']);
+        }
+        $edge = $this->store->socialFollowBetween($userId, $otherId);
+        if (($edge['status'] ?? null) === 'accepted') {
+            return $this->ok(['status' => 'friends']);
+        }
+        $this->store->createSocialFollow($userId, $otherId);
+
+        return $this->ok(['status' => 'requested'], 201);
+    }
+
+    // ------------------------------------------------------------------
+    // Profiles
+    // ------------------------------------------------------------------
+
+    private function profile(string $method, int $profileId, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $target = $this->store->findUser($profileId);
+        if ($target === null) {
+            return $this->error('User not found', 404);
+        }
+        $me = $userId !== null ? $this->store->findUser($userId) : null;
+        $friends = $this->store->friendIds($profileId);
+        $villages = $this->store->userVillages($profileId);
+
+        return $this->ok([
+            'user' => $this->store->publicUser($target),
+            'villages' => $villages,
+            'friend_count' => count($friends),
+            'posts' => $this->store->socialPostsByAuthor($profileId, 20),
+            'follow_status' => $me !== null
+                ? $this->store->socialFollowStatus($userId, $profileId) : null,
+            'is_self' => $me !== null && (int) $me['id'] === $profileId,
+        ]);
+    }
+
+    // ------------------------------------------------------------------
+    // Feed & posts
+    // ------------------------------------------------------------------
+
+    /**
+     * 3-degree feed: own posts + accepted friends + friends-of-friends.
+     * Each post carries `degree` (0 self, 1 friend, 2 friend-of-friend).
+     */
+    private function feed(string $method, array $query, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $limit = min(100, max(1, (int) ($query['limit'] ?? 50)));
+        $friends = $this->store->friendIds($userId);
+        $fof = $this->store->friendOfFriendIds($userId);
+        $degree = [$userId => 0]
+            + array_fill_keys($friends, 1)
+            + array_fill_keys($fof, 2);
+        $authors = array_keys($degree);
+        $posts = $this->store->socialPosts($authors, $limit);
+        foreach ($posts as &$p) {
+            $p['degree'] = $degree[(int) $p['author_user_id']] ?? 2;
+        }
+
+        return $this->ok([
+            'posts' => $posts,
+            'counts' => ['friends' => count($friends), 'reachable' => count($authors)],
+        ]);
+    }
+
+    private function posts(string $method, array $input, ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $body = trim((string) ($input['body'] ?? ''));
+        if ($body === '' || mb_strlen($body) > 2000) {
+            return $this->error('body must be 1–2000 characters', 422);
+        }
+        $communityId = isset($input['community_id']) ? (int) $input['community_id'] : null;
+        if ($communityId !== null) {
+            $village = $this->store->villageById($communityId);
+            if ($village === null) {
+                return $this->error('Community not found', 404);
+            }
+            $membership = $this->store->villageMembership($communityId, $userId);
+            if ($membership === null) {
+                return $this->error('Only community members may post', 403);
+            }
+        }
+        $post = $this->store->createSocialPost($userId, $body, $communityId);
+        if ($communityId !== null) {
+            $post['community'] = [
+                'id' => $communityId,
+                'slug' => $village['slug'] ?? null,
+                'name' => $village['name'] ?? null,
+            ];
+        }
+
+        return $this->ok(['post' => $post], 201);
+    }
+
+    // ------------------------------------------------------------------
+    // Topic communities — villages as arbitrary shared-interest groups
+    // ------------------------------------------------------------------
+
+    private function communities(string $method, array $input, ?int $userId): ?array
+    {
+        if ($method === 'GET') {
+            $communities = $this->store->topicCommunities();
+            foreach ($communities as &$c) {
+                $c['my_role'] = null;
+                if ($userId !== null) {
+                    $m = $this->store->villageMembership((int) $c['id'], $userId);
+                    $c['my_role'] = $m['role'] ?? null;
+                }
+            }
+
+            return $this->ok(['communities' => $communities]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $name = trim((string) ($input['name'] ?? ''));
+        $description = trim((string) ($input['description'] ?? ''));
+        if (mb_strlen($name) < 2 || mb_strlen($name) > 80) {
+            return $this->error('name must be 2–80 characters', 422);
+        }
+        if (mb_strlen($description) > 500) {
+            return $this->error('description must be ≤500 characters', 422);
+        }
+        $slug = $this->slugify($name);
+        if ($slug === '' || $this->store->villageBySlug($slug) !== null) {
+            return $this->error('A community with that name already exists', 422);
+        }
+        $vid = $this->store->createVillage($slug, $name,
+            $description !== '' ? $description : null, null, 'topic');
+        $membership = $this->store->joinVillage($vid, $userId);
+        $this->store->setMembershipRole((int) $membership['id'], 'mayor');
+
+        return $this->ok(['community' => $this->store->villageById($vid)], 201);
+    }
+
+    private function community(string $method, string $slug, string $action,
+        array $input, ?int $userId): ?array
+    {
+        $village = $this->store->villageBySlug($slug);
+        if ($village === null || ($village['kind'] ?? 'geo') !== 'topic') {
+            return $this->error('Community not found', 404);
+        }
+        $vid = (int) $village['id'];
+
+        if ($action === 'feed') {
+            if ($method !== 'GET') {
+                return $this->error('Method not allowed', 405);
+            }
+            $membership = $userId !== null
+                ? $this->store->villageMembership($vid, $userId) : null;
+            if ($membership === null) {
+                return $this->error('Only community members may read the feed', 403);
+            }
+            $members = array_map(
+                fn (array $m) => (int) ($m['user_id'] ?? 0),
+                $this->store->villageMembers($vid));
+            $posts = $this->store->socialPosts([], 100, $vid);
+            foreach ($posts as &$p) {
+                $p['degree'] = 0;
+            }
+
+            return $this->ok(['posts' => $posts, 'community' => $village]);
+        }
+        if ($action === 'join' || $action === 'leave') {
+            if ($method !== 'POST') {
+                return $this->error('Method not allowed', 405);
+            }
+            $user = $this->requireUser($userId);
+            if ($user === null) {
+                return $this->error('Unauthenticated', 401);
+            }
+            $membership = $this->store->villageMembership($vid, $userId);
+            if ($action === 'leave') {
+                if ($membership === null) {
+                    return $this->error('Not a member', 422);
+                }
+                $this->store->removeVillageMembership((int) $membership['id']);
+
+                return $this->ok(['member' => false]);
+            }
+            if ($membership !== null) {
+                return $this->ok(['member' => true, 'role' => $membership['role']]);
+            }
+            $membership = $this->store->joinVillage($vid, $userId);
+            // Topic communities have no petition/vouch ladder — joining is
+            // direct, at denizen rank (full member for social purposes).
+            $this->store->setMembershipRole((int) $membership['id'], 'denizen');
+
+            return $this->ok(['member' => true, 'role' => 'denizen'], 201);
+        }
+        if ($method === 'GET' && $action === '') {
+            $members = $this->store->villageMembers($vid);
+            foreach ($members as &$m) {
+                $m['user'] = $this->store->publicUser(
+                    $this->store->findUser((int) $m['user_id']) ?? []);
+            }
+            $myMembership = $userId !== null
+                ? $this->store->villageMembership($vid, $userId) : null;
+
+            return $this->ok([
+                'community' => $village,
+                'members' => $members,
+                'my_role' => $myMembership['role'] ?? null,
+            ]);
+        }
+
+        return $this->error('Method not allowed', 405);
+    }
+
+    // ------------------------------------------------------------------
+
+    /** Resolve a Control proxy identity to its shadow user, same as VillageApi. */
+    private function actorFromProxyClaims(?array $claims): ?array
+    {
+        if ($claims === null) {
+            return null;
+        }
+        $email = strtolower(trim((string) ($claims['email'] ?? '')));
+        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+        $privileged = in_array($claims['role'] ?? '', ['admin', 'superAdmin'], true);
+        $user = $this->store->ensureProxyUser(
+            $email,
+            trim((string) ($claims['name'] ?? '')),
+            $privileged
+        );
+
+        return [
+            'name' => (string) ($claims['name'] ?? $email),
+            'user_id' => $user['id'],
+            'role' => $user['role'],
+            'kind' => 'proxy',
+        ];
+    }
+
+    private function requireUser(?int $userId): ?array
+    {
+        return $userId !== null ? $this->store->findUser($userId) : null;
+    }
+
+    private function cleanBio(mixed $raw): ?string
+    {
+        if (! is_string($raw)) {
+            return null;
+        }
+        $bio = trim($raw);
+
+        return mb_strlen($bio) > 500 ? mb_substr($bio, 0, 500) : $bio;
+    }
+
+    private function slugify(string $name): string
+    {
+        $slug = strtolower(trim($name));
+        $slug = preg_replace('/[^a-z0-9]+/', '-', $slug) ?? '';
+
+        return trim($slug, '-');
+    }
+
+    private function ok(mixed $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    /** @return array{status: int, body: array<string, string>} */
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+}

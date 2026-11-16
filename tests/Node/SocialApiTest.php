@@ -1,0 +1,296 @@
+<?php
+
+declare(strict_types=1);
+
+use GuzzleHttp\Client;
+use Monolog\Handler\NullHandler;
+use Monolog\Logger;
+use Trellis\Node\Api\CommunityApi;
+use Trellis\Node\Api\DashboardApi;
+use Trellis\Node\Api\DigitalCommonsApi;
+use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ReputationApi;
+use Trellis\Node\Api\SiteAdminApi;
+use Trellis\Node\Api\SocialApi;
+use Trellis\Node\Api\VillageApi;
+use Trellis\Node\Assets\AssetServer;
+use Trellis\Node\Auth\ApiAuth;
+use Trellis\Node\Auth\AuthService;
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentMerger;
+use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Gossip\GossipClient;
+use Trellis\Node\Http\Kernel;
+use Trellis\Node\Site\SiteConfigStore;
+
+function socialKernel(): array
+{
+    @unlink(sys_get_temp_dir().'/trellis-node-social-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/trellis-node-social-test-'.getmypid();
+    is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
+    file_put_contents("{$storage}/site-definitions/thesocial.test.json", json_encode([
+        'site' => ['title' => 'Social', 'domain' => 'thesocial.test'],
+        'pages' => [['slug' => 'home', 'route' => '/', 'title' => 'Home', 'sections' => []]],
+    ]));
+
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'social-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://social.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: $storage,
+        defaultSite: 'thesocial.test',
+    );
+    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-social-sqlite-'.getmypid().'.sqlite');
+    $store->createUser('System', 'system@thesocial.test', 'x', 'admin');
+    $store->kvSet('village_cfg_thesocial-test', json_encode(['hosted' => true]));
+    $logger = new Logger('test', [new NullHandler]);
+    $auth = new ApiAuth($store);
+    $sites = new SiteConfigStore($config);
+
+    $kernel = new Kernel(
+        $config,
+        new AssetServer($config),
+        new GossipClient($config, new Client, $logger),
+        $logger,
+        $sites,
+        new ContentMerger($store),
+        $store,
+        $auth,
+        new AuthService($store),
+        new DashboardApi($store, $config),
+        new ObservabilityApi($store, $config),
+        new SiteAdminApi($sites, $store),
+        new ReputationApi($store, $config),
+        new DigitalCommonsApi($store, $config),
+        new CommunityApi($store),
+        null, null, null, null, null, null, null, null, null,
+        new VillageApi($store, $config, null, null),
+        null,
+        new SocialApi($store),
+    );
+
+    return [$kernel, $store];
+}
+
+function socialCall(Kernel $kernel, string $method, string $path, ?string $body, ?string $token, array $query = []): object
+{
+    return $kernel->handle($method, $path, $body ?? '', 'thesocial.test', $query, null, $token);
+}
+
+function socialRegister(Kernel $kernel, string $name, string $email): array
+{
+    $response = socialCall($kernel, 'POST', '/api/auth/register',
+        json_encode(['name' => $name, 'email' => $email, 'password' => 'password123']), null);
+    $data = json_decode($response->body, true);
+
+    return ['token' => 'Bearer '.$data['token'], 'user' => $data['user']];
+}
+
+function socialBody(object $response): array
+{
+    return json_decode($response->body, true);
+}
+
+test('social endpoints require auth for personal surfaces', function () {
+    [$kernel] = socialKernel();
+
+    expect(socialCall($kernel, 'GET', '/api/social/me', null, null)->status)->toBe(401)
+        ->and(socialCall($kernel, 'GET', '/api/social/feed', null, null)->status)->toBe(401)
+        ->and(socialCall($kernel, 'GET', '/api/social/directory', null, null, ['q' => 'al'])->status)->toBe(401)
+        ->and(socialCall($kernel, 'POST', '/api/social/posts', '{"body":"hi"}', null)->status)->toBe(401);
+});
+
+test('onboarding sets bio, sends friend requests, marks onboarded', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Alice', 'alice@example.com');
+    $b = socialRegister($kernel, 'Bob', 'bob@example.com');
+
+    $me = socialBody(socialCall($kernel, 'GET', '/api/social/me', null, $a['token']));
+    expect($me['onboarded'])->toBeFalse()
+        ->and($me['user']['name'])->toBe('Alice');
+
+    $res = socialBody(socialCall($kernel, 'POST', '/api/social/onboarding',
+        json_encode(['bio' => 'Enjoys the quiet life', 'follow_ids' => [$b['user']['id']]]),
+        $a['token']));
+    expect($res['onboarded'])->toBeTrue()
+        ->and($res['requests'][0]['status'])->toBe('requested');
+
+    $me2 = socialBody(socialCall($kernel, 'GET', '/api/social/me', null, $a['token']));
+    expect($me2['onboarded'])->toBeTrue()
+        ->and($me2['user']['bio'])->toBe('Enjoys the quiet life');
+
+    // Bob sees an incoming pending request.
+    $follows = socialBody(socialCall($kernel, 'GET', '/api/social/follows', null, $b['token'],
+        ['dir' => 'followers', 'status' => 'pending']));
+    expect($follows['follows'])->toHaveCount(1)
+        ->and($follows['counts']['pending_in'])->toBe(1);
+});
+
+test('friend requests accept into friends and feed reaches 3 degrees', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Ana', 'ana@example.com');
+    $b = socialRegister($kernel, 'Ben', 'ben@example.com');
+    $c = socialRegister($kernel, 'Cid', 'cid@example.com');
+    $d = socialRegister($kernel, 'Dee', 'dee@example.com');
+
+    // A → B request, B accepts → friends.
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'], '{}', $a['token']);
+    $acc = socialBody(socialCall($kernel, 'POST',
+        '/api/social/follow/'.$a['user']['id'].'/accept', '{}', $b['token']));
+    expect($acc['status'])->toBe('friends');
+
+    // B → C request, C accepts → B and C friends; C is A's friend-of-friend.
+    socialCall($kernel, 'POST', '/api/social/follow/'.$c['user']['id'], '{}', $b['token']);
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'].'/accept', '{}', $c['token']);
+
+    // D is a stranger — no connection.
+    foreach ([['Ana posts', $a], ['Ben posts', $b], ['Cid posts', $c], ['Dee posts', $d]] as [$body, $u]) {
+        socialCall($kernel, 'POST', '/api/social/posts',
+            json_encode(['body' => $body]), $u['token']);
+    }
+
+    $feed = socialBody(socialCall($kernel, 'GET', '/api/social/feed', null, $a['token']));
+    $bodies = array_column($feed['posts'], 'body');
+    expect($bodies)->toContain('Ana posts')
+        ->toContain('Ben posts')   // degree 1
+        ->toContain('Cid posts')   // degree 2 (friend of friend)
+        ->not->toContain('Dee posts'); // stranger — out of reach
+
+    // Degree labels: self=0, friend=1, FoF=2.
+    $byBody = collect($feed['posts'])->keyBy('body');
+    expect($byBody['Ana posts']['degree'])->toBe(0)
+        ->and($byBody['Ben posts']['degree'])->toBe(1)
+        ->and($byBody['Cid posts']['degree'])->toBe(2);
+
+    // D's own feed only sees D.
+    $feedD = socialBody(socialCall($kernel, 'GET', '/api/social/feed', null, $d['token']));
+    expect(array_column($feedD['posts'], 'body'))->toBe(['Dee posts']);
+});
+
+test('mutual pending requests become friends instantly', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Moe', 'moe@example.com');
+    $b = socialRegister($kernel, 'Nia', 'nia@example.com');
+
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'], '{}', $a['token']);
+    $res = socialBody(socialCall($kernel, 'POST',
+        '/api/social/follow/'.$a['user']['id'], '{}', $b['token']));
+    expect($res['status'])->toBe('friends');
+});
+
+test('directory search finds users and reports follow status', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Zed', 'zed@example.com');
+    socialRegister($kernel, 'Zelda', 'zelda@example.com');
+    socialRegister($kernel, 'Amy', 'amy@example.com');
+
+    $dir = socialBody(socialCall($kernel, 'GET', '/api/social/directory', null, $a['token'],
+        ['q' => 'zel']));
+    expect($dir['users'])->toHaveCount(1)
+        ->and($dir['users'][0]['name'])->toBe('Zelda')
+        ->and($dir['users'][0])->not->toHaveKey('email');
+
+    // Short queries return nothing.
+    $short = socialBody(socialCall($kernel, 'GET', '/api/social/directory', null, $a['token'],
+        ['q' => 'z']));
+    expect($short['users'])->toBe([]);
+});
+
+test('suggestions surface village co-members not yet connected', function () {
+    [$kernel, $store] = socialKernel();
+    socialCall($kernel, 'GET', '/api/village/info', null, null);
+    $a = socialRegister($kernel, 'Pat', 'pat@example.com');
+    $b = socialRegister($kernel, 'Quinn', 'quinn@example.com');
+    $store->joinVillage(1, (int) $b['user']['id']);
+
+    $sug = socialBody(socialCall($kernel, 'GET', '/api/social/suggestions', null, $a['token']));
+    // Pat isn't a village member yet — suggestions need shared villages.
+    expect($sug['suggestions'])->toBe([]);
+
+    $store->joinVillage(1, (int) $a['user']['id']);
+    $sug2 = socialBody(socialCall($kernel, 'GET', '/api/social/suggestions', null, $a['token']));
+    expect(collect($sug2['suggestions'])->pluck('name'))->toContain('Quinn');
+});
+
+test('public profile shows villages, posts, and follow status', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Rae', 'rae@example.com');
+    $b = socialRegister($kernel, 'Sam', 'sam@example.com');
+
+    socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Hello world']), $a['token']);
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'], '{}', $a['token']);
+
+    $profile = socialBody(socialCall($kernel, 'GET',
+        '/api/social/profile/'.$a['user']['id'], null, $b['token']));
+    expect($profile['user']['name'])->toBe('Rae')
+        ->and($profile['user'])->not->toHaveKey('email')
+        ->and($profile['follow_status'])->toBe('incoming') // B was requested by A
+        ->and($profile['is_self'])->toBeFalse()
+        ->and(collect($profile['posts'])->pluck('body'))->toContain('Hello world');
+
+    expect(socialCall($kernel, 'GET', '/api/social/profile/9999', null, $b['token'])->status)->toBe(404);
+});
+
+test('topic communities: create, join, member-gated feed', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Fern', 'fern@example.com');
+    $b = socialRegister($kernel, 'Gus', 'gus@example.com');
+
+    // Create a "hair cutting" style topic community.
+    $created = socialBody(socialCall($kernel, 'POST', '/api/social/communities',
+        json_encode(['name' => 'Hair Cutting Circle', 'description' => 'Shears and solidarity']),
+        $a['token']));
+    expect($created['community']['kind'])->toBe('topic')
+        ->and($created['community']['slug'])->toBe('hair-cutting-circle');
+
+    // B joins directly — no petition ladder for topic communities.
+    $join = socialBody(socialCall($kernel, 'POST',
+        '/api/social/communities/hair-cutting-circle/join', '{}', $b['token']));
+    expect($join['member'])->toBeTrue()
+        ->and($join['role'])->toBe('denizen');
+
+    // Feed is member-gated; a third stranger can't read it.
+    $c = socialRegister($kernel, 'Hal', 'hal@example.com');
+    expect(socialCall($kernel, 'GET',
+        '/api/social/communities/hair-cutting-circle/feed', null, $c['token'])->status)->toBe(403);
+
+    // Members post to the community feed.
+    $post = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Fresh fades Friday', 'community_id' => $created['community']['id']]),
+        $b['token']));
+    expect($post['post']['community_id'])->toBe($created['community']['id']);
+
+    // Non-member can't post to it.
+    expect(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'spam', 'community_id' => $created['community']['id']]),
+        $c['token'])->status)->toBe(403);
+
+    $feed = socialBody(socialCall($kernel, 'GET',
+        '/api/social/communities/hair-cutting-circle/feed', null, $a['token']));
+    expect(array_column($feed['posts'], 'body'))->toContain('Fresh fades Friday');
+
+    // Communities list shows it with member count.
+    $list = socialBody(socialCall($kernel, 'GET', '/api/social/communities', null, null));
+    $comm = collect($list['communities'])->firstWhere('slug', 'hair-cutting-circle');
+    expect($comm['member_count'])->toBe(2)
+        ->and($comm['my_role'])->toBeNull(); // anonymous viewer
+});
+
+test('unfriend removes the connection both ways', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Ivy', 'ivy@example.com');
+    $b = socialRegister($kernel, 'Jay', 'jay@example.com');
+
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'], '{}', $a['token']);
+    socialCall($kernel, 'POST', '/api/social/follow/'.$a['user']['id'].'/accept', '{}', $b['token']);
+
+    socialCall($kernel, 'DELETE', '/api/social/follow/'.$b['user']['id'], null, $a['token']);
+    $status = socialBody(socialCall($kernel, 'GET',
+        '/api/social/profile/'.$b['user']['id'], null, $a['token']));
+    expect($status['follow_status'])->toBeNull();
+});

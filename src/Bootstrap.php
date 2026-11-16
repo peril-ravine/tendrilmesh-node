@@ -21,6 +21,7 @@ use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
+use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Assets\AssetServer;
@@ -33,8 +34,8 @@ use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Reporting\ControlClient;
-use Trellis\Node\Site\SiteConfigStore;
 use Trellis\Node\Security\FieldEncryptor;
+use Trellis\Node\Site\SiteConfigStore;
 
 /**
  * Wires the node's collaborators together. Deliberately tiny — no container,
@@ -90,6 +91,8 @@ final class Bootstrap
 
     public VillageApi $village;
 
+    public SocialApi $social;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -129,6 +132,7 @@ final class Bootstrap
         $this->booking = new BookingApi($this->content, $this->sites);
         $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
+        $this->social = new SocialApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -156,6 +160,7 @@ final class Bootstrap
             $this->control,
             $this->village,
             $this->booking,
+            $this->social,
         );
     }
 }
