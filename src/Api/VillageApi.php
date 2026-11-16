@@ -235,6 +235,8 @@ final class VillageApi
             'theme' => $cfg['theme'] ?? 'meadow',
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => count($members),
+            'population' => $this->residentPopulation(
+                (string) $village['slug'], count($members)),
             // Node businesses on The Market — any active listing opens
             // the village's Market building ahead of the member curve.
             'market' => count($this->marketListings()['listings'] ?? []),
@@ -295,7 +297,8 @@ final class VillageApi
             'market' => count($this->marketListings()['listings'] ?? []),
             'guild_count' => count($this->store->guildListings((int) $village['id']))
                 + $this->store->countActiveGuilds((int) $village['id']),
-            'population' => count($this->readPresence($slug)),
+            'population' => $this->residentPopulation($slug, count($members)),
+            'out' => count($this->readPresence($slug)),
             'construction' => $this->unfinishedConstruction($slug),
             'hosted' => $this->villageHosted($slug),
             'self' => true,
@@ -324,9 +327,11 @@ final class VillageApi
                 'theme' => (string) ($g['theme'] ?? 'meadow'),
                 'geo' => is_array($g['geo'] ?? null) ? $g['geo'] : ['x' => 0, 'y' => 0],
                 'member_count' => (int) ($g['member_count'] ?? 0),
+                'population' => (int) ($g['population']
+                    ?? $g['member_count'] ?? 0),
                 'market' => (int) ($g['market'] ?? 0),
                 'guild_count' => (int) ($g['guild_count'] ?? 0),
-                'population' => $pop,
+                'out' => $pop,
                 'construction' => [],
                 'self' => false,
             ];
@@ -2262,6 +2267,7 @@ final class VillageApi
             'theme' => (string) ($cfg['theme'] ?? 'meadow'),
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
             'member_count' => $memberCount,
+            'population' => $this->residentPopulation($slug, $memberCount),
             'market' => count($this->marketListings()['listings'] ?? []),
             'guild_count' => count($this->store->guildListings((int) $village['id']))
                 + $this->store->countActiveGuilds((int) $village['id']),
@@ -2339,6 +2345,7 @@ final class VillageApi
             [
                 'theme' => (string) $self['theme'],
                 'member_count' => $memberCount,
+                'population' => $this->residentPopulation($slug, $memberCount),
                 'market' => (int) ($self['market'] ?? 0),
                 'address' => rtrim((string) $this->config->address, '/'),
                 'vitals' => $this->sanitizeVitals($this->vitalsState($slug)),
@@ -3055,6 +3062,7 @@ final class VillageApi
                 'theme' => (string) ($rep['theme'] ?? 'meadow'),
                 'geo' => ['x' => (int) ($rep['x'] ?? 0), 'y' => (int) ($rep['y'] ?? 0)],
                 'member_count' => (int) ($rep['member_count'] ?? 0),
+                'population' => (int) ($rep['population'] ?? 0),
                 'market' => (int) ($rep['market'] ?? 0),
                 'guild_count' => (int) ($rep['guild_count'] ?? 0),
                 'address' => (string) ($rep['address'] ?? ''),
@@ -3118,6 +3126,7 @@ final class VillageApi
                 'theme' => (string) ($info['theme'] ?? 'meadow'),
                 'geo' => ['x' => (int) ($geo['x'] ?? 0), 'y' => (int) ($geo['y'] ?? 0)],
                 'member_count' => (int) ($info['member_count'] ?? 0),
+                'population' => (int) ($info['population'] ?? 0),
                 'market' => (int) ($info['market'] ?? 0),
                 'guild_count' => (int) ($info['guild_count'] ?? 0),
                 'construction' => is_array($info['construction'] ?? null)
@@ -4475,6 +4484,33 @@ final class VillageApi
      *
      * @param  array<int, string>  $built
      */
+    /**
+     * Resident population: members plus the implied NPC roster — the
+     * same estimate the vitals tick reports. Finished civic buildings
+     * on the construction clock add their crews; an unhosted village
+     * has no residents beyond its members.
+     */
+    private function residentPopulation(string $slug, int $members): int
+    {
+        $raw = $this->store->kvGet('village_construct_'.$slug);
+        $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $built = ['tavern'];
+        $now = time();
+        foreach ($map as $id => $rec) {
+            $kind = $this->constructionKind((string) $id);
+            if ($kind === 'cottage' || ! is_array($rec)) {
+                continue;
+            }
+            $ready = (int) ($rec['start'] ?? 0)
+                + (int) (self::CONSTRUCTION_SECONDS[$kind] ?? 900);
+            if ($now >= $ready) {
+                $built[] = (string) $id;
+            }
+        }
+
+        return $members + $this->npcPopulation($slug, $built);
+    }
+
     private function npcPopulation(string $slug, array $built): int
     {
         // An unhosted village has no residents — nobody is running

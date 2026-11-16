@@ -648,6 +648,12 @@ test('village vitals tick lazily and actions spend coin', function () {
         ->and($v['npcs'])->toBe(6) // founding roster: tavern pair + 3 workers + explorer
         ->and($v['population'])->toBe(7); // 1 member + 6 NPCs
 
+    // Info/atlas population counts residents (members + NPCs), not
+    // just the member roll — same estimate the vitals tick reports.
+    $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    expect($info['population'])->toBe(7)
+        ->and($info['member_count'])->toBe(1);
+
     // Force low coin, then a feast should fail; top up and it should pass.
     $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
     $store->kvSet('village_vitals_'.$slug, json_encode([
