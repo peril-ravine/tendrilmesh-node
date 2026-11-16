@@ -4129,6 +4129,11 @@ final class VillageApi
                 }
             }
             $cottages = $homes + $doneCottages;
+            // Housing gate: the implied roster is demand — only NPCs
+            // with a cottage or tent slot actually move in. The
+            // surplus waits for the crew to raise more cottages.
+            $npcPop = $this->housedNpcCount($m, $npcPop, $cottages);
+            $tentCap = $this->tentCapacity($m + $npcPop);
             // One explored-map decode serves the vitals tick and the
             // extractable report — the payload can hold thousands of
             // cells, so don't parse it twice per read.
@@ -4150,7 +4155,7 @@ final class VillageApi
             // villagers each have a cottage; newcomers beyond the
             // roster sleep in tents until a worker raises a house.
             $state['cottages'] = $cottages;
-            $state['tents'] = min(12, max(0, $npcPop - $cottages));
+            $state['tents'] = min($tentCap, max(0, $npcPop - $cottages));
             $unfinished = array_filter($construction,
                 static fn (array $c) => empty($c['done']));
             $nodes = $state['extractable'] ?? [];
@@ -4495,20 +4500,57 @@ final class VillageApi
         $raw = $this->store->kvGet('village_construct_'.$slug);
         $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
         $built = ['tavern'];
+        $doneCottages = 0;
         $now = time();
         foreach ($map as $id => $rec) {
             $kind = $this->constructionKind((string) $id);
-            if ($kind === 'cottage' || ! is_array($rec)) {
+            if (! is_array($rec)) {
                 continue;
             }
             $ready = (int) ($rec['start'] ?? 0)
                 + (int) (self::CONSTRUCTION_SECONDS[$kind] ?? 900);
-            if ($now >= $ready) {
+            if ($now < $ready) {
+                continue;
+            }
+            if ($kind === 'cottage') {
+                $doneCottages++;
+            } else {
                 $built[] = (string) $id;
             }
         }
+        $crew = $this->vitalsState($slug);
+        $homes = 2 + (int) ($crew['workers'] ?? 3)
+            + (int) ($crew['explorers'] ?? 1)
+            + (int) ($crew['bonusShelter'] ?? 0);
 
-        return $members + $this->npcPopulation($slug, $built);
+        return $members + $this->housedNpcCount($members,
+            $this->npcPopulation($slug, $built), $homes + $doneCottages);
+    }
+
+    /**
+     * Tent-camp capacity in people. A new village sleeps three
+     * pioneers in canvas; once the population reaches six the camp
+     * is capped at half the residents — more mouths means more
+     * cottages needed, not more tents. Absolute camp limit stays 12.
+     */
+    private function tentCapacity(int $population): int
+    {
+        $cap = $population < 6 ? 3 : intdiv($population, 2);
+
+        return min(12, $cap);
+    }
+
+    /**
+     * NPCs that actually take up residence: the implied roster capped
+     * by housing — finished cottages plus tent slots, with members
+     * keeping their claims on beds first. Everyone beyond waits for
+     * the crew to raise more cottages.
+     */
+    private function housedNpcCount(int $members, int $npcPop, int $cottages): int
+    {
+        $tentCap = $this->tentCapacity($members + $npcPop);
+
+        return min($npcPop, max(0, $cottages + $tentCap - $members));
     }
 
     private function npcPopulation(string $slug, array $built): int
@@ -5118,10 +5160,11 @@ final class VillageApi
             + (int) ($state['bonusShelter'] ?? 0);
         $capacity = 4 + min($members + intdiv($npcPop, 2), 12) + $cottages;
         // Tent camp: NPCs overflow into canvas shelters while housing
-        // is built — a camp's worth (12) needs no cottage. Only
-        // residents beyond cottages + camp strain shelter.
+        // is built — the camp's size follows the half-population rule
+        // (three pioneers at founding, half the residents beyond six).
         $homeless = max(0, ($members + $npcPop)
-            - ($capacity + min($npcPop, 12)));
+            - ($capacity
+                + min($npcPop, $this->tentCapacity($members + $npcPop))));
         $shelterRate = $homeless > 0 ? -1.6 : 0.6;
         $coinRate = (0.15 * $members + $staff['workers'] * 0.35
             + ($has('shop') ? 1.1 : 0.0)

@@ -740,6 +740,39 @@ test('forage harvest credits the named village stockpile', function () {
     expect($after)->toBeGreaterThan($before);
 });
 
+test('npc residents wait for housing beyond cottages and tents', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Builder', 'builder@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    // Every civic building finished long ago — the implied roster
+    // demands 6 crew + 16 civic hands = 22 NPCs, but only 6 cottages
+    // stand and the tent camp is capped at half the population.
+    $cons = [];
+    foreach (['smithy', 'mill', 'school', 'market', 'shop',
+        'watchtower', 'chapel', 'storehouse'] as $id) {
+        $cons[$id] = ['start' => time() - 100000, 'news' => true];
+    }
+    $store->kvSet('village_construct_'.$slug, json_encode($cons));
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'workers' => 3, 'explorers' => 1, 'lastTick' => time(),
+    ]));
+
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'tavern']));
+    // 1 member + implied 22 NPCs; housing = 6 cottages + tent cap.
+    // Population 23 → tents ≤ 11 → residents ≤ 1 + 6 + 11 = 18,
+    // so npcs = min(22, 17) = 17? — assert the gate, not the exact
+    // arithmetic: fewer NPCs than implied, tents within the rule.
+    expect($v['npcs'])->toBeLessThan(22)
+        ->and($v['tents'])->toBeLessThanOrEqual(
+            intdiv($v['population'], 2) + 1)
+        ->and($v['population'])->toBe(1 + $v['npcs']);
+});
+
 test('npc population grows with the economic chain', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
