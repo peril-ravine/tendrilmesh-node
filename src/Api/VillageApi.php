@@ -4062,6 +4062,21 @@ final class VillageApi
 
         if ($method === 'GET') {
             $reported = $this->vitalBuildings($query['buildings'] ?? '');
+            // Storehouses queue themselves: once the stockpiles fill,
+            // the village raises one without waiting for a member
+            // request — and once queued it stays on the books until
+            // the crew finishes it (done entries keep reporting so the
+            // storage bonus survives).
+            $mat = $this->vitalsState($slug);
+            $stocked = (float) ($mat['lumber'] ?? 0)
+                + (float) ($mat['stone'] ?? 0) + (float) ($mat['ore'] ?? 0)
+                + (float) ($mat['fiber'] ?? 0) + (float) ($mat['grain'] ?? 0);
+            $consRaw = $this->store->kvGet('village_construct_'.$slug);
+            $consMap = is_string($consRaw)
+                ? (json_decode($consRaw, true) ?: []) : [];
+            if (isset($consMap['storehouse']) || $stocked >= 100.0) {
+                $reported[] = 'storehouse';
+            }
             // Cottage sites are injected after the NPC count is known,
             // so the first pass must not prune them.
             $construction = $this->trackConstruction($slug, $reported, true);
@@ -4269,7 +4284,7 @@ final class VillageApi
     {
         $list = is_array($raw) ? $raw : explode(',', (string) $raw);
         $known = ['tavern', 'smithy', 'mill', 'school', 'market', 'shop',
-            'watchtower', 'chapel'];
+            'watchtower', 'chapel', 'storehouse'];
 
         return array_values(array_unique(array_intersect(
             $known, array_map('strval', $list))));
@@ -4283,7 +4298,7 @@ final class VillageApi
     private const CONSTRUCTION_SECONDS = [
         'smithy' => 600, 'mill' => 900, 'school' => 1200,
         'market' => 1500, 'shop' => 1800, 'watchtower' => 2100,
-        'chapel' => 2400, 'cottage' => 3600,
+        'chapel' => 2400, 'cottage' => 3600, 'storehouse' => 1350,
     ];
 
     /** Display names for civic buildings in news items. */
@@ -4292,6 +4307,7 @@ final class VillageApi
         'school' => 'The Schoolhouse', 'market' => 'The Market',
         'shop' => 'The Shop', 'watchtower' => 'The Watchtower',
         'chapel' => 'The Chapel', 'cottage' => 'A Cottage',
+        'storehouse' => 'The Storehouse',
     ];
 
     /** Worker housing sites are numbered cottage, cottage-2, … */
@@ -4916,7 +4932,76 @@ final class VillageApi
             }
         }
 
-        return $this->ok($this->applyNodeDebits($clean));
+        // Peer nodes debit the hub's world stock but keep their own
+        // village books — forward the draw, then credit locally.
+        if (! $this->isHub() && $this->control !== null) {
+            $data = $this->control->postRemoteJson(
+                rtrim((string) $this->config->villageHubUrl, '/')
+                    .'/api/village/nodes/harvest',
+                ['debits' => $clean]);
+            $byKind = $data['by_kind'] ?? null;
+            if (is_array($byKind)) {
+                $this->creditVillageHarvest(
+                    $input['village'] ?? null, $byKind);
+            }
+
+            return $this->ok($data !== [] ? $data : ['by_kind' => []]);
+        }
+
+        $res = $this->applyNodeDebits($clean);
+        $this->creditVillageHarvest(
+            $input['village'] ?? null, $res['by_kind'] ?? []);
+
+        return $this->ok($res);
+    }
+
+    /**
+     * Credit a village's stockpiles for client-asserted node debits
+     * (avatar foraging). Worker crews credit through tickVitals
+     * instead — this only runs when a caller names the village it
+     * gathered for. Material caps follow the storehouse rule.
+     *
+     * @param  array<string, float>  $byKind
+     */
+    private function creditVillageHarvest(mixed $slug, array $byKind): void
+    {
+        if (! is_string($slug) || $slug === '' || $byKind === []) {
+            return;
+        }
+        if ($this->store->villageBySlug($slug) === null) {
+            return;
+        }
+        $state = $this->vitalsState($slug);
+        $cap = $this->storehouseBuilt($slug) ? 200.0 : 100.0;
+        $changed = false;
+        foreach ($byKind as $kind => $amount) {
+            if (! isset(self::NODE_REGEN[$kind])) {
+                continue;
+            }
+            $have = (float) ($state[$kind] ?? 0.0);
+            $next = min($cap, $have + (float) $amount);
+            if ($next !== $have) {
+                $state[$kind] = round($next, 2);
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+        }
+    }
+
+    /** True once the village's storehouse construction has finished. */
+    private function storehouseBuilt(string $slug): bool
+    {
+        $raw = $this->store->kvGet('village_construct_'.$slug);
+        $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $rec = is_array($map['storehouse'] ?? null) ? $map['storehouse'] : null;
+        if ($rec === null) {
+            return false;
+        }
+
+        return time() >= (int) ($rec['start'] ?? 0)
+            + (int) (self::CONSTRUCTION_SECONDS['storehouse'] ?? 1350);
     }
 
     /**
@@ -5048,8 +5133,11 @@ final class VillageApi
                     $catalog, $explored));
         }
         $drawn = $this->applyNodeHarvest($debits);
+        // A finished storehouse doubles material stockpile capacity —
+        // rock, wood, ore, fiber and grain have somewhere to go.
+        $matCap = $has('storehouse') ? 200.0 : 100.0;
         foreach ($drawn as $kind => $amount) {
-            $state[$kind] = min(100.0, round(
+            $state[$kind] = min($matCap, round(
                 ((float) ($state[$kind] ?? 0.0)) + $amount, 2));
         }
         $this->maybeExpeditionNews($slug, $debits);

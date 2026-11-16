@@ -668,6 +668,72 @@ test('village vitals tick lazily and actions spend coin', function () {
         ->and((float) $feast['vitals']['food'])->toBe(68.0);
 });
 
+test('storehouse queues itself once stockpiles fill', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Stock', 'stock@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $vitalsGet = fn () => villageBody(villageCall($kernel, 'GET',
+        '/api/village/vitals', null, null, ['buildings' => 'tavern']));
+
+    // Modest stockpiles — no storehouse site.
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'lumber' => 10.0, 'stone' => 10.0, 'lastTick' => time(),
+    ]));
+    expect($vitalsGet()['construction'])->not->toHaveKey('storehouse');
+
+    // Stockpiles fill — the village raises a storehouse unaided.
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'lumber' => 60.0, 'stone' => 60.0, 'lastTick' => time(),
+    ]));
+    $cons = $vitalsGet()['construction'];
+    expect($cons)->toHaveKey('storehouse')
+        ->and($cons['storehouse']['done'])->toBeFalse();
+});
+
+test('forage harvest credits the named village stockpile', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Forage', 'forage@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $nodes = villageBody(villageCall($kernel, 'GET', '/api/village/nodes',
+        null, null))['nodes'];
+    $pick = null;
+    foreach ($nodes as $n) {
+        if (($n['eligible'] ?? false) && ($n['stock'] ?? 0) > 5) {
+            $pick = $n;
+            break;
+        }
+    }
+    expect($pick)->not->toBeNull();
+    $kind = $pick['kind'];
+
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        $kind => 10.0, 'lastTick' => time(),
+    ]));
+    $vitalsGet = fn () => villageBody(villageCall($kernel, 'GET',
+        '/api/village/vitals', null, null, ['buildings' => 'tavern']));
+    $before = (float) ($vitalsGet()[$kind] ?? 0);
+
+    villageCall($kernel, 'POST', '/api/village/nodes/harvest',
+        json_encode(['debits' => [
+            ['cell' => $pick['cell'], 'kind' => $kind, 'amount' => 2.0],
+        ], 'village' => $slug]), null);
+
+    // Freeze the vitals tick so only the forage credit moves the number.
+    $st = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    $st['lastTick'] = time();
+    $store->kvSet('village_vitals_'.$slug, json_encode($st));
+    $after = (float) ($vitalsGet()[$kind] ?? 0);
+    expect($after)->toBeGreaterThan($before);
+});
+
 test('npc population grows with the economic chain', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
