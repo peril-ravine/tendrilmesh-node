@@ -100,7 +100,7 @@ final class VillageApi
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
             preg_match('#^resources/(\d+)/(claim|release|remove)$#', $rest, $m) === 1 => $this->resourceAction($method, (int) $m[1], $m[2], $query, $actor),
             $rest === 'market' => $this->market($method, $query, $input, $actor),
-            preg_match('#^market/(\d+)$#', $rest, $m) === 1 => $this->marketDelete($method, (int) $m[1], $actor),
+            preg_match('#^market/(\d+)$#', $rest, $m) === 1 => $this->marketDelete($method, (int) $m[1], $query, $actor),
             $rest === 'guild' => $this->guild($method, $query, $input, $actor),
             $rest === 'guilds' => $this->guilds($method, $query, $input, $actor),
             $rest === 'guild-fund' => $this->guildFund($method, $query, $input, $actor),
@@ -898,10 +898,11 @@ final class VillageApi
     }
 
     // ------------------------------------------------------------------
-    // The Market — node businesses advertise services and products.
-    // Listings are node-level (kv `market_listings`), public to read,
-    // admin-managed to write; any active listing opens the village's
-    // Market building ahead of the member curve.
+    // The Market — node businesses and villagers advertise services and
+    // products. Listings are node-level (kv `market_listings`), public
+    // to read; villagers (any membership rank) and admins may post,
+    // and authors/leadership/admins may remove. Any active listing
+    // opens the village's Market building ahead of the member curve.
     // ------------------------------------------------------------------
 
     /** @return array{listings: array<int, array<string, mixed>>} */
@@ -934,14 +935,26 @@ final class VillageApi
                 $data['listings'] = $this->marketFederated(
                     $data['listings']);
             }
+            $data['listings'] = $this->marketAnnotate(
+                $data['listings'], $query, $actor);
 
             return $this->ok($data);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
         }
-        if (! $this->isAdmin($actor)) {
-            return $this->error('Only admins may post to The Market.', 403);
+
+        // Members of this village (or node admins) may advertise.
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $userId = $actor['user_id'] ?? null;
+        $membership = $userId !== null
+            ? $this->store->villageMembership((int) $village['id'], (int) $userId)
+            : null;
+        if (! $this->isAdmin($actor) && $membership === null) {
+            return $this->error('Only villagers may post to The Market.', 403);
         }
 
         $title = trim((string) ($input['title'] ?? ''));
@@ -950,11 +963,27 @@ final class VillageApi
         }
         $data = $this->marketListings();
         $listings = $data['listings'];
+        if ($userId !== null) {
+            $mine = 0;
+            foreach ($listings as $l) {
+                if ((int) ($l['author_user_id'] ?? 0) === (int) $userId) {
+                    $mine++;
+                }
+            }
+            if ($mine >= 10) {
+                return $this->error('Listing limit reached (10 per member).', 422);
+            }
+        }
         $maxId = 0;
         foreach ($listings as $l) {
             $maxId = max($maxId, (int) ($l['id'] ?? 0));
         }
         $id = $maxId + 1;
+        $authorName = '';
+        if ($userId !== null) {
+            $authorName = (string) ($this->store->findUser((int) $userId)['name']
+                ?? $actor['name'] ?? '');
+        }
         $listing = [
             'id' => $id,
             'business' => trim((string) ($input['business'] ?? '')) ?: 'The village',
@@ -963,33 +992,99 @@ final class VillageApi
             'price' => trim((string) ($input['price'] ?? '')),
             'url' => trim((string) ($input['url'] ?? '')),
             'category' => trim((string) ($input['category'] ?? '')) ?: 'general',
+            'author_user_id' => $userId !== null ? (int) $userId : null,
+            'author_name' => $authorName,
             'created_at' => date('c'),
         ];
         $listings[] = $listing;
         $this->marketSave($listings);
+        $this->broadcastVillageUpdate('market', ['listing' => $listing]);
 
         return $this->ok(['listing' => $listing], 201);
     }
 
     /** @return array{status: int, body: mixed} */
-    private function marketDelete(string $method, int $id,
+    private function marketDelete(string $method, int $id, array $query,
         ?array $actor): array
     {
         if ($method !== 'DELETE') {
             return $this->error('Method not allowed', 405);
         }
-        if (! $this->isAdmin($actor)) {
-            return $this->error('Only admins may edit The Market.', 403);
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
         }
+        $userId = $actor['user_id'] ?? null;
+        $membership = $userId !== null
+            ? $this->store->villageMembership((int) $village['id'], (int) $userId)
+            : null;
+        $isAdmin = $this->isAdmin($actor);
+        $rank = $membership !== null
+            ? (self::ROLE_RANK[$membership['role']] ?? 0) : 0;
+
         $data = $this->marketListings();
-        $kept = array_values(array_filter($data['listings'],
-            static fn (array $l) => (int) ($l['id'] ?? 0) !== $id));
-        if (count($kept) === count($data['listings'])) {
+        $listing = null;
+        foreach ($data['listings'] as $l) {
+            if ((int) ($l['id'] ?? 0) === $id) {
+                $listing = $l;
+                break;
+            }
+        }
+        if ($listing === null) {
             return $this->error('Listing not found', 404);
         }
+        $isAuthor = $userId !== null
+            && (int) ($listing['author_user_id'] ?? 0) === (int) $userId;
+        if (! $isAdmin && ! $isAuthor && $rank < self::ROLE_RANK['elder']) {
+            return $this->error(
+                'Only the author or village leadership may remove listings.', 403);
+        }
+        $kept = array_values(array_filter($data['listings'],
+            static fn (array $l) => (int) ($l['id'] ?? 0) !== $id));
         $this->marketSave($kept);
+        $this->broadcastVillageUpdate('market', ['id' => $id]);
 
         return $this->ok(['deleted' => true]);
+    }
+
+    /**
+     * Flag each listing with `can_delete` for the viewer: admins, the
+     * listing's author, and elder+ members of this village may remove.
+     * Remote (federated) listings never qualify — their ids are
+     * namespaced strings the DELETE route can't match anyway.
+     *
+     * @param  array<int, array<string, mixed>>  $listings
+     * @return array<int, array<string, mixed>>
+     */
+    private function marketAnnotate(array $listings, array $query,
+        ?array $actor): array
+    {
+        if ($listings === []) {
+            return $listings;
+        }
+        $userId = $actor['user_id'] ?? null;
+        $isAdmin = $this->isAdmin($actor);
+        $elderPlus = false;
+        if (! $isAdmin && $userId !== null) {
+            $village = $this->village($query);
+            $membership = $village !== null
+                ? $this->store->villageMembership((int) $village['id'], (int) $userId)
+                : null;
+            $elderPlus = $membership !== null
+                && (self::ROLE_RANK[$membership['role']] ?? 0)
+                    >= self::ROLE_RANK['elder'];
+        }
+        foreach ($listings as &$l) {
+            // Federated ids are namespaced strings — never deletable
+            // through this node's route.
+            $l['can_delete'] = is_int($l['id'] ?? null) && ($isAdmin
+                || ($userId !== null
+                    && (int) ($l['author_user_id'] ?? 0) === (int) $userId)
+                || $elderPlus);
+        }
+        unset($l);
+
+        return $listings;
     }
 
     /**

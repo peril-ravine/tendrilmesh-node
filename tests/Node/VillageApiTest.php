@@ -1446,6 +1446,53 @@ test('the market federates peer node listings without recursion', function () {
         ->and($local['listings'][0]['title'])->toBe('Local honey');
 });
 
+test('villagers post to the market and manage their own listings', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    $member = villageRegister($kernel, 'Baker', 'baker@example.com');
+    $other = villageRegister($kernel, 'Other', 'other@example.com');
+    $stranger = villageRegister($kernel, 'Lost', 'lost@example.com');
+    $store->joinVillage($vId, (int) $member['user']['id']);
+    $store->joinVillage($vId, (int) $other['user']['id']);
+
+    // Registered but not a villager — still denied.
+    $denied = villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Nope']), $stranger['token']);
+    expect($denied->status)->toBe(403);
+
+    // A member posts — author fields recorded.
+    $post = villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Sourdough', 'price' => '$6']),
+        $member['token']);
+    expect($post->status)->toBe(201);
+    $lid = (int) villageBody($post)['listing']['id'];
+    expect(villageBody($post)['listing']['author_name'])->toBe('Baker');
+
+    // GET annotates can_delete per viewer: author yes, other member no,
+    // anonymous no.
+    $mine = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, $member['token']));
+    expect($mine['listings'][0]['can_delete'])->toBeTrue();
+    $theirs = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, $other['token']));
+    expect($theirs['listings'][0]['can_delete'])->toBeFalse();
+    $anon = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, null));
+    expect($anon['listings'][0]['can_delete'])->toBeFalse();
+
+    // Another member cannot delete it; the author can.
+    $foreign = villageCall($kernel, 'DELETE', "/api/village/market/$lid",
+        null, $other['token']);
+    expect($foreign->status)->toBe(403);
+    $own = villageCall($kernel, 'DELETE', "/api/village/market/$lid",
+        null, $member['token']);
+    expect($own->status)->toBe(200)
+        ->and(villageBody(villageCall($kernel, 'GET', '/api/village/market',
+            null, null))['listings'])->toBe([]);
+});
+
 test('starving villages lose their lowest-ranked members after a day of want', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
