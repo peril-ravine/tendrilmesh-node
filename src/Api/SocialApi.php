@@ -20,8 +20,14 @@ use Trellis\Node\Content\ContentStore;
  */
 final class SocialApi
 {
-    /** Community post board kinds: feed, mutual aid, restorative circle. */
-    private const POST_KINDS = ['post', 'help', 'give', 'circle'];
+    /**
+     * Community post board kinds: feed, mutual aid, restorative circle.
+     * `bulletin` is the global announcement board — community_id NULL.
+     */
+    private const POST_KINDS = ['post', 'help', 'give', 'circle', 'bulletin'];
+
+    /** Kinds that must be scoped to a community. */
+    private const COMMUNITY_KINDS = ['help', 'give', 'circle'];
 
     public function __construct(
         private readonly ContentStore $store,
@@ -313,7 +319,19 @@ final class SocialApi
             + array_fill_keys($friends, 1)
             + array_fill_keys($fof, 2);
         $authors = array_keys($degree);
-        $posts = $this->store->socialPosts($authors, $limit);
+        // ?kind=post,bulletin etc. filters the board; default shows all
+        // global kinds (post + bulletin).
+        $kinds = null;
+        $kindParam = $query['kind'] ?? null;
+        if (is_string($kindParam) && $kindParam !== '') {
+            $kinds = array_values(array_intersect(
+                self::POST_KINDS,
+                array_filter(array_map('trim', explode(',', $kindParam)))));
+            if ($kinds === []) {
+                return $this->error('Unknown kind', 422);
+            }
+        }
+        $posts = $this->store->socialPosts($authors, $limit, null, $kinds);
         foreach ($posts as &$p) {
             $p['degree'] = $degree[(int) $p['author_user_id']] ?? 2;
         }
@@ -351,7 +369,7 @@ final class SocialApi
             if ($membership === null) {
                 return $this->error('Only community members may post', 403);
             }
-        } elseif ($kind !== 'post') {
+        } elseif (in_array($kind, self::COMMUNITY_KINDS, true)) {
             // Help & Give and Circle boards are community spaces.
             return $this->error('kind requires a community_id', 422);
         }

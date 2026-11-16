@@ -432,3 +432,40 @@ test('geo villages expose community surfaces but keep petition joins', function 
         '/api/social/communities/hometown/join', '{}', $a['token']);
     expect($join->status)->toBe(422);
 });
+
+test('bulletin board: global kind filtered through the 3-degree feed', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Vic', 'vic@example.com');
+    $b = socialRegister($kernel, 'Wes', 'wes@example.com');
+    $c = socialRegister($kernel, 'Xan', 'xan@example.com');
+
+    // Bulletin posts are global — no community_id needed.
+    $post = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Town hall moved to Saturday', 'kind' => 'bulletin']),
+        $a['token']));
+    expect($post['post']['kind'])->toBe('bulletin')
+        ->and($post['post']['community_id'])->toBeNull();
+
+    // A regular post and a bulletin post from the same author.
+    socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Lovely day for a walk']), $a['token']);
+
+    // Feed kind filter isolates the board — but only within 3 degrees.
+    // B is a stranger to A: bulletin invisible until connected.
+    $stranger = socialBody(socialCall($kernel, 'GET',
+        '/api/social/feed', null, $b['token'], ['kind' => 'bulletin']));
+    expect($stranger['posts'])->toBeEmpty();
+
+    // Connect A↔B, then B sees the bulletin.
+    socialCall($kernel, 'POST', '/api/social/follow/'.$b['user']['id'], '{}', $a['token']);
+    socialCall($kernel, 'POST', '/api/social/follow/'.$a['user']['id'].'/accept', '{}', $b['token']);
+    $friend = socialBody(socialCall($kernel, 'GET',
+        '/api/social/feed', null, $b['token'], ['kind' => 'bulletin']));
+    expect(array_column($friend['posts'], 'body'))
+        ->toContain('Town hall moved to Saturday');
+
+    // Default feed (no kind) still carries both post kinds.
+    $all = socialBody(socialCall($kernel, 'GET', '/api/social/feed', null, $b['token']));
+    $kinds = array_column($all['posts'], 'kind');
+    expect($kinds)->toContain('bulletin')->toContain('post');
+});
