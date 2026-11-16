@@ -459,6 +459,23 @@ test('node admin auto-becomes mayor on join', function () {
     expect(villageBody($join)['member']['role'])->toBe('mayor');
 });
 
+test('node admin auto-seats as mayor on first village/me', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $admin = villageRegister($kernel, 'Owner', 'owner-me@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+
+    // A real node login is seated on first contact — no Join petition.
+    $me = villageBody(villageCall($kernel, 'GET', '/api/village/me', null, $admin['token']));
+    expect($me['member']['role'])->toBe('mayor');
+
+    // Ordinary users still see member=null and petition as usual.
+    $pleb = villageRegister($kernel, 'Pleb', 'pleb-me@example.com');
+    $me2 = villageBody(villageCall($kernel, 'GET', '/api/village/me', null, $pleb['token']));
+    expect($me2['member'])->toBeNull();
+});
+
 test('presence federates remote villagers from peer nodes', function () {
     // Control plane returns one peer; the peer serves two avatars.
     $mock = new MockHandler([

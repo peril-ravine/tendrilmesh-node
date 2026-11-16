@@ -401,6 +401,23 @@ final class VillageApi
 
         $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id']);
 
+        // Node admins own their village — seat them as mayor on first
+        // contact instead of showing a Join petition they would only
+        // approve themselves. Restricted to real node logins ('access'
+        // tokens): proxy actors are Control-side identities and must
+        // not silently gain mayor seats on every village they view.
+        if ($membership === null && $this->isAdmin($actor)
+            && ($actor['kind'] ?? '') === 'access') {
+            $membership = $this->adminMembership($village, $actor);
+            $this->broadcastVillageUpdate('membership', [
+                'village' => $village['slug'],
+                'user_id' => $actor['user_id'],
+                'role' => $membership['role'],
+            ]);
+            $this->recordNews((string) $village['slug'], 'member',
+                ($actor['name'] ?? 'The mayor').' became mayor of the village.');
+        }
+
         return $this->ok([
             'village' => $village['slug'],
             'member' => $membership === null ? null : $membership + [
@@ -445,12 +462,7 @@ final class VillageApi
 
         // The node owner (admin) is always the Mayor of their own village.
         if ($this->isAdmin($actor)) {
-            $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id'])
-                ?? $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
-            if (($membership['role'] ?? '') !== 'mayor') {
-                $this->store->setMembershipRole((int) $membership['id'], 'mayor');
-                $membership['role'] = 'mayor';
-            }
+            $membership = $this->adminMembership($village, $actor);
             $this->broadcastVillageUpdate('membership', [
                 'village' => $village['slug'],
                 'user_id' => $actor['user_id'],
@@ -2164,6 +2176,27 @@ final class VillageApi
     {
         return $actor !== null
             && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /**
+     * Seat a node admin in [village] as mayor — join if needed, upgrade
+     * legacy roles. Shared by the explicit join endpoint and the
+     * first-contact auto-seat in me().
+     *
+     * @param  array<string, mixed>  $village
+     * @param  array<string, mixed>  $actor
+     * @return array<string, mixed>
+     */
+    private function adminMembership(array $village, array $actor): array
+    {
+        $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id'])
+            ?? $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
+        if (($membership['role'] ?? '') !== 'mayor') {
+            $this->store->setMembershipRole((int) $membership['id'], 'mayor');
+            $membership['role'] = 'mayor';
+        }
+
+        return $membership;
     }
 
     /** Village look-and-feel config: name + renderer theme. Admin-only writes. */
