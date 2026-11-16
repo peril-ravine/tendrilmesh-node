@@ -1085,11 +1085,24 @@ final class ContentStore
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 author_user_id INTEGER NOT NULL,
                 community_id INTEGER,
+                kind TEXT NOT NULL DEFAULT 'post',
                 body TEXT NOT NULL,
+                resolved_at TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+        $postColumns = array_column(
+            $this->db->query('PRAGMA table_info(social_posts)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('kind', $postColumns, true)) {
+            $this->db->exec("ALTER TABLE social_posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'");
+        }
+        if (! in_array('resolved_at', $postColumns, true)) {
+            $this->db->exec('ALTER TABLE social_posts ADD COLUMN resolved_at TEXT');
+        }
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_community ON social_posts (community_id, id)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_kind ON social_posts (community_id, kind, id)');
     }
 
     /**
@@ -5819,30 +5832,50 @@ final class ContentStore
     }
 
     /** @return array<string, mixed> */
-    public function createSocialPost(int $authorId, string $body, ?int $communityId = null): array
+    public function createSocialPost(int $authorId, string $body,
+        ?int $communityId = null, string $kind = 'post'): array
     {
         $this->db->prepare(
-            'INSERT INTO social_posts (author_user_id, community_id, body) VALUES (:u, :c, :b)'
-        )->execute(['u' => $authorId, 'c' => $communityId, 'b' => $body]);
+            'INSERT INTO social_posts (author_user_id, community_id, kind, body)
+             VALUES (:u, :c, :k, :b)'
+        )->execute(['u' => $authorId, 'c' => $communityId,
+            'k' => $kind, 'b' => $body]);
         $id = (int) $this->db->lastInsertId();
 
+        return $this->socialPostById($id) ?? [];
+    }
+
+    /** @return array<string, mixed>|null */
+    public function socialPostById(int $id): ?array
+    {
         $stmt = $this->db->prepare(
             'SELECT p.*, u.name, u.avatar_path, u.bio FROM social_posts p
              JOIN users u ON u.id = p.author_user_id WHERE p.id = :id'
         );
         $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        return $this->formatSocialPost($stmt->fetch(PDO::FETCH_ASSOC));
+        return $row === false ? null : $this->formatSocialPost($row);
+    }
+
+    /** Facilitator resolve/unresolve for circle posts. */
+    public function setSocialPostResolved(int $id, ?string $resolvedAt): void
+    {
+        $this->db->prepare('UPDATE social_posts SET resolved_at = :r WHERE id = :id')
+            ->execute(['r' => $resolvedAt, 'id' => $id]);
     }
 
     /**
      * Feed posts authored by any id in [$authorIds], newest first.
-     * Optionally restricted to a community.
+     * Optionally restricted to a community and/or post kinds
+     * (post/help/give/circle — null means every kind).
      *
      * @param  array<int, int>  $authorIds
+     * @param  array<int, string>|null  $kinds
      * @return array<int, array<string, mixed>>
      */
-    public function socialPosts(array $authorIds, int $limit = 50, ?int $communityId = null): array
+    public function socialPosts(array $authorIds, int $limit = 50,
+        ?int $communityId = null, ?array $kinds = null): array
     {
         if ($authorIds === [] && $communityId === null) {
             return [];
@@ -5857,6 +5890,11 @@ final class ContentStore
             $in = implode(',', array_fill(0, count($authorIds), '?'));
             $sql .= " AND p.author_user_id IN ($in) AND p.community_id IS NULL";
             $params = $authorIds;
+        }
+        if ($kinds !== null && $kinds !== []) {
+            $kin = implode(',', array_fill(0, count($kinds), '?'));
+            $sql .= " AND p.kind IN ($kin)";
+            $params = array_merge($params, $kinds);
         }
         $sql .= ' ORDER BY p.id DESC LIMIT '.(int) $limit;
         $stmt = $this->db->prepare($sql);

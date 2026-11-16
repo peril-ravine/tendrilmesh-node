@@ -948,12 +948,35 @@ final class VillageApi
     {
         if ($method === 'GET') {
             $data = $this->marketListings();
-            // Federated feed: peer nodes' listings merge in (cached
-            // ~60s). ?federated=0 returns only local listings — peer
-            // fetches use it so federation never recurses.
-            if (($query['federated'] ?? '1') !== '0') {
-                $data['listings'] = $this->marketFederated(
-                    $data['listings']);
+            // ?community=<slug> scopes the listing to one village or
+            // topic community (node-local — community ids are
+            // meaningless on peers). Without it, only unscoped
+            // (global) listings show.
+            $communitySlug = $query['community'] ?? null;
+            if (is_string($communitySlug) && $communitySlug !== '') {
+                $cv = $this->store->villageBySlug($communitySlug);
+                if ($cv === null) {
+                    return $this->error('Community not found', 404);
+                }
+                $cid = (int) $cv['id'];
+                $data['listings'] = array_values(array_filter(
+                    $data['listings'],
+                    static fn (array $l) => (int) ($l['community_id'] ?? 0) === $cid));
+                // Membership/permissions annotate against the
+                // community, not the home village.
+                $query['village'] = $communitySlug;
+            } else {
+                $data['listings'] = array_values(array_filter(
+                    $data['listings'],
+                    static fn (array $l) => ($l['community_id'] ?? null) === null));
+                // Federated feed: peer nodes' listings merge in
+                // (cached ~60s). ?federated=0 returns only local
+                // listings — peer fetches use it so federation
+                // never recurses.
+                if (($query['federated'] ?? '1') !== '0') {
+                    $data['listings'] = $this->marketFederated(
+                        $data['listings']);
+                }
             }
             $data['listings'] = $this->marketAnnotate(
                 $data['listings'], $query, $actor);
@@ -962,6 +985,13 @@ final class VillageApi
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
+        }
+
+        // ?community=<slug> posts into that community's market;
+        // otherwise the home village context applies.
+        $communitySlug = $query['community'] ?? null;
+        if (is_string($communitySlug) && $communitySlug !== '') {
+            $query['village'] = $communitySlug;
         }
 
         // Members of this village (or node admins) may advertise.
@@ -1014,6 +1044,10 @@ final class VillageApi
             'category' => trim((string) ($input['category'] ?? '')) ?: 'general',
             'author_user_id' => $userId !== null ? (int) $userId : null,
             'author_name' => $authorName,
+            'community_id' => is_string($communitySlug) && $communitySlug !== ''
+                ? (int) $village['id'] : null,
+            'community_slug' => is_string($communitySlug) && $communitySlug !== ''
+                ? (string) $village['slug'] : null,
             'created_at' => date('c'),
         ];
         $listings[] = $listing;
@@ -1245,6 +1279,11 @@ final class VillageApi
             foreach (is_array($data['listings'] ?? null)
                     ? $data['listings'] : [] as $l) {
                 if (! is_array($l)) {
+                    continue;
+                }
+                // Community-scoped listings never federate — a
+                // peer's community_id is meaningless here.
+                if (($l['community_id'] ?? null) !== null) {
                     continue;
                 }
                 // Remote ids collide with local ones — namespace them

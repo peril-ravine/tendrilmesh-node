@@ -294,3 +294,125 @@ test('unfriend removes the connection both ways', function () {
         '/api/social/profile/'.$b['user']['id'], null, $a['token']));
     expect($status['follow_status'])->toBeNull();
 });
+
+test('community post kinds: help, give, and circle boards', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Mara', 'mara@example.com');
+    $b = socialRegister($kernel, 'Nils', 'nils@example.com');
+
+    $created = socialBody(socialCall($kernel, 'POST', '/api/social/communities',
+        json_encode(['name' => 'Mutual Aid Net', 'description' => 'Neighbors helping neighbors']),
+        $a['token']));
+    $cid = $created['community']['id'];
+    socialCall($kernel, 'POST', '/api/social/communities/mutual-aid-net/join', '{}', $b['token']);
+
+    // Non-post kinds require a community.
+    expect(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'free cookies', 'kind' => 'give']),
+        $a['token'])->status)->toBe(422);
+
+    // Members post to each board.
+    foreach ([['Need a ladder', 'help'], ['Free tomato starts', 'give'], ['Dispute about the fence', 'circle']] as [$body, $kind]) {
+        $res = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+            json_encode(['body' => $body, 'kind' => $kind, 'community_id' => $cid]),
+            $a['token']));
+        expect($res['post']['kind'])->toBe($kind);
+    }
+
+    // Default feed shows only kind=post.
+    socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Hello neighbors', 'community_id' => $cid]), $a['token']);
+    $feed = socialBody(socialCall($kernel, 'GET',
+        '/api/social/communities/mutual-aid-net/feed', null, $b['token']));
+    expect(array_column($feed['posts'], 'body'))->toBe(['Hello neighbors']);
+
+    // Kind filters split the boards.
+    $help = socialBody(socialCall($kernel, 'GET',
+        '/api/social/communities/mutual-aid-net/feed', null, $b['token'],
+        ['kind' => 'help,give']));
+    expect(array_column($help['posts'], 'kind'))->toEqualCanonicalizing(['help', 'give']);
+    $circle = socialBody(socialCall($kernel, 'GET',
+        '/api/social/communities/mutual-aid-net/feed', null, $b['token'],
+        ['kind' => 'circle']));
+    expect($circle['posts'])->toHaveCount(1)
+        ->and($circle['posts'][0]['resolved_at'])->toBeNull();
+});
+
+test('circle resolve is facilitator-only and toggles', function () {
+    [$kernel] = socialKernel();
+    $facilitator = socialRegister($kernel, 'Pia', 'pia@example.com');
+    $member = socialRegister($kernel, 'Quinn', 'quinn@example.com');
+
+    $created = socialBody(socialCall($kernel, 'POST', '/api/social/communities',
+        json_encode(['name' => 'Peace Circle', 'description' => 'Restorative justice']),
+        $facilitator['token']));
+    $cid = $created['community']['id'];
+    socialCall($kernel, 'POST', '/api/social/communities/peace-circle/join', '{}', $member['token']);
+
+    $post = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Noise complaint mediation', 'kind' => 'circle', 'community_id' => $cid]),
+        $member['token']));
+    $pid = $post['post']['id'];
+
+    // Ordinary member cannot resolve.
+    expect(socialCall($kernel, 'POST',
+        "/api/social/communities/peace-circle/posts/$pid/resolve", '{}', $member['token'])->status)->toBe(403);
+
+    // Mayor (community creator) can — twice to toggle back.
+    $res = socialBody(socialCall($kernel, 'POST',
+        "/api/social/communities/peace-circle/posts/$pid/resolve", '{}', $facilitator['token']));
+    expect($res['post']['resolved_at'])->not->toBeNull();
+    $res2 = socialBody(socialCall($kernel, 'POST',
+        "/api/social/communities/peace-circle/posts/$pid/resolve", '{}', $facilitator['token']));
+    expect($res2['post']['resolved_at'])->toBeNull();
+
+    // Non-circle posts can't be resolved.
+    $plain = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'just chatting', 'community_id' => $cid]), $member['token']));
+    expect(socialCall($kernel, 'POST',
+        "/api/social/communities/peace-circle/posts/{$plain['post']['id']}/resolve",
+        '{}', $facilitator['token'])->status)->toBe(422);
+});
+
+test('community market: scoped listings stay out of the global market', function () {
+    [$kernel] = socialKernel();
+    $a = socialRegister($kernel, 'Rae', 'rae@example.com');
+    $b = socialRegister($kernel, 'Sam', 'sam@example.com');
+    $c = socialRegister($kernel, 'Tess', 'tess@example.com');
+
+    $created = socialBody(socialCall($kernel, 'POST', '/api/social/communities',
+        json_encode(['name' => 'Fiber Arts', 'description' => 'Weaving and dyeing']),
+        $a['token']));
+    $slug = $created['community']['slug'];
+    socialCall($kernel, 'POST', "/api/social/communities/$slug/join", '{}', $b['token']);
+
+    // Non-member cannot post to the community market.
+    expect(socialCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Hand-dyed yarn', 'price' => '12']),
+        $c['token'], ['community' => $slug])->status)->toBe(403);
+
+    // Member posts a scoped listing.
+    $post = socialCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Hand-dyed yarn', 'price' => '12']),
+        $b['token'], ['community' => $slug]);
+    expect($post->status)->toBe(201);
+    $listing = socialBody($post)['listing'];
+    expect($listing['community_id'])->toBe($created['community']['id'])
+        ->and($listing['community_slug'])->toBe($slug);
+
+    // Scoped GET shows it; global GET does not.
+    $scoped = socialBody(socialCall($kernel, 'GET',
+        '/api/village/market', null, $b['token'],
+        ['community' => $slug, 'federated' => '0']));
+    expect(array_column($scoped['listings'], 'title'))->toContain('Hand-dyed yarn');
+    $global = socialBody(socialCall($kernel, 'GET',
+        '/api/village/market', null, null, ['federated' => '0']));
+    expect(array_column($global['listings'], 'title'))->not->toContain('Hand-dyed yarn');
+
+    // Member can inquire using the community slug as village context.
+    $inq = socialCall($kernel, 'POST',
+        "/api/village/market/{$listing['id']}/inquire",
+        json_encode(['message' => 'Is it worsted?']), $a['token'],
+        ['village' => $slug]);
+    expect($inq->status)->toBe(201);
+});

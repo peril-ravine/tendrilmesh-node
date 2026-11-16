@@ -20,6 +20,9 @@ use Trellis\Node\Content\ContentStore;
  */
 final class SocialApi
 {
+    /** Community post board kinds: feed, mutual aid, restorative circle. */
+    private const POST_KINDS = ['post', 'help', 'give', 'circle'];
+
     public function __construct(
         private readonly ContentStore $store,
     ) {}
@@ -50,7 +53,9 @@ final class SocialApi
             $rest === 'feed' => $this->feed($method, $query, $userId),
             $rest === 'posts' => $this->posts($method, $input, $userId),
             $rest === 'communities' => $this->communities($method, $input, $userId),
-            preg_match('#^communities/([a-z0-9-]+)(?:/(feed|join|leave))?$#', $rest, $m) === 1 => $this->community($method, $m[1], $m[2] ?? '', $input, $userId),
+            preg_match('#^communities/([a-z0-9-]+)/(feed|join|leave)$#', $rest, $m) === 1 => $this->community($method, $m[1], $m[2], $input, $userId, $query),
+            preg_match('#^communities/([a-z0-9-]+)/posts/(\d+)/resolve$#', $rest, $m) === 1 => $this->resolvePost($method, $m[1], (int) $m[2], $userId),
+            preg_match('#^communities/([a-z0-9-]+)$#', $rest, $m) === 1 => $this->community($method, $m[1], '', $input, $userId, $query),
             preg_match('#^follow/(\d+)(?:/(accept))?$#', $rest, $m) === 1 => $this->followAction($method, (int) $m[1], $m[2] ?? '', $userId),
             preg_match('#^profile/(\d+)$#', $rest, $m) === 1 => $this->profile($method, (int) $m[1], $userId),
             default => null,
@@ -332,6 +337,10 @@ final class SocialApi
         if ($body === '' || mb_strlen($body) > 2000) {
             return $this->error('body must be 1–2000 characters', 422);
         }
+        $kind = (string) ($input['kind'] ?? 'post');
+        if (! in_array($kind, self::POST_KINDS, true)) {
+            return $this->error('kind must be one of: '.implode(', ', self::POST_KINDS), 422);
+        }
         $communityId = isset($input['community_id']) ? (int) $input['community_id'] : null;
         if ($communityId !== null) {
             $village = $this->store->villageById($communityId);
@@ -342,8 +351,11 @@ final class SocialApi
             if ($membership === null) {
                 return $this->error('Only community members may post', 403);
             }
+        } elseif ($kind !== 'post') {
+            // Help & Give and Circle boards are community spaces.
+            return $this->error('kind requires a community_id', 422);
         }
-        $post = $this->store->createSocialPost($userId, $body, $communityId);
+        $post = $this->store->createSocialPost($userId, $body, $communityId, $kind);
         if ($communityId !== null) {
             $post['community'] = [
                 'id' => $communityId,
@@ -401,7 +413,7 @@ final class SocialApi
     }
 
     private function community(string $method, string $slug, string $action,
-        array $input, ?int $userId): ?array
+        array $input, ?int $userId, array $query = []): ?array
     {
         $village = $this->store->villageBySlug($slug);
         if ($village === null || ($village['kind'] ?? 'geo') !== 'topic') {
@@ -418,10 +430,20 @@ final class SocialApi
             if ($membership === null) {
                 return $this->error('Only community members may read the feed', 403);
             }
-            $members = array_map(
-                fn (array $m) => (int) ($m['user_id'] ?? 0),
-                $this->store->villageMembers($vid));
-            $posts = $this->store->socialPosts([], 100, $vid);
+            // ?kind=post (default), help,give, or circle — comma list.
+            $kinds = null;
+            $kindParam = $query['kind'] ?? null;
+            if (is_string($kindParam) && $kindParam !== '') {
+                $kinds = array_values(array_intersect(
+                    self::POST_KINDS,
+                    array_filter(array_map('trim', explode(',', $kindParam)))));
+                if ($kinds === []) {
+                    return $this->error('Unknown kind', 422);
+                }
+            } else {
+                $kinds = ['post'];
+            }
+            $posts = $this->store->socialPosts([], 100, $vid, $kinds);
             foreach ($posts as &$p) {
                 $p['degree'] = 0;
             }
@@ -472,6 +494,46 @@ final class SocialApi
         }
 
         return $this->error('Method not allowed', 405);
+    }
+
+    /**
+     * Circle facilitator action: community mayors (and node admins)
+     * resolve or reopen a peace-circle post.
+     */
+    private function resolvePost(string $method, string $slug, int $postId,
+        ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->store->villageBySlug($slug);
+        if ($village === null || ($village['kind'] ?? 'geo') !== 'topic') {
+            return $this->error('Community not found', 404);
+        }
+        $vid = (int) $village['id'];
+        $post = $this->store->socialPostById($postId);
+        if ($post === null || (int) ($post['community_id'] ?? 0) !== $vid) {
+            return $this->error('Post not found', 404);
+        }
+        if (($post['kind'] ?? 'post') !== 'circle') {
+            return $this->error('Only circle posts can be resolved', 422);
+        }
+        // Facilitator = community mayor; node admins may also act.
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $membership = $this->store->villageMembership($vid, $userId);
+        $isMayor = ($membership['role'] ?? null) === 'mayor';
+        $isAdmin = in_array($user['role'] ?? '', ['admin', 'superadmin'], true);
+        if (! $isMayor && ! $isAdmin) {
+            return $this->error('Only circle facilitators may resolve posts', 403);
+        }
+        $resolved = $post['resolved_at'] ?? null;
+        $this->store->setSocialPostResolved($postId,
+            $resolved === null ? date('c') : null);
+
+        return $this->ok(['post' => $this->store->socialPostById($postId)]);
     }
 
     // ------------------------------------------------------------------
