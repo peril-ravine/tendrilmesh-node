@@ -2176,6 +2176,22 @@ final class ContentStore
     }
 
     /**
+     * Apply a local trust delta to a peer's reputation (clamped 0–100).
+     * Used for observed fetch outcomes — e.g. template serving — where a
+     * peer's success/failure should move trust up or down. Re-runs the
+     * automatic trust evaluation afterwards.
+     */
+    public function adjustPeerReputation(string $peerId, float $delta): void
+    {
+        $this->db->prepare(
+            'UPDATE peers SET reputation_score = MIN(100.0, MAX(0.0, reputation_score + :delta))
+             WHERE peer_id = :peer_id'
+        )->execute(['peer_id' => $peerId, 'delta' => $delta]);
+
+        $this->evaluatePeerTrust($peerId);
+    }
+
+    /**
      * Automatic trust: once this node's estimation of a peer (the
      * per-relationship reputation_score) exceeds PEER_TRUST_THRESHOLD,
      * record a trust relationship. Never downgrades a bootstrap trust.

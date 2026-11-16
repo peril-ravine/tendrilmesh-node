@@ -22,6 +22,7 @@ use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
+use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Assets\AssetServer;
@@ -93,6 +94,8 @@ final class Bootstrap
 
     public SocialApi $social;
 
+    public TemplatesApi $templates;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -133,6 +136,7 @@ final class Bootstrap
         $this->booking = new BookingApi($this->content, $this->sites);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->social = new SocialApi($this->content);
+        $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -161,6 +165,7 @@ final class Bootstrap
             $this->village,
             $this->booking,
             $this->social,
+            $this->templates,
         );
     }
 }

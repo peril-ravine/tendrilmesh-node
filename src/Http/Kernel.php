@@ -19,6 +19,7 @@ use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
+use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Assets\AssetServer;
@@ -67,6 +68,7 @@ final class Kernel
         private readonly ?VillageApi $village = null,
         private readonly ?BookingApi $booking = null,
         private readonly ?SocialApi $social = null,
+        private readonly ?TemplatesApi $templates = null,
     ) {}
 
     /**
@@ -615,6 +617,15 @@ final class Kernel
                 $this->auth?->actor($authorization),
                 $proxyActor
             );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Widget templates: /api/templates/{key} — server-driven chrome
+        // for dashboard widgets (G.1); public read, peer-shared.
+        if ($this->templates !== null && str_starts_with($path, '/api/templates/')) {
+            $result = $this->templates->handle($method, $path, (string) $host);
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
             }
