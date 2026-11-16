@@ -1176,6 +1176,7 @@ final class VillageApi
             $this->store->createNotification($authorId, 'market.inquiry', [
                 'listing_id' => $id,
                 'title' => (string) ($listing['title'] ?? 'listing'),
+                'from_user_id' => $userId,
                 'from_name' => $fromName,
                 'preview' => mb_substr($message, 0, 140),
             ]);
