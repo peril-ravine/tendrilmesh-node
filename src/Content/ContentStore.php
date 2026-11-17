@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 4;
+    private const SCHEMA_VERSION = 6;
 
     public function __construct(
         string $dbPath,
@@ -350,6 +350,33 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_dc_resources_type ON dc_resources (type, status)');
+
+        // Structured dataset payloads (P3): JSON {"columns":[...],"rows":[...]}
+        // for type='dataset' resources; also carries proposal patches.
+        $dcCols = array_column(
+            $this->db->query('PRAGMA table_info(dc_resources)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('payload', $dcCols, true)) {
+            $this->db->exec('ALTER TABLE dc_resources ADD COLUMN payload TEXT');
+        }
+
+        // Pull-request style edit proposals (P3): community members
+        // propose metadata/dataset changes; owner or admin merges.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS dc_proposals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_id INTEGER NOT NULL,
+                proposer_id INTEGER,
+                kind TEXT NOT NULL DEFAULT 'metadata',
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                reviewer_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                resolved_at TEXT
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_dc_proposals_resource ON dc_proposals (resource_id, status)');
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS dc_ratings (
@@ -674,6 +701,25 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_shifts_range ON schedule_shifts (starts_at, ends_at)');
+
+        // Atomic first-come-first-served claims (P7): one active claim
+        // per (resource_type, resource_id); expired claims are ignored.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_type TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                claimant_user_id INTEGER NOT NULL,
+                claimant_label TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                claimed_at TEXT NOT NULL DEFAULT (datetime('now')),
+                expires_at TEXT,
+                released_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_resource ON claims (resource_type, resource_id) WHERE status = \'active\'');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_claims_claimant ON claims (claimant_user_id, status)');
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_intake_forms (
@@ -3085,8 +3131,8 @@ final class ContentStore
     public function createDcResource(array $input, ?int $ownerId): int
     {
         $this->db->prepare(
-            'INSERT INTO dc_resources (owner_id, name, type, category, description, license, permission_level, tags)
-             VALUES (:owner, :name, :type, :category, :description, :license, :perm, :tags)'
+            'INSERT INTO dc_resources (owner_id, name, type, category, description, license, permission_level, tags, payload)
+             VALUES (:owner, :name, :type, :category, :description, :license, :perm, :tags, :payload)'
         )->execute([
             'owner' => $ownerId,
             'name' => (string) ($input['name'] ?? 'Untitled'),
@@ -3096,6 +3142,8 @@ final class ContentStore
             'license' => $input['license'] ?? null,
             'perm' => (string) ($input['permission_level'] ?? 'public'),
             'tags' => json_encode($this->dcTagsArray($input['tags'] ?? [])),
+            'payload' => isset($input['payload']) && is_array($input['payload'])
+                ? json_encode($input['payload']) : null,
         ]);
 
         return (int) $this->db->lastInsertId();
@@ -3116,6 +3164,12 @@ final class ContentStore
         if (isset($updates['tags'])) {
             $sets[] = 'tags = :tags';
             $params['tags'] = json_encode($this->dcTagsArray($updates['tags']));
+        }
+        if (array_key_exists('payload', $updates)) {
+            $sets[] = 'payload = :payload';
+            $params['payload'] = is_array($updates['payload']) || $updates['payload'] === null
+                ? ($updates['payload'] === null ? null : json_encode($updates['payload']))
+                : (string) $updates['payload'];
         }
         if ($sets === []) {
             return true;
@@ -3188,6 +3242,9 @@ final class ContentStore
         $row['id'] = (int) $row['id'];
         $row['owner_id'] = $row['owner_id'] !== null ? (int) $row['owner_id'] : null;
         $row['tags'] = json_decode((string) $row['tags'], true) ?: [];
+        $row['payload'] = isset($row['payload']) && $row['payload'] !== null && $row['payload'] !== ''
+            ? (json_decode((string) $row['payload'], true) ?: null)
+            : null;
         $row['rating_avg'] = (float) $row['rating_avg'];
         $row['rating_count'] = (int) $row['rating_count'];
         $row['downloads'] = (int) $row['downloads'];
@@ -7909,6 +7966,12 @@ final class ContentStore
         $this->db->prepare('UPDATE schedule_bookings SET '.implode(', ', $sets).' WHERE id = :id')->execute($params);
     }
 
+    /** Raw PDO handle — for tests and bulk maintenance only. */
+    public function db(): PDO
+    {
+        return $this->db;
+    }
+
     /** Run $fn inside BEGIN IMMEDIATE … COMMIT; rolls back on throw. */
     public function transaction(callable $fn): mixed
     {
@@ -8000,6 +8063,243 @@ final class ContentStore
         $row['holder_user_id'] = isset($row['holder_user_id']) ? (int) $row['holder_user_id'] : null;
 
         return $row;
+    }
+
+    // ------------------------------------------------------------------
+    // Atomic claims (P7)
+    // ------------------------------------------------------------------
+
+    /** Mark claims past expires_at as expired so the unique slot frees. */
+    public function expireStaleClaims(): void
+    {
+        $this->db->exec(
+            "UPDATE claims SET status = 'expired', released_at = datetime('now')
+             WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < datetime('now')"
+        );
+    }
+
+    /** @return array<string, mixed>|null */
+    public function activeClaim(string $resourceType, string $resourceId): ?array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT * FROM claims WHERE resource_type = :rt AND resource_id = :rid AND status = 'active'"
+        );
+        $stmt->execute(['rt' => $resourceType, 'rid' => $resourceId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Atomic first-come claim. Returns the new claim id, or null when
+     * the resource is already actively claimed.
+     */
+    public function tryClaim(string $resourceType, string $resourceId, int $userId, ?string $label = null, ?int $ttlMinutes = null): ?int
+    {
+        return $this->transaction(function () use ($resourceType, $resourceId, $userId, $label, $ttlMinutes) {
+            $this->expireStaleClaims();
+            $existing = $this->activeClaim($resourceType, $resourceId);
+            if ($existing !== null) {
+                // Same claimant re-claiming is idempotent.
+                if ((int) $existing['claimant_user_id'] === $userId) {
+                    return (int) $existing['id'];
+                }
+
+                return null;
+            }
+            $expires = $ttlMinutes !== null && $ttlMinutes > 0
+                ? gmdate('Y-m-d H:i:s', time() + $ttlMinutes * 60)
+                : null;
+            $this->db->prepare(
+                'INSERT INTO claims (resource_type, resource_id, claimant_user_id, claimant_label, expires_at)
+                 VALUES (:rt, :rid, :uid, :label, :exp)'
+            )->execute([
+                'rt' => $resourceType, 'rid' => $resourceId, 'uid' => $userId,
+                'label' => $label, 'exp' => $expires,
+            ]);
+
+            return (int) $this->db->lastInsertId();
+        });
+    }
+
+    /** Release by claim id or by (resource_type, resource_id). */
+    public function releaseClaim(?int $id = null, ?string $resourceType = null, ?string $resourceId = null): bool
+    {
+        if ($id !== null) {
+            $stmt = $this->db->prepare(
+                "UPDATE claims SET status = 'released', released_at = datetime('now')
+                 WHERE id = :id AND status = 'active'"
+            );
+            $stmt->execute(['id' => $id]);
+
+            return $stmt->rowCount() > 0;
+        }
+        $stmt = $this->db->prepare(
+            "UPDATE claims SET status = 'released', released_at = datetime('now')
+             WHERE resource_type = :rt AND resource_id = :rid AND status = 'active'"
+        );
+        $stmt->execute(['rt' => $resourceType, 'rid' => $resourceId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function claims(array $filters = []): array
+    {
+        $this->expireStaleClaims();
+        $sql = 'SELECT * FROM claims WHERE 1=1';
+        $params = [];
+        if (isset($filters['resource_type'])) {
+            $sql .= ' AND resource_type = :rt';
+            $params['rt'] = (string) $filters['resource_type'];
+        }
+        if (isset($filters['resource_id'])) {
+            $sql .= ' AND resource_id = :rid';
+            $params['rid'] = (string) $filters['resource_id'];
+        }
+        if (isset($filters['claimant_user_id'])) {
+            $sql .= ' AND claimant_user_id = :uid';
+            $params['uid'] = (int) $filters['claimant_user_id'];
+        }
+        if (isset($filters['status'])) {
+            $sql .= ' AND status = :status';
+            $params['status'] = (string) $filters['status'];
+        }
+        $sql .= ' ORDER BY id DESC LIMIT 500';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findClaim(int $id): ?array
+    {
+        $this->expireStaleClaims();
+        $stmt = $this->db->prepare('SELECT * FROM claims WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    // ------------------------------------------------------------------
+    // Digital-commons edit proposals (P3)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function dcProposals(int $resourceId, ?string $status = null): array
+    {
+        $sql = 'SELECT * FROM dc_proposals WHERE resource_id = :rid';
+        $params = ['rid' => $resourceId];
+        if ($status !== null) {
+            $sql .= ' AND status = :status';
+            $params['status'] = $status;
+        }
+        $sql .= ' ORDER BY id DESC LIMIT 200';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['payload'] = json_decode((string) $row['payload'], true) ?: [];
+            $row['id'] = (int) $row['id'];
+            $row['resource_id'] = (int) $row['resource_id'];
+        }
+
+        return $rows;
+    }
+
+    public function createDcProposal(int $resourceId, ?int $proposerId, string $kind, array $payload): int
+    {
+        $this->db->prepare(
+            'INSERT INTO dc_proposals (resource_id, proposer_id, kind, payload) VALUES (:rid, :pid, :kind, :payload)'
+        )->execute([
+            'rid' => $resourceId, 'pid' => $proposerId, 'kind' => $kind,
+            'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findDcProposal(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM dc_proposals WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['payload'] = json_decode((string) $row['payload'], true) ?: [];
+        $row['id'] = (int) $row['id'];
+        $row['resource_id'] = (int) $row['resource_id'];
+
+        return $row;
+    }
+
+    public function resolveDcProposal(int $id, string $status, ?int $reviewerId): void
+    {
+        $this->db->prepare(
+            "UPDATE dc_proposals SET status = :status, reviewer_id = :rev, resolved_at = datetime('now') WHERE id = :id"
+        )->execute(['status' => $status, 'rev' => $reviewerId, 'id' => $id]);
+    }
+
+    /**
+     * Apply an open proposal to its resource inside a transaction.
+     * kind 'metadata': payload fields merged via updateDcResource.
+     * kind 'dataset': payload.ops applied to the resource payload rows.
+     *
+     * @param  array<string, mixed>  $proposal
+     * @return array{ok: bool, error?: string}
+     */
+    public function applyDcProposal(array $proposal, ?int $reviewerId): array
+    {
+        return $this->transaction(function () use ($proposal, $reviewerId) {
+            $resource = $this->findDcResource((int) $proposal['resource_id']);
+            if ($resource === null) {
+                return ['ok' => false, 'error' => 'Resource missing'];
+            }
+            $payload = $proposal['payload'] ?? [];
+            if (($proposal['kind'] ?? '') === 'dataset') {
+                $ds = $resource['payload'] ?? ['columns' => [], 'rows' => []];
+                if (! isset($ds['rows']) || ! is_array($ds['rows'])) {
+                    $ds = ['columns' => $ds['columns'] ?? [], 'rows' => []];
+                }
+                foreach (($payload['ops'] ?? []) as $op) {
+                    $name = (string) ($op['op'] ?? '');
+                    if ($name === 'append') {
+                        $ds['rows'][] = $op['row'] ?? [];
+                    } elseif ($name === 'replace' && isset($op['index'])) {
+                        $i = (int) $op['index'];
+                        if (isset($ds['rows'][$i])) {
+                            $ds['rows'][$i] = $op['row'] ?? [];
+                        }
+                    } elseif ($name === 'delete' && isset($op['index'])) {
+                        $i = (int) $op['index'];
+                        if (isset($ds['rows'][$i])) {
+                            array_splice($ds['rows'], $i, 1);
+                        }
+                    }
+                }
+                if (isset($payload['columns']) && is_array($payload['columns'])) {
+                    $ds['columns'] = $payload['columns'];
+                }
+                $this->updateDcResource((int) $resource['id'], ['payload' => $ds]);
+            } else {
+                $fields = [];
+                foreach (['name', 'category', 'description', 'license', 'permission_level', 'tags'] as $f) {
+                    if (array_key_exists($f, $payload)) {
+                        $fields[$f] = $payload[$f];
+                    }
+                }
+                if ($fields !== []) {
+                    $this->updateDcResource((int) $resource['id'], $fields);
+                }
+            }
+            $this->resolveDcProposal((int) $proposal['id'], 'merged', $reviewerId);
+
+            return ['ok' => true];
+        });
     }
 
     /** @param array<string, mixed> $item */

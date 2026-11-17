@@ -203,3 +203,65 @@ test('resource rows expose template-friendly labels and comma-string tags', func
     expect($row['tags_label'])->toBe('music, tape')
         ->and($row)->toHaveKey('size_label');
 });
+
+test('edit proposals: create, list, merge applies changes, decline works', function () {
+    [$kernel, $store] = commonsKernel();
+    [, $adminToken] = commonsUser($kernel, $store, 'Root', 'root-commons@test.dev'); // first user = admin
+    [$ownerId, $ownerToken] = commonsUser($kernel, $store, 'Owner', 'owner@test.dev');
+    [$editorId, $editorToken] = commonsUser($kernel, $store, 'Editor', 'editor@test.dev');
+
+    // Owner publishes a dataset resource
+    $create = $kernel->handle('POST', '/api/digital-commons/resources',
+        json_encode(['name' => 'Species Counts', 'type' => 'dataset', 'category' => 'field-data',
+            'payload' => ['columns' => ['species', 'count'], 'rows' => [['owl', 3]]]]),
+        'test.dev', [], null, $ownerToken);
+    $resource = json_decode($create->body, true);
+    expect($create->status)->toBe(201)
+        ->and($resource['payload']['rows'])->toBe([['owl', 3]]);
+    $rid = (int) $resource['id'];
+
+    // Editor proposes a metadata fix + a dataset row append
+    $p1 = $kernel->handle('POST', "/api/digital-commons/resources/{$rid}/proposals",
+        json_encode(['kind' => 'metadata', 'payload' => ['description' => 'Updated counts', 'license' => 'CC0']]),
+        'test.dev', [], null, $editorToken);
+    expect($p1->status)->toBe(201);
+    $prop1 = json_decode($p1->body, true);
+
+    $p2 = $kernel->handle('POST', "/api/digital-commons/resources/{$rid}/proposals",
+        json_encode(['kind' => 'dataset', 'payload' => ['ops' => [['op' => 'append', 'row' => ['heron', 7]]]]]),
+        'test.dev', [], null, $editorToken);
+    expect($p2->status)->toBe(201);
+    $prop2 = json_decode($p2->body, true);
+
+    // Proposals listed on the resource
+    $list = $kernel->handle('GET', "/api/digital-commons/resources/{$rid}/proposals", '', 'test.dev', [], null, $ownerToken);
+    expect(json_decode($list->body, true)['proposals'])->toHaveCount(2);
+
+    // Editor cannot merge own proposals (not owner/admin)
+    expect($kernel->handle('POST', "/api/digital-commons/proposals/{$prop1['id']}/merge", '', 'test.dev', [], null, $editorToken)->status)->toBe(403);
+
+    // Owner merges metadata proposal → resource updated
+    $merge = $kernel->handle('POST', "/api/digital-commons/proposals/{$prop1['id']}/merge", '', 'test.dev', [], null, $ownerToken);
+    expect($merge->status)->toBe(200)
+        ->and(json_decode($merge->body, true)['status'])->toBe('merged');
+    $after = $store->findDcResource($rid);
+    expect($after['description'])->toBe('Updated counts')
+        ->and($after['license'])->toBe('CC0');
+
+    // Admin merges dataset proposal → row appended
+    $merge2 = $kernel->handle('POST', "/api/digital-commons/proposals/{$prop2['id']}/merge", '', 'test.dev', [], null, $adminToken);
+    expect($merge2->status)->toBe(200);
+    $after2 = $store->findDcResource($rid);
+    expect($after2['payload']['rows'])->toBe([['owl', 3], ['heron', 7]]);
+
+    // Resolved proposals can't merge again; decline path works
+    expect($kernel->handle('POST', "/api/digital-commons/proposals/{$prop1['id']}/merge", '', 'test.dev', [], null, $ownerToken)->status)->toBe(409);
+
+    $p3 = $kernel->handle('POST', "/api/digital-commons/resources/{$rid}/proposals",
+        json_encode(['kind' => 'metadata', 'payload' => ['name' => 'Bad rename']]),
+        'test.dev', [], null, $editorToken);
+    $prop3 = json_decode($p3->body, true);
+    $dec = $kernel->handle('POST', "/api/digital-commons/proposals/{$prop3['id']}/decline", '', 'test.dev', [], null, $ownerToken);
+    expect(json_decode($dec->body, true)['status'])->toBe('declined')
+        ->and($store->findDcResource($rid)['name'])->toBe('Species Counts');
+});

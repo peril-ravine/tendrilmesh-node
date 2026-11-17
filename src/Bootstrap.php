@@ -9,6 +9,7 @@ use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\BookingApi;
+use Trellis\Node\Api\ClaimsApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
@@ -102,6 +103,8 @@ final class Bootstrap
 
     public SchedulingApi $scheduling;
 
+    public ClaimsApi $claims;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -143,8 +146,9 @@ final class Bootstrap
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->social = new SocialApi($this->content);
         $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);
-        $this->workflows = new WorkflowsApi($this->content);
-        $this->scheduling = new SchedulingApi($this->content);
+        $this->workflows = new WorkflowsApi($this->content, $realtime);
+        $this->scheduling = new SchedulingApi($this->content, $realtime);
+        $this->claims = new ClaimsApi($this->content, $realtime);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -176,6 +180,7 @@ final class Bootstrap
             $this->templates,
             $this->workflows,
             $this->scheduling,
+            $this->claims,
         );
     }
 }

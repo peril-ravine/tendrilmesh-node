@@ -60,8 +60,87 @@ final class DigitalCommonsApi
             $rest === 'categories' && $method === 'GET' => $this->categories(),
             $rest === 'groups' && $method === 'GET' => $this->groups(),
             $rest === 'groups' && $method === 'POST' => $this->createGroup($input, $actor),
-            default => $this->resourceAction($method, $rest, $input, $actor, $files),
+            str_starts_with($rest, 'proposals/') => $this->proposalAction($method, $rest, $actor),
+            default => $this->resourceAction($method, $rest, $input, $actor, $files, $query),
         };
+    }
+
+    // ------------------------------------------------------------------
+    // Edit proposals (PR-style merge flow)
+    // ------------------------------------------------------------------
+
+    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
+    private function listProposals(int $resourceId, ?string $status): array
+    {
+        return ['status' => 200, 'body' => ['proposals' => $this->store->dcProposals($resourceId, $status)]];
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed>|null $actor */
+    private function createProposal(int $resourceId, array $input, ?array $actor, array $resource): array
+    {
+        if ($actor === null) {
+            return ['status' => 401, 'body' => ['error' => 'Authentication required']];
+        }
+        $kind = (string) ($input['kind'] ?? 'metadata');
+        if (! in_array($kind, ['metadata', 'dataset'], true)) {
+            return ['status' => 422, 'body' => ['error' => 'kind must be metadata or dataset']];
+        }
+        $payload = $input['payload'] ?? $input['changes'] ?? null;
+        if (! is_array($payload)) {
+            return ['status' => 422, 'body' => ['error' => 'payload object is required']];
+        }
+        // Don't allow proposing on behalf of privileged-only fields.
+        unset($payload['owner_id'], $payload['status'], $payload['rating_avg'], $payload['downloads']);
+
+        $id = $this->store->createDcProposal(
+            $resourceId,
+            $actor['user_id'] ?? null,
+            $kind,
+            $payload
+        );
+
+        return ['status' => 201, 'body' => $this->store->findDcProposal($id)];
+    }
+
+    /** @param array<string, mixed>|null $actor @return array{status: int, body: mixed} */
+    private function proposalAction(string $method, string $rest, ?array $actor): array
+    {
+        if (! preg_match('#^proposals/(\d+)(?:/(merge|decline))?$#', $rest, $m)) {
+            return ['status' => 404, 'body' => ['error' => 'Not found']];
+        }
+        $id = (int) $m[1];
+        $action = $m[2] ?? '';
+        $proposal = $this->store->findDcProposal($id);
+        if ($proposal === null) {
+            return ['status' => 404, 'body' => ['error' => 'Proposal not found']];
+        }
+        if ($action === '' && $method === 'GET') {
+            return ['status' => 200, 'body' => $proposal];
+        }
+
+        $resource = $this->store->findDcResource((int) $proposal['resource_id']);
+        if ($resource === null || ! $this->canModify($actor, $resource)) {
+            return ['status' => 403, 'body' => ['error' => 'Forbidden']];
+        }
+        if ($proposal['status'] !== 'open') {
+            return ['status' => 409, 'body' => ['error' => 'Proposal already resolved']];
+        }
+
+        if ($action === 'merge' && $method === 'POST') {
+            $result = $this->store->applyDcProposal($proposal, $actor['user_id'] ?? null);
+            if (! ($result['ok'] ?? false)) {
+                return ['status' => 422, 'body' => ['error' => $result['error'] ?? 'Merge failed']];
+            }
+
+            return ['status' => 200, 'body' => $this->store->findDcProposal($id)];
+        }
+        if ($action === 'decline' && $method === 'POST') {
+            $this->store->resolveDcProposal($id, 'declined', $actor['user_id'] ?? null);
+
+            return ['status' => 200, 'body' => $this->store->findDcProposal($id)];
+        }
+
+        return ['status' => 404, 'body' => ['error' => 'Not found']];
     }
 
     // ------------------------------------------------------------------
@@ -165,7 +244,7 @@ final class DigitalCommonsApi
      * @param  array<string, mixed>  $files
      * @return array{status: int, body: mixed}
      */
-    private function resourceAction(string $method, string $rest, array $input, ?array $actor, array $files): array
+    private function resourceAction(string $method, string $rest, array $input, ?array $actor, array $files, array $query = []): array
     {
         if (! preg_match('#^resources/(\d+)(?:/([a-z-]+))?$#', $rest, $m)) {
             return ['status' => 404, 'body' => ['error' => 'Not found']];
@@ -187,6 +266,8 @@ final class DigitalCommonsApi
             $action === 'rate' && $method === 'POST' => $this->rate($id, $input, $actor),
             $action === 'share' && $method === 'POST' => $this->share($id, $resource),
             $action === 'permissions' => ['status' => 200, 'body' => ['permissions' => $resource['permission_level']]],
+            $action === 'proposals' && $method === 'GET' => $this->listProposals($id, isset($query['status']) ? (string) $query['status'] : null),
+            $action === 'proposals' && $method === 'POST' => $this->createProposal($id, $input, $actor, $resource),
             default => ['status' => 404, 'body' => ['error' => 'Not found']],
         };
     }

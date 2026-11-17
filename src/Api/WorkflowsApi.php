@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Api;
 
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Realtime\ReverbBroadcaster;
 
 /**
  * Generic state-machine workflow engine (H.3 primitive 4).
@@ -46,7 +47,10 @@ use Trellis\Node\Content\ContentStore;
  */
 final class WorkflowsApi
 {
-    public function __construct(private readonly ContentStore $store) {}
+    public function __construct(
+        private readonly ContentStore $store,
+        private readonly ?ReverbBroadcaster $realtime = null,
+    ) {}
 
     /** @return array{status: int, body: mixed} */
     public function handle(string $method, string $path, array $query, array $input, ?array $actor): array
@@ -219,6 +223,11 @@ final class WorkflowsApi
             $actor['user_id'] ?? null,
         );
         $this->store->addWorkflowTransition($id, null, (string) $first, $actor['user_id'] ?? null, 'created');
+        $this->realtime?->broadcast('workflow.instance.created', ["workflows.{$key}"], [
+            'instance_id' => $id, 'workflow' => $key, 'stage' => $first,
+            'subject_type' => (string) ($input['subject_type'] ?? 'generic'),
+            'subject_id' => $input['subject_id'] ?? null, 'at' => gmdate('c'),
+        ]);
 
         return $this->ok(['id' => $id, 'current_stage' => $first, 'status' => 'active']);
     }
@@ -300,6 +309,11 @@ final class WorkflowsApi
             array_merge($instance['data'], isset($input['data']) && is_array($input['data']) ? $input['data'] : [])
         );
         $this->store->addWorkflowTransition($id, $from, $to, $actor['user_id'] ?? null, $note);
+        $this->realtime?->broadcast('workflow.transition', ["workflows.{$workflow['key']}"], [
+            'instance_id' => $id, 'workflow' => $workflow['key'],
+            'from' => $from, 'to' => $to, 'status' => $status,
+            'actor' => $actor['user_id'] ?? null, 'note' => $note, 'at' => gmdate('c'),
+        ]);
 
         return $this->ok([
             'id' => $id,

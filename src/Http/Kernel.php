@@ -6,6 +6,7 @@ namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\BookingApi;
+use Trellis\Node\Api\ClaimsApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
 use Trellis\Node\Api\DashboardApi;
@@ -73,6 +74,7 @@ final class Kernel
         private readonly ?TemplatesApi $templates = null,
         private readonly ?WorkflowsApi $workflows = null,
         private readonly ?SchedulingApi $scheduling = null,
+        private readonly ?ClaimsApi $claims = null,
     ) {}
 
     /**
@@ -601,6 +603,17 @@ final class Kernel
         if ($this->scheduling !== null && str_starts_with($path, '/api/schedule')) {
             $input = json_decode($rawBody, true);
             $result = $this->scheduling->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Atomic claims + domain events: /api/claims/*
+        if ($this->claims !== null && str_starts_with($path, '/api/claims')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->claims->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );

@@ -1,0 +1,80 @@
+<div class="tab-container" style="display:flex;gap:4px;margin-bottom:12px;">
+  <button type="button" class="tab-button active" data-tab="assets">Assets</button>
+  <button type="button" class="tab-button" data-tab="book">Book</button>
+  <button type="button" class="tab-button" data-tab="roster">Roster</button>
+</div>
+
+<div data-tab-pane="assets">
+  <table class="data-table" style="width:100%;font-size:0.85rem;">
+    <thead><tr style="text-align:left;opacity:0.7;">
+      <th style="padding:4px 6px;">Asset</th><th style="padding:4px 6px;">Kind</th>
+      <th style="padding:4px 6px;">Buffer</th><th style="padding:4px 6px;">Cap</th>
+    </tr></thead>
+    <tbody>
+      {{#each assets}}
+      <tr style="border-top:1px solid rgba(128,128,128,0.12);">
+        <td style="padding:6px;">{{name}} <span class="content-item-meta">({{key}})</span></td>
+        <td style="padding:6px;">{{kind}}</td>
+        <td style="padding:6px;">{{buffer_min}}m</td>
+        <td style="padding:6px;">{{capacity}}</td>
+      </tr>
+      {{else}}<tr><td colspan="4" style="padding:12px;opacity:0.7;">No assets defined.</td></tr>{{/each}}
+    </tbody>
+  </table>
+  <h4 style="margin-top:14px;">Upcoming bookings</h4>
+  {{#each bookings}}
+  <div class="content-item" style="margin-bottom:4px;">
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <strong>#{{id}}</strong>
+      <span>{{starts_at}} → {{ends_at}}</span>
+      <span class="content-item-meta">{{holder_label}}{{#if note}} · {{note}}{{/if}}</span>
+      <span class="wf-stage" style="font-size:0.72rem;padding:1px 8px;border-radius:10px;border:1px solid rgba(128,128,128,0.4);">{{status}}</span>
+      {{#ifeq status confirmed}}
+      <button type="button" class="tab-button" style="font-size:0.72rem;"
+        data-method="DELETE" data-post="/schedule/bookings/{{id}}"
+        data-confirm="Cancel booking #{{id}}?">cancel</button>
+      {{/ifeq}}
+    </div>
+  </div>
+  {{else}}<div class="content-item-meta">No bookings.</div>{{/each}}
+</div>
+
+<div data-tab-pane="book" style="display:none;">
+  <form data-form data-post="/schedule/bookings" data-collect style="display:grid;gap:8px;max-width:480px;">
+    <label>Asset
+      <select name="asset" required>
+        {{#each assets}}<option value="{{key}}">{{name}}</option>{{/each}}
+      </select>
+    </label>
+    <label>Starts <input name="starts_at" type="datetime-local" required /></label>
+    <label>Ends <input name="ends_at" type="datetime-local" required /></label>
+    <label>Note <input name="note" /></label>
+    <label>Reference type <input name="ref_type" placeholder="job / booking / shift…" /></label>
+    <label>Reference ID <input name="ref_id" /></label>
+    <button type="submit" class="tab-button">Book asset</button>
+  </form>
+  <div class="content-item-meta" style="margin-top:6px;">Times are interpreted in your local timezone.</div>
+</div>
+
+<div data-tab-pane="roster" style="display:none;">
+  <form data-form data-post="/schedule/shifts" data-collect style="display:grid;gap:8px;max-width:480px;margin-bottom:14px;">
+    <label>Role <input name="role" placeholder="clerk / driver / guide…" /></label>
+    <label>Label <input name="label" placeholder="optional name" /></label>
+    <label>Starts <input name="starts_at" type="datetime-local" required /></label>
+    <label>Ends <input name="ends_at" type="datetime-local" required /></label>
+    <label>Note <input name="note" /></label>
+    <button type="submit" class="tab-button">Add shift</button>
+  </form>
+  {{#each shifts}}
+  <div class="content-item" style="margin-bottom:4px;">
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <strong>#{{id}}</strong>
+      <span>{{starts_at}} → {{ends_at}}</span>
+      <span class="content-item-meta">{{#if role}}{{role}}{{/if}}{{#if label}} · {{label}}{{/if}}{{#if note}} · {{note}}{{/if}}</span>
+      <button type="button" class="tab-button" style="font-size:0.72rem;"
+        data-method="DELETE" data-post="/schedule/shifts/{{id}}"
+        data-confirm="Delete shift #{{id}}?">delete</button>
+    </div>
+  </div>
+  {{else}}<div class="content-item-meta">No shifts in range.</div>{{/each}}
+</div>

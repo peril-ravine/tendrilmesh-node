@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Api;
 
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Realtime\ReverbBroadcaster;
 
 /**
  * Serialized asset scheduling + shift rosters (H.3 primitive 5).
@@ -33,7 +34,10 @@ use Trellis\Node\Content\ContentStore;
  */
 final class SchedulingApi
 {
-    public function __construct(private readonly ContentStore $store) {}
+    public function __construct(
+        private readonly ContentStore $store,
+        private readonly ?ReverbBroadcaster $realtime = null,
+    ) {}
 
     /** @return array{status: int, body: mixed} */
     public function handle(string $method, string $path, array $query, array $input, ?array $actor): array
@@ -173,6 +177,11 @@ final class SchedulingApi
             );
         }
 
+        $booking = $this->store->findScheduleBooking($id['id']);
+        $this->realtime?->broadcast('schedule.booking.created', ["schedule.{$asset['key']}"], [
+            'booking' => $booking, 'at' => gmdate('c'),
+        ]);
+
         return $this->ok(['id' => $id['id'], 'asset' => $asset['key'], 'starts_at' => $start, 'ends_at' => $end]);
     }
 
@@ -231,6 +240,14 @@ final class SchedulingApi
             }
         } else {
             $this->store->updateScheduleBooking($id, $patch);
+        }
+
+        $fresh = $this->store->findScheduleBooking($id);
+        $asset = $this->store->findScheduleAsset((int) $booking['asset_id']);
+        if ($asset !== null) {
+            $this->realtime?->broadcast('schedule.booking.updated', ["schedule.{$asset['key']}"], [
+                'booking' => $fresh, 'at' => gmdate('c'),
+            ]);
         }
 
         return $this->ok(['id' => $id, 'status' => $newStatus]);
