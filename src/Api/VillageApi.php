@@ -4319,6 +4319,16 @@ final class VillageApi
                 'building' => count($unfinished),
             ];
             $state['population'] = $m + $npcPop;
+            // Price/shortage signals: members see the same warnings
+            // the autopilot responds to — critical wants, thin
+            // stockpiles, worked-out diggings.
+            $state['signals'] = $this->villageSignals($state, $nodes);
+            $state['demographics'] = [
+                'offset' => (int) ($state['demo_offset'] ?? 0),
+                'events' => array_slice(
+                    is_array($state['demo_events'] ?? null)
+                        ? $state['demo_events'] : [], -5),
+            ];
 
             return $this->ok($state);
         }
@@ -4734,7 +4744,14 @@ final class VillageApi
             }
         }
 
-        return min($n, 60);
+        // Demographic drift — births, deaths and migration move the
+        // roster off its structural baseline, but never below the
+        // founding crew the village was planted with.
+        $founding = 2 + (int) ($crew['workers'] ?? 3)
+            + (int) ($crew['explorers'] ?? 1);
+        $n += (int) ($crew['demo_offset'] ?? 0);
+
+        return min(60, max($founding, $n));
     }
 
     // ------------------------------------------------------------------
@@ -5265,6 +5282,58 @@ final class VillageApi
         return ['providers' => $providers, 'workers' => $npcPop - $providers];
     }
 
+    /**
+     * Shortage and price signals for village members: the same
+     * thresholds the autopilot and demographics react to, surfaced
+     * so residents can see *why* the village is hurting — a vital in
+     * critical want, a stockpile running dry, or a digging the crew
+     * has worked out.
+     *
+     * @param  array<string, mixed>  $state
+     * @param  array<string, int>  $nodes
+     * @return array<int, array{key: string, level: string, label: string}>
+     */
+    private function villageSignals(array $state, array $nodes): array
+    {
+        $signals = [];
+        $labels = [
+            'food' => 'Food is critically short',
+            'water' => 'Water is critically short',
+            'shelter' => 'Shelter is critically short',
+            'morale' => 'Morale is collapsing',
+        ];
+        foreach (['food', 'water', 'shelter', 'morale'] as $k) {
+            $v = (float) ($state[$k] ?? 50);
+            $floor = $k === 'shelter' ? 10.0 : ($k === 'morale' ? 20.0 : 15.0);
+            if ($v < $floor) {
+                $signals[] = ['key' => 'critical:'.$k,
+                    'level' => 'critical', 'label' => $labels[$k]];
+            } elseif ($v < $floor + 15) {
+                $signals[] = ['key' => 'low:'.$k,
+                    'level' => 'low',
+                    'label' => ucfirst($k).' is running low'];
+            }
+        }
+        // Stockpile signals — materials below a working reserve.
+        foreach (['lumber', 'stone', 'ore', 'fiber', 'grain'] as $k) {
+            if ((float) ($state[$k] ?? 0) < 5.0) {
+                $signals[] = ['key' => 'stock:'.$k, 'level' => 'low',
+                    'label' => ucfirst($k).' stockpile is nearly empty'];
+            }
+        }
+        // Depletion signals — the crew's labor share has no reachable
+        // ground left of that kind.
+        foreach (self::NODE_LABOR_SHARE as $kind => $share) {
+            if ($share > 0 && (int) ($nodes[$kind] ?? 0) === 0) {
+                $signals[] = ['key' => 'depleted:'.$kind, 'level' => 'low',
+                    'label' => 'No reachable '.$kind
+                        .' — the diggings are worked out'];
+            }
+        }
+
+        return $signals;
+    }
+
     /** Advance vitals by elapsed time and persist. Returns the state. */
     private function tickVitals(string $slug, int $vid, int $members, array $buildings, int $npcPop = 0, ?int $cottages = null, ?array $explored = null): array
     {
@@ -5344,7 +5413,12 @@ final class VillageApi
         // and the hub debits real stock, so worked-out nodes yield
         // less until they regenerate. The crew splits across kinds:
         // timber, stone, ore, fiber and grain each get a share.
-        $labor = min(1.0, ((float) ($state['workers'] ?? 3)) / 4.0);
+        // Morale feeds the fields: a happy, well-fed crew works
+        // harder, a desperate one barely manages. The factor runs
+        // 0.8 (morale 0) to 1.0 (morale 100) on top of headcount.
+        $labor = min(1.0, ((float) ($state['workers'] ?? 3)) / 4.0)
+            * (0.8 + ((float) ($state['morale'] ?? 55)) / 500.0);
+        $state['productivity'] = round($labor, 3);
         // One catalog scan serves every labor share — the terrain
         // lookup is the expensive part, not the per-kind filtering.
         $vcfg = $this->villageConfig($slug);
@@ -5491,6 +5565,8 @@ final class VillageApi
             unset($state['struggling']);
         }
         $this->maybeMemberDeparture($slug, $vid, $state);
+        $this->maybeVillageDemographics($slug, $state,
+            $members + $npcPop, $cottages ?? 0);
         $this->maybeTavernHappening($slug, $state, $hours, $npcPop, $members);
         $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
 
@@ -5555,6 +5631,102 @@ final class VillageApi
             'user_id' => (int) ($leaver['user_id'] ?? 0),
             'role' => null,
         ]);
+    }
+
+    /**
+     * Population lifecycle: births, deaths and migration move the
+     * resident NPC roster off its structural baseline. The derived
+     * roster (staff, building crews, wagon drivers) can't express a
+     * baby born in a cottage or a family that packed up and left —
+     * `demo_offset` carries that net drift, bounded so a runaway
+     * village can't inflate past the housing rules.
+     *
+     * Rolls are seeded by slug + evaluation index, so a village's
+     * demographic history is deterministic: the same save always
+     * produces the same births, deaths and arrivals.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function maybeVillageDemographics(string $slug, array &$state, int $population, int $cottages): void
+    {
+        $now = time();
+        $last = (int) ($state['demo_last'] ?? 0);
+        if ($now - $last < 72000) { // ~daily evaluation
+            return;
+        }
+        $state['demo_last'] = $now;
+        $tick = (int) ($state['demo_tick'] ?? 0) + 1;
+        $state['demo_tick'] = $tick;
+
+        $food = (float) ($state['food'] ?? 50);
+        $water = (float) ($state['water'] ?? 50);
+        $shelter = (float) ($state['shelter'] ?? 50);
+        $morale = (float) ($state['morale'] ?? 55);
+        $prosperity = ($food + $water + $shelter + $morale) / 4.0;
+        $offset = (int) ($state['demo_offset'] ?? 0);
+        $events = is_array($state['demo_events'] ?? null)
+            ? $state['demo_events'] : [];
+        $push = function (string $kind, int $delta, string $note) use (&$events): void {
+            $events[] = ['t' => time(), 'kind' => $kind, 'delta' => $delta, 'note' => $note];
+            $state['demo_events'] = array_slice($events, -24);
+        };
+
+        // Roll sequence: births, deaths, arrivals, departures — each
+        // consumes its own seeded roll so outcomes don't correlate.
+        $roll = fn (int $n) => (crc32($slug.'|'.$tick.'|'.$n) % 1000) / 1000.0;
+
+        // Births: a well-fed, well-housed, hopeful village grows.
+        // Housing slack (cottages+tents beyond current residents) is
+        // the hard gate — nobody adds mouths to a full camp.
+        $slack = max(0, $cottages + $this->tentCapacity($population)
+            - $population);
+        if ($prosperity >= 60 && $morale >= 55 && $slack > 0) {
+            if ($roll(1) < 0.30) {
+                $delta = ($population >= 15 && $roll(2) < 0.15) ? 2 : 1;
+                $offset += $delta;
+                $push('birth', $delta, $delta === 1
+                    ? 'A child is born in the village.'
+                    : 'Two children are born in the village.');
+            }
+        }
+
+        // Attrition: critical want kills NPCs outright; merely poor
+        // conditions thin the roster slowly.
+        $critical = min($food, $water, $shelter) < 15;
+        $poor = min($food, $water, $shelter) < 30;
+        if ($critical || ($poor && $roll(3) < 0.25)) {
+            $delta = -1;
+            $offset += $delta;
+            $push('death', $delta, 'A villager dies — the want was too much.');
+            $this->recordNews($slug, 'vitals',
+                'The village mourns — want claimed another resident.');
+        }
+
+        // Migration: a thriving village with open doors draws
+        // newcomers; a struggling one loses them. Trade partners
+        // give arrivals somewhere to go — word travels the roads.
+        $partners = 0;
+        foreach (($this->tradeOffers($slug)['offers'] ?? []) as $o) {
+            if (($o['status'] ?? '') === 'accepted') {
+                $partners++;
+            }
+        }
+        if ($prosperity >= 70 && $morale >= 65 && $slack > 0
+            && ($partners > 0 || $morale >= 75) && $roll(4) < 0.28) {
+            $delta = ($population >= 20 && $roll(5) < 0.12) ? 2 : 1;
+            $offset += $delta;
+            $push('arrival', $delta, 'Newcomers arrive seeking a better life.');
+            $this->recordNews($slug, 'vitals',
+                'New faces settle in — word of the village spread.');
+        } elseif ($prosperity < 35 && $roll(6) < 0.30) {
+            $offset--;
+            $push('departure', -1, 'A family packs up and moves on.');
+        }
+
+        // The drift is bounded: a village can't outgrow its housing
+        // story, and the founding crew always remains.
+        $state['demo_offset'] = max(-15, min(25, $offset));
+        $state['demo_events'] = $events;
     }
 
     /**

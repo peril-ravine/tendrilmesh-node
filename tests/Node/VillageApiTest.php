@@ -2607,3 +2607,102 @@ test('scene document publish/read is admin-gated and round-trips', function () {
     expect(villageCall($kernel, 'GET', '/api/village/scene', null, null)->status)
         ->toBe(404);
 });
+
+test('demographics: famine claims residents and signals surface', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Famine', 'famine@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    // Critical want across the board, a day since the last tick.
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 5.0, 'water' => 5.0, 'shelter' => 5.0,
+        'morale' => 10.0, 'workers' => 3, 'explorers' => 1,
+        'autopilot' => false, 'autoTrade' => false, 'autoAid' => false,
+        'lastTick' => time() - 90000,
+    ]));
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']));
+
+    // Attrition is unconditional under critical want; the offset
+    // carries the drift even though the founding crew floors the
+    // visible roster.
+    expect((int) $v['demographics']['offset'])->toBeLessThan(0)
+        ->and($v['demographics']['events'])->not->toBeEmpty()
+        ->and(collect($v['demographics']['events'])->pluck('kind'))
+        ->toContain('death')
+        ->and(collect($v['signals'])->pluck('key'))
+        ->toContain('critical:food')
+        ->and($v['signals'])->not->toBeEmpty();
+
+    // Morale feeds productivity: a starving crew works at 80%.
+    expect((float) $v['productivity'])->toBeLessThan(1.0);
+});
+
+test('demographics: prosperity stays bounded and floors at the founding crew', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Prosper', 'prosper@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    // Flush the roster far below its structural baseline — the
+    // founding crew (2 tavern + 3 workers + 1 explorer) never
+    // leaves, no matter how bad the drift gets.
+    $cons = [];
+    foreach (['smithy', 'mill', 'school', 'market', 'shop',
+        'watchtower', 'chapel', 'storehouse'] as $id) {
+        $cons[$id] = ['start' => time() - 100000, 'news' => true];
+    }
+    $store->kvSet('village_construct_'.$slug, json_encode($cons));
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 90.0, 'water' => 90.0, 'shelter' => 90.0,
+        'morale' => 90.0, 'workers' => 3, 'explorers' => 1,
+        'demo_offset' => -15, 'lastTick' => time(),
+    ]));
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']));
+    // 8 civic buildings imply 22 NPCs; -15 drift floors at 6.
+    expect($v['npcs'])->toBe(6);
+
+    // A day later under prosperity the offset can recover but never
+    // exceeds the +25 bound; events stay a bounded recent log.
+    $st = json_decode($store->kvGet('village_vitals_'.$slug), true);
+    $st['lastTick'] = time() - 90000;
+    $st['demo_offset'] = 25;
+    $store->kvSet('village_vitals_'.$slug, json_encode($st));
+    $v2 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']));
+    expect((int) $v2['demographics']['offset'])->toBeLessThanOrEqual(25)
+        ->and(count($v2['demographics']['events']))->toBeLessThanOrEqual(5);
+});
+
+test('demographics: morale scales harvest productivity', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Morale', 'morale@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $read = function (float $morale) use ($kernel, $store, $slug) {
+        $store->kvSet('village_vitals_'.$slug, json_encode([
+            'food' => 80.0, 'water' => 80.0, 'shelter' => 80.0,
+            'morale' => $morale, 'workers' => 4, 'explorers' => 1,
+            'lastTick' => time() - 3600,
+        ]));
+
+        return (float) villageBody(villageCall($kernel, 'GET',
+            '/api/village/vitals', null, null,
+            ['buildings' => 'tavern']))['productivity'];
+    };
+
+    // workers=4 saturates headcount labor at 1.0; morale is the only
+    // variable — high morale nears 1.0, despair sags toward 0.8
+    // (morale itself drifts toward its needs-based target mid-tick).
+    expect($read(100.0))->toBeGreaterThan(0.95)
+        ->and($read(0.0))->toBeLessThan(0.85);
+});
