@@ -3587,6 +3587,7 @@ final class VillageApi
                 'village_vitals_'.$slug, 'village_trade_'.$slug,
                 'village_trade_policy_'.$slug, 'village_aid_'.$slug,
                 'village_aid_req_'.$slug, 'village_construct_'.$slug,
+                self::BUILD_QUEUE_KV.$slug,
                 'village_explored_'.$slug, 'village_news_'.$slug,
                 'village_trust_'.$slug, 'village_geo_reported',
             ] as $key) {
@@ -3917,7 +3918,8 @@ final class VillageApi
 
         $slug = $this->defaultSlug();
         $cleared = [];
-        foreach (['village_explored_'.$slug, 'village_construct_'.$slug] as $key) {
+        foreach (['village_explored_'.$slug, 'village_construct_'.$slug,
+            self::BUILD_QUEUE_KV.$slug] as $key) {
             if ($this->store->kvGet($key) !== null) {
                 $this->store->kvSet($key, '');
                 $cleared[] = $key;
@@ -3977,16 +3979,24 @@ final class VillageApi
      *
      * @return array<int, string>
      */
-    private function clearEphemeralWorldState(): array
+    private function clearEphemeralWorldState(bool $preserveConstruction = false): array
     {
         $cleared = [];
+        $prefixes = ['village_explored_', 'village_trade_',
+            'village_news_', 'village_aid_',
+            'village_aid_req_', 'village_gaps_', 'village_overview_',
+            'village_atlas_', 'village_trust_', 'village_trade_policy_',
+            'village_vitals_'];
+        // A world reseed keeps the villages' buildings, worker houses
+        // and build queues — only the map and explored ground reset.
+        // The full world reset clears them too.
+        if (! $preserveConstruction) {
+            $prefixes[] = 'village_construct_';
+            $prefixes[] = 'village_buildq_';
+        }
         foreach ($this->store->villages() as $v) {
             $slug = (string) $v['slug'];
-            foreach (['village_explored_', 'village_trade_',
-                'village_news_', 'village_construct_', 'village_aid_',
-                'village_aid_req_', 'village_gaps_', 'village_overview_',
-                'village_atlas_', 'village_trust_', 'village_trade_policy_',
-                'village_vitals_'] as $prefix) {
+            foreach ($prefixes as $prefix) {
                 $key = $prefix.$slug;
                 if ($this->store->kvGet($key) !== null) {
                     $this->store->kvSet($key, '');
@@ -4103,7 +4113,7 @@ final class VillageApi
             $this->store->kvSet('village_cfg_'.$selfSlug, json_encode($cfg));
         }
 
-        $cleared = $this->clearEphemeralWorldState();
+        $cleared = $this->clearEphemeralWorldState(true);
         foreach (['village_claims', 'village_world_remote'] as $key) {
             if ($this->store->kvGet($key) !== null) {
                 $this->store->kvSet($key, '');
@@ -4255,7 +4265,10 @@ final class VillageApi
             }
             // Cottage sites are injected after the NPC count is known,
             // so the first pass must not prune them.
-            $construction = $this->trackConstruction($slug, $reported, true);
+            // Pass 1: legacy construction view (queue-managed ids are
+            // excluded so the build queue owns their pacing).
+            $managed = $this->buildQueueEnsure($slug, $reported, 0);
+            $construction = $this->trackConstruction($slug, $reported, true, $managed);
             // Only finished buildings earn production bonuses — a
             // building under construction is a construction site, not
             // yet part of the economy. Worker cottages house NPCs;
@@ -4268,22 +4281,35 @@ final class VillageApi
                 }
             }
             $npcPop = $this->npcPopulation($slug, $built);
-            // Workers house newcomers: every NPC beyond the founding
-            // cottages and bought shelters gets a cottage site raised
-            // by the crew. Sites are numbered cottage, cottage-2, …
-            $pre = $this->vitalsState($slug);
-            $homes = 2 + (int) ($pre['workers'] ?? 3)
-                + (int) ($pre['explorers'] ?? 1)
-                + (int) ($pre['bonusShelter'] ?? 0);
-            $wantCottages = min(12, max(0, $npcPop - $homes));
-            $cottageIds = [];
-            for ($i = 1; $i <= $wantCottages; $i++) {
-                $cottageIds[] = $i === 1 ? 'cottage' : 'cottage-'.$i;
+            // Build queue: civic + worker-house demand becomes explicit
+            // queue items; worker crews advance them (roads first —
+            // buildings wait for a finished street).
+            $managed = array_merge($managed,
+                $this->buildQueueEnsure($slug, $reported, $npcPop));
+            $this->buildQueueTick($slug);
+            $managed = array_merge($managed, $this->buildQueueManagedIds($slug));
+            $construction = $this->trackConstruction($slug, $reported, true, $managed);
+            // Overlay pending queue items so the scene/status panel see
+            // live progress for queued buildings and worker houses.
+            foreach ($this->buildQueue($slug)['items'] as $it) {
+                if (($it['status'] ?? '') === 'done' || $it['kind'] === 'road') {
+                    continue;
+                }
+                if (! empty($construction[$it['ref']]['done'])) {
+                    continue;
+                }
+                $kind = $this->constructionKind((string) $it['ref']);
+                $duration = $it['kind'] === 'road' ? self::ROAD_SECONDS
+                    : (self::CONSTRUCTION_SECONDS[$kind] ?? 900);
+                $construction[$it['ref']] = [
+                    'ready_at' => ($it['status'] ?? '') === 'active'
+                        && isset($it['activated'])
+                        ? (int) $it['activated'] + $duration : null,
+                    'done' => false,
+                    'progress' => (float) ($it['progress'] ?? 0),
+                    'queued' => true,
+                ];
             }
-            $allReported = array_merge($reported, $cottageIds);
-            // Always re-run: the second pass prunes cottage sites the
-            // roster no longer needs and keeps the wanted ones.
-            $construction = $this->trackConstruction($slug, $allReported);
             $doneCottages = 0;
             $pendingCottages = 0;
             foreach ($construction as $id => $c) {
@@ -4295,10 +4321,15 @@ final class VillageApi
                     }
                 }
             }
-            $cottages = $homes + $doneCottages;
+            // Worker houses: each finished cottage sleeps 2 NPCs.
+            // Founding NPCs need no houses — 2 live in the tavern,
+            // 3 in the tent camp.
+            $pre = $this->vitalsState($slug);
+            $cottages = $doneCottages
+                + (int) ($pre['bonusShelter'] ?? 0);
             // Housing gate: the implied roster is demand — only NPCs
-            // with a cottage or tent slot actually move in. The
-            // surplus waits for the crew to raise more cottages.
+            // with a tavern bunk, tent slot, or worker-house bed move
+            // in. The surplus waits in the build-queue backlog.
             $npcPop = $this->housedNpcCount($m, $npcPop, $cottages);
             $tentCap = $this->tentCapacity($m + $npcPop);
             // One explored-map decode serves the vitals tick and the
@@ -4322,7 +4353,9 @@ final class VillageApi
             // villagers each have a cottage; newcomers beyond the
             // roster sleep in tents until a worker raises a house.
             $state['cottages'] = $cottages;
-            $state['tents'] = min($tentCap, max(0, $npcPop - $cottages));
+            $state['tents'] = min($tentCap,
+                max(0, $npcPop - 2 - 2 * $cottages));
+            $state['build_queue'] = $this->buildQueueView($slug);
             $unfinished = array_filter($construction,
                 static fn (array $c) => empty($c['done']));
             $nodes = $state['extractable'] ?? [];
@@ -4403,6 +4436,10 @@ final class VillageApi
             $this->broadcastVillageUpdate('vitals', ['village' => $slug]);
 
             return $this->ok(['vitals' => $state]);
+        }
+
+        if (isset($input['queue'])) {
+            return $this->buildQueueCommand($slug, (array) $input['queue']);
         }
 
         $action = (string) ($input['action'] ?? '');
@@ -4528,19 +4565,23 @@ final class VillageApi
      *                              server-side — keep them until the housing pass prunes
      * @return array<string, array{ready_at: int, done: bool}>
      */
-    private function trackConstruction(string $slug, array $reported, bool $keepCottages = false): array
+    private function trackConstruction(string $slug, array $reported, bool $keepCottages = false, array $managedIds = []): array
     {
         $key = 'village_construct_'.$slug;
         $raw = $this->store->kvGet($key);
         $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
         $now = time();
         foreach ($reported as $id) {
-            if ($id === 'tavern' || isset($map[$id])) {
+            if ($id === 'tavern' || isset($map[$id])
+                || in_array($id, $managedIds, true)) {
                 continue;
             }
             $map[$id] = ['start' => $now];
         }
         foreach (array_keys($map) as $id) {
+            if (in_array($id, $managedIds, true)) {
+                continue;
+            }
             if (! in_array($id, $reported, true)
                 && ! ($keepCottages
                     && $this->constructionKind((string) $id) === 'cottage')) {
@@ -4584,6 +4625,407 @@ final class VillageApi
         }
 
         return $out;
+    }
+
+    // ── Build queue ──────────────────────────────────────────────
+    // Every non-founding project — civic buildings, worker houses,
+    // and street segments — is an explicit queue item. Worker crews
+    // (2 per project) advance items in order, roads before buildings;
+    // buildings and cottages wait until a street is finished.
+
+    private const BUILD_QUEUE_KV = 'village_buildq_';
+
+    private const BUILD_CREW = 2;
+
+    private const ROAD_SECONDS = 1800;
+
+    private const ROAD_COST = ['lumber' => 8.0, 'stone' => 4.0];
+
+    /** @return array{seq:int,last:int,items:array<string,array>} */
+    private function buildQueue(string $slug): array
+    {
+        $raw = $this->store->kvGet(self::BUILD_QUEUE_KV.$slug);
+        $q = is_string($raw) ? json_decode($raw, true) : null;
+        if (! is_array($q) || ! isset($q['items']) || ! is_array($q['items'])) {
+            $q = ['seq' => 0, 'last' => time(), 'items' => []];
+        }
+        $q['seq'] = (int) ($q['seq'] ?? 0);
+        $q['last'] = (int) ($q['last'] ?? time());
+
+        return $q;
+    }
+
+    /** @param array{seq:int,last:int,items:array<string,array>} $q */
+    private function saveBuildQueue(string $slug, array $q): void
+    {
+        $this->store->kvSet(self::BUILD_QUEUE_KV.$slug, json_encode($q));
+    }
+
+    private function queueAdd(array &$q, string $kind, string $ref, string $label): void
+    {
+        $id = $kind.':'.$ref;
+        if (isset($q['items'][$id])) {
+            return;
+        }
+        $q['seq']++;
+        $q['items'][$id] = [
+            'id' => $id, 'kind' => $kind, 'ref' => $ref, 'label' => $label,
+            'status' => 'queued', 'progress' => 0.0, 'workers' => 0,
+            'seq' => $q['seq'],
+        ];
+    }
+
+    /** Building/cottage refs still awaiting crew assignment. */
+    private function buildQueueManagedIds(string $slug): array
+    {
+        $out = [];
+        foreach ($this->buildQueue($slug)['items'] as $it) {
+            if (in_array($it['kind'], ['building', 'cottage'], true)
+                && ! in_array($it['status'], ['done', 'cancelled'], true)) {
+                $out[] = (string) $it['ref'];
+            }
+        }
+
+        return $out;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function buildQueueView(string $slug): array
+    {
+        $out = [];
+        foreach ($this->buildQueue($slug)['items'] as $it) {
+            if (($it['status'] ?? '') === 'cancelled') {
+                continue;
+            }
+            $out[] = [
+                'id' => $it['id'], 'kind' => $it['kind'], 'ref' => $it['ref'],
+                'label' => $it['label'], 'status' => $it['status'],
+                'progress' => (float) ($it['progress'] ?? 0),
+                'workers' => (int) ($it['workers'] ?? 0),
+            ];
+        }
+
+        return $out;
+    }
+
+    /** Smallest unused worker-house ref: cottage, cottage-2, … */
+    private function nextCottageRef(string $slug, array $q): ?string
+    {
+        $cmRaw = $this->store->kvGet('village_construct_'.$slug);
+        $cm = is_string($cmRaw) ? (json_decode($cmRaw, true) ?: []) : [];
+        for ($i = 1; $i <= 40; $i++) {
+            $ref = $i === 1 ? 'cottage' : 'cottage-'.$i;
+            $taken = isset($cm[$ref])
+                || isset($q['items']['cottage:'.$ref]);
+            if (! $taken) {
+                return $ref;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Convert village demand into queue items. Migrate any legacy
+     * in-progress construction records into the queue so every
+     * project shares one pacing model. Returns refs the construction
+     * tracker must leave alone.
+     *
+     * @param  array<int, string>  $reported
+     * @return array<int, string>
+     */
+    private function buildQueueEnsure(string $slug, array $reported, int $npcPop): array
+    {
+        $q = $this->buildQueue($slug);
+        $key = 'village_construct_'.$slug;
+        $cmRaw = $this->store->kvGet($key);
+        $cm = is_string($cmRaw) ? (json_decode($cmRaw, true) ?: []) : [];
+        $changed = false;
+
+        // Migrate unfinished legacy sites into the queue. Legacy
+        // records carry no done flag — completion is time-derived, so
+        // a site whose full solo duration has elapsed is finished.
+        $nowMig = time();
+        foreach ($cm as $id => $rec) {
+            if (! is_array($rec)) {
+                continue;
+            }
+            $kind = $this->constructionKind((string) $id);
+            $elapsedDone = (int) ($rec['start'] ?? 0)
+                + (self::CONSTRUCTION_SECONDS[$kind] ?? 900) <= $nowMig;
+            if (! empty($rec['done']) || $elapsedDone) {
+                continue;
+            }
+            if ($kind === 'cottage') {
+                $this->queueAdd($q, 'cottage', (string) $id, 'Worker house');
+            } elseif (in_array($kind, ['smithy', 'mill', 'school', 'market', 'shop',
+                'watchtower', 'chapel', 'storehouse'], true)) {
+                $this->queueAdd($q, 'building', (string) $id,
+                    self::CIVIC_LABELS[$kind] ?? (string) $id);
+            } else {
+                continue;
+            }
+            unset($cm[$id]);
+            $changed = true;
+        }
+
+        // Queue items whose site already finished (e.g. a cottage
+        // record seeded directly) are stale — retire them.
+        foreach ($q['items'] as $id => $it) {
+            if (in_array($it['status'], ['done', 'cancelled'], true)) {
+                continue;
+            }
+            $ref = (string) $it['ref'];
+            if (! isset($cm[$ref]) || ! is_array($cm[$ref])) {
+                continue;
+            }
+            $k = $this->constructionKind($ref);
+            $done = ! empty($cm[$ref]['done'])
+                || (int) ($cm[$ref]['start'] ?? 0)
+                    + (self::CONSTRUCTION_SECONDS[$k] ?? 900) <= $nowMig;
+            if ($done) {
+                $q['items'][$id]['status'] = 'cancelled';
+                $changed = true;
+            }
+        }
+
+        // Civic demand: reported unlocks become building items.
+        foreach ($reported as $id) {
+            if ($id === 'tavern'
+                || isset($cm[$id])
+                || isset($q['items']['building:'.$id])) {
+                continue;
+            }
+            $kind = $this->constructionKind($id);
+            $this->queueAdd($q, 'building', $id,
+                self::CIVIC_LABELS[$kind] ?? $id);
+            $changed = true;
+        }
+
+        // Worker-house demand: NPCs beyond the 5 founding residents
+        // need 2 beds each — tavern(2) + tents(3) cover the first 5.
+        $houses = intdiv(max(0, $npcPop - 5) + 1, 2);
+        if ($houses > 0) {
+            $have = 0;
+            foreach ($cm as $id => $rec) {
+                if (is_array($rec)
+                    && $this->constructionKind((string) $id) === 'cottage') {
+                    $have++;
+                }
+            }
+            foreach ($q['items'] as $it) {
+                if ($it['kind'] === 'cottage'
+                    && ! in_array($it['status'], ['done', 'cancelled'], true)) {
+                    $have++;
+                }
+            }
+            while ($have < $houses) {
+                $ref = $this->nextCottageRef($slug, $q);
+                if ($ref === null) {
+                    break;
+                }
+                $this->queueAdd($q, 'cottage', $ref, 'Worker house');
+                $have++;
+                $changed = true;
+            }
+        }
+
+        // Streets: buildings and houses need a finished road beside
+        // them — queue one when none exists or is underway.
+        $pendingBuild = false;
+        $roadDone = false;
+        foreach ($q['items'] as $it) {
+            if ($it['kind'] === 'road'
+                && $it['status'] === 'done') {
+                $roadDone = true;
+            }
+            if (in_array($it['kind'], ['building', 'cottage'], true)
+                && ! in_array($it['status'], ['done', 'cancelled'], true)) {
+                $pendingBuild = true;
+            }
+        }
+        if ($pendingBuild && ! $roadDone) {
+            $hasRoadItem = false;
+            foreach ($q['items'] as $it) {
+                if ($it['kind'] === 'road'
+                    && ! in_array($it['status'], ['done', 'cancelled'], true)) {
+                    $hasRoadItem = true;
+                }
+            }
+            if (! $hasRoadItem) {
+                $this->queueAdd($q, 'road', 'road-1', 'Street extension');
+                $changed = true;
+            }
+        }
+
+        if ($changed) {
+            $this->store->kvSet($key, json_encode($cm));
+            $this->saveBuildQueue($slug, $q);
+        }
+
+        return $this->buildQueueManagedIds($slug);
+    }
+
+    /** Advance worker crews through the queue. */
+    private function buildQueueTick(string $slug): void
+    {
+        $q = $this->buildQueue($slug);
+        if ($q['items'] === []) {
+            return;
+        }
+        $now = time();
+        $dt = max(0, $now - $q['last']);
+        $q['last'] = $now;
+        if ($dt === 0) {
+            // Still recompute statuses below with zero progress.
+        }
+
+        $workers = (int) ($this->vitalsState($slug)['workers'] ?? 2);
+        $crews = intdiv($workers, self::BUILD_CREW);
+        $leftover = $workers - $crews * self::BUILD_CREW;
+
+        $roadDone = false;
+        foreach ($q['items'] as $it) {
+            if ($it['kind'] === 'road' && $it['status'] === 'done') {
+                $roadDone = true;
+            }
+        }
+
+        // Eligible pending items, roads first then insertion order.
+        $eligible = [];
+        foreach ($q['items'] as $id => $it) {
+            if (! in_array($it['status'], ['queued', 'active'], true)) {
+                continue;
+            }
+            if ($it['kind'] !== 'road' && ! $roadDone) {
+                continue;
+            }
+            $eligible[] = $id;
+        }
+        usort($eligible, function (string $a, string $b) use ($q): int {
+            $ka = $q['items'][$a]['kind'] === 'road' ? 0 : 1;
+            $kb = $q['items'][$b]['kind'] === 'road' ? 0 : 1;
+            if ($ka !== $kb) {
+                return $ka <=> $kb;
+            }
+
+            return ((int) $q['items'][$a]['seq']) <=> ((int) $q['items'][$b]['seq']);
+        });
+        $assigned = array_fill_keys(array_slice($eligible, 0, $crews), true);
+
+        $cmKey = 'village_construct_'.$slug;
+        $cmRaw = $this->store->kvGet($cmKey);
+        $cm = is_string($cmRaw) ? (json_decode($cmRaw, true) ?: []) : [];
+        $cmChanged = false;
+        $completed = [];
+
+        foreach ($q['items'] as $id => &$it) {
+            if (in_array($it['status'], ['done', 'cancelled'], true)) {
+                continue;
+            }
+            $isActive = isset($assigned[$id]);
+            if ($isActive && $it['status'] !== 'active') {
+                $it['activated'] = $now;
+            } elseif (! $isActive) {
+                unset($it['activated']);
+            }
+            $it['status'] = $isActive ? 'active' : 'queued';
+            $it['workers'] = $isActive ? self::BUILD_CREW : 0;
+            if (! $isActive || $dt === 0) {
+                continue;
+            }
+            $duration = $it['kind'] === 'road'
+                ? self::ROAD_SECONDS
+                : (self::CONSTRUCTION_SECONDS[$this->constructionKind((string) $it['ref'])] ?? 900);
+            $speed = 1.0;
+            // The odd leftover worker crews the first active project.
+            if ($leftover > 0 && $id === $eligible[0]) {
+                $speed += $leftover * 0.25;
+            }
+            $it['progress'] = min(1.0,
+                (float) $it['progress'] + $dt * $speed / $duration);
+            if ($it['progress'] >= 1.0) {
+                $it['status'] = 'done';
+                $it['workers'] = 0;
+                $completed[] = $it;
+                if ($it['kind'] !== 'road') {
+                    // Backdate the start so the legacy construction
+                    // readers see a finished site immediately.
+                    $cm[$it['ref']] = [
+                        'start' => $now - $duration, 'queued' => true,
+                        'news' => true,
+                    ];
+                    $cmChanged = true;
+                }
+            }
+        }
+        unset($it);
+
+        if ($cmChanged) {
+            $this->store->kvSet($cmKey, json_encode($cm));
+        }
+        foreach ($completed as $it) {
+            if ($it['kind'] === 'road') {
+                $this->recordNews($slug, 'construction',
+                    $it['label'].' is complete.');
+                $this->spendMaterials($slug, self::ROAD_COST);
+            } else {
+                $kind = $this->constructionKind((string) $it['ref']);
+                $this->recordNews($slug, 'construction',
+                    ($it['label'] ?? (self::CIVIC_LABELS[$kind] ?? $it['ref']))
+                    .' is complete.');
+                $this->spendMaterials($slug,
+                    ['lumber' => 15.0, 'stone' => 10.0]);
+            }
+        }
+        $this->saveBuildQueue($slug, $q);
+    }
+
+    /** POST {queue:{op:...}} — member-facing queue commands. */
+    private function buildQueueCommand(string $slug, array $cmd)
+    {
+        $q = $this->buildQueue($slug);
+        $op = (string) ($cmd['op'] ?? '');
+        if ($op === 'enqueue') {
+            $kind = (string) ($cmd['kind'] ?? '');
+            if ($kind === 'building') {
+                $ref = (string) ($cmd['ref'] ?? '');
+                $known = $this->vitalBuildings([$ref]);
+                if ($known === []) {
+                    return $this->error('Unknown building.', 422);
+                }
+                $this->queueAdd($q, 'building', $known[0],
+                    self::CIVIC_LABELS[$this->constructionKind($known[0])]
+                    ?? $known[0]);
+            } elseif ($kind === 'cottage') {
+                $ref = $this->nextCottageRef($slug, $q);
+                if ($ref !== null) {
+                    $this->queueAdd($q, 'cottage', $ref, 'Worker house');
+                }
+            } elseif ($kind === 'road') {
+                $n = 1;
+                foreach ($q['items'] as $it) {
+                    if ($it['kind'] === 'road'
+                        && preg_match('/road-(\d+)/', (string) $it['ref'], $m)) {
+                        $n = max($n, (int) $m[1] + 1);
+                    }
+                }
+                $this->queueAdd($q, 'road', 'road-'.$n, 'Street extension');
+            } else {
+                return $this->error('Bad kind.', 422);
+            }
+            $this->saveBuildQueue($slug, $q);
+            $this->buildQueueTick($slug);
+        } elseif ($op === 'cancel') {
+            $id = (string) ($cmd['id'] ?? '');
+            if (isset($q['items'][$id])
+                && $q['items'][$id]['status'] === 'queued') {
+                $q['items'][$id]['status'] = 'cancelled';
+                $this->saveBuildQueue($slug, $q);
+            }
+        }
+
+        return $this->ok(['queue' => $this->buildQueueView($slug)]);
     }
 
     /**
@@ -4651,10 +5093,11 @@ final class VillageApi
                 'lastTick' => time(),
             ];
         }
-        // Founding crew — every village starts with 3 workers and an
-        // explorer alongside the tavern staff. Backfilled for saves
-        // written before the roster existed.
-        $state['workers'] = (int) ($state['workers'] ?? 3);
+        // Founding crew — every village starts with 2 workers (one
+        // build crew) and an explorer alongside the tavern staff:
+        // 2 + 2 + 1 = 5 NPCs, the three non-tavern residents in tents.
+        // Backfilled for saves written before the roster existed.
+        $state['workers'] = (int) ($state['workers'] ?? 2);
         $state['explorers'] = (int) ($state['explorers'] ?? 1);
         // Management autopilots default on for every village — the
         // master autopilot, auto trade, and auto mutual aid all run
@@ -4706,12 +5149,13 @@ final class VillageApi
             }
         }
         $crew = $this->vitalsState($slug);
-        $homes = 2 + (int) ($crew['workers'] ?? 3)
-            + (int) ($crew['explorers'] ?? 1)
-            + (int) ($crew['bonusShelter'] ?? 0);
+        // Worker houses sleep 2 NPCs each; founding NPCs live in the
+        // tavern and tents, so only finished cottages (plus bought
+        // shelter) add beds.
+        $cottages = $doneCottages + (int) ($crew['bonusShelter'] ?? 0);
 
         return $members + $this->housedNpcCount($members,
-            $this->npcPopulation($slug, $built), $homes + $doneCottages);
+            $this->npcPopulation($slug, $built), $cottages);
     }
 
     /**
@@ -4722,9 +5166,9 @@ final class VillageApi
      */
     private function tentCapacity(int $population): int
     {
-        $cap = $population < 6 ? 3 : intdiv($population, 2);
-
-        return min(12, $cap);
+        // Canvas camp: three tents, one sleeper each — the camp does
+        // not grow; overflow waits for worker housing.
+        return 3;
     }
 
     /**
@@ -4735,9 +5179,13 @@ final class VillageApi
      */
     private function housedNpcCount(int $members, int $npcPop, int $cottages): int
     {
-        $tentCap = $this->tentCapacity($members + $npcPop);
+        // Members keep their own houses and are exempt from NPC
+        // housing: the tavern sleeps its 2 staff, the tent camp its
+        // 3 pioneers, and each finished worker house sleeps 2 more.
+        // Everyone beyond that waits in the build-queue backlog.
+        unset($members);
 
-        return min($npcPop, max(0, $cottages + $tentCap - $members));
+        return min($npcPop, 5 + 2 * max(0, $cottages));
     }
 
     private function npcPopulation(string $slug, array $built): int
@@ -5422,7 +5870,7 @@ final class VillageApi
         $cottages ??= 2 + (int) ($state['workers'] ?? 3)
             + (int) ($state['explorers'] ?? 1)
             + (int) ($state['bonusShelter'] ?? 0);
-        $capacity = 4 + min($members + intdiv($npcPop, 2), 12) + $cottages;
+        $capacity = 4 + min($members, 12) + 5 + $cottages * 2;
         // Tent camp: NPCs overflow into canvas shelters while housing
         // is built — the camp's size follows the half-population rule
         // (three pioneers at founding, half the residents beyond six).
@@ -5488,6 +5936,13 @@ final class VillageApi
                 + (int) round(
                     (self::CONSTRUCTION_SECONDS[$kind] ?? 900) / $buildCrew);
             if ($nowSites < $ready) {
+                $pendingSites++;
+            }
+        }
+        // Every unfinished site — queued or crewed — pulls builders
+        // off the diggings eventually, so pending work taxes labor.
+        foreach ($this->buildQueue($slug)['items'] as $it) {
+            if (in_array($it['status'] ?? '', ['queued', 'active'], true)) {
                 $pendingSites++;
             }
         }

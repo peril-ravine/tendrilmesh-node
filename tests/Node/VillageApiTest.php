@@ -645,13 +645,13 @@ test('village vitals tick lazily and actions run on cooldown', function () {
     expect((float) $v['food'])->toBeGreaterThanOrEqual(0)
         ->and($v)->not->toHaveKey('coin')
         ->and((float) $v['morale'])->toBeGreaterThanOrEqual(0)
-        ->and($v['npcs'])->toBe(6) // founding roster: tavern pair + 3 workers + explorer
-        ->and($v['population'])->toBe(7); // 1 member + 6 NPCs
+        ->and($v['npcs'])->toBe(5) // founding roster: tavern pair + 2 workers + explorer
+        ->and($v['population'])->toBe(6); // 1 member + 5 NPCs
 
     // Info/atlas population counts residents (members + NPCs), not
     // just the member roll — same estimate the vitals tick reports.
     $info = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
-    expect($info['population'])->toBe(7)
+    expect($info['population'])->toBe(6)
         ->and($info['member_count'])->toBe(1);
 
     // Seed a fresh state — a feast is communal effort, so it always
@@ -784,27 +784,36 @@ test('npc population grows with the economic chain', function () {
         return villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
             null, null, ['buildings' => 'tavern,smithy']))['npcs'];
     };
-    expect($npcs())->toBe(6); // founding roster only
+    expect($npcs())->toBe(5); // founding roster only
 
-    // Accepted trade offer → a wagon driver (+1).
+    // Accepted trade offer → a wagon driver is demanded (+1), but
+    // with no worker house finished the surplus waits for housing.
     $store->kvSet('village_trade_'.$slug, json_encode([
         'nextId' => 2,
         'offers' => [['id' => 1, 'slug' => 'perilravine-com',
             'status' => 'accepted', 'ts' => time()]],
     ]));
-    expect($npcs())->toBe(7);
+    expect($npcs())->toBe(5);
 
-    // Finished civic building → a crew (+2) — and workers start
-    // raising cottages for the newcomers.
+    // A finished worker house sleeps 2 → the driver moves in.
     $store->kvSet('village_construct_'.$slug, json_encode([
+        'cottage' => ['start' => time() - 100000, 'news' => true],
+    ]));
+    expect($npcs())->toBe(6);
+
+    // Finished civic building → a crew (+2) — one more than the
+    // second bed, so demand 8 is capped by 7 beds.
+    $store->kvSet('village_construct_'.$slug, json_encode([
+        'cottage' => ['start' => time() - 100000, 'news' => true],
         'smithy' => ['start' => time() - 2000],
     ]));
-    expect($npcs())->toBe(9);
+    expect($npcs())->toBe(7);
 
-    // Road touching the village → crew/traffic (+1).
+    // Road touching the village → crew/traffic (+1) still waits —
+    // housing is the binding constraint.
     villageCall($kernel, 'POST', '/api/village/roads',
         '{"a":{"x":0,"y":0},"b":{"x":1,"y":0},"village":"'.$slug.'"}', null);
-    expect($npcs())->toBe(10);
+    expect($npcs())->toBe(7);
 });
 
 test('village vitals autopilot runs an action on the neediest need', function () {
@@ -1206,24 +1215,85 @@ test('geomap reset is admin-only, confirmed, and clears exploration state', func
     expect($exp['cells'])->toBe([]);
 });
 
-test('vitals track construction: reported buildings build slowly before earning bonuses', function () {
-    [$kernel] = villageKernel();
+test('vitals track construction: reported buildings queue behind a street', function () {
+    [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $slug = 'thevillage-test';
 
-    // Report smithy+mill as unlocked — construction starts now.
+    // Report smithy+mill — they enter the build queue; a street
+    // segment is queued first because buildings need a finished road.
     $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
         null, null, ['buildings' => 'smithy,mill']));
     expect($v['construction']['smithy']['done'])->toBeFalse()
-        ->and($v['construction']['mill']['done'])->toBeFalse();
+        ->and($v['construction']['mill']['done'])->toBeFalse()
+        ->and($v['construction']['smithy']['queued'])->toBeTrue();
+    $kinds = array_column($v['build_queue'], 'kind');
+    expect($kinds)->toContain('road')
+        ->and(collect($v['build_queue'])->firstWhere('ref', 'smithy')['status'])
+        ->toBe('queued');
 
-    // Same report again — start time is stable, still building.
+    // Fast-forward: finish the street, then the smithy crew starts.
+    $q = json_decode($store->kvGet('village_buildq_'.$slug), true);
+    $q['last'] = time() - 4000;
+    foreach ($q['items'] as &$it) {
+        $it['progress'] = 0.0;
+    }
+    unset($it);
+    $store->kvSet('village_buildq_'.$slug, json_encode($q));
     $v2 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
         null, null, ['buildings' => 'smithy,mill']));
-    expect($v2['construction']['smithy']['ready_at'])
-        ->toBe($v['construction']['smithy']['ready_at']);
+    expect(collect($v2['build_queue'])->firstWhere('ref', 'road-1')['status'])
+        ->toBe('done');
+    // Next tick the freed crew takes the smithy (roads sort first,
+    // then queue order — mill still waits for a second crew).
+    $v3 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+        null, null, ['buildings' => 'smithy,mill']));
+    expect(collect($v3['build_queue'])->firstWhere('ref', 'smithy')['status'])
+        ->toBe('active')
+        ->and(collect($v3['build_queue'])->firstWhere('ref', 'mill')['status'])
+        ->toBe('queued');
 
     // Tavern is never tracked — always done.
     expect($v['construction'])->not->toHaveKey('tavern');
+});
+
+test('build queue commands enqueue and cancel member projects', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Builder', 'queue@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    // Members enqueue a cottage and an extra street.
+    $r = villageBody(villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['queue' => ['op' => 'enqueue', 'kind' => 'cottage']]),
+        $member['token']));
+    expect(collect($r['queue'])->contains(
+        fn ($i) => $i['kind'] === 'cottage' && $i['status'] === 'queued'))->toBeTrue();
+    villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['queue' => ['op' => 'enqueue', 'kind' => 'road']]),
+        $member['token']);
+
+    // Unknown building kinds are rejected.
+    $bad = villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['queue' => ['op' => 'enqueue', 'kind' => 'building', 'ref' => 'castle']]),
+        $member['token']);
+    expect($bad->status)->toBe(422);
+
+    // Cancel a queued item; the view drops cancelled entries.
+    $qid = collect($r['queue'])->firstWhere('kind', 'cottage')['id'];
+    $c = villageBody(villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['queue' => ['op' => 'cancel', 'id' => $qid]]),
+        $member['token']));
+    expect(collect($c['queue'])->contains('id', $qid))->toBeFalse();
+
+    // Non-members cannot touch the queue.
+    $pleb = villageRegister($kernel, 'Pleb', 'plebq@example.com');
+    $denied = villageCall($kernel, 'POST', '/api/village/vitals',
+        json_encode(['queue' => ['op' => 'enqueue', 'kind' => 'road']]),
+        $pleb['token']);
+    expect($denied->status)->toBe(403);
 });
 
 test('geomap reseed repositions every known village under a fresh seed', function () {
@@ -1726,12 +1796,12 @@ test('npc staffing splits providers from trade workers', function () {
         return villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
             null, null, ['buildings' => 'tavern']))['npc_roles'];
     };
-    // Founding roster: 6 NPCs (tavern pair + 3 workers + explorer)
-    // → 4 homesteaders + 2 trade workers.
-    expect($roles())->toBe(['providers' => 4, 'workers' => 2]);
+    // Founding roster: 5 NPCs (tavern pair + 2 workers + explorer)
+    // → 4 homesteaders + 1 trade worker.
+    expect($roles())->toBe(['providers' => 4, 'workers' => 1]);
 
-    // Grow the chain: accepted offer (+1 driver) and a road (+1 crew)
-    // → 8 NPCs → 5 providers, 3 workers.
+    // Grow the chain: accepted offer (+1 driver), a road (+1 crew)
+    // and a finished worker house (+2 beds) → 7 housed NPCs.
     $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
     $store->kvSet('village_trade_'.$slug, json_encode([
         'nextId' => 2,
@@ -1740,7 +1810,10 @@ test('npc staffing splits providers from trade workers', function () {
     ]));
     villageCall($kernel, 'POST', '/api/village/roads',
         '{"a":{"x":0,"y":0},"b":{"x":1,"y":0},"village":"'.$slug.'"}', null);
-    expect($roles())->toBe(['providers' => 5, 'workers' => 3]);
+    $store->kvSet('village_construct_'.$slug, json_encode([
+        'cottage' => ['start' => time() - 100000, 'news' => true],
+    ]));
+    expect($roles())->toBe(['providers' => 5, 'workers' => 2]);
 });
 
 test('founding villagers are housed and workers report their tasks', function () {
@@ -1752,10 +1825,11 @@ test('founding villagers are housed and workers report their tasks', function ()
 
     $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
         null, null, ['buildings' => 'tavern']));
-    // 6 founding NPCs, each with a cottage — nobody in tents.
-    expect($v['cottages'])->toBe(6)
-        ->and($v['tents'])->toBe(0)
-        ->and($v['workers'])->toBe(3)
+    // 5 founding NPCs: 2 in the tavern, 3 in the tent camp — no
+    // worker houses exist yet, they must be built.
+    expect($v['cottages'])->toBe(0)
+        ->and($v['tents'])->toBe(3)
+        ->and($v['workers'])->toBe(2)
         ->and($v['explorers'])->toBe(1)
         ->and($v['work']['scouting'])->toBe(1)
         ->and($v['work']['tending'])->toBe(2);
@@ -1769,29 +1843,40 @@ test('workers raise cottages for npc newcomers', function () {
     villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
     $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
 
-    // A finished civic building implies two new NPCs — two more
-    // cottages than the founding six are needed, so workers start
-    // two cottage sites and the newcomers tent meanwhile.
+    // A finished civic building implies two new NPCs — demand 7
+    // exceeds the 5 founding beds, so the queue raises a street and
+    // a worker house; the surplus NPCs wait for housing.
     $store->kvSet('village_construct_'.$slug, json_encode([
         'smithy' => ['start' => time() - 2000],
     ]));
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'workers' => 4, 'explorers' => 1, 'lastTick' => time(),
+    ]));
     $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
         null, null, ['buildings' => 'tavern,smithy']));
-    expect($v['npcs'])->toBe(8)
-        ->and($v['cottages'])->toBe(6)
-        ->and($v['tents'])->toBe(2)
-        ->and($v['construction'])->toHaveKeys(['smithy', 'cottage', 'cottage-2']);
+    expect($v['npcs'])->toBe(5)
+        ->and($v['cottages'])->toBe(0)
+        ->and($v['tents'])->toBe(3)
+        ->and($v['construction'])->toHaveKeys(['smithy', 'cottage']);
+    $refs = array_column($v['build_queue'], 'ref');
+    expect($refs)->toContain('road-1')->toContain('cottage');
 
-    // Once the cottages are done the newcomers are housed.
-    $map = json_decode($store->kvGet('village_construct_'.$slug), true);
-    foreach ($map as $id => $rec) {
-        $map[$id]['start'] = time() - 100000;
-    }
-    $store->kvSet('village_construct_'.$slug, json_encode($map));
-    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
-        null, null, ['buildings' => 'tavern,smithy']));
-    expect($v['cottages'])->toBe(8)
-        ->and($v['tents'])->toBe(0);
+    // Fast-forward the queue: the street finishes first (buildings
+    // wait for a road), then the freed crew raises the worker house.
+    $ff = function () use ($kernel, $store, $slug) {
+        $q = json_decode($store->kvGet('village_buildq_'.$slug), true);
+        $q['last'] = time() - 4000;
+        $store->kvSet('village_buildq_'.$slug, json_encode($q));
+
+        return villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
+            null, null, ['buildings' => 'tavern,smithy']));
+    };
+    $ff(); // street done
+    $ff(); // both worker houses done (2 crews in parallel)
+    $v = $ff();
+    expect($v['cottages'])->toBe(2)
+        ->and($v['npcs'])->toBe(9)
+        ->and($v['tents'])->toBe(3);
 });
 
 test('village commons listings can be claimed, released, and removed', function () {
@@ -2665,8 +2750,10 @@ test('demographics: prosperity stays bounded and floors at the founding crew', f
     ]));
     $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
         ['buildings' => 'tavern']));
-    // 8 civic buildings imply 22 NPCs; -15 drift floors at 6.
-    expect($v['npcs'])->toBe(6);
+    // 8 civic buildings imply 22+ NPCs; -15 drift floors at the
+    // founding crew, and housing caps residents at the 5 founding
+    // beds (2 tavern + 3 tents) until worker houses are built.
+    expect($v['npcs'])->toBe(5);
 
     // A day later under prosperity the offset can recover but never
     // exceeds the +25 bound; events stay a bounded recent log.
@@ -2688,6 +2775,11 @@ test('demographics: morale scales harvest productivity', function () {
     villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
     $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
 
+    // House the founding crew so no build-queue drag muddies the
+    // morale comparison: workers=4 → 7 founding NPCs need 1 cottage.
+    $store->kvSet('village_construct_'.$slug, json_encode([
+        'cottage' => ['start' => time() - 100000, 'news' => true],
+    ]));
     $read = function (float $morale) use ($kernel, $store, $slug) {
         $store->kvSet('village_vitals_'.$slug, json_encode([
             'food' => 80.0, 'water' => 80.0, 'shelter' => 80.0,
