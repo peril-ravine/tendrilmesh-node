@@ -182,3 +182,24 @@ test('file upload stores the resource file and download serves it', function () 
     $resource = $store->findDcResource($id);
     expect($resource['downloads'])->toBe(1);
 });
+
+test('resource rows expose template-friendly labels and comma-string tags', function () {
+    [$kernel, $store] = commonsKernel();
+    [, $token] = commonsUser($kernel, $store, 'Member', 'labels@test.dev');
+
+    $create = $kernel->handle('POST', '/api/digital-commons/resources',
+        '{"name":"Zine","type":"document","tags":"music, tape"}',
+        'test.dev', [], null, $token);
+    $created = json_decode($create->body, true);
+    expect($created['tags'])->toBe(['music', 'tape']);
+    expect($created['tags_label'])->toBe('music, tape');
+    expect($created['download_count'])->toBe(0);
+    expect($created['rating'])->toEqual(0.0);
+    expect($created['created_label'])->toBe(substr((string) $created['created_at'], 0, 10));
+    expect($created['has_file'])->toBeFalse();
+
+    $list = $kernel->handle('GET', '/api/digital-commons/resources', '', 'test.dev', [], null, $token);
+    $row = json_decode($list->body, true)['data'][0];
+    expect($row['tags_label'])->toBe('music, tape')
+        ->and($row)->toHaveKey('size_label');
+});

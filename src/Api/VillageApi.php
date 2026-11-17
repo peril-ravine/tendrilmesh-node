@@ -981,6 +981,11 @@ final class VillageApi
             }
             $data['listings'] = $this->marketAnnotate(
                 $data['listings'], $query, $actor);
+            $mv = $this->village($query);
+            $data['viewer_is_member'] = $mv !== null && $actor !== null
+                && ($actor['user_id'] ?? null) !== null
+                && $this->store->villageMembership(
+                    (int) $mv['id'], (int) $actor['user_id']) !== null;
 
             return $this->ok($data);
         }
@@ -1342,6 +1347,25 @@ final class VillageApi
                     ? $this->store->guildPosts($gid) : [];
                 $g['classifieds'] = $this->store->guildListings(
                     $villageId, 'published', $gid);
+                // Template-friendly flattening: member roll, and the
+                // first three posts/classifieds as ready strings.
+                $joined = array_values(array_filter(
+                    (array) ($g['members'] ?? []),
+                    static fn (array $m): bool => ($m['status'] ?? '') === 'joined'));
+                $g['member_roll'] = implode(', ', array_map(
+                    static fn (array $m): string => ($m['user_name'] ?? 'member')
+                        .(($m['role'] ?? '') === 'founder' ? ' ★' : ''),
+                    $joined));
+                $g['member_count'] = count($joined);
+                foreach (array_slice((array) $g['posts'], 0, 3) as $i => $post) {
+                    $g["post_{$i}"] = ($post['user_name'] ?? 'member').': '.($post['body'] ?? '');
+                    $g["post_{$i}_show"] = true;
+                }
+                foreach (array_slice((array) $g['classifieds'], 0, 3) as $i => $ad) {
+                    $desc = trim((string) ($ad['description'] ?? ''));
+                    $g["ad_{$i}"] = ($ad['title'] ?? '').($desc !== '' ? ' — '.$desc : '');
+                    $g["ad_{$i}_show"] = true;
+                }
             }
             unset($g);
 

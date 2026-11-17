@@ -2618,7 +2618,7 @@ final class ContentStore
             'description' => $input['description'] ?? null,
             'license' => $input['license'] ?? null,
             'perm' => (string) ($input['permission_level'] ?? 'public'),
-            'tags' => json_encode(array_values(array_map('strval', (array) ($input['tags'] ?? [])))),
+            'tags' => json_encode($this->dcTagsArray($input['tags'] ?? [])),
         ]);
 
         return (int) $this->db->lastInsertId();
@@ -2638,7 +2638,7 @@ final class ContentStore
         }
         if (isset($updates['tags'])) {
             $sets[] = 'tags = :tags';
-            $params['tags'] = json_encode(array_values(array_map('strval', (array) $updates['tags'])));
+            $params['tags'] = json_encode($this->dcTagsArray($updates['tags']));
         }
         if ($sets === []) {
             return true;
@@ -2715,8 +2715,37 @@ final class ContentStore
         $row['rating_count'] = (int) $row['rating_count'];
         $row['downloads'] = (int) $row['downloads'];
         $row['file_size'] = $row['file_size'] !== null ? (int) $row['file_size'] : null;
+        $row['rating'] = $row['rating_avg'];
+        $row['download_count'] = $row['downloads'];
+        $row['size_label'] = $row['file_size'] !== null ? $this->dcSizeLabel($row['file_size']) : '';
+        $row['tags_label'] = implode(', ', array_map('strval', (array) $row['tags']));
+        $row['created_label'] = substr((string) ($row['created_at'] ?? ''), 0, 10);
+        $row['has_file'] = ($row['file_name'] ?? '') !== '' && $row['file_name'] !== null;
 
         return $row;
+    }
+
+    private function dcSizeLabel(int $bytes): string
+    {
+        if ($bytes >= 1048576) {
+            return round($bytes / 1048576, 1).' MB';
+        }
+        if ($bytes >= 1024) {
+            return round($bytes / 1024, 1).' KB';
+        }
+
+        return $bytes.' B';
+    }
+
+    /** @return array<int, string> */
+    private function dcTagsArray(mixed $tags): array
+    {
+        if (is_string($tags)) {
+            $tags = preg_split('/\s*,\s*/', $tags) ?: [];
+        }
+
+        return array_values(array_filter(array_map(
+            static fn ($t): string => trim((string) $t), (array) $tags)));
     }
 
     // ------------------------------------------------------------------

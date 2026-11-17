@@ -29,7 +29,7 @@ final class DigitalCommonsApi
     /**
      * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
      * @param  array<string, mixed>  $files
-     * @return array{status: int, body: mixed}|null  null when the path is not ours
+     * @return array{status: int, body: mixed}|null null when the path is not ours
      */
     public function handle(
         string $method,
@@ -53,7 +53,7 @@ final class DigitalCommonsApi
 
         return match (true) {
             $rest === 'resources' && $method === 'GET' => $this->listResources($query),
-            $rest === 'resources' && $method === 'POST' => $this->createResource($input, $actor),
+            $rest === 'resources' && $method === 'POST' => $this->createResource($input, $actor, $files),
             $rest === 'search' && $method === 'GET' => $this->search($query),
             $rest === 'trending' && $method === 'GET' => $this->trending(),
             $rest === 'tags' && $method === 'GET' => $this->tags(),
@@ -79,14 +79,32 @@ final class DigitalCommonsApi
         )];
     }
 
-    /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
-    private function createResource(array $input, ?array $actor): array
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $files
+     * @return array{status: int, body: mixed}
+     */
+    private function createResource(array $input, ?array $actor, array $files = []): array
     {
         if (($input['name'] ?? '') === '' || ($input['type'] ?? '') === '') {
             return ['status' => 422, 'body' => ['error' => 'name and type are required']];
         }
+        foreach (['description', 'license', 'category'] as $key) {
+            if (($input[$key] ?? null) === '') {
+                $input[$key] = null;
+            }
+        }
 
         $id = $this->store->createDcResource($input, $actor['user_id'] ?? null);
+
+        // Multipart create may carry the file in the same request.
+        $file = $files['file'] ?? null;
+        if (is_array($file) && ! empty($file['tmp_name'])) {
+            $stored = $this->storeDcFile($id, $file);
+            if ($stored['status'] !== 200) {
+                return $stored;
+            }
+        }
 
         return ['status' => 201, 'body' => $this->store->findDcResource($id)];
     }
@@ -212,6 +230,15 @@ final class DigitalCommonsApi
             return ['status' => 422, 'body' => ['error' => 'No file uploaded']];
         }
 
+        return $this->storeDcFile($id, $file);
+    }
+
+    /**
+     * @param  array<string, mixed>  $file
+     * @return array{status: int, body: mixed}
+     */
+    private function storeDcFile(int $id, array $file): array
+    {
         $size = (int) ($file['size'] ?? 0);
         if ($size > self::MAX_UPLOAD_BYTES) {
             return ['status' => 422, 'body' => ['error' => 'File exceeds 50MB limit']];
