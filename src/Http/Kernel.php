@@ -16,6 +16,7 @@ use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
+use Trellis\Node\Api\SchedulingApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
@@ -71,6 +72,7 @@ final class Kernel
         private readonly ?SocialApi $social = null,
         private readonly ?TemplatesApi $templates = null,
         private readonly ?WorkflowsApi $workflows = null,
+        private readonly ?SchedulingApi $scheduling = null,
     ) {}
 
     /**
@@ -588,6 +590,17 @@ final class Kernel
         if ($this->workflows !== null && str_starts_with($path, '/api/workflows')) {
             $input = json_decode($rawBody, true);
             $result = $this->workflows->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Serialized asset scheduling + rosters: /api/schedule/*
+        if ($this->scheduling !== null && str_starts_with($path, '/api/schedule')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->scheduling->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );

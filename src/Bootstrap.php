@@ -19,6 +19,7 @@ use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
+use Trellis\Node\Api\SchedulingApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
@@ -99,6 +100,8 @@ final class Bootstrap
 
     public WorkflowsApi $workflows;
 
+    public SchedulingApi $scheduling;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -141,6 +144,7 @@ final class Bootstrap
         $this->social = new SocialApi($this->content);
         $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);
         $this->workflows = new WorkflowsApi($this->content);
+        $this->scheduling = new SchedulingApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -171,6 +175,7 @@ final class Bootstrap
             $this->social,
             $this->templates,
             $this->workflows,
+            $this->scheduling,
         );
     }
 }

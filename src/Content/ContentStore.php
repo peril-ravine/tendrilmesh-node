@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 3;
+    private const SCHEMA_VERSION = 4;
 
     public function __construct(
         string $dbPath,
@@ -618,6 +618,62 @@ final class ContentStore
             $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
             $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
         }
+
+        // Serialized asset scheduling (P5): bookable resources
+        // (equipment, rooms, vehicles) with per-asset buffer padding,
+        // plus staff shift rosters. A booking holds an asset for
+        // [starts_at, ends_at]; conflicts are checked against
+        // buffer-padded windows so back-to-back jobs can't collide.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS schedule_assets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'equipment',
+                buffer_min INTEGER NOT NULL DEFAULT 0,
+                capacity INTEGER NOT NULL DEFAULT 1,
+                meta TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS schedule_bookings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                asset_id INTEGER NOT NULL,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                holder_user_id INTEGER,
+                holder_label TEXT,
+                ref_type TEXT,
+                ref_id TEXT,
+                status TEXT NOT NULL DEFAULT 'confirmed',
+                note TEXT,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_asset ON schedule_bookings (asset_id, starts_at)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_holder ON schedule_bookings (holder_user_id, starts_at)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS schedule_shifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                label TEXT,
+                role TEXT,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                note TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_shifts_range ON schedule_shifts (starts_at, ends_at)');
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_intake_forms (
@@ -7666,6 +7722,284 @@ final class ContentStore
         }
 
         return gmdate('Y-m-d H:i:s', $ts);
+    }
+
+    // ------------------------------------------------------------------
+    // Serialized asset scheduling (P5)
+    // ------------------------------------------------------------------
+
+    /** @return array<string, mixed>|null */
+    public function findScheduleAsset(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM schedule_assets WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeScheduleAsset($row);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findScheduleAssetByKey(string $key): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM schedule_assets WHERE key = :key');
+        $stmt->execute(['key' => $key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeScheduleAsset($row);
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function scheduleAssets(bool $activeOnly = true): array
+    {
+        $sql = 'SELECT * FROM schedule_assets'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY name';
+
+        return array_map($this->decodeScheduleAsset(...), $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @param array<string, mixed> $input @return array{id: int} */
+    public function upsertScheduleAsset(array $input): array
+    {
+        $key = (string) ($input['key'] ?? '');
+        $name = (string) ($input['name'] ?? '');
+        $buffer = max(0, (int) ($input['buffer_min'] ?? 0));
+        $capacity = max(1, (int) ($input['capacity'] ?? 1));
+        $meta = isset($input['meta']) && is_array($input['meta']) ? json_encode($input['meta']) : null;
+        $active = ! isset($input['active']) || (bool) $input['active'] ? 1 : 0;
+
+        $existing = $this->findScheduleAssetByKey($key);
+        if ($existing !== null) {
+            $this->db->prepare(
+                'UPDATE schedule_assets SET name=:name, kind=:kind, buffer_min=:buffer, capacity=:cap,
+                 meta=:meta, active=:active, updated_at=datetime(\'now\') WHERE id=:id'
+            )->execute([
+                'name' => $name, 'kind' => (string) ($input['kind'] ?? 'equipment'),
+                'buffer' => $buffer, 'cap' => $capacity, 'meta' => $meta,
+                'active' => $active, 'id' => (int) $existing['id'],
+            ]);
+
+            return ['id' => (int) $existing['id']];
+        }
+        $this->db->prepare(
+            'INSERT INTO schedule_assets (key, name, kind, buffer_min, capacity, meta, active)
+             VALUES (:key, :name, :kind, :buffer, :cap, :meta, :active)'
+        )->execute([
+            'key' => $key, 'name' => $name, 'kind' => (string) ($input['kind'] ?? 'equipment'),
+            'buffer' => $buffer, 'cap' => $capacity, 'meta' => $meta, 'active' => $active,
+        ]);
+
+        return ['id' => (int) $this->db->lastInsertId()];
+    }
+
+    /**
+     * Active bookings overlapping [start, end] on an asset, padded by
+     * the asset's buffer. Pass $excludeId to ignore one booking.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function scheduleConflicts(int $assetId, string $startUtc, string $endUtc, ?int $excludeId = null): array
+    {
+        $asset = $this->findScheduleAsset($assetId);
+        $bufferSec = ($asset['buffer_min'] ?? 0) * 60;
+        $start = strtotime($startUtc);
+        $end = strtotime($endUtc);
+        if ($start === false || $end === false || $end <= $start) {
+            return [];
+        }
+        // Padded query window: a booking conflicts when its padded window
+        // [starts-buffer, ends+buffer] overlaps the requested window.
+        $from = gmdate('Y-m-d H:i:s', $start - $bufferSec);
+        $to = gmdate('Y-m-d H:i:s', $end + $bufferSec);
+        $sql = 'SELECT * FROM schedule_bookings
+                WHERE asset_id = :aid AND status IN (\'held\',\'confirmed\')
+                  AND starts_at < :to AND ends_at > :from';
+        $params = ['aid' => $assetId, 'to' => $to, 'from' => $from];
+        if ($excludeId !== null) {
+            $sql .= ' AND id != :exid';
+            $params['exid'] = $excludeId;
+        }
+        $sql .= ' ORDER BY starts_at';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map($this->decodeScheduleBooking(...), $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** Insert a booking row. Caller must check scheduleConflicts first. */
+    public function createScheduleBooking(array $input): int
+    {
+        $this->db->prepare(
+            'INSERT INTO schedule_bookings
+             (asset_id, starts_at, ends_at, holder_user_id, holder_label,
+              ref_type, ref_id, status, note, created_by)
+             VALUES (:aid,:start,:end,:huid,:hlabel,:rtype,:rid,:status,:note,:by)'
+        )->execute([
+            'aid' => (int) $input['asset_id'],
+            'start' => (string) $input['starts_at'],
+            'end' => (string) $input['ends_at'],
+            'huid' => $input['holder_user_id'] ?? null,
+            'hlabel' => $input['holder_label'] ?? null,
+            'rtype' => $input['ref_type'] ?? null,
+            'rid' => $input['ref_id'] ?? null,
+            'status' => (string) ($input['status'] ?? 'confirmed'),
+            'note' => $input['note'] ?? null,
+            'by' => $input['created_by'] ?? null,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findScheduleBooking(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM schedule_bookings WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeScheduleBooking($row);
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function scheduleBookings(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM schedule_bookings WHERE 1=1';
+        $params = [];
+        if (isset($filters['asset_id'])) {
+            $sql .= ' AND asset_id = :aid';
+            $params['aid'] = (int) $filters['asset_id'];
+        }
+        if (isset($filters['holder_user_id'])) {
+            $sql .= ' AND holder_user_id = :huid';
+            $params['huid'] = (int) $filters['holder_user_id'];
+        }
+        if (isset($filters['status'])) {
+            $sql .= ' AND status = :status';
+            $params['status'] = (string) $filters['status'];
+        }
+        if (isset($filters['from'])) {
+            $sql .= ' AND ends_at > :from';
+            $params['from'] = (string) $filters['from'];
+        }
+        if (isset($filters['to'])) {
+            $sql .= ' AND starts_at < :to';
+            $params['to'] = (string) $filters['to'];
+        }
+        $sql .= ' ORDER BY starts_at LIMIT 500';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map($this->decodeScheduleBooking(...), $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @param array<string, mixed> $patch */
+    public function updateScheduleBooking(int $id, array $patch): void
+    {
+        $allowed = ['starts_at', 'ends_at', 'holder_user_id', 'holder_label', 'status', 'note'];
+        $sets = [];
+        $params = ['id' => $id];
+        foreach ($allowed as $col) {
+            if (array_key_exists($col, $patch)) {
+                $sets[] = "$col = :$col";
+                $params[$col] = $patch[$col];
+            }
+        }
+        if ($sets === []) {
+            return;
+        }
+        $sets[] = "updated_at = datetime('now')";
+        $this->db->prepare('UPDATE schedule_bookings SET '.implode(', ', $sets).' WHERE id = :id')->execute($params);
+    }
+
+    /** Run $fn inside BEGIN IMMEDIATE … COMMIT; rolls back on throw. */
+    public function transaction(callable $fn): mixed
+    {
+        $this->db->exec('BEGIN IMMEDIATE');
+        try {
+            $result = $fn();
+            $this->db->exec('COMMIT');
+
+            return $result;
+        } catch (\Throwable $e) {
+            $this->db->exec('ROLLBACK');
+            throw $e;
+        }
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findScheduleShift(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM schedule_shifts WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function deleteScheduleShift(int $id): void
+    {
+        $this->db->prepare('DELETE FROM schedule_shifts WHERE id = :id')->execute(['id' => $id]);
+    }
+
+    // --- Roster shifts -------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function scheduleShifts(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM schedule_shifts WHERE 1=1';
+        $params = [];
+        if (isset($filters['user_id'])) {
+            $sql .= ' AND user_id = :uid';
+            $params['uid'] = (int) $filters['user_id'];
+        }
+        if (isset($filters['from'])) {
+            $sql .= ' AND ends_at > :from';
+            $params['from'] = (string) $filters['from'];
+        }
+        if (isset($filters['to'])) {
+            $sql .= ' AND starts_at < :to';
+            $params['to'] = (string) $filters['to'];
+        }
+        $sql .= ' ORDER BY starts_at LIMIT 1000';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function createScheduleShift(array $input): int
+    {
+        $this->db->prepare(
+            'INSERT INTO schedule_shifts (user_id, label, role, starts_at, ends_at, note)
+             VALUES (:uid,:label,:role,:start,:end,:note)'
+        )->execute([
+            'uid' => $input['user_id'] ?? null,
+            'label' => $input['label'] ?? null,
+            'role' => $input['role'] ?? null,
+            'start' => (string) $input['starts_at'],
+            'end' => (string) $input['ends_at'],
+            'note' => $input['note'] ?? null,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @param array<string, mixed> $row */
+    private function decodeScheduleAsset(array $row): array
+    {
+        $row['meta'] = isset($row['meta']) ? (json_decode((string) $row['meta'], true) ?: []) : [];
+        $row['buffer_min'] = (int) $row['buffer_min'];
+        $row['capacity'] = (int) $row['capacity'];
+        $row['active'] = (bool) $row['active'];
+
+        return $row;
+    }
+
+    /** @param array<string, mixed> $row */
+    private function decodeScheduleBooking(array $row): array
+    {
+        $row['asset_id'] = (int) $row['asset_id'];
+        $row['holder_user_id'] = isset($row['holder_user_id']) ? (int) $row['holder_user_id'] : null;
+
+        return $row;
     }
 
     /** @param array<string, mixed> $item */
