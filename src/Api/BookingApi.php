@@ -915,18 +915,38 @@ final class BookingApi
     /** @param array<string, mixed> $doc */
     private function publicDocument(array $doc): array
     {
+        $client = $doc['client_user_id'] !== null
+            ? $this->store->findUser((int) $doc['client_user_id'])
+            : null;
+
         return [
             'id' => (int) $doc['id'],
             'provider_id' => (int) $doc['provider_id'],
             'client_user_id' => $doc['client_user_id'] !== null ? (int) $doc['client_user_id'] : null,
+            'client_name' => $client['name'] ?? null,
             'title' => $doc['title'],
             'filename' => $doc['filename'],
             'mime' => $doc['mime'],
             'size_bytes' => (int) $doc['size_bytes'],
+            // Display-ready size for templates — WASM has no formatter.
+            'size_label' => $this->sizeLabel((int) $doc['size_bytes']),
             'shared_with_client' => (bool) $doc['shared_with_client'],
             'created_at' => $doc['created_at'],
             'retention_until' => $doc['retention_until'] ?? null,
         ];
+    }
+
+    /** "1.4 MB" / "312 KB" / "87 B". */
+    private function sizeLabel(int $bytes): string
+    {
+        if ($bytes >= 1048576) {
+            return number_format($bytes / 1048576, 1).' MB';
+        }
+        if ($bytes >= 1024) {
+            return number_format($bytes / 1024, 0).' KB';
+        }
+
+        return $bytes.' B';
     }
 
     /** @param array<string, mixed> $query */
