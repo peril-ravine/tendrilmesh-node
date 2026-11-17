@@ -1,0 +1,478 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Realtime\ReverbBroadcaster;
+
+/**
+ * Generic commerce ledger (H.3 primitive 6).
+ *
+ * Catalog + price books → carts → orders → payments → payouts, with
+ * subscriptions, auctions (anti-sniping), milestone billing, escrow
+ * states, and vendor split ledgers. Payment capture is manual/mock —
+ * a PaymentProvider driver can replace the status transitions later.
+ *
+ * Routes:
+ *   /api/store/catalog[?kind&vendor_id]        GET  browse
+ *   /api/store/catalog/{id}                    GET  detail
+ *   /api/store/cart                            GET  cart + items
+ *   /api/store/cart/items                      POST add {item_id|sku,qty}
+ *   /api/store/cart/items/{rowId}              PATCH qty / DELETE remove
+ *   /api/store/checkout                        POST create order from cart
+ *   /api/store/orders/mine                     GET  own orders
+ *   /api/store/orders/{id}                     GET  order detail
+ *   /api/store/orders/{id}/pay                 POST record payment {milestone?,method?,payee?,status?}
+ *   /api/store/subscriptions/mine              GET
+ *   /api/store/subscriptions                   POST {catalog_item_id}
+ *   /api/store/subscriptions/{id}              DELETE cancel
+ *   /api/store/auctions[?status]               GET
+ *   /api/store/auctions/{id}                   GET
+ *   /api/store/auctions/{id}/bid               POST {amount_cents}
+ *
+ *   /api/admin/store/catalog                   POST upsert item
+ *   /api/admin/store/price-books               POST {name,rules?}
+ *   /api/admin/store/orders                    GET  ?status&user_id
+ *   /api/admin/store/orders/{id}/status        PUT  {status}
+ *   /api/admin/store/payments                  GET  ?status&order_id
+ *   /api/admin/store/payments/{id}/status      PUT  {status} (released→payout)
+ *   /api/admin/store/payouts                   GET  ?payee
+ *   /api/admin/store/payouts/{id}/paid         PUT
+ *   /api/admin/store/auctions                  POST upsert
+ *   /api/admin/store/auctions/{id}/close       POST
+ *
+ * Session: cart keyed by `session` param or the authenticated user id.
+ */
+final class StorefrontApi
+{
+    private const ORDER_STATUSES = ['pending', 'paid', 'fulfilled', 'refunded', 'cancelled'];
+
+    private const PAYMENT_STATUSES = ['pending', 'authorized', 'captured', 'held_escrow', 'released', 'refunded', 'failed'];
+
+    public function __construct(
+        private readonly ContentStore $store,
+        private readonly ?ReverbBroadcaster $realtime = null,
+    ) {}
+
+    /** @return array{status: int, body: mixed} */
+    public function handle(string $method, string $path, array $query, array $input, ?array $actor): array
+    {
+        $isAdminPath = str_starts_with($path, '/api/admin/store');
+        $prefix = $isAdminPath ? '/api/admin/store' : '/api/store';
+        if (! str_starts_with($path, $prefix)) {
+            return $this->error('Not found.', 404);
+        }
+        $rest = substr($path, strlen($prefix));
+        $rest = $rest === '' ? '/' : $rest;
+
+        if ($isAdminPath) {
+            return $this->admin($method, $rest, $query, $input, $actor);
+        }
+
+        if ($actor === null && ! in_array($rest, ['/catalog', '/auctions'], true)
+            && ! preg_match('#^/(catalog|auctions)/\d+$#', $rest)) {
+            return $this->error('Authentication required.', 401);
+        }
+
+        return match (true) {
+            $rest === '/catalog' && $method === 'GET' => $this->catalog($query),
+            preg_match('#^/catalog/(\d+)$#', $rest, $m) === 1 && $method === 'GET' => $this->catalogItem((int) $m[1]),
+            $rest === '/cart' && $method === 'GET' => $this->cart($query, $actor),
+            $rest === '/cart/items' && $method === 'POST' => $this->addToCart($query, $input, $actor),
+            preg_match('#^/cart/items/(\d+)$#', $rest, $m) === 1 && $method === 'PATCH' => $this->updateCartItem($query, (int) $m[1], $input, $actor),
+            preg_match('#^/cart/items/(\d+)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->removeCartItem($query, (int) $m[1], $actor),
+            $rest === '/checkout' && $method === 'POST' => $this->checkout($query, $input, $actor),
+            $rest === '/orders/mine' && $method === 'GET' => $this->myOrders($actor),
+            preg_match('#^/orders/(\d+)/pay$#', $rest, $m) === 1 && $method === 'POST' => $this->pay($actor, (int) $m[1], $input),
+            preg_match('#^/orders/(\d+)$#', $rest, $m) === 1 && $method === 'GET' => $this->orderDetail($actor, (int) $m[1]),
+            $rest === '/subscriptions/mine' && $method === 'GET' => $this->mySubscriptions($actor),
+            $rest === '/subscriptions' && $method === 'POST' => $this->subscribe($actor, $input),
+            preg_match('#^/subscriptions/(\d+)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->unsubscribe($actor, (int) $m[1]),
+            $rest === '/auctions' && $method === 'GET' => $this->auctions($query),
+            preg_match('#^/auctions/(\d+)/bid$#', $rest, $m) === 1 && $method === 'POST' => $this->bid($actor, (int) $m[1], $input),
+            preg_match('#^/auctions/(\d+)$#', $rest, $m) === 1 && $method === 'GET' => $this->auctionDetail((int) $m[1]),
+            default => $this->error('Not found.', 404),
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Storefront
+    // ------------------------------------------------------------------
+
+    private function catalog(array $query): array
+    {
+        $items = $this->store->catalogItems([
+            'kind' => $query['kind'] ?? null,
+            'vendor_id' => isset($query['vendor_id']) ? (int) $query['vendor_id'] : null,
+        ]);
+
+        return $this->ok(['items' => $items]);
+    }
+
+    private function catalogItem(int $id): array
+    {
+        $item = $this->store->findCatalogItem($id);
+        if ($item === null || empty($item['active'])) {
+            return $this->error('Item not found.', 404);
+        }
+
+        return $this->ok(['item' => $item]);
+    }
+
+    private function cart(array $query, ?array $actor): array
+    {
+        [$cart, $lines] = $this->resolveCart($query, $actor);
+
+        return $this->ok(['cart' => $cart, 'items' => $lines, 'subtotal_cents' => array_sum(array_column($lines, 'line_total_cents'))]);
+    }
+
+    /** @return array{0: array<string, mixed>, 1: list<array<string, mixed>>} */
+    private function resolveCart(array $query, ?array $actor): array
+    {
+        $session = (string) ($query['session'] ?? $actor['user_id'] ?? 'anon');
+        $cart = $this->store->cartFor($session, $actor['user_id'] ?? null);
+        $items = $this->store->cartItems((int) $cart['id']);
+
+        return [$cart, $items];
+    }
+
+    private function addToCart(array $query, array $input, ?array $actor): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $item = null;
+        if (isset($input['item_id'])) {
+            $item = $this->store->findCatalogItem((int) $input['item_id']);
+        } elseif (isset($input['sku'])) {
+            $item = $this->store->findCatalogItemBySku((string) $input['sku']);
+        }
+        if ($item === null || empty($item['active'])) {
+            return $this->error('Item not found.', 404);
+        }
+        $qty = max(1, (int) ($input['qty'] ?? 1));
+        if ($item['stock'] !== null && $qty > (int) $item['stock']) {
+            return $this->error('Insufficient stock.', 409);
+        }
+        [$cart] = $this->resolveCart($query, $actor);
+        $this->store->addCartItem((int) $cart['id'], (int) $item['id'], $qty, (int) $item['price_cents']);
+
+        return $this->cart($query, $actor);
+    }
+
+    private function updateCartItem(array $query, int $rowId, array $input, ?array $actor): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        [, $items] = $this->resolveCart($query, $actor);
+        foreach ($items as $line) {
+            if ((int) $line['id'] === $rowId) {
+                $this->store->setCartItemQty($rowId, (int) ($input['qty'] ?? 0));
+
+                return $this->cart($query, $actor);
+            }
+        }
+
+        return $this->error('Cart item not found.', 404);
+    }
+
+    private function removeCartItem(array $query, int $rowId, ?array $actor): array
+    {
+        return $this->updateCartItem($query, $rowId, ['qty' => 0], $actor);
+    }
+
+    private function checkout(array $query, array $input, ?array $actor): array
+    {
+        [$cart, $items] = $this->resolveCart($query, $actor);
+        $lines = array_map(fn ($l) => ['item_id' => (int) $l['catalog_item_id'], 'qty' => (int) $l['qty']], $items);
+        if ($lines === []) {
+            return $this->error('Cart is empty.', 422);
+        }
+        $orderId = $this->store->createOrder(
+            $actor['user_id'] ?? null,
+            $input['guest_email'] ?? null,
+            $lines,
+            (string) ($input['payment_terms'] ?? 'prepaid'),
+            isset($input['po_number']) ? (string) $input['po_number'] : null,
+            (int) ($input['tax_cents'] ?? 0),
+            (int) ($input['shipping_cents'] ?? 0),
+            $input['meta'] ?? null,
+        );
+        if ($orderId === 0) {
+            return $this->error('No valid items in cart.', 422);
+        }
+        $this->store->setCartStatus((int) $cart['id'], 'checked_out');
+        $this->realtime?->broadcast('store.order.created', ['store.orders'], [
+            'order_id' => $orderId, 'at' => gmdate('c'),
+        ]);
+
+        return $this->ok(['order' => $this->store->findOrder($orderId)], 201);
+    }
+
+    private function myOrders(?array $actor): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+
+        return $this->ok(['orders' => $this->store->orders(['user_id' => (int) $actor['user_id']])]);
+    }
+
+    private function orderDetail(?array $actor, int $id): array
+    {
+        $order = $this->store->findOrder($id);
+        if ($order === null) {
+            return $this->error('Order not found.', 404);
+        }
+        $isAdmin = $this->isAdmin($actor);
+        $isOwner = $actor !== null && (int) ($order['user_id'] ?? 0) === (int) $actor['user_id'];
+        if (! $isAdmin && ! $isOwner) {
+            return $this->error('Not your order.', 403);
+        }
+
+        return $this->ok(['order' => $order]);
+    }
+
+    /** Record a (manual/mock) payment against an order. */
+    private function pay(?array $actor, int $orderId, array $input): array
+    {
+        $order = $this->store->findOrder($orderId);
+        if ($order === null) {
+            return $this->error('Order not found.', 404);
+        }
+        $isAdmin = $this->isAdmin($actor);
+        $isOwner = $actor !== null && (int) ($order['user_id'] ?? 0) === (int) $actor['user_id'];
+        if (! $isAdmin && ! $isOwner) {
+            return $this->error('Not your order.', 403);
+        }
+        $amount = (int) ($input['amount_cents'] ?? $order['total_cents']);
+        if ($amount <= 0) {
+            return $this->error('amount_cents must be positive.', 422);
+        }
+        $status = (string) ($input['status'] ?? 'captured');
+        if (! in_array($status, self::PAYMENT_STATUSES, true)) {
+            return $this->error('Invalid payment status.', 422);
+        }
+        $pid = $this->store->createPayment($orderId, $amount, [
+            'milestone' => $input['milestone'] ?? null,
+            'method' => $input['method'] ?? 'manual',
+            'status' => $status,
+            'payee' => $input['payee'] ?? null,
+            'escrow_until' => $input['escrow_until'] ?? null,
+            'reference' => $input['reference'] ?? null,
+        ]);
+        if (in_array($status, ['captured', 'released'], true)) {
+            $this->store->updateOrderStatus($orderId, 'paid');
+        }
+
+        return $this->ok(['payment' => $this->store->findPayment($pid)], 201);
+    }
+
+    private function mySubscriptions(?array $actor): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+
+        return $this->ok(['subscriptions' => $this->store->subscriptionsFor((int) $actor['user_id'])]);
+    }
+
+    private function subscribe(?array $actor, array $input): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $itemId = (int) ($input['catalog_item_id'] ?? 0);
+        $item = $this->store->findCatalogItem($itemId);
+        if ($item === null || ($item['kind'] ?? '') !== 'subscription') {
+            return $this->error('Not a subscription item.', 404);
+        }
+        $months = max(1, (int) ($input['months'] ?? 1));
+        $periodEnd = gmdate('Y-m-d', strtotime("+{$months} months"));
+        $id = $this->store->upsertSubscription((int) $actor['user_id'], $itemId, $periodEnd);
+
+        return $this->ok(['subscription' => $this->store->findSubscription($id)], 201);
+    }
+
+    private function unsubscribe(?array $actor, int $id): array
+    {
+        $sub = $this->store->findSubscription($id);
+        if ($sub === null) {
+            return $this->error('Subscription not found.', 404);
+        }
+        $isAdmin = $this->isAdmin($actor);
+        $isOwner = $actor !== null && (int) $sub['user_id'] === (int) $actor['user_id'];
+        if (! $isAdmin && ! $isOwner) {
+            return $this->error('Not your subscription.', 403);
+        }
+        $this->store->cancelSubscription($id);
+
+        return $this->ok(['cancelled' => $id]);
+    }
+
+    private function auctions(array $query): array
+    {
+        $list = $this->store->auctions(['status' => $query['status'] ?? null]);
+        foreach ($list as &$a) {
+            $a['high_bid'] = $this->store->auctionBids((int) $a['id'])[0]['amount_cents'] ?? null;
+        }
+
+        return $this->ok(['auctions' => $list]);
+    }
+
+    private function auctionDetail(int $id): array
+    {
+        $auction = $this->store->findAuction($id);
+        if ($auction === null) {
+            return $this->error('Auction not found.', 404);
+        }
+
+        return $this->ok(['auction' => $auction]);
+    }
+
+    private function bid(?array $actor, int $auctionId, array $input): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $amount = (int) ($input['amount_cents'] ?? 0);
+        $result = $this->store->placeAuctionBid(
+            $auctionId, $amount,
+            $actor['user_id'] ?? null,
+            $actor['name'] ?? null
+        );
+        if (! ($result['ok'] ?? false)) {
+            return $this->error((string) ($result['error'] ?? 'Bid rejected.'), 409);
+        }
+        $this->realtime?->broadcast('store.auction.bid', ["store.auctions.{$auctionId}"], [
+            'auction_id' => $auctionId, 'bid_id' => $result['bid_id'],
+            'amount_cents' => $amount, 'ends_at' => $result['ends_at'], 'at' => gmdate('c'),
+        ]);
+
+        return $this->ok(['bid_id' => $result['bid_id'], 'ends_at' => $result['ends_at']], 201);
+    }
+
+    // ------------------------------------------------------------------
+    // Admin
+    // ------------------------------------------------------------------
+
+    private function isAdmin(?array $actor): bool
+    {
+        return $actor !== null && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    private function admin(string $method, string $rest, array $query, array $input, ?array $actor): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+
+        return match (true) {
+            $rest === '/catalog' && $method === 'POST' => $this->adminUpsertItem($input),
+            $rest === '/price-books' && $method === 'POST' => $this->adminUpsertPriceBook($input),
+            $rest === '/orders' && $method === 'GET' => $this->ok(['orders' => $this->store->orders($query)]),
+            preg_match('#^/orders/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminOrderStatus((int) $m[1], $input),
+            $rest === '/payments' && $method === 'GET' => $this->ok(['payments' => $this->store->payments($query)]),
+            preg_match('#^/payments/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPaymentStatus((int) $m[1], $input),
+            $rest === '/payouts' && $method === 'GET' => $this->ok(['payouts' => $this->store->payouts($query['payee'] ?? null)]),
+            preg_match('#^/payouts/(\d+)/paid$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPayoutPaid((int) $m[1]),
+            $rest === '/auctions' && $method === 'POST' => $this->adminUpsertAuction($input),
+            preg_match('#^/auctions/(\d+)/close$#', $rest, $m) === 1 && $method === 'POST' => $this->adminCloseAuction((int) $m[1]),
+            default => $this->error('Not found.', 404),
+        };
+    }
+
+    private function adminUpsertItem(array $input): array
+    {
+        if (($input['sku'] ?? '') === '' || ($input['name'] ?? '') === '') {
+            return $this->error('sku and name are required.', 422);
+        }
+        $id = $this->store->upsertCatalogItem($input);
+
+        return $this->ok(['id' => $id], 201);
+    }
+
+    private function adminUpsertPriceBook(array $input): array
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        if ($name === '') {
+            return $this->error('name is required.', 422);
+        }
+        $id = $this->store->upsertPriceBook($name, $input['rules'] ?? null);
+
+        return $this->ok(['id' => $id], 201);
+    }
+
+    private function adminOrderStatus(int $id, array $input): array
+    {
+        $status = (string) ($input['status'] ?? '');
+        if (! in_array($status, self::ORDER_STATUSES, true)) {
+            return $this->error('Invalid status.', 422);
+        }
+        $this->store->updateOrderStatus($id, $status);
+
+        return $this->ok(['id' => $id, 'status' => $status]);
+    }
+
+    private function adminPaymentStatus(int $id, array $input): array
+    {
+        $status = (string) ($input['status'] ?? '');
+        if (! in_array($status, self::PAYMENT_STATUSES, true)) {
+            return $this->error('Invalid status.', 422);
+        }
+        if (! $this->store->setPaymentStatus($id, $status)) {
+            return $this->error('Payment not found.', 404);
+        }
+        if (in_array($status, ['captured', 'released'], true)) {
+            $payment = $this->store->findPayment($id);
+            if ($payment !== null) {
+                $this->store->updateOrderStatus((int) $payment['order_id'], 'paid');
+            }
+        }
+
+        return $this->ok(['id' => $id, 'status' => $status]);
+    }
+
+    private function adminPayoutPaid(int $id): array
+    {
+        $this->store->markPayoutPaid($id);
+
+        return $this->ok(['id' => $id, 'status' => 'paid']);
+    }
+
+    private function adminUpsertAuction(array $input): array
+    {
+        foreach (['catalog_item_id', 'title', 'starts_at', 'ends_at'] as $f) {
+            if (! isset($input[$f])) {
+                return $this->error("{$f} is required.", 422);
+            }
+        }
+        $id = $this->store->upsertAuction($input);
+
+        return $this->ok(['id' => $id], 201);
+    }
+
+    private function adminCloseAuction(int $id): array
+    {
+        $result = $this->store->closeAuction($id);
+        if (! ($result['ok'] ?? false)) {
+            return $this->error((string) ($result['error'] ?? 'Close failed.'), 409);
+        }
+
+        return $this->ok(['auction' => $this->store->findAuction($id)]);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function ok(mixed $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+}

@@ -13,6 +13,7 @@ use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
+use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
@@ -21,6 +22,7 @@ use Trellis\Node\Api\SchedulingApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
+use Trellis\Node\Api\StorefrontApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
@@ -75,6 +77,8 @@ final class Kernel
         private readonly ?WorkflowsApi $workflows = null,
         private readonly ?SchedulingApi $scheduling = null,
         private readonly ?ClaimsApi $claims = null,
+        private readonly ?StorefrontApi $storefront = null,
+        private readonly ?GovernanceApi $governance = null,
     ) {}
 
     /**
@@ -603,6 +607,29 @@ final class Kernel
         if ($this->scheduling !== null && str_starts_with($path, '/api/schedule')) {
             $input = json_decode($rawBody, true);
             $result = $this->scheduling->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Commerce ledger: /api/store/* + /api/admin/store/*
+        if ($this->storefront !== null
+            && (str_starts_with($path, '/api/store') || str_starts_with($path, '/api/admin/store'))) {
+            $input = json_decode($rawBody, true);
+            $result = $this->storefront->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Governance ballots: /api/governance/*
+        if ($this->governance !== null && str_starts_with($path, '/api/governance')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->governance->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );

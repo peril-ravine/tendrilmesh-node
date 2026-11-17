@@ -16,6 +16,7 @@ use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
+use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
@@ -24,6 +25,7 @@ use Trellis\Node\Api\SchedulingApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
+use Trellis\Node\Api\StorefrontApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
@@ -105,6 +107,10 @@ final class Bootstrap
 
     public ClaimsApi $claims;
 
+    public StorefrontApi $storefront;
+
+    public GovernanceApi $governance;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -149,6 +155,8 @@ final class Bootstrap
         $this->workflows = new WorkflowsApi($this->content, $realtime);
         $this->scheduling = new SchedulingApi($this->content, $realtime);
         $this->claims = new ClaimsApi($this->content, $realtime);
+        $this->storefront = new StorefrontApi($this->content, $realtime);
+        $this->governance = new GovernanceApi($this->content, $realtime);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -181,6 +189,8 @@ final class Bootstrap
             $this->workflows,
             $this->scheduling,
             $this->claims,
+            $this->storefront,
+            $this->governance,
         );
     }
 }

@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 6;
+    private const SCHEMA_VERSION = 8;
 
     public function __construct(
         string $dbPath,
@@ -963,6 +963,215 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_donations_status ON donations (status, acknowledged)');
+
+        // Commerce ledger (P6): catalog + price books, carts → orders,
+        // payments with escrow/split states, payouts, subscriptions,
+        // auctions with anti-sniping, milestone billing.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS price_books (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                rules TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS catalog_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sku TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                description TEXT,
+                kind TEXT NOT NULL DEFAULT 'good',
+                price_cents INTEGER NOT NULL DEFAULT 0,
+                compare_at_cents INTEGER,
+                currency TEXT NOT NULL DEFAULT 'CAD',
+                price_book_id INTEGER,
+                vendor_id INTEGER,
+                stock INTEGER,
+                kind_meta TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_catalog_items_kind ON catalog_items (kind, active)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_catalog_items_vendor ON catalog_items (vendor_id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS carts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT NOT NULL,
+                user_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(session_key)
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS cart_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cart_id INTEGER NOT NULL,
+                catalog_item_id INTEGER NOT NULL,
+                qty INTEGER NOT NULL DEFAULT 1,
+                unit_price_cents INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(cart_id, catalog_item_id)
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_number TEXT NOT NULL UNIQUE,
+                user_id INTEGER,
+                guest_email TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                payment_terms TEXT NOT NULL DEFAULT 'prepaid',
+                po_number TEXT,
+                subtotal_cents INTEGER NOT NULL DEFAULT 0,
+                tax_cents INTEGER NOT NULL DEFAULT 0,
+                shipping_cents INTEGER NOT NULL DEFAULT 0,
+                total_cents INTEGER NOT NULL DEFAULT 0,
+                currency TEXT NOT NULL DEFAULT 'CAD',
+                meta TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_orders_user ON orders (user_id, status)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS order_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL,
+                catalog_item_id INTEGER,
+                description TEXT,
+                qty INTEGER NOT NULL DEFAULT 1,
+                unit_price_cents INTEGER NOT NULL,
+                vendor_id INTEGER
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items (order_id)');
+
+        // Payments ledger: status pending → authorized → captured,
+        // or held_escrow → released → payout. payee enables split
+        // ledgers across vendors; milestone labels support 40/40/20.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL,
+                milestone TEXT,
+                amount_cents INTEGER NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'CAD',
+                method TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                payee TEXT,
+                escrow_until TEXT,
+                reference TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_payments_order ON payments (order_id, status)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_payments_status ON payments (status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS payouts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payee TEXT NOT NULL,
+                amount_cents INTEGER NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'CAD',
+                status TEXT NOT NULL DEFAULT 'pending',
+                source_payment_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                paid_at TEXT
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                catalog_item_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                current_period_start TEXT,
+                current_period_end TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(user_id, catalog_item_id)
+            )
+        SQL);
+
+        // Auctions: status open → closed → settled. Anti-sniping:
+        // bids inside the last `extend_window_sec` push ends_at out.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS auctions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                catalog_item_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                min_increment_cents INTEGER NOT NULL DEFAULT 100,
+                start_price_cents INTEGER NOT NULL DEFAULT 0,
+                extend_window_sec INTEGER NOT NULL DEFAULT 300,
+                status TEXT NOT NULL DEFAULT 'scheduled',
+                winner_user_id INTEGER,
+                winning_bid_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_auctions_status ON auctions (status, ends_at)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS auction_bids (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                auction_id INTEGER NOT NULL,
+                bidder_user_id INTEGER,
+                bidder_label TEXT,
+                amount_cents INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_auction_bids_auction ON auction_bids (auction_id, amount_cents)');
+
+        // Governance ballots (P9): proposals with options, one vote per
+        // user (revocable), quorum-gated close with plurality winner.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS ballots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                description TEXT,
+                options TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                closes_at TEXT,
+                quorum INTEGER NOT NULL DEFAULT 0,
+                required_permission TEXT,
+                results TEXT,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                closed_at TEXT
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ballots_status ON ballots (status, closes_at)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS ballot_votes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ballot_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                option_key TEXT NOT NULL,
+                weight INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(ballot_id, user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ballot_votes_ballot ON ballot_votes (ballot_id, option_key)');
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS payment_settings (
@@ -8299,6 +8508,758 @@ final class ContentStore
             $this->resolveDcProposal((int) $proposal['id'], 'merged', $reviewerId);
 
             return ['ok' => true];
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Commerce ledger (P6)
+    // ------------------------------------------------------------------
+
+    // --- Catalog & price books -----------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function catalogItems(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM catalog_items WHERE 1=1';
+        $params = [];
+        if (isset($filters['kind'])) {
+            $sql .= ' AND kind = :kind';
+            $params['kind'] = (string) $filters['kind'];
+        }
+        if (isset($filters['vendor_id'])) {
+            $sql .= ' AND vendor_id = :vid';
+            $params['vid'] = (int) $filters['vendor_id'];
+        }
+        $sql .= ' AND active = 1 ORDER BY name LIMIT 500';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['price_cents'] = (int) $r['price_cents'];
+            $r['compare_at_cents'] = $r['compare_at_cents'] !== null ? (int) $r['compare_at_cents'] : null;
+            $r['stock'] = $r['stock'] !== null ? (int) $r['stock'] : null;
+            $r['kind_meta'] = $r['kind_meta'] !== null ? (json_decode((string) $r['kind_meta'], true) ?: []) : [];
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findCatalogItem(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM catalog_items WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeCatalogItem($row);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findCatalogItemBySku(string $sku): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM catalog_items WHERE sku = :sku');
+        $stmt->execute(['sku' => $sku]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeCatalogItem($row);
+    }
+
+    public function upsertCatalogItem(array $input): int
+    {
+        $sku = (string) ($input['sku'] ?? '');
+        $existing = $this->findCatalogItemBySku($sku);
+        $fields = [
+            'name' => (string) ($input['name'] ?? 'Item'),
+            'description' => $input['description'] ?? null,
+            'kind' => (string) ($input['kind'] ?? 'good'),
+            'price_cents' => (int) ($input['price_cents'] ?? 0),
+            'compare_at_cents' => isset($input['compare_at_cents']) ? (int) $input['compare_at_cents'] : null,
+            'currency' => (string) ($input['currency'] ?? 'CAD'),
+            'price_book_id' => isset($input['price_book_id']) ? (int) $input['price_book_id'] : null,
+            'vendor_id' => isset($input['vendor_id']) ? (int) $input['vendor_id'] : null,
+            'stock' => isset($input['stock']) ? (int) $input['stock'] : null,
+            'kind_meta' => isset($input['kind_meta']) && is_array($input['kind_meta']) ? json_encode($input['kind_meta']) : null,
+            'active' => ! isset($input['active']) || (bool) $input['active'] ? 1 : 0,
+        ];
+        if ($existing !== null) {
+            $sets = implode(', ', array_map(fn ($k) => "$k = :$k", array_keys($fields)));
+            $this->db->prepare("UPDATE catalog_items SET {$sets}, updated_at = datetime('now') WHERE id = :id")
+                ->execute($fields + ['id' => (int) $existing['id']]);
+
+            return (int) $existing['id'];
+        }
+        $cols = implode(',', array_keys($fields));
+        $ph = implode(',', array_map(fn ($k) => ":$k", array_keys($fields)));
+        $this->db->prepare("INSERT INTO catalog_items (sku, {$cols}) VALUES (:sku, {$ph})")
+            ->execute(['sku' => $sku] + $fields);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function priceBooks(): array
+    {
+        return $this->db->query('SELECT * FROM price_books ORDER BY name')->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function upsertPriceBook(string $name, ?array $rules = null): int
+    {
+        $stmt = $this->db->prepare('SELECT id FROM price_books WHERE name = :n');
+        $stmt->execute(['n' => $name]);
+        $id = $stmt->fetchColumn();
+        if ($id !== false) {
+            $this->db->prepare('UPDATE price_books SET rules = :r WHERE id = :id')
+                ->execute(['r' => $rules !== null ? json_encode($rules) : null, 'id' => (int) $id]);
+
+            return (int) $id;
+        }
+        $this->db->prepare('INSERT INTO price_books (name, rules) VALUES (:n, :r)')
+            ->execute(['n' => $name, 'r' => $rules !== null ? json_encode($rules) : null]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @param array<string, mixed> $row */
+    private function decodeCatalogItem(array $row): array
+    {
+        $row['id'] = (int) $row['id'];
+        $row['price_cents'] = (int) $row['price_cents'];
+        $row['compare_at_cents'] = $row['compare_at_cents'] !== null ? (int) $row['compare_at_cents'] : null;
+        $row['stock'] = $row['stock'] !== null ? (int) $row['stock'] : null;
+        $row['price_book_id'] = $row['price_book_id'] !== null ? (int) $row['price_book_id'] : null;
+        $row['vendor_id'] = $row['vendor_id'] !== null ? (int) $row['vendor_id'] : null;
+        $row['kind_meta'] = $row['kind_meta'] !== null ? (json_decode((string) $row['kind_meta'], true) ?: []) : [];
+        $row['active'] = (bool) $row['active'];
+
+        return $row;
+    }
+
+    // --- Carts -----------------------------------------------------------
+
+    /** @return array<string, mixed> */
+    public function cartFor(string $sessionKey, ?int $userId = null): array
+    {
+        $stmt = $this->db->prepare("SELECT * FROM carts WHERE session_key = :k AND status = 'open'");
+        $stmt->execute(['k' => $sessionKey]);
+        $cart = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($cart === false) {
+            $this->db->prepare('INSERT INTO carts (session_key, user_id) VALUES (:k, :u)')
+                ->execute(['k' => $sessionKey, 'u' => $userId]);
+            $cart = ['id' => (int) $this->db->lastInsertId(), 'session_key' => $sessionKey, 'user_id' => $userId, 'status' => 'open'];
+        } elseif ($userId !== null && $cart['user_id'] === null) {
+            $this->db->prepare('UPDATE carts SET user_id = :u WHERE id = :id')->execute(['u' => $userId, 'id' => $cart['id']]);
+        }
+
+        return $cart;
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function cartItems(int $cartId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT ci.*, ci.catalog_item_id AS item_id
+             FROM cart_items ci WHERE ci.cart_id = :cid'
+        );
+        $stmt->execute(['cid' => $cartId]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $item = $this->findCatalogItem((int) $r['catalog_item_id']);
+            $r['item'] = $item;
+            $r['line_total_cents'] = (int) $r['qty'] * (int) $r['unit_price_cents'];
+        }
+
+        return $rows;
+    }
+
+    public function addCartItem(int $cartId, int $itemId, int $qty, int $unitPriceCents): void
+    {
+        $this->db->prepare(
+            'INSERT INTO cart_items (cart_id, catalog_item_id, qty, unit_price_cents) VALUES (:c, :i, :q, :p)
+             ON CONFLICT (cart_id, catalog_item_id) DO UPDATE SET qty = qty + :q2, unit_price_cents = :p2'
+        )->execute(['c' => $cartId, 'i' => $itemId, 'q' => $qty, 'p' => $unitPriceCents, 'q2' => $qty, 'p2' => $unitPriceCents]);
+        $this->db->prepare("UPDATE carts SET updated_at = datetime('now') WHERE id = :id")->execute(['id' => $cartId]);
+    }
+
+    public function setCartStatus(int $cartId, string $status): void
+    {
+        $this->db->prepare("UPDATE carts SET status = :s, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['s' => $status, 'id' => $cartId]);
+    }
+
+    public function setCartItemQty(int $cartItemRowId, int $qty): void
+    {
+        if ($qty <= 0) {
+            $this->db->prepare('DELETE FROM cart_items WHERE id = :id')->execute(['id' => $cartItemRowId]);
+        } else {
+            $this->db->prepare('UPDATE cart_items SET qty = :q WHERE id = :id')->execute(['q' => $qty, 'id' => $cartItemRowId]);
+        }
+    }
+
+    // --- Orders ----------------------------------------------------------
+
+    /**
+     * Create an order from cart line items. $lines: [{item_id, qty}].
+     * Returns the new order id.
+     */
+    public function createOrder(?int $userId, ?string $guestEmail, array $lines, string $paymentTerms = 'prepaid', ?string $poNumber = null, int $taxCents = 0, int $shippingCents = 0, ?array $meta = null): int
+    {
+        return $this->transaction(function () use ($userId, $guestEmail, $lines, $paymentTerms, $poNumber, $taxCents, $shippingCents, $meta) {
+            $subtotal = 0;
+            $items = [];
+            foreach ($lines as $line) {
+                $item = $this->findCatalogItem((int) ($line['item_id'] ?? $line['catalog_item_id'] ?? 0));
+                if ($item === null || empty($item['active'])) {
+                    continue;
+                }
+                $qty = max(1, (int) ($line['qty'] ?? 1));
+                $price = isset($line['unit_price_cents']) ? (int) $line['unit_price_cents'] : (int) $item['price_cents'];
+                $subtotal += $price * $qty;
+                $items[] = [
+                    'cid' => (int) $item['id'],
+                    'desc' => (string) $item['name'],
+                    'qty' => $qty,
+                    'price' => $price,
+                    'vid' => $item['vendor_id'],
+                ];
+                // Decrement stock when tracked.
+                if ($item['stock'] !== null) {
+                    $this->db->prepare('UPDATE catalog_items SET stock = MAX(0, stock - :q) WHERE id = :id')
+                        ->execute(['q' => $qty, 'id' => (int) $item['id']]);
+                }
+            }
+            if ($items === []) {
+                return 0;
+            }
+            $total = $subtotal + $taxCents + $shippingCents;
+            $number = 'ORD-'.strtoupper(bin2hex(random_bytes(4)));
+            $this->db->prepare(
+                'INSERT INTO orders (order_number, user_id, guest_email, status, payment_terms, po_number,
+                 subtotal_cents, tax_cents, shipping_cents, total_cents, meta)
+                 VALUES (:num, :uid, :ge, \'pending\', :terms, :po, :sub, :tax, :ship, :total, :meta)'
+            )->execute([
+                'num' => $number, 'uid' => $userId, 'ge' => $guestEmail,
+                'terms' => $paymentTerms, 'po' => $poNumber,
+                'sub' => $subtotal, 'tax' => $taxCents, 'ship' => $shippingCents,
+                'total' => $total, 'meta' => $meta !== null ? json_encode($meta) : null,
+            ]);
+            $orderId = (int) $this->db->lastInsertId();
+            $stmt = $this->db->prepare(
+                'INSERT INTO order_items (order_id, catalog_item_id, description, qty, unit_price_cents, vendor_id)
+                 VALUES (:oid, :cid, :desc, :qty, :price, :vid)'
+            );
+            foreach ($items as $it) {
+                $stmt->execute(['oid' => $orderId] + $it);
+            }
+
+            return $orderId;
+        });
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findOrder(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM orders WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['items'] = $this->orderItems($id);
+        $row['payments'] = $this->paymentsForOrder($id);
+        foreach (['id', 'user_id', 'subtotal_cents', 'tax_cents', 'shipping_cents', 'total_cents'] as $k) {
+            $row[$k] = $row[$k] !== null ? (int) $row[$k] : null;
+        }
+        $row['meta'] = $row['meta'] !== null ? (json_decode((string) $row['meta'], true) ?: []) : [];
+
+        return $row;
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function orders(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM orders WHERE 1=1';
+        $params = [];
+        if (isset($filters['user_id'])) {
+            $sql .= ' AND user_id = :uid';
+            $params['uid'] = (int) $filters['user_id'];
+        }
+        if (isset($filters['status'])) {
+            $sql .= ' AND status = :status';
+            $params['status'] = (string) $filters['status'];
+        }
+        $sql .= ' ORDER BY id DESC LIMIT 500';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function orderItems(int $orderId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM order_items WHERE order_id = :oid');
+        $stmt->execute(['oid' => $orderId]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['order_id'] = (int) $r['order_id'];
+            $r['catalog_item_id'] = $r['catalog_item_id'] !== null ? (int) $r['catalog_item_id'] : null;
+            $r['vendor_id'] = $r['vendor_id'] !== null ? (int) $r['vendor_id'] : null;
+            $r['qty'] = (int) $r['qty'];
+            $r['unit_price_cents'] = (int) $r['unit_price_cents'];
+        }
+
+        return $rows;
+    }
+
+    public function updateOrderStatus(int $id, string $status): void
+    {
+        $this->db->prepare("UPDATE orders SET status = :s, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['s' => $status, 'id' => $id]);
+    }
+
+    // --- Payments & payouts ----------------------------------------------
+
+    public function createPayment(int $orderId, int $amountCents, array $opts = []): int
+    {
+        $this->db->prepare(
+            'INSERT INTO payments (order_id, milestone, amount_cents, currency, method, status, payee, escrow_until, reference)
+             VALUES (:oid, :ms, :amt, :cur, :method, :status, :payee, :escrow, :ref)'
+        )->execute([
+            'oid' => $orderId,
+            'ms' => $opts['milestone'] ?? null,
+            'amt' => $amountCents,
+            'cur' => (string) ($opts['currency'] ?? 'CAD'),
+            'method' => $opts['method'] ?? null,
+            'status' => (string) ($opts['status'] ?? 'pending'),
+            'payee' => $opts['payee'] ?? null,
+            'escrow' => $opts['escrow_until'] ?? null,
+            'ref' => $opts['reference'] ?? null,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findPayment(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM payments WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['id'] = (int) $row['id'];
+        $row['order_id'] = (int) $row['order_id'];
+        $row['amount_cents'] = (int) $row['amount_cents'];
+
+        return $row;
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function paymentsForOrder(int $orderId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM payments WHERE order_id = :oid ORDER BY id');
+        $stmt->execute(['oid' => $orderId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function payments(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM payments WHERE 1=1';
+        $params = [];
+        if (isset($filters['status'])) {
+            $sql .= ' AND status = :status';
+            $params['status'] = (string) $filters['status'];
+        }
+        if (isset($filters['order_id'])) {
+            $sql .= ' AND order_id = :oid';
+            $params['oid'] = (int) $filters['order_id'];
+        }
+        $sql .= ' ORDER BY id DESC LIMIT 500';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Transition a payment's status. Releasing escrow creates a payout
+     * for the payee inside the same transaction.
+     */
+    public function setPaymentStatus(int $id, string $status): bool
+    {
+        return (bool) $this->transaction(function () use ($id, $status) {
+            $payment = $this->findPayment($id);
+            if ($payment === null) {
+                return false;
+            }
+            $this->db->prepare("UPDATE payments SET status = :s, updated_at = datetime('now') WHERE id = :id")
+                ->execute(['s' => $status, 'id' => $id]);
+            if ($status === 'released' && ($payment['payee'] ?? null) !== null && ($payment['payee'] ?? '') !== '') {
+                $this->db->prepare(
+                    'INSERT INTO payouts (payee, amount_cents, currency, status, source_payment_id)
+                     VALUES (:payee, :amt, :cur, \'pending\', :pid)'
+                )->execute([
+                    'payee' => $payment['payee'], 'amt' => (int) $payment['amount_cents'],
+                    'cur' => $payment['currency'] ?? 'CAD', 'pid' => $id,
+                ]);
+            }
+
+            return true;
+        });
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function payouts(?string $payee = null): array
+    {
+        if ($payee !== null) {
+            $stmt = $this->db->prepare('SELECT * FROM payouts WHERE payee = :p ORDER BY id DESC LIMIT 500');
+            $stmt->execute(['p' => $payee]);
+        } else {
+            $stmt = $this->db->query('SELECT * FROM payouts ORDER BY id DESC LIMIT 500');
+        }
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function markPayoutPaid(int $id): void
+    {
+        $this->db->prepare("UPDATE payouts SET status = 'paid', paid_at = datetime('now') WHERE id = :id")
+            ->execute(['id' => $id]);
+    }
+
+    // --- Subscriptions ----------------------------------------------------
+
+    public function upsertSubscription(int $userId, int $catalogItemId, ?string $periodEnd = null): int
+    {
+        $stmt = $this->db->prepare('SELECT id FROM subscriptions WHERE user_id = :u AND catalog_item_id = :c');
+        $stmt->execute(['u' => $userId, 'c' => $catalogItemId]);
+        $id = $stmt->fetchColumn();
+        if ($id !== false) {
+            $this->db->prepare("UPDATE subscriptions SET status = 'active', current_period_end = :pe, updated_at = datetime('now') WHERE id = :id")
+                ->execute(['pe' => $periodEnd, 'id' => (int) $id]);
+
+            return (int) $id;
+        }
+        $this->db->prepare(
+            "INSERT INTO subscriptions (user_id, catalog_item_id, status, current_period_start, current_period_end)
+             VALUES (:u, :c, 'active', date('now'), :pe)"
+        )->execute(['u' => $userId, 'c' => $catalogItemId, 'pe' => $periodEnd]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function subscriptionsFor(int $userId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM subscriptions WHERE user_id = :u ORDER BY id DESC');
+        $stmt->execute(['u' => $userId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findSubscription(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM subscriptions WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function cancelSubscription(int $id): void
+    {
+        $this->db->prepare("UPDATE subscriptions SET status = 'cancelled', updated_at = datetime('now') WHERE id = :id")
+            ->execute(['id' => $id]);
+    }
+
+    // --- Auctions -----------------------------------------------------------
+
+    public function upsertAuction(array $input): int
+    {
+        $id = isset($input['id']) ? (int) $input['id'] : 0;
+        if ($id > 0) {
+            $this->db->prepare(
+                'UPDATE auctions SET title=:t, starts_at=:s, ends_at=:e, min_increment_cents=:inc,
+                 start_price_cents=:sp, extend_window_sec=:xw, status=:st, updated_at=datetime(\'now\') WHERE id=:id'
+            )->execute([
+                't' => (string) ($input['title'] ?? ''), 's' => (string) $input['starts_at'],
+                'e' => (string) $input['ends_at'], 'inc' => (int) ($input['min_increment_cents'] ?? 100),
+                'sp' => (int) ($input['start_price_cents'] ?? 0), 'xw' => (int) ($input['extend_window_sec'] ?? 300),
+                'st' => (string) ($input['status'] ?? 'scheduled'), 'id' => $id,
+            ]);
+
+            return $id;
+        }
+        $this->db->prepare(
+            'INSERT INTO auctions (catalog_item_id, title, starts_at, ends_at, min_increment_cents, start_price_cents, extend_window_sec, status)
+             VALUES (:cid, :t, :s, :e, :inc, :sp, :xw, :st)'
+        )->execute([
+            'cid' => (int) ($input['catalog_item_id'] ?? 0), 't' => (string) ($input['title'] ?? ''),
+            's' => (string) $input['starts_at'], 'e' => (string) $input['ends_at'],
+            'inc' => (int) ($input['min_increment_cents'] ?? 100), 'sp' => (int) ($input['start_price_cents'] ?? 0),
+            'xw' => (int) ($input['extend_window_sec'] ?? 300), 'st' => (string) ($input['status'] ?? 'scheduled'),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findAuction(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM auctions WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['bids'] = $this->auctionBids($id);
+        $row['high_bid'] = $row['bids'][0]['amount_cents'] ?? null;
+
+        return $row;
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function auctions(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM auctions WHERE 1=1';
+        $params = [];
+        if (isset($filters['status'])) {
+            $sql .= ' AND status = :status';
+            $params['status'] = (string) $filters['status'];
+        }
+        $sql .= ' ORDER BY ends_at LIMIT 200';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return list<array<string, mixed>> highest first */
+    public function auctionBids(int $auctionId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM auction_bids WHERE auction_id = :aid ORDER BY amount_cents DESC, id DESC LIMIT 200');
+        $stmt->execute(['aid' => $auctionId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Place a bid atomically: validates minimum, inserts, applies
+     * anti-sniping extension. Returns ['ok'=>bool,'error'=>?string,'bid_id'=>?int,'ends_at'=>?string].
+     */
+    public function placeAuctionBid(int $auctionId, int $amountCents, ?int $bidderId, ?string $bidderLabel): array
+    {
+        return $this->transaction(function () use ($auctionId, $amountCents, $bidderId, $bidderLabel) {
+            $stmt = $this->db->prepare('SELECT * FROM auctions WHERE id = :id');
+            $stmt->execute(['id' => $auctionId]);
+            $auction = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($auction === false) {
+                return ['ok' => false, 'error' => 'Auction not found'];
+            }
+            $now = time();
+            $starts = strtotime((string) $auction['starts_at']);
+            $ends = strtotime((string) $auction['ends_at']);
+            if ($auction['status'] !== 'open' || $now < $starts || $now >= $ends) {
+                return ['ok' => false, 'error' => 'Auction is not open for bidding'];
+            }
+            $high = $this->db->prepare('SELECT MAX(amount_cents) FROM auction_bids WHERE auction_id = :aid');
+            $high->execute(['aid' => $auctionId]);
+            $highAmount = (int) ($high->fetchColumn() ?: 0);
+            $minNext = max((int) $auction['start_price_cents'], $highAmount > 0 ? $highAmount + (int) $auction['min_increment_cents'] : (int) $auction['start_price_cents']);
+            if ($amountCents < $minNext) {
+                return ['ok' => false, 'error' => "Bid must be at least {$minNext} cents"];
+            }
+            $this->db->prepare(
+                'INSERT INTO auction_bids (auction_id, bidder_user_id, bidder_label, amount_cents) VALUES (:aid, :uid, :label, :amt)'
+            )->execute(['aid' => $auctionId, 'uid' => $bidderId, 'label' => $bidderLabel, 'amt' => $amountCents]);
+            $bidId = (int) $this->db->lastInsertId();
+            // Anti-sniping: a bid inside the extension window pushes ends_at.
+            $window = (int) $auction['extend_window_sec'];
+            $newEnd = $ends;
+            if ($window > 0 && ($ends - $now) <= $window) {
+                $newEnd = $now + $window;
+                $this->db->prepare("UPDATE auctions SET ends_at = :e, updated_at = datetime('now') WHERE id = :id")
+                    ->execute(['e' => gmdate('Y-m-d H:i:s', $newEnd), 'id' => $auctionId]);
+            }
+
+            return ['ok' => true, 'bid_id' => $bidId, 'ends_at' => gmdate('Y-m-d H:i:s', $newEnd)];
+        });
+    }
+
+    /** Close an auction: status → closed, records winner. */
+    public function closeAuction(int $auctionId): array
+    {
+        return $this->transaction(function () use ($auctionId) {
+            $auction = $this->findAuction($auctionId);
+            if ($auction === null) {
+                return ['ok' => false, 'error' => 'Auction not found'];
+            }
+            if ($auction['status'] !== 'open') {
+                return ['ok' => false, 'error' => 'Auction is not open'];
+            }
+            $bids = $auction['bids'];
+            $winner = $bids[0] ?? null;
+            $this->db->prepare(
+                "UPDATE auctions SET status = 'closed', winner_user_id = :w, winning_bid_id = :bid, updated_at = datetime('now') WHERE id = :id"
+            )->execute([
+                'w' => $winner['bidder_user_id'] ?? null,
+                'bid' => $winner['id'] ?? null,
+                'id' => $auctionId,
+            ]);
+
+            return ['ok' => true, 'winner' => $winner];
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Governance ballots (P9)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function ballots(?string $status = null): array
+    {
+        $sql = 'SELECT * FROM ballots'.($status !== null ? ' WHERE status = :status' : '').' ORDER BY id DESC LIMIT 200';
+        $stmt = $this->db->prepare($sql);
+        if ($status !== null) {
+            $stmt->execute(['status' => $status]);
+        } else {
+            $stmt->execute();
+        }
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['options'] = json_decode((string) $r['options'], true) ?: [];
+            $r['results'] = $r['results'] !== null ? (json_decode((string) $r['results'], true) ?: []) : null;
+            $r['id'] = (int) $r['id'];
+            $r['quorum'] = (int) $r['quorum'];
+            $r['tally'] = $this->ballotTally((int) $r['id']);
+            $r['vote_count'] = array_sum($r['tally']);
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findBallot(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM ballots WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['options'] = json_decode((string) $row['options'], true) ?: [];
+        $row['results'] = $row['results'] !== null ? (json_decode((string) $row['results'], true) ?: []) : null;
+        $row['id'] = (int) $row['id'];
+        $row['quorum'] = (int) $row['quorum'];
+        $row['tally'] = $this->ballotTally($id);
+        $row['vote_count'] = array_sum($row['tally']);
+
+        return $row;
+    }
+
+    /** option_key → weighted total */
+    public function ballotTally(int $ballotId): array
+    {
+        $stmt = $this->db->prepare('SELECT option_key, SUM(weight) AS w FROM ballot_votes WHERE ballot_id = :b GROUP BY option_key');
+        $stmt->execute(['b' => $ballotId]);
+        $tally = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $tally[(string) $r['option_key']] = (int) $r['w'];
+        }
+
+        return $tally;
+    }
+
+    /** Has this user voted? Returns their option_key or null. */
+    public function ballotVoteOf(int $ballotId, int $userId): ?string
+    {
+        $stmt = $this->db->prepare('SELECT option_key FROM ballot_votes WHERE ballot_id = :b AND user_id = :u');
+        $stmt->execute(['b' => $ballotId, 'u' => $userId]);
+        $v = $stmt->fetchColumn();
+
+        return $v === false ? null : (string) $v;
+    }
+
+    public function castBallotVote(int $ballotId, int $userId, string $optionKey, int $weight = 1): void
+    {
+        $this->db->prepare(
+            'INSERT INTO ballot_votes (ballot_id, user_id, option_key, weight) VALUES (:b, :u, :o, :w)
+             ON CONFLICT (ballot_id, user_id) DO UPDATE SET option_key = :o2, weight = :w2'
+        )->execute(['b' => $ballotId, 'u' => $userId, 'o' => $optionKey, 'w' => $weight, 'o2' => $optionKey, 'w2' => $weight]);
+    }
+
+    public function retractBallotVote(int $ballotId, int $userId): void
+    {
+        $this->db->prepare('DELETE FROM ballot_votes WHERE ballot_id = :b AND user_id = :u')
+            ->execute(['b' => $ballotId, 'u' => $userId]);
+    }
+
+    public function createBallot(string $title, ?string $description, array $options, ?string $closesAt, int $quorum, ?string $requiredPermission, ?int $createdBy): int
+    {
+        $this->db->prepare(
+            'INSERT INTO ballots (title, description, options, closes_at, quorum, required_permission, created_by)
+             VALUES (:t, :d, :o, :c, :q, :rp, :cb)'
+        )->execute([
+            't' => $title, 'd' => $description, 'o' => json_encode($options),
+            'c' => $closesAt, 'q' => $quorum, 'rp' => $requiredPermission, 'cb' => $createdBy,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /**
+     * Close a ballot: status → closed with results, or failed_quorum.
+     * Winner = option with highest weighted tally (ties → no winner).
+     *
+     * @return array{status: string, results: array<string, mixed>}
+     */
+    public function closeBallot(int $ballotId): array
+    {
+        return $this->transaction(function () use ($ballotId) {
+            $ballot = $this->findBallot($ballotId);
+            if ($ballot === null) {
+                return ['status' => 'missing', 'results' => []];
+            }
+            if ($ballot['status'] !== 'open') {
+                return ['status' => $ballot['status'], 'results' => $ballot['results'] ?? []];
+            }
+            $tally = $this->ballotTally($ballotId);
+            $voteCount = array_sum($tally);
+            $quorumMet = $voteCount >= (int) $ballot['quorum'];
+            $winner = null;
+            $max = -1;
+            $tie = false;
+            foreach ($tally as $key => $w) {
+                if ($w > $max) {
+                    $max = $w;
+                    $winner = $key;
+                    $tie = false;
+                } elseif ($w === $max && $w > 0) {
+                    $tie = true;
+                }
+            }
+            if ($tie || $max <= 0) {
+                $winner = null;
+            }
+            $status = ! $quorumMet ? 'failed_quorum' : ($winner !== null ? 'carried' : 'no_majority');
+            $results = [
+                'tally' => $tally,
+                'vote_count' => $voteCount,
+                'quorum' => (int) $ballot['quorum'],
+                'quorum_met' => $quorumMet,
+                'winner' => $winner,
+            ];
+            $this->db->prepare(
+                "UPDATE ballots SET status = :s, results = :r, closed_at = datetime('now') WHERE id = :id"
+            )->execute(['s' => $status, 'r' => json_encode($results), 'id' => $ballotId]);
+
+            return ['status' => $status, 'results' => $results];
         });
     }
 
