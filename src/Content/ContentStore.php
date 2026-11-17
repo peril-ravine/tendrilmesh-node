@@ -252,6 +252,48 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_user_badges_badge ON user_badges (badge)');
 
+        // H.3 primitive 4 — generic state-machine workflows. Definitions
+        // are JSON pipelines; instances carry subject + mutable data;
+        // transitions are the immutable audit trail.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS workflows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                definition TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS workflow_instances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workflow_id INTEGER NOT NULL,
+                subject_type TEXT NOT NULL DEFAULT 'generic',
+                subject_id TEXT,
+                current_stage TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                data TEXT NOT NULL DEFAULT '{}',
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_wf_instances_subject ON workflow_instances (subject_type, subject_id)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_wf_instances_status ON workflow_instances (status, current_stage)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS workflow_transitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                instance_id INTEGER NOT NULL,
+                from_stage TEXT,
+                to_stage TEXT NOT NULL,
+                actor_id INTEGER,
+                note TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_wf_transitions_instance ON workflow_transitions (instance_id, id)');
+
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS reputation_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1822,6 +1864,169 @@ final class ContentStore
         $stmt->execute(['pid' => $parentId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // Workflow engine (H.3 primitive 4)
+    // ------------------------------------------------------------------
+
+    /**
+     * Upsert a workflow definition. $definition is the decoded pipeline:
+     * {"stages":[{"key","label","required_permission"?,"terminal"?}],
+     *  "transitions":[{"from","to","note"?}]}
+     *
+     * @param  array<string, mixed>  $definition
+     */
+    public function upsertWorkflow(string $key, string $name, array $definition): int
+    {
+        $this->db->prepare(
+            'INSERT INTO workflows (key, name, definition) VALUES (:key, :name, :def)
+             ON CONFLICT (key) DO UPDATE SET name = :name2, definition = :def2, updated_at = datetime(\'now\')'
+        )->execute([
+            'key' => $key, 'name' => $name, 'def' => json_encode($definition, JSON_THROW_ON_ERROR),
+            'name2' => $name, 'def2' => json_encode($definition, JSON_THROW_ON_ERROR),
+        ]);
+
+        $stmt = $this->db->prepare('SELECT id FROM workflows WHERE key = :key');
+        $stmt->execute(['key' => $key]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findWorkflowByKey(string $key): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM workflows WHERE key = :key');
+        $stmt->execute(['key' => $key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['definition'] = json_decode((string) $row['definition'], true);
+
+        return $row;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findWorkflowById(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM workflows WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['definition'] = json_decode((string) $row['definition'], true);
+
+        return $row;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function workflows(): array
+    {
+        $rows = $this->db->query('SELECT * FROM workflows ORDER BY name')->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['definition'] = json_decode((string) $row['definition'], true);
+        }
+
+        return $rows;
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return int instance id
+     */
+    public function createWorkflowInstance(int $workflowId, string $firstStage, string $subjectType, ?string $subjectId, array $data, ?int $createdBy): int
+    {
+        $this->db->prepare(
+            'INSERT INTO workflow_instances (workflow_id, subject_type, subject_id, current_stage, data, created_by)
+             VALUES (:wid, :stype, :sid, :stage, :data, :by)'
+        )->execute([
+            'wid' => $workflowId, 'stype' => $subjectType, 'sid' => $subjectId,
+            'stage' => $firstStage, 'data' => json_encode($data, JSON_THROW_ON_ERROR), 'by' => $createdBy,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findWorkflowInstance(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM workflow_instances WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['data'] = json_decode((string) $row['data'], true) ?: [];
+
+        return $row;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function workflowInstances(array $filters = []): array
+    {
+        $sql = 'SELECT * FROM workflow_instances WHERE 1=1';
+        $params = [];
+        if (isset($filters['workflow_id'])) {
+            $sql .= ' AND workflow_id = :wid';
+            $params['wid'] = (int) $filters['workflow_id'];
+        }
+        if (isset($filters['subject_type'])) {
+            $sql .= ' AND subject_type = :stype';
+            $params['stype'] = (string) $filters['subject_type'];
+        }
+        if (isset($filters['subject_id'])) {
+            $sql .= ' AND subject_id = :sid';
+            $params['sid'] = (string) $filters['subject_id'];
+        }
+        if (isset($filters['status'])) {
+            $sql .= ' AND status = :status';
+            $params['status'] = (string) $filters['status'];
+        }
+        $sql .= ' ORDER BY id DESC LIMIT 200';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['data'] = json_decode((string) $row['data'], true) ?: [];
+        }
+
+        return $rows;
+    }
+
+    /** Record a transition — the immutable audit event. */
+    public function addWorkflowTransition(int $instanceId, ?string $fromStage, string $toStage, ?int $actorId, ?string $note): void
+    {
+        $this->db->prepare(
+            'INSERT INTO workflow_transitions (instance_id, from_stage, to_stage, actor_id, note)
+             VALUES (:iid, :from, :to, :actor, :note)'
+        )->execute([
+            'iid' => $instanceId, 'from' => $fromStage, 'to' => $toStage,
+            'actor' => $actorId, 'note' => $note,
+        ]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function workflowTransitions(int $instanceId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM workflow_transitions WHERE instance_id = :iid ORDER BY id');
+        $stmt->execute(['iid' => $instanceId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function updateWorkflowInstance(int $id, string $stage, string $status, array $data): void
+    {
+        $this->db->prepare(
+            "UPDATE workflow_instances SET current_stage = :stage, status = :status, data = :data,
+             updated_at = datetime('now') WHERE id = :id"
+        )->execute([
+            'stage' => $stage, 'status' => $status,
+            'data' => json_encode($data, JSON_THROW_ON_ERROR), 'id' => $id,
+        ]);
     }
 
     public function deleteUser(int $id): bool

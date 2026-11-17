@@ -22,6 +22,7 @@ use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
+use Trellis\Node\Api\WorkflowsApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -69,6 +70,7 @@ final class Kernel
         private readonly ?BookingApi $booking = null,
         private readonly ?SocialApi $social = null,
         private readonly ?TemplatesApi $templates = null,
+        private readonly ?WorkflowsApi $workflows = null,
     ) {}
 
     /**
@@ -577,6 +579,18 @@ final class Kernel
                     (string) ($result['file']['mime'] ?? 'application/octet-stream')
                 );
             }
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Workflow engine: /api/workflows/* (definitions, instances,
+        // gated transitions with audit trail)
+        if ($this->workflows !== null && str_starts_with($path, '/api/workflows')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->workflows->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
 
             return Response::json($result['body'], $result['status']);
         }

@@ -1,0 +1,320 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Content\ContentStore;
+
+/**
+ * Generic state-machine workflow engine (H.3 primitive 4).
+ *
+ * Pipelines are JSON definitions: ordered stages plus an explicit
+ * transition map. Stages may require a permission grant, role, or
+ * badge; transitions are recorded immutably as the audit trail.
+ *
+ * Definition shape:
+ *   {
+ *     "stages": [
+ *       {"key": "pitch",    "label": "Pitch"},
+ *       {"key": "draft",    "label": "Draft", "required_permission": "contributor"},
+ *       {"key": "review",   "label": "Legal Review", "required_permission": "legal"},
+ *       {"key": "published","label": "Published", "terminal": true}
+ *     ],
+ *     "transitions": [
+ *       {"from": "pitch",    "to": "draft"},
+ *       {"from": "draft",    "to": "review"},
+ *       {"from": "review",   "to": "published"},
+ *       {"from": "review",   "to": "draft", "note": "returned for revision"}
+ *     ]
+ *   }
+ * "from"/"to" accept "*" as wildcard; omitted transitions list means
+ * strictly linear next-stage movement.
+ *
+ * Routes (all under /api/workflows):
+ *   GET    /                          list definitions
+ *   POST   /                          create/update a definition {key,name,definition}
+ *   GET    /instances                 list instances (?workflow=&subject_type=&subject_id=&status=)
+ *   POST   /instances                 start {workflow,subject_type?,subject_id?,data?}
+ *   GET    /instances/{id}            detail + transition history
+ *   POST   /instances/{id}/transition advance {to,note?}
+ *   PATCH  /instances/{id}/data       merge instance data
+ *
+ * Read access requires any authenticated actor; definition writes and
+ * gated transitions require admin or the stage's required_permission /
+ * required_badge.
+ */
+final class WorkflowsApi
+{
+    public function __construct(private readonly ContentStore $store) {}
+
+    /** @return array{status: int, body: mixed} */
+    public function handle(string $method, string $path, array $query, array $input, ?array $actor): array
+    {
+        $rest = substr($path, strlen('/api/workflows'));
+        $rest = $rest === '' ? '/' : $rest;
+
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+
+        if ($rest === '/' && $method === 'GET') {
+            return $this->ok(['workflows' => $this->store->workflows()]);
+        }
+        if ($rest === '/' && $method === 'POST') {
+            return $this->saveDefinition($actor, $input);
+        }
+        if ($rest === '/instances' && $method === 'GET') {
+            return $this->ok(['instances' => $this->store->workflowInstances($query)]);
+        }
+        if ($rest === '/instances' && $method === 'POST') {
+            return $this->startInstance($actor, $input);
+        }
+        if (preg_match('#^/instances/(\d+)$#', $rest, $m) === 1 && $method === 'GET') {
+            return $this->instanceDetail((int) $m[1]);
+        }
+        if (preg_match('#^/instances/(\d+)/data$#', $rest, $m) === 1 && $method === 'PATCH') {
+            return $this->updateData($actor, (int) $m[1], $input);
+        }
+        if (preg_match('#^/instances/(\d+)/transition$#', $rest, $m) === 1 && $method === 'POST') {
+            return $this->transition($actor, (int) $m[1], $input);
+        }
+
+        return $this->error('Not found.', 404);
+    }
+
+    private function isAdmin(array $actor): bool
+    {
+        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /** Effective capability set for an actor: role + permissions + badges. */
+    private function capabilities(array $actor): array
+    {
+        $caps = [$actor['role'] ?? 'user'];
+        $userId = $actor['user_id'] ?? null;
+        if ($userId !== null) {
+            $caps = array_merge($caps, $this->store->userPermissions((int) $userId));
+            foreach ($this->store->badgesForUser((int) $userId) as $badge) {
+                $caps[] = 'badge:'.$badge['badge'];
+            }
+        }
+
+        return $caps;
+    }
+
+    private function canAccessStage(array $stage, array $caps, bool $isAdmin): bool
+    {
+        if ($isAdmin) {
+            return true;
+        }
+        if (isset($stage['required_permission']) && $stage['required_permission'] !== '') {
+            return in_array((string) $stage['required_permission'], $caps, true);
+        }
+        if (isset($stage['required_badge']) && $stage['required_badge'] !== '') {
+            return in_array('badge:'.$stage['required_badge'], $caps, true);
+        }
+        if (isset($stage['required_role']) && $stage['required_role'] !== '') {
+            return in_array((string) $stage['required_role'], $caps, true);
+        }
+
+        return true;
+    }
+
+    private function findStage(array $definition, string $key): ?array
+    {
+        foreach ($definition['stages'] ?? [] as $stage) {
+            if (($stage['key'] ?? null) === $key) {
+                return $stage;
+            }
+        }
+
+        return null;
+    }
+
+    /** Allowed next stages from $from, honoring the transition map. */
+    private function allowedTargets(array $definition, string $from): array
+    {
+        $transitions = $definition['transitions'] ?? null;
+        $targets = [];
+        if (is_array($transitions) && $transitions !== []) {
+            foreach ($transitions as $t) {
+                $tFrom = (string) ($t['from'] ?? '');
+                if ($tFrom === $from || $tFrom === '*') {
+                    $targets[] = (string) ($t['to'] ?? '');
+                }
+            }
+
+            return array_values(array_unique($targets));
+        }
+
+        // No transition map: linear progression in stage order.
+        $keys = array_map(fn ($s) => (string) ($s['key'] ?? ''), $definition['stages'] ?? []);
+        $idx = array_search($from, $keys, true);
+        if ($idx === false || ! isset($keys[$idx + 1])) {
+            return [];
+        }
+
+        return [$keys[$idx + 1]];
+    }
+
+    /** @param  array<string, mixed>  $actor @param  array<string, mixed>  $input */
+    private function saveDefinition(array $actor, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $key = trim((string) ($input['key'] ?? ''));
+        $name = trim((string) ($input['name'] ?? ''));
+        $definition = $input['definition'] ?? null;
+        if ($key === '' || $name === '' || ! is_array($definition)) {
+            return $this->error('key, name, and definition are required.', 422);
+        }
+        $stageKeys = [];
+        foreach (($definition['stages'] ?? []) as $stage) {
+            if (! isset($stage['key']) || $stage['key'] === '') {
+                return $this->error('Every stage needs a key.', 422);
+            }
+            $stageKeys[] = (string) $stage['key'];
+        }
+        if (count($stageKeys) < 2) {
+            return $this->error('A workflow needs at least two stages.', 422);
+        }
+
+        $id = $this->store->upsertWorkflow($key, $name, $definition);
+
+        return $this->ok(['id' => $id, 'key' => $key]);
+    }
+
+    /** @param  array<string, mixed>  $actor @param  array<string, mixed>  $input */
+    private function startInstance(array $actor, array $input): array
+    {
+        $key = trim((string) ($input['workflow'] ?? ''));
+        $def = $this->store->findWorkflowByKey($key);
+        if ($def === null) {
+            return $this->error('Unknown workflow.', 404);
+        }
+        $stages = $def['definition']['stages'] ?? [];
+        $first = $stages[0]['key'] ?? null;
+        if ($first === null) {
+            return $this->error('Workflow has no stages.', 422);
+        }
+
+        $caps = $this->capabilities($actor);
+        $isAdmin = $this->isAdmin($actor);
+        if (! $this->canAccessStage($stages[0], $caps, $isAdmin)) {
+            return $this->error('You do not have access to the first stage.', 403);
+        }
+
+        $data = $input['data'] ?? [];
+        $id = $this->store->createWorkflowInstance(
+            (int) $def['id'],
+            (string) $first,
+            (string) ($input['subject_type'] ?? 'generic'),
+            isset($input['subject_id']) ? (string) $input['subject_id'] : null,
+            is_array($data) ? $data : [],
+            $actor['user_id'] ?? null,
+        );
+        $this->store->addWorkflowTransition($id, null, (string) $first, $actor['user_id'] ?? null, 'created');
+
+        return $this->ok(['id' => $id, 'current_stage' => $first, 'status' => 'active']);
+    }
+
+    private function instanceDetail(int $id): array
+    {
+        $instance = $this->store->findWorkflowInstance($id);
+        if ($instance === null) {
+            return $this->error('Instance not found.', 404);
+        }
+        $workflow = $this->store->findWorkflowById((int) $instance['workflow_id']);
+        $instance['workflow'] = $workflow['key'] ?? null;
+        $instance['definition'] = $workflow['definition'] ?? null;
+        $instance['transitions'] = $this->store->workflowTransitions($id);
+
+        return $this->ok($instance);
+    }
+
+    /** @param  array<string, mixed>  $actor @param  array<string, mixed>  $input */
+    private function updateData(array $actor, int $id, array $input): array
+    {
+        $instance = $this->store->findWorkflowInstance($id);
+        if ($instance === null) {
+            return $this->error('Instance not found.', 404);
+        }
+        if ($instance['status'] !== 'active') {
+            return $this->error('Instance is not active.', 409);
+        }
+        $patch = $input['data'] ?? null;
+        if (! is_array($patch)) {
+            return $this->error('data must be an object.', 422);
+        }
+        $data = array_merge($instance['data'], $patch);
+        $this->store->updateWorkflowInstance($id, (string) $instance['current_stage'], 'active', $data);
+        $this->store->addWorkflowTransition($id, (string) $instance['current_stage'], (string) $instance['current_stage'], $actor['user_id'] ?? null, 'data update');
+
+        return $this->ok(['data' => $data]);
+    }
+
+    /** @param  array<string, mixed>  $actor @param  array<string, mixed>  $input */
+    private function transition(array $actor, int $id, array $input): array
+    {
+        $instance = $this->store->findWorkflowInstance($id);
+        if ($instance === null) {
+            return $this->error('Instance not found.', 404);
+        }
+        if ($instance['status'] !== 'active') {
+            return $this->error('Instance is not active.', 409);
+        }
+        $workflow = $this->store->findWorkflowById((int) $instance['workflow_id']);
+        if ($workflow === null) {
+            return $this->error('Workflow definition missing.', 500);
+        }
+        $definition = $workflow['definition'];
+        $from = (string) $instance['current_stage'];
+        $to = trim((string) ($input['to'] ?? ''));
+        if ($to === '') {
+            return $this->error('to is required.', 422);
+        }
+        if (! in_array($to, $this->allowedTargets($definition, $from), true)) {
+            return $this->error("Transition {$from} → {$to} is not allowed.", 409);
+        }
+        $targetStage = $this->findStage($definition, $to);
+        if ($targetStage === null) {
+            return $this->error("Unknown stage {$to}.", 422);
+        }
+
+        $caps = $this->capabilities($actor);
+        if (! $this->canAccessStage($targetStage, $caps, $this->isAdmin($actor))) {
+            return $this->error('You do not have permission to enter that stage.', 403);
+        }
+
+        $terminal = ! empty($targetStage['terminal']);
+        $note = isset($input['note']) ? (string) $input['note'] : null;
+        $status = $terminal ? 'completed' : 'active';
+
+        $this->store->updateWorkflowInstance(
+            $id, $to, $status,
+            array_merge($instance['data'], isset($input['data']) && is_array($input['data']) ? $input['data'] : [])
+        );
+        $this->store->addWorkflowTransition($id, $from, $to, $actor['user_id'] ?? null, $note);
+
+        return $this->ok([
+            'id' => $id,
+            'current_stage' => $to,
+            'status' => $status,
+            'allowed_next' => $terminal ? [] : $this->allowedTargets($definition, $to),
+        ]);
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function ok(mixed $body): array
+    {
+        return ['status' => 200, 'body' => $body];
+    }
+
+    /** @return array{status: int, body: array<string, mixed>} */
+    private function error(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+}

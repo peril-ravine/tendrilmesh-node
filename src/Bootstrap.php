@@ -25,6 +25,7 @@ use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VillageApi;
+use Trellis\Node\Api\WorkflowsApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
 use Trellis\Node\Auth\AuthService;
@@ -96,6 +97,8 @@ final class Bootstrap
 
     public TemplatesApi $templates;
 
+    public WorkflowsApi $workflows;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -137,6 +140,7 @@ final class Bootstrap
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->social = new SocialApi($this->content);
         $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);
+        $this->workflows = new WorkflowsApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -166,6 +170,7 @@ final class Bootstrap
             $this->booking,
             $this->social,
             $this->templates,
+            $this->workflows,
         );
     }
 }
