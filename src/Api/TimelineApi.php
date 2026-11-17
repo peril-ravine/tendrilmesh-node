@@ -87,7 +87,44 @@ final class TimelineApi
             return $this->error('Forbidden', 403);
         }
 
-        return $this->ok(['data' => $this->store->timelineEntries($query)]);
+        // Admin rows get display-ready labels — templates can't join
+        // the tech_stack list into a string.
+        $rows = array_map(function (array $e): array {
+            $e['tech_label'] = implode(', ', $e['tech_stack'] ?? []);
+            $e['era_label'] = implode(' · ', array_filter(
+                [$e['era'] ?? null, $e['start_date'] ?? null],
+                fn ($v) => $v !== null && $v !== ''
+            ));
+            $e['meta_label'] = implode(' · ', array_filter(
+                [$e['company_or_project'] ?? null, $e['role'] ?? null,
+                    $e['status'] ?? null, ($e['featured'] ?? false) ? '★ featured' : null],
+                fn ($v) => $v !== null && $v !== ''
+            ));
+
+            return $e;
+        }, $this->store->timelineEntries($query));
+
+        return $this->ok(['data' => $rows]);
+    }
+
+    /**
+     * Template-collected bodies send tech_stack/tags as comma strings —
+     * normalize to the arrays the store encodes as JSON.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    private function normalizeListFields(array $input): array
+    {
+        foreach (['tech_stack', 'tags'] as $key) {
+            if (isset($input[$key]) && is_string($input[$key])) {
+                $input[$key] = array_values(array_filter(array_map(
+                    'trim', explode(',', $input[$key])
+                ), fn (string $v) => $v !== ''));
+            }
+        }
+
+        return $input;
     }
 
     /** @param array<string, mixed> $actor @param array<string, mixed> $input */
@@ -100,7 +137,7 @@ final class TimelineApi
             return $this->error('title is required');
         }
 
-        $entry = $this->store->createTimelineEntry($input);
+        $entry = $this->store->createTimelineEntry($this->normalizeListFields($input));
 
         return $this->ok(['entry' => $entry], 201);
     }
@@ -115,7 +152,7 @@ final class TimelineApi
             return $this->error('Timeline entry not found', 404);
         }
 
-        $this->store->updateTimelineEntry($id, $input);
+        $this->store->updateTimelineEntry($id, $this->normalizeListFields($input));
 
         return $this->ok(['entry' => $this->store->findTimelineEntry($id)]);
     }

@@ -1,0 +1,54 @@
+<div style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;">
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+    <span class="trellis-widget-title">Timeline</span>
+    <div style="display:flex;gap:6px;">
+      <button type="button" class="trellis-btn trellis-btn-sm" data-refresh>↻</button>
+    </div>
+  </div>
+
+  <details style="margin-bottom:8px;">
+    <summary style="cursor:pointer;font-size:0.8rem;opacity:0.8;">New timeline entry</summary>
+    <form data-form style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
+      <input type="hidden" name="status" value="published">
+      <label style="font-size:0.75rem;">Title *<input name="title" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <label style="font-size:0.75rem;">Company / project<input name="company_or_project" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <label style="font-size:0.75rem;">Role<input name="role" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <label style="font-size:0.75rem;">Era<input name="era" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <label style="font-size:0.75rem;">Tagline<input name="tagline" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <label style="font-size:0.75rem;">Tech stack (comma-separated)<input name="tech_stack" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <label style="font-size:0.75rem;">Start date (YYYY-MM-DD)<input name="start_date" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <label style="font-size:0.75rem;">End date (YYYY-MM-DD)<input name="end_date" type="text" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></label>
+      <div style="grid-column:1/-1;">
+        <label style="font-size:0.75rem;">Description<textarea name="description" rows="3" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.8rem;"></textarea></label>
+      </div>
+      <div style="grid-column:1/-1;">
+        <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/timeline-entries">Create entry</button>
+      </div>
+    </form>
+  </details>
+
+  {{#each entries.data}}
+  <div style="padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.12);">
+    <div style="display:flex;align-items:baseline;gap:8px;">
+      <strong style="font-size:0.9rem;">{{title}}</strong>
+      <span style="font-size:0.78rem;opacity:0.65;">{{era_label}}</span>
+    </div>
+    <div style="font-size:0.8rem;opacity:0.75;margin:2px 0 6px;">{{meta_label}}</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      {{#ifeq status published}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/timeline-entries/{{id}}" data-method="PUT" data-body='{"status":"draft"}'>Unpublish</button>
+      {{else}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/timeline-entries/{{id}}" data-method="PUT" data-body='{"status":"published"}'>Publish</button>
+      {{/ifeq}}
+      {{#ifeq featured true}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/timeline-entries/{{id}}" data-method="PUT" data-body='{"featured":false}'>Unfeature</button>
+      {{else}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/timeline-entries/{{id}}" data-method="PUT" data-body='{"featured":true}'>Feature</button>
+      {{/ifeq}}
+      <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/timeline-entries/{{id}}" data-confirm="Delete this timeline entry?">Delete</button>
+    </div>
+  </div>
+  {{else}}
+  <p style="padding:8px 0;opacity:0.7;">No timeline entries yet.</p>
+  {{/each}}
+</div>

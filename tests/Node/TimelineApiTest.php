@@ -153,3 +153,29 @@ test('timeline entries CRUD, visibility and filters', function () {
     $gone = timelineCall($kernel, 'GET', '/api/timeline/trellis-platform', null, null);
     expect($gone->status)->toBe(404);
 });
+
+test('admin accepts comma-string list fields and returns display labels', function () {
+    [$kernel] = timelineKernel();
+    $token = timelineAdmin($kernel);
+
+    // Template-collected bodies send tech_stack as a comma string.
+    $create = timelineCall($kernel, 'POST', '/api/admin/timeline-entries',
+        '{"title":"Template Entry","tech_stack":"Dart, WASM, PHP","tags":"web, mesh","era":"Now","featured":true,"start_date":"2026-01-01"}', $token);
+    expect($create->status)->toBe(201);
+    $entry = json_decode($create->body, true)['entry'];
+    expect($entry['tech_stack'])->toEqual(['Dart', 'WASM', 'PHP'])
+        ->and($entry['tags'])->toEqual(['web', 'mesh']);
+
+    // Admin list rows carry display-ready labels.
+    $list = timelineCall($kernel, 'GET', '/api/admin/timeline-entries', null, $token);
+    $row = collect(json_decode($list->body, true)['data'])->firstWhere('id', $entry['id']);
+    expect($row['tech_label'])->toBe('Dart, WASM, PHP')
+        ->and($row['era_label'])->toBe('Now · 2026-01-01')
+        ->and($row['meta_label'])->toContain('published')
+        ->and($row['meta_label'])->toContain('★ featured');
+
+    // Update path normalizes the same way.
+    $update = timelineCall($kernel, 'PUT', "/api/admin/timeline-entries/{$entry['id']}",
+        '{"tech_stack":"Go, Rust"}', $token);
+    expect(json_decode($update->body, true)['entry']['tech_stack'])->toEqual(['Go', 'Rust']);
+});
