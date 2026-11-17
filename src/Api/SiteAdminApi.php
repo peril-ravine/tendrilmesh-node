@@ -49,7 +49,7 @@ final class SiteAdminApi
     /**
      * @param  array<string, mixed>  $query
      * @param  array<string, mixed>  $input
-     * @return array{status: int, body: mixed}|null  null when not our path
+     * @return array{status: int, body: mixed}|null null when not our path
      */
     public function admin(string $method, string $path, string $host, array $query, array $input, array $actor): ?array
     {
@@ -65,33 +65,21 @@ final class SiteAdminApi
                 $method === 'POST' && $path === '/api/admin/pages' => $this->storePage($host, $input),
                 $method === 'GET' && $path === '/api/admin/design-tokens' => $this->showDesignTokens($host),
                 $method === 'PUT' && $path === '/api/admin/design-tokens' => $this->updateDesignTokens($host, $input),
-                $method === 'GET' && preg_match('#^/api/admin/pages/([^/]+)/sections$#', $path, $m) === 1
-                    => $this->listSections($host, rawurldecode($m[1])),
-                $method === 'POST' && preg_match('#^/api/admin/pages/([^/]+)/sections$#', $path, $m) === 1
-                    => $this->storeSection($host, rawurldecode($m[1]), $input),
-                $method === 'PUT' && preg_match('#^/api/admin/pages/([^/]+)/sections/([^/]+)$#', $path, $m) === 1
-                    => $this->updateSection($host, rawurldecode($m[1]), rawurldecode($m[2]), $input),
-                $method === 'DELETE' && preg_match('#^/api/admin/pages/([^/]+)/sections/([^/]+)$#', $path, $m) === 1
-                    => $this->destroySection($host, rawurldecode($m[1]), rawurldecode($m[2])),
-                $method === 'PUT' && preg_match('#^/api/admin/pages/([^/]+)$#', $path, $m) === 1
-                    => $this->updatePage($host, rawurldecode($m[1]), $input),
-                $method === 'DELETE' && preg_match('#^/api/admin/pages/([^/]+)$#', $path, $m) === 1
-                    => $this->destroyPage($host, rawurldecode($m[1])),
-                $method === 'GET' && $path === '/api/admin/website-requests'
-                    => $this->websiteRequests($query),
-                $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/approve$#', $path, $m) === 1
-                    => $this->approveRequest((int) $m[1], $input, $actor),
-                $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/reject$#', $path, $m) === 1
-                    => $this->rejectRequest((int) $m[1], $input, $actor),
-                $method === 'GET' && $path === '/api/admin/messages'
-                    => $this->ok($this->store->messagesPage(
-                        (string) ($query['status'] ?? 'new'),
-                        (int) ($query['per_page'] ?? 50),
-                    )),
-                $method === 'PUT' && preg_match('#^/api/admin/messages/(\d+)/status$#', $path, $m) === 1
-                    => $this->setMessageStatus((int) $m[1], $input),
-                $method === 'GET' && $path === '/api/admin/newsletter-subscribers'
-                    => $this->ok(['subscribers' => $this->store->newsletterSubscribers()]),
+                $method === 'GET' && preg_match('#^/api/admin/pages/([^/]+)/sections$#', $path, $m) === 1 => $this->listSections($host, rawurldecode($m[1]), $query),
+                $method === 'POST' && preg_match('#^/api/admin/pages/([^/]+)/sections$#', $path, $m) === 1 => $this->storeSection($host, rawurldecode($m[1]), $input),
+                $method === 'PUT' && preg_match('#^/api/admin/pages/([^/]+)/sections/([^/]+)$#', $path, $m) === 1 => $this->updateSection($host, rawurldecode($m[1]), rawurldecode($m[2]), $input),
+                $method === 'DELETE' && preg_match('#^/api/admin/pages/([^/]+)/sections/([^/]+)$#', $path, $m) === 1 => $this->destroySection($host, rawurldecode($m[1]), rawurldecode($m[2])),
+                $method === 'PUT' && preg_match('#^/api/admin/pages/([^/]+)$#', $path, $m) === 1 => $this->updatePage($host, rawurldecode($m[1]), $input),
+                $method === 'DELETE' && preg_match('#^/api/admin/pages/([^/]+)$#', $path, $m) === 1 => $this->destroyPage($host, rawurldecode($m[1])),
+                $method === 'GET' && $path === '/api/admin/website-requests' => $this->websiteRequests($query),
+                $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/approve$#', $path, $m) === 1 => $this->approveRequest((int) $m[1], $input, $actor),
+                $method === 'PUT' && preg_match('#^/api/admin/website-requests/(\d+)/reject$#', $path, $m) === 1 => $this->rejectRequest((int) $m[1], $input, $actor),
+                $method === 'GET' && $path === '/api/admin/messages' => $this->ok($this->store->messagesPage(
+                    (string) ($query['status'] ?? 'new'),
+                    (int) ($query['per_page'] ?? 50),
+                )),
+                $method === 'PUT' && preg_match('#^/api/admin/messages/(\d+)/status$#', $path, $m) === 1 => $this->setMessageStatus((int) $m[1], $input),
+                $method === 'GET' && $path === '/api/admin/newsletter-subscribers' => $this->ok(['subscribers' => $this->store->newsletterSubscribers()]),
                 default => null,
             };
         } catch (\RuntimeException $e) {
@@ -241,7 +229,7 @@ final class SiteAdminApi
     // ------------------------------------------------------------------
 
     /** @return array{status: int, body: mixed} */
-    private function listSections(string $host, string $slug): array
+    private function listSections(string $host, string $slug, array $query = []): array
     {
         $config = $this->sites->objectForDomain($host);
         $page = $this->findPage($config, $slug);
@@ -249,17 +237,48 @@ final class SiteAdminApi
             return $this->error("Page '{$slug}' not found.", 404);
         }
 
-        return $this->ok(['sections' => $page->sections ?? []]);
+        // Optional ?types=body,hero filter + display-ready preview —
+        // server-driven templates can't strip HTML or filter lists.
+        $types = isset($query['types']) && $query['types'] !== ''
+            ? array_filter(array_map('trim', explode(',', (string) $query['types'])))
+            : [];
+        $sections = [];
+        foreach ($page->sections ?? [] as $section) {
+            if ($types !== [] && ! in_array((string) ($section->type ?? ''), $types, true)) {
+                continue;
+            }
+            $sections[] = $this->sectionListItem($section);
+        }
+
+        return $this->ok(['page' => $slug, 'sections' => $sections]);
+    }
+
+    /** List-shaped section row with a text preview of content.html. */
+    private function sectionListItem(object $section): array
+    {
+        $item = json_decode(json_encode($section), true) ?: [];
+        $html = (string) ($item['content']['html'] ?? '');
+        $flat = trim((string) preg_replace('/\s+/', ' ', strip_tags($html)));
+        $item['preview'] = mb_strlen($flat) > 90 ? mb_substr($flat, 0, 90).'…' : $flat;
+
+        return $item;
     }
 
     /** @param array<string, mixed> $input */
     private function storeSection(string $host, string $slug, array $input): array
     {
         $id = (string) ($input['id'] ?? '');
-        $type = (string) ($input['type'] ?? '');
+        // Templates send a flat {id, html} body — type defaults to the
+        // common 'body' section and html folds into content.html.
+        $type = (string) ($input['type'] ?? 'body');
         if ($id === '' || $type === '') {
             return $this->error('id and type are required', 422);
         }
+        if (! isset($input['content']) && isset($input['html'])) {
+            $input['content'] = ['html' => (string) $input['html']];
+        }
+        unset($input['html']);
+        $input['type'] = $type;
 
         return $this->modifyConfig($host, function (stdClass $config) use ($slug, $input, $id): void {
             $page = $this->findPage($config, $slug)
@@ -292,6 +311,16 @@ final class SiteAdminApi
             $found = false;
             foreach ($this->sections($page) as $section) {
                 if (($section->id ?? null) === $sectionId) {
+                    // Flat `html` field merges into content.html without
+                    // disturbing sibling content keys (template forms).
+                    if (array_key_exists('html', $input)) {
+                        $content = $section->content ?? new stdClass;
+                        if (is_array($content)) {
+                            $content = $this->toObject($content);
+                        }
+                        $content->html = (string) $input['html'];
+                        $section->content = $content;
+                    }
                     foreach (['type', 'config', 'content'] as $key) {
                         if (array_key_exists($key, $input)) {
                             $section->{$key} = $this->toObject($input[$key]);
@@ -577,7 +606,7 @@ final class SiteAdminApi
      */
     private function generatedSections(string $title, array $cfg, bool $isHome, array &$nav): array
     {
-        $nav[] = ['text' => $isHome ? 'Home' : $title, 'link' => $isHome ? '/' : '/'. $this->slugify($title)];
+        $nav[] = ['text' => $isHome ? 'Home' : $title, 'link' => $isHome ? '/' : '/'.$this->slugify($title)];
 
         $header = new stdClass;
         $header->id = 'header-main';

@@ -371,3 +371,45 @@ test('newsletter subscribe dedupes and admin can list subscribers', function () 
     expect(count($subs))->toBe(1);
     expect($subs[0]['email'])->toBe('fan@example.com');
 });
+
+test('section list supports types filter, preview and flat html writes', function () {
+    [$kernel] = adminKernel();
+    $admin = siteAdminToken($kernel);
+    $h = 'admin.dev';
+
+    // Seed a body section + a hero section on /about via direct page create.
+    call($kernel, 'POST', '/api/admin/pages',
+        '{"slug":"about","title":"About","route":"/about","sections":[
+            {"id":"b1","type":"body","content":{"html":"<p>Hello <b>world</b></p>"}},
+            {"id":"h1","type":"hero","content":{"heading":"Hi"}}
+        ]}', $h, $admin);
+
+    // types filter + preview + page echo
+    $list = json_decode(call($kernel, 'GET', '/api/admin/pages/about/sections', null, $h, $admin,
+        ['types' => 'body'])->body, true);
+    expect($list['page'])->toBe('about')
+        ->and($list['sections'])->toHaveCount(1)
+        ->and($list['sections'][0]['id'])->toBe('b1')
+        ->and($list['sections'][0]['preview'])->toBe('Hello world');
+
+    $all = json_decode(call($kernel, 'GET', '/api/admin/pages/about/sections', null, $h, $admin)->body, true);
+    expect($all['sections'])->toHaveCount(2);
+
+    // Flat {id, html} create defaults type=body and folds html into content.
+    $create = call($kernel, 'POST', '/api/admin/pages/about/sections',
+        '{"id":"b2","html":"<p>Second</p>"}', $h, $admin);
+    expect($create->status)->toBe(200);
+    $sections = json_decode(call($kernel, 'GET', '/api/admin/pages/about/sections', null, $h, $admin,
+        ['types' => 'body'])->body, true)['sections'];
+    $b2 = collect($sections)->firstWhere('id', 'b2');
+    expect($b2['type'])->toBe('body')
+        ->and($b2['content']['html'])->toBe('<p>Second</p>');
+
+    // Flat html update merges into content.html without wiping siblings.
+    call($kernel, 'PUT', '/api/admin/pages/about/sections/b1',
+        '{"html":"<p>Replaced</p>","config":{"x":1}}', $h, $admin);
+    $b1 = collect(json_decode(call($kernel, 'GET', '/api/admin/pages/about/sections', null, $h, $admin)->body, true)['sections'])
+        ->firstWhere('id', 'b1');
+    expect($b1['content']['html'])->toBe('<p>Replaced</p>')
+        ->and($b1['config']['x'])->toBe(1);
+});
