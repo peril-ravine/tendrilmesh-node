@@ -1,0 +1,68 @@
+{{#if providers}}
+<div style="display:flex;gap:6px;margin-bottom:8px;">
+  <select data-set="cf" data-refresh
+    style="flex:1;padding:5px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.8rem;">
+    <option value="">All clients</option>
+    {{#each clients.clients}}<option value="{{client_user_id}}">{{name}}</option>{{/each}}
+  </select>
+</div>
+
+<details style="margin-bottom:10px;">
+  <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ Note</summary>
+  <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
+    <select name="client_user_id" style="width:100%;margin-bottom:6px;padding:5px 8px;font-size:0.8rem;">
+      <option value="">Select client…</option>
+      {{#each clients.clients}}<option value="{{client_user_id}}">{{name}}</option>{{/each}}
+    </select>
+    <select name="appointment_id" style="width:100%;margin-bottom:6px;padding:5px 8px;font-size:0.8rem;">
+      <option value="">No linked appointment</option>
+      {{#each appointments.appointments}}<option value="{{id}}">{{when_label}} · {{client_name}}</option>{{/each}}
+    </select>
+    <textarea name="body" rows="4" placeholder="Session notes…"
+      style="width:100%;box-sizing:border-box;margin-bottom:6px;padding:6px 8px;font-size:0.85rem;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;"></textarea>
+    <select name="visibility" style="width:100%;margin-bottom:8px;padding:5px 8px;font-size:0.8rem;">
+      <option value="practitioner">Practitioner only</option>
+      <option value="client_summary">Share summary with client</option>
+    </select>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+      data-post="/booking/admin/notes">Save note</button>
+  </div>
+</details>
+{{else}}
+<p style="opacity:0.7;font-size:0.85rem;">No booking provider yet — finish setup to start taking notes.</p>
+{{/if}}
+
+{{#each notes.notes}}
+<div class="treatment-notes-row" style="padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+  <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+    <span style="font-weight:600;font-size:0.85rem;">{{client_name}}</span>
+    <span style="font-size:0.75rem;opacity:0.6;">{{created_label}}</span>
+    <span style="font-size:0.7rem;padding:1px 6px;border-radius:8px;border:1px solid rgba(128,128,128,0.4);opacity:0.8;">
+      {{#ifeq visibility client_summary}}shared{{else}}private{{/ifeq}}
+    </span>
+    <span style="flex:1;"></span>
+    <details style="display:inline-block;">
+      <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">Edit</summary>
+      <div data-form style="margin-top:6px;padding:8px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
+        <textarea name="body" rows="4"
+          style="width:100%;box-sizing:border-box;margin-bottom:6px;padding:6px 8px;font-size:0.85rem;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;">{{body}}</textarea>
+        <select name="visibility" style="width:100%;margin-bottom:6px;padding:5px 8px;font-size:0.8rem;">
+          <option value="practitioner"{{#ifeq visibility practitioner}} selected{{/ifeq}}>Practitioner only</option>
+          <option value="client_summary"{{#ifeq visibility client_summary}} selected{{/ifeq}}>Share summary with client</option>
+        </select>
+        <select name="appointment_id" style="width:100%;margin-bottom:8px;padding:5px 8px;font-size:0.8rem;">
+          {{#each appointment_options}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{label}}</option>{{/each}}
+        </select>
+        <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+          data-method="PUT" data-post="/booking/admin/notes/{{id}}">Update note</button>
+      </div>
+    </details>
+    <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+      data-method="DELETE" data-post="/booking/admin/notes/{{id}}"
+      data-confirm="Delete this note?">Delete</button>
+  </div>
+  <div style="font-size:0.85rem;white-space:pre-wrap;">{{body}}</div>
+</div>
+{{else}}
+{{#if providers}}<p style="opacity:0.7;font-size:0.85rem;">No treatment notes yet.</p>{{/if}}
+{{/each}}

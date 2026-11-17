@@ -1062,10 +1062,33 @@ final class BookingApi
             $filters['appointment_id'] = (int) $query['appointment_id'];
         }
 
-        return $this->ok(['notes' => array_map(
+        $notes = array_map(
             $this->publicNote(...),
             $this->store->treatmentNotes($filters)
-        )]);
+        );
+
+        // Per-note appointment pickers for templates — grouped by client,
+        // labeled, with the note's current link pre-selected.
+        $apptsByClient = [];
+        foreach ($this->store->bookingAppointments(['provider_id' => $providerId, 'limit' => 500]) as $a) {
+            $pa = $this->practitionerAppointment($a);
+            $apptsByClient[(int) $a['client_user_id']][] = [
+                'value' => (int) $a['id'],
+                'label' => ($pa['when_label'] ?? '').' · '.($pa['client_name'] ?? ''),
+                'selected' => false,
+            ];
+        }
+        foreach ($notes as &$n) {
+            $opts = [['value' => '', 'label' => 'No linked appointment', 'selected' => $n['appointment_id'] === null]];
+            foreach ($apptsByClient[$n['client_user_id']] ?? [] as $o) {
+                $o['selected'] = $n['appointment_id'] !== null && $o['value'] === $n['appointment_id'];
+                $opts[] = $o;
+            }
+            $n['appointment_options'] = $opts;
+        }
+        unset($n);
+
+        return $this->ok(['notes' => $notes]);
     }
 
     /**
@@ -1082,6 +1105,11 @@ final class BookingApi
             }
         }
         $providerId = (int) ($input['provider_id'] ?? $existing['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            // Mirror adminNotes GET — default to the actor's provider so
+            // collected form bodies don't have to carry provider_id.
+            $providerId = $this->actorProviderId($actor);
+        }
         if ($providerId <= 0 || $this->store->findBookingProvider($providerId) === null) {
             return $this->error('provider_id is required and must reference a provider.');
         }
@@ -1127,6 +1155,10 @@ final class BookingApi
         }
 
         $patch = array_intersect_key($input, array_flip(['body', 'visibility', 'appointment_id', 'client_user_id']));
+        // Collected forms send '' for the empty appointment option.
+        if (array_key_exists('appointment_id', $patch) && ($patch['appointment_id'] === '' || $patch['appointment_id'] === null)) {
+            $patch['appointment_id'] = null;
+        }
         $this->store->updateTreatmentNote($id, $patch);
         $updated = $this->store->findTreatmentNote($id);
         if ($updated !== null) {
@@ -1180,6 +1212,8 @@ final class BookingApi
             'created_at' => $note['created_at'],
             'updated_at' => $note['updated_at'],
             'retention_until' => $note['retention_until'] ?? null,
+            // Display-ready date for templates — WASM has no formatter.
+            'created_label' => $this->visitLabel($note['created_at'] ?? null),
         ];
     }
 
