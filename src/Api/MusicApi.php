@@ -185,9 +185,20 @@ final class MusicApi
         if ($songSlug === '' || $filePath === '') {
             return $this->error('song_slug and file_path are required', 422);
         }
-        $trackType = (string) ($input['track_type'] ?? 'master');
+        $trackType = trim((string) ($input['track_type'] ?? '')) ?: 'master';
         if (! in_array($trackType, self::TRACK_TYPES, true)) {
             return $this->error('track_type must be one of: '.implode(', ', self::TRACK_TYPES), 422);
+        }
+        // Server-driven templates can't split a combined "meta" field —
+        // accept "duration,bpm,key" and expand it here.
+        if (isset($input['meta']) && is_string($input['meta'])) {
+            $parts = array_map('trim', explode(',', $input['meta']));
+            $input += [
+                'duration' => $parts[0] ?? null,
+                'bpm' => isset($parts[1]) && is_numeric($parts[1]) ? (float) $parts[1] : null,
+                'key' => $parts[2] ?? null,
+            ];
+            unset($input['meta']);
         }
         $track = $this->store->createSongTrack($input);
 
@@ -224,6 +235,9 @@ final class MusicApi
         $title = trim((string) ($input['title'] ?? ''));
         if ($projectSlug === '' || $title === '') {
             return $this->error('project_slug and title are required', 422);
+        }
+        if (($input['due_date'] ?? null) === '') {
+            $input['due_date'] = null;
         }
         $status = (string) ($input['status'] ?? 'pending');
         if (! in_array($status, self::MILESTONE_STATUSES, true)) {
