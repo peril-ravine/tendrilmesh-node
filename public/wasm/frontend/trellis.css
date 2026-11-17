@@ -204,7 +204,15 @@ a {
 }
 
 .login-modal {
+  /* The modal is always white — pin a readable palette inside it so
+     dark-themed sites (light textDark/textLight tokens) don't render
+     near-white labels on the white surface. The primary accent is
+     darkened toward navy for the same reason. */
+  --text: #1f2937;
+  --text-light: #5f6b7a;
+  --primary: color-mix(in srgb, var(--color-primary, #0066cc) 55%, #0b1220);
   background: white;
+  color: var(--text);
   border-radius: 8px;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
   width: 100%;
