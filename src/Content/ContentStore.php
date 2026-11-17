@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 8;
+    private const SCHEMA_VERSION = 11;
 
     public function __construct(
         string $dbPath,
@@ -1172,6 +1172,102 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ballot_votes_ballot ON ballot_votes (ballot_id, option_key)');
+
+        // Privacy vault (P10): field-encrypted records for any PII kind
+        // (income docs, case files), immutable access log, retention
+        // expiry, and expiring share links.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS vault_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'document',
+                label TEXT,
+                fields TEXT NOT NULL,
+                retention_days INTEGER,
+                expires_at TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vault_items_owner ON vault_items (owner_id, status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS vault_access_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                actor_user_id INTEGER,
+                actor_label TEXT,
+                action TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vault_log_item ON vault_access_log (item_id, id)');
+
+        // Rich media (P11): media assets + timestamped review markers.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS media_assets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'video',
+                path TEXT NOT NULL,
+                mime TEXT,
+                size_bytes INTEGER,
+                duration_sec INTEGER,
+                meta TEXT,
+                status TEXT NOT NULL DEFAULT 'published',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_media_assets_kind ON media_assets (kind, status)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS media_markers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_id INTEGER NOT NULL,
+                user_id INTEGER,
+                timestamp_sec INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_media_markers_media ON media_markers (media_id, timestamp_sec)');
+
+        // Sub-tenants (P12): named overlays on a parent site-definition.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS tenants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                base_domain TEXT NOT NULL,
+                overrides TEXT NOT NULL DEFAULT '{}',
+                feature_flags TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
+        // Generic expiring share links (P10/P11): token → resource.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS share_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token TEXT NOT NULL UNIQUE,
+                resource_type TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                created_by INTEGER,
+                expires_at TEXT,
+                max_uses INTEGER,
+                uses INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS payment_settings (
@@ -9261,6 +9357,313 @@ final class ContentStore
 
             return ['status' => $status, 'results' => $results];
         });
+    }
+
+    // ------------------------------------------------------------------
+    // Privacy vault + share links (P10)
+    // ------------------------------------------------------------------
+
+    public function createVaultItem(int $ownerId, string $kind, ?string $label, string $encryptedFields, ?int $retentionDays): int
+    {
+        $expires = $retentionDays !== null && $retentionDays > 0
+            ? gmdate('Y-m-d H:i:s', time() + $retentionDays * 86400)
+            : null;
+        $this->db->prepare(
+            'INSERT INTO vault_items (owner_id, kind, label, fields, retention_days, expires_at)
+             VALUES (:o, :k, :l, :f, :r, :e)'
+        )->execute(['o' => $ownerId, 'k' => $kind, 'l' => $label, 'f' => $encryptedFields, 'r' => $retentionDays, 'e' => $expires]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** Metadata only — fields stay encrypted. */
+    /** @return list<array<string, mixed>> */
+    public function vaultItems(int $ownerId, ?string $kind = null): array
+    {
+        $sql = "SELECT id, owner_id, kind, label, retention_days, expires_at, status, created_at, updated_at FROM vault_items
+                WHERE owner_id = :o AND status = 'active'";
+        $params = ['o' => $ownerId];
+        if ($kind !== null) {
+            $sql .= ' AND kind = :k';
+            $params['k'] = $kind;
+        }
+        $sql .= ' ORDER BY id DESC LIMIT 500';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null raw row incl. encrypted fields */
+    public function findVaultItem(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM vault_items WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function updateVaultItemFields(int $id, string $encryptedFields): void
+    {
+        $this->db->prepare("UPDATE vault_items SET fields = :f, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['f' => $encryptedFields, 'id' => $id]);
+    }
+
+    public function setVaultItemStatus(int $id, string $status): void
+    {
+        $this->db->prepare('UPDATE vault_items SET status = :s, updated_at = datetime(\'now\') WHERE id = :id')
+            ->execute(['s' => $status, 'id' => $id]);
+    }
+
+    public function logVaultAccess(int $itemId, ?int $actorId, ?string $actorLabel, string $action): void
+    {
+        $this->db->prepare(
+            'INSERT INTO vault_access_log (item_id, actor_user_id, actor_label, action) VALUES (:i, :u, :l, :a)'
+        )->execute(['i' => $itemId, 'u' => $actorId, 'l' => $actorLabel, 'a' => $action]);
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function vaultAccessLog(int $itemId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM vault_access_log WHERE item_id = :i ORDER BY id DESC LIMIT 500');
+        $stmt->execute(['i' => $itemId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Hard-delete expired vault items. Returns count purged. */
+    public function purgeExpiredVaultItems(): int
+    {
+        $stmt = $this->db->prepare(
+            "DELETE FROM vault_items WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < datetime('now')"
+        );
+        $stmt->execute();
+
+        return $stmt->rowCount();
+    }
+
+    // --- Share links ------------------------------------------------------
+
+    public function createShareLink(string $resourceType, string $resourceId, ?int $createdBy, ?string $expiresAt, ?int $maxUses): string
+    {
+        $token = bin2hex(random_bytes(24));
+        $this->db->prepare(
+            'INSERT INTO share_links (token, resource_type, resource_id, created_by, expires_at, max_uses)
+             VALUES (:t, :rt, :rid, :cb, :e, :m)'
+        )->execute(['t' => $token, 'rt' => $resourceType, 'rid' => $resourceId, 'cb' => $createdBy, 'e' => $expiresAt, 'm' => $maxUses]);
+
+        return $token;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findShareLink(string $token): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM share_links WHERE token = :t');
+        $stmt->execute(['t' => $token]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function redeemShareLink(string $token): ?array
+    {
+        return $this->transaction(function () use ($token) {
+            $link = $this->findShareLink($token);
+            if ($link === null || (int) $link['revoked'] === 1) {
+                return null;
+            }
+            if ($link['expires_at'] !== null && strtotime((string) $link['expires_at']) <= time()) {
+                return null;
+            }
+            if ($link['max_uses'] !== null && (int) $link['uses'] >= (int) $link['max_uses']) {
+                return null;
+            }
+            $this->db->prepare('UPDATE share_links SET uses = uses + 1 WHERE id = :id')
+                ->execute(['id' => (int) $link['id']]);
+            $link['uses'] = (int) $link['uses'] + 1;
+
+            return $link;
+        });
+    }
+
+    public function revokeShareLink(int $id): void
+    {
+        $this->db->prepare('UPDATE share_links SET revoked = 1 WHERE id = :id')->execute(['id' => $id]);
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function shareLinksFor(string $resourceType, string $resourceId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM share_links WHERE resource_type = :rt AND resource_id = :rid ORDER BY id DESC');
+        $stmt->execute(['rt' => $resourceType, 'rid' => $resourceId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // Rich media + markers (P11)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function mediaAssets(?string $kind = null, bool $publishedOnly = true): array
+    {
+        $sql = 'SELECT * FROM media_assets WHERE 1=1';
+        $params = [];
+        if ($kind !== null) {
+            $sql .= ' AND kind = :kind';
+            $params['kind'] = $kind;
+        }
+        if ($publishedOnly) {
+            $sql .= " AND status = 'published'";
+        }
+        $sql .= ' ORDER BY id DESC LIMIT 500';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['owner_id'] = $r['owner_id'] !== null ? (int) $r['owner_id'] : null;
+            $r['meta'] = $r['meta'] !== null ? (json_decode((string) $r['meta'], true) ?: []) : [];
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findMediaAsset(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM media_assets WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['id'] = (int) $row['id'];
+        $row['meta'] = $row['meta'] !== null ? (json_decode((string) $row['meta'], true) ?: []) : [];
+
+        return $row;
+    }
+
+    public function createMediaAsset(array $input, ?int $ownerId): int
+    {
+        $this->db->prepare(
+            'INSERT INTO media_assets (owner_id, title, kind, path, mime, size_bytes, duration_sec, meta)
+             VALUES (:o, :t, :k, :p, :m, :s, :d, :meta)'
+        )->execute([
+            'o' => $ownerId, 't' => (string) ($input['title'] ?? 'Untitled'),
+            'k' => (string) ($input['kind'] ?? 'video'), 'p' => (string) $input['path'],
+            'm' => $input['mime'] ?? null, 's' => isset($input['size_bytes']) ? (int) $input['size_bytes'] : null,
+            'd' => isset($input['duration_sec']) ? (int) $input['duration_sec'] : null,
+            'meta' => isset($input['meta']) && is_array($input['meta']) ? json_encode($input['meta']) : null,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function mediaMarkers(int $mediaId, bool $includeResolved = true): array
+    {
+        $sql = 'SELECT * FROM media_markers WHERE media_id = :m'.($includeResolved ? '' : ' AND resolved = 0').' ORDER BY timestamp_sec, id';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['m' => $mediaId]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['id'] = (int) $r['id'];
+            $r['media_id'] = (int) $r['media_id'];
+            $r['timestamp_sec'] = (int) $r['timestamp_sec'];
+            $r['resolved'] = (bool) $r['resolved'];
+        }
+
+        return $rows;
+    }
+
+    public function createMediaMarker(int $mediaId, ?int $userId, int $timestampSec, string $body): int
+    {
+        $this->db->prepare(
+            'INSERT INTO media_markers (media_id, user_id, timestamp_sec, body) VALUES (:m, :u, :t, :b)'
+        )->execute(['m' => $mediaId, 'u' => $userId, 't' => $timestampSec, 'b' => $body]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findMediaMarker(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM media_markers WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function setMediaMarkerResolved(int $id, bool $resolved): void
+    {
+        $this->db->prepare("UPDATE media_markers SET resolved = :r, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['r' => $resolved ? 1 : 0, 'id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-tenants (P12)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function tenants(?string $status = null): array
+    {
+        $sql = 'SELECT * FROM tenants'.($status !== null ? ' WHERE status = :s' : '').' ORDER BY slug';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($status !== null ? ['s' => $status] : []);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['overrides'] = json_decode((string) $r['overrides'], true) ?: [];
+            $r['feature_flags'] = $r['feature_flags'] !== null ? (json_decode((string) $r['feature_flags'], true) ?: []) : [];
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findTenant(string $slug): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM tenants WHERE slug = :s');
+        $stmt->execute(['s' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['overrides'] = json_decode((string) $row['overrides'], true) ?: [];
+        $row['feature_flags'] = $row['feature_flags'] !== null ? (json_decode((string) $row['feature_flags'], true) ?: []) : [];
+
+        return $row;
+    }
+
+    public function upsertTenant(string $slug, string $name, string $baseDomain, array $overrides, ?array $featureFlags, ?int $createdBy): int
+    {
+        $existing = $this->findTenant($slug);
+        if ($existing !== null) {
+            $this->db->prepare(
+                "UPDATE tenants SET name=:n, base_domain=:b, overrides=:o, feature_flags=:f, updated_at=datetime('now') WHERE slug=:s"
+            )->execute([
+                'n' => $name, 'b' => $baseDomain, 'o' => json_encode($overrides),
+                'f' => $featureFlags !== null ? json_encode($featureFlags) : null, 's' => $slug,
+            ]);
+
+            return (int) $existing['id'];
+        }
+        $this->db->prepare(
+            'INSERT INTO tenants (slug, name, base_domain, overrides, feature_flags, created_by) VALUES (:s, :n, :b, :o, :f, :cb)'
+        )->execute([
+            's' => $slug, 'n' => $name, 'b' => $baseDomain, 'o' => json_encode($overrides),
+            'f' => $featureFlags !== null ? json_encode($featureFlags) : null, 'cb' => $createdBy,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function setTenantStatus(string $slug, string $status): void
+    {
+        $this->db->prepare("UPDATE tenants SET status = :s, updated_at = datetime('now') WHERE slug = :slug")
+            ->execute(['s' => $status, 'slug' => $slug]);
     }
 
     /** @param array<string, mixed> $item */

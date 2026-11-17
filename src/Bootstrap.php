@@ -17,6 +17,7 @@ use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GovernanceApi;
+use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
@@ -27,7 +28,9 @@ use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
 use Trellis\Node\Api\TemplatesApi;
+use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
+use Trellis\Node\Api\VaultApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Api\WorkflowsApi;
 use Trellis\Node\Assets\AssetServer;
@@ -111,6 +114,12 @@ final class Bootstrap
 
     public GovernanceApi $governance;
 
+    public VaultApi $vault;
+
+    public MediaApi $media;
+
+    public TenancyApi $tenancy;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -126,10 +135,11 @@ final class Bootstrap
         $this->gossip = new GossipClient($this->config, $http, $this->logger);
         $this->control = new ControlClient($this->config, $http, $this->logger);
         $this->sites = new SiteConfigStore($this->config);
+        $encryptor = FieldEncryptor::fromEnv();
         $this->content = new ContentStore(
             $this->config->contentDbPath
                 ?? rtrim($this->config->storagePath, '/').'/content.sqlite',
-            FieldEncryptor::fromEnv(),
+            $encryptor,
             (int) (getenv('TRELLIS_RECORD_RETENTION_YEARS') ?: 10)
         );
         $this->auth = new ApiAuth($this->content, $this->config->adminToken);
@@ -157,6 +167,9 @@ final class Bootstrap
         $this->claims = new ClaimsApi($this->content, $realtime);
         $this->storefront = new StorefrontApi($this->content, $realtime);
         $this->governance = new GovernanceApi($this->content, $realtime);
+        $this->vault = new VaultApi($this->content, $encryptor);
+        $this->media = new MediaApi($this->content);
+        $this->tenancy = new TenancyApi($this->content, $this->sites);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -191,6 +204,9 @@ final class Bootstrap
             $this->claims,
             $this->storefront,
             $this->governance,
+            $this->vault,
+            $this->media,
+            $this->tenancy,
         );
     }
 }

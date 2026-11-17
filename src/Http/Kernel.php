@@ -14,6 +14,7 @@ use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GovernanceApi;
+use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
@@ -24,7 +25,9 @@ use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
 use Trellis\Node\Api\TemplatesApi;
+use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
+use Trellis\Node\Api\VaultApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Api\WorkflowsApi;
 use Trellis\Node\Assets\AssetServer;
@@ -79,6 +82,9 @@ final class Kernel
         private readonly ?ClaimsApi $claims = null,
         private readonly ?StorefrontApi $storefront = null,
         private readonly ?GovernanceApi $governance = null,
+        private readonly ?VaultApi $vault = null,
+        private readonly ?MediaApi $media = null,
+        private readonly ?TenancyApi $tenancy = null,
     ) {}
 
     /**
@@ -630,6 +636,39 @@ final class Kernel
         if ($this->governance !== null && str_starts_with($path, '/api/governance')) {
             $input = json_decode($rawBody, true);
             $result = $this->governance->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Rich media + markers: /api/media/*
+        if ($this->media !== null && str_starts_with($path, '/api/media')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->media->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Sub-tenancy: /api/tenants/*
+        if ($this->tenancy !== null && str_starts_with($path, '/api/tenants')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->tenancy->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Privacy vault + share links: /api/vault/*
+        if ($this->vault !== null && str_starts_with($path, '/api/vault')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->vault->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );
