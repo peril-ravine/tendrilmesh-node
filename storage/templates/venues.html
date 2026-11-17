@@ -1,0 +1,47 @@
+<input type="search" data-set="q" data-refresh
+  placeholder="Search venues…"
+  style="width:100%;margin-bottom:8px;padding:5px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.8rem;">
+
+<details data-form style="margin-bottom:10px;">
+  <summary style="cursor:pointer;font-size:0.85rem;">+ New venue</summary>
+  <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+    <input name="name" type="text" placeholder="Name *" class="venues-input">
+    <input name="location" type="text" placeholder="Location (city, region)">
+    <input name="address" type="text" placeholder="Address">
+    <input name="notes" type="text" placeholder="Notes">
+    <input type="hidden" name="status" value="active">
+    <div>
+      <button type="button" class="trellis-btn trellis-btn-sm"
+        data-post="/admin/venues" data-collect>Create venue</button>
+    </div>
+  </div>
+</details>
+
+{{#each venues.data}}
+<div class="venues-row" style="margin-bottom:8px;">
+  <div style="display:flex;align-items:center;gap:8px;">
+    <strong>{{name}}</strong>
+    <span class="venues-status-tag" style="font-size:0.7rem;opacity:0.7;">{{status}}</span>
+  </div>
+  <div class="venues-row-meta" style="font-size:0.78rem;opacity:0.75;">
+    {{location}}{{#if location}}{{#if address}} · {{/if}}{{/if}}{{address}}
+  </div>
+  <div style="display:flex;gap:6px;margin-top:4px;">
+    {{#ifeq status active}}
+    <button type="button" class="trellis-btn trellis-btn-sm"
+      data-method="PUT" data-post="/admin/venues/{{id}}"
+      data-body='{"status":"archived"}'>Archive</button>
+    {{/ifeq}}
+    {{#ifeq status archived}}
+    <button type="button" class="trellis-btn trellis-btn-sm"
+      data-method="PUT" data-post="/admin/venues/{{id}}"
+      data-body='{"status":"active"}'>Restore</button>
+    {{/ifeq}}
+    <button type="button" class="trellis-btn trellis-btn-sm venues-delete"
+      data-method="DELETE" data-post="/admin/venues/{{id}}"
+      data-confirm="Delete this venue?">Delete</button>
+  </div>
+</div>
+{{else}}
+<p class="venues-empty" style="opacity:0.7;">No venues yet.</p>
+{{/each}}
