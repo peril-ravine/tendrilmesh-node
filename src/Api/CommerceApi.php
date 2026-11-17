@@ -171,9 +171,11 @@ final class CommerceApi
         }
 
         return match (true) {
-            $method === 'GET' && $path === '/api/admin/merch-sales' => $this->ok($this->store->merchSalesPage($query)),
+            // Admin lists return normalized public rows (decoded JSON,
+            // bools, display labels) — templates can't do either.
+            $method === 'GET' && $path === '/api/admin/merch-sales' => $this->merchSalesAdmin($query),
             $method === 'PUT' && preg_match('#^/api/admin/merch-sales/(\d+)$#', $path, $m) === 1 => $this->updateSale((int) $m[1], $input),
-            $method === 'GET' && $path === '/api/admin/donations' => $this->ok($this->store->donationsPage($query)),
+            $method === 'GET' && $path === '/api/admin/donations' => $this->donationsAdmin($query),
             $method === 'PUT' && preg_match('#^/api/admin/donations/(\d+)$#', $path, $m) === 1 => $this->updateDonation((int) $m[1], $input),
             $method === 'GET' && $path === '/api/admin/payment-settings' => $this->ok(['data' => array_map(
                 fn (array $s) => $this->publicSetting($s, includeInactive: true),
@@ -244,6 +246,28 @@ final class CommerceApi
         return null;
     }
 
+    /** @param array<string, mixed> $query */
+    private function merchSalesAdmin(array $query): array
+    {
+        $page = $this->store->merchSalesPage($query);
+
+        return $this->ok([
+            'data' => array_map($this->publicSale(...), $page['data']),
+            'total' => $page['total'],
+        ]);
+    }
+
+    /** @param array<string, mixed> $query */
+    private function donationsAdmin(array $query): array
+    {
+        $page = $this->store->donationsPage($query);
+
+        return $this->ok([
+            'data' => array_map($this->publicDonation(...), $page['data']),
+            'total' => $page['total'],
+        ]);
+    }
+
     /** @param array<string, mixed> $input */
     private function updateSale(int $id, array $input): array
     {
@@ -284,6 +308,11 @@ final class CommerceApi
         $platform = trim((string) ($input['platform'] ?? ''));
         if ($platform === '') {
             return $this->error('platform is required', 422);
+        }
+        // Collected form bodies are flat — accept checkout_url/url at the
+        // top level and fold them into config.checkout_url.
+        if (! isset($input['config']) && (isset($input['checkout_url']) || isset($input['url']))) {
+            $input['config'] = ['checkout_url' => $input['checkout_url'] ?? $input['url']];
         }
         $setting = $this->store->upsertPaymentSetting($input);
 
@@ -330,6 +359,8 @@ final class CommerceApi
             'fulfillment_status' => $s['fulfillment_status'],
             'shipping_tracking' => $s['shipping_tracking'],
             'sale_date' => $s['sale_date'],
+            // Display-ready money for templates — WASM has no formatter.
+            'total_label' => '$'.number_format((float) $s['total'], 2),
         ];
     }
 
@@ -347,6 +378,7 @@ final class CommerceApi
             'acknowledged' => (bool) $d['acknowledged'],
             'acknowledged_at' => $d['acknowledged_at'],
             'donation_date' => $d['donation_date'],
+            'amount_label' => '$'.number_format((float) $d['amount'], 2),
         ];
     }
 }

@@ -1,0 +1,83 @@
+<div data-tab="orders" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Orders</div>
+<div data-tab="donations" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Donations</div>
+<div data-tab="settings" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Payment links</div>
+
+<div data-tab-pane="orders" style="display:none;">
+  <select data-set="sale_status" data-refresh
+    style="margin-bottom:8px;padding:5px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.8rem;">
+    <option value="">All statuses</option>
+    <option value="pending">pending</option>
+    <option value="paid">paid</option>
+    <option value="fulfilled">fulfilled</option>
+    <option value="refunded">refunded</option>
+  </select>
+  {{#each sales.data}}
+  <div class="commerce-admin-row" data-form style="padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+    <div style="display:flex;justify-content:space-between;">
+      <strong style="font-size:0.85rem;">{{merch_slug}} ×{{quantity}}</strong>
+      <span style="font-size:0.85rem;">{{total_label}}</span>
+    </div>
+    <div style="font-size:0.72rem;opacity:0.65;">
+      {{#if customer_info.name}}{{customer_info.name}}{{else}}Customer{{/if}}{{#if customer_info.email}} &lt;{{customer_info.email}}&gt;{{/if}}
+      · {{status}} · {{fulfillment_status}}{{#if sale_date}} · {{sale_date}}{{/if}}
+    </div>
+    <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
+      <select name="status" style="padding:3px 6px;font-size:0.8rem;">
+        <option value="pending"{{#ifeq status pending}} selected{{/ifeq}}>pending</option>
+        <option value="paid"{{#ifeq status paid}} selected{{/ifeq}}>paid</option>
+        <option value="refunded"{{#ifeq status refunded}} selected{{/ifeq}}>refunded</option>
+        <option value="cancelled"{{#ifeq status cancelled}} selected{{/ifeq}}>cancelled</option>
+      </select>
+      <select name="fulfillment_status" style="padding:3px 6px;font-size:0.8rem;">
+        <option value="unfulfilled"{{#ifeq fulfillment_status unfulfilled}} selected{{/ifeq}}>unfulfilled</option>
+        <option value="fulfilled"{{#ifeq fulfillment_status fulfilled}} selected{{/ifeq}}>fulfilled</option>
+        <option value="shipped"{{#ifeq fulfillment_status shipped}} selected{{/ifeq}}>shipped</option>
+      </select>
+      <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+        data-method="PUT" data-post="/admin/merch-sales/{{id}}">Save</button>
+    </div>
+  </div>
+  {{else}}<p style="opacity:0.7;font-size:0.85rem;">No merch orders yet.</p>{{/each}}
+</div>
+
+<div data-tab-pane="donations" style="display:none;">
+  {{#each donations.data}}
+  <div class="commerce-admin-row" style="padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+    <div style="display:flex;justify-content:space-between;">
+      <strong style="font-size:0.85rem;">{{amount_label}}</strong>
+      <span style="font-size:0.8rem;opacity:0.8;">{{#if acknowledged}}acknowledged{{else}}new{{/if}}</span>
+    </div>
+    <div style="font-size:0.72rem;opacity:0.65;">
+      {{#if donor_info.name}}{{donor_info.name}}{{else}}Anonymous{{/if}}
+      · {{payment_method}} · {{status}}{{#if message}} — {{message}}{{/if}}
+    </div>
+    {{#if acknowledged}}{{else}}
+    <button type="button" class="trellis-btn trellis-btn-sm" style="margin-top:4px;"
+      data-method="PUT" data-post="/admin/donations/{{id}}"
+      data-body='{"acknowledge":true}'>Acknowledge</button>
+    {{/if}}
+  </div>
+  {{else}}<p style="opacity:0.7;font-size:0.85rem;">No donations yet.</p>{{/each}}
+</div>
+
+<div data-tab-pane="settings" style="display:none;">
+  <p style="font-size:0.78rem;opacity:0.65;margin:0 0 10px;">
+    Checkout links used for donations and products without their own URL.
+  </p>
+  {{#each settings.data}}
+  <div class="commerce-admin-row" data-form style="padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+    <input type="hidden" name="platform" value="{{platform}}">
+    <strong style="font-size:0.85rem;">{{platform}}</strong>
+    <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
+      <input type="text" name="checkout_url" placeholder="https://… checkout URL"
+        value="{{config.checkout_url}}"
+        style="flex:1;padding:5px 8px;font-size:0.8rem;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;">
+      <label style="font-size:0.78rem;display:flex;gap:4px;align-items:center;white-space:nowrap;">
+        <input type="checkbox" name="is_active"{{#if is_active}} checked{{/if}}> active
+      </label>
+      <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+        data-method="PUT" data-post="/admin/payment-settings">Save</button>
+    </div>
+  </div>
+  {{else}}<p style="opacity:0.7;font-size:0.85rem;">No payment settings configured.</p>{{/each}}
+</div>
