@@ -1,0 +1,69 @@
+<div style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+    <span class="trellis-widget-title">🌐 Traffic Analytics</span>
+    <select name="days" data-set="days" data-refresh style="font-size:0.8rem;padding:2px 4px;">
+      <option value="7">Last 7 days</option>
+      <option value="30">Last 30 days</option>
+      <option value="90">Last 90 days</option>
+    </select>
+  </div>
+
+  <div data-tab="overview" class="trellis-btn trellis-btn-sm tab-button active" style="align-self:flex-start;margin-bottom:6px;">Overview</div>
+  <div data-tab="pages" class="trellis-btn trellis-btn-sm tab-button" style="align-self:flex-start;margin-bottom:6px;">Top Pages</div>
+  <div data-tab="referrers" class="trellis-btn trellis-btn-sm tab-button" style="align-self:flex-start;margin-bottom:6px;">Referrers</div>
+
+  <div data-tab-pane="overview" style="flex:1;overflow-y:auto;">
+    <div style="display:flex;gap:16px;margin-bottom:16px;flex-wrap:wrap;">
+      <div style="flex:1;min-width:120px;padding:12px;border:1px solid rgba(74,246,38,0.3);border-radius:4px;">
+        <div style="font-size:1.5rem;font-weight:bold;">{{summary.pageviews}}</div>
+        <div style="font-size:0.8rem;opacity:0.7;">Pageviews</div>
+      </div>
+      <div style="flex:1;min-width:120px;padding:12px;border:1px solid rgba(74,246,38,0.3);border-radius:4px;">
+        <div style="font-size:1.5rem;font-weight:bold;">{{summary.unique_sessions}}</div>
+        <div style="font-size:0.8rem;opacity:0.7;">Unique sessions</div>
+      </div>
+    </div>
+    {{#if summary.top_pages}}
+    <table class="data-table" style="width:100%;font-size:0.85rem;">
+      <thead><tr><th style="text-align:left;padding:4px 8px;">Page</th><th style="text-align:left;padding:4px 8px;">Views</th></tr></thead>
+      <tbody>
+      {{#each summary.top_pages}}
+      <tr><td style="padding:4px 8px;">{{page_slug}}</td><td style="padding:4px 8px;">{{views}}</td></tr>
+      {{/each}}
+      </tbody>
+    </table>
+    {{else}}
+    <p style="opacity:0.7;">No pageviews recorded in this window yet.</p>
+    {{/if}}
+  </div>
+
+  <div data-tab-pane="pages" style="flex:1;overflow-y:auto;display:none;">
+    {{#if pages.pages}}
+    <table class="data-table" style="width:100%;font-size:0.85rem;">
+      <thead><tr><th style="text-align:left;padding:4px 8px;">Page</th><th style="text-align:left;padding:4px 8px;">Views</th></tr></thead>
+      <tbody>
+      {{#each pages.pages}}
+      <tr><td style="padding:4px 8px;">{{page_slug}}</td><td style="padding:4px 8px;">{{views}}</td></tr>
+      {{/each}}
+      </tbody>
+    </table>
+    {{else}}
+    <p style="opacity:0.7;">No page data in this window.</p>
+    {{/if}}
+  </div>
+
+  <div data-tab-pane="referrers" style="flex:1;overflow-y:auto;display:none;">
+    {{#if referrers.referrers}}
+    <table class="data-table" style="width:100%;font-size:0.85rem;">
+      <thead><tr><th style="text-align:left;padding:4px 8px;">Referrer</th><th style="text-align:left;padding:4px 8px;">Count</th></tr></thead>
+      <tbody>
+      {{#each referrers.referrers}}
+      <tr><td style="padding:4px 8px;">{{#if referrer}}{{referrer}}{{else}}(direct){{/if}}</td><td style="padding:4px 8px;">{{count}}</td></tr>
+      {{/each}}
+      </tbody>
+    </table>
+    {{else}}
+    <p style="opacity:0.7;">No referrer data in this window.</p>
+    {{/if}}
+  </div>
+</div>
