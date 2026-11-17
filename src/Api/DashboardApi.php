@@ -73,6 +73,11 @@ final class DashboardApi
         }
         $user['avatar_url'] = $user['avatar_path'] ?? null;
         unset($user['avatar_path']);
+        $user['permissions'] = $this->store->userPermissions((int) $userId);
+        $user['badges'] = array_map(
+            fn (array $b) => $b['badge'],
+            $this->store->badgesForUser((int) $userId)
+        );
 
         return $this->ok($user);
     }
@@ -367,8 +372,9 @@ final class DashboardApi
             return $this->error('User not found.', 404);
         }
 
-        // Role-derived permissions; per-user overrides land here later
-        return $this->ok(['permissions' => [$user['role']]]);
+        return $this->ok([
+            'permissions' => array_merge([$user['role']], $this->store->userPermissions($id)),
+        ]);
     }
 
     /** @param array<string, mixed> $input @return array{status: int, body: array<string, mixed>} */
@@ -394,7 +400,75 @@ final class DashboardApi
             return $this->error('permissions must be an array of strings.', 422);
         }
 
+        $permissions = array_values(array_unique(array_map(
+            fn ($p) => trim((string) $p), $permissions
+        )));
+        $this->store->setUserPermissions($id, $permissions, $actor['user_id'] ?? null);
+
         return $this->ok(['permissions' => $permissions]);
+    }
+
+    /**
+     * Badge grants for a user. GET lists active badges; PUT replaces
+     * the badge set — input may be {"badges": ["laser_cutter_101"]} or
+     * {"badge": "x", "expires_at": "2027-01-01"} to grant one.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function userBadges(array $actor, int $id, ?array $input = null): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        if ($this->store->findUser($id) === null) {
+            return $this->error('User not found.', 404);
+        }
+
+        if ($input === null) {
+            return $this->ok(['badges' => $this->store->badgesForUser($id, false)]);
+        }
+
+        $badges = $input['badges'] ?? null;
+        if (is_array($badges)) {
+            // Replace set: revoke all then grant listed.
+            foreach ($this->store->badgesForUser($id, false) as $existing) {
+                $this->store->revokeBadge($id, (string) $existing['badge']);
+            }
+            $expiresAt = isset($input['expires_at']) ? (string) $input['expires_at'] : null;
+            foreach ($badges as $badge) {
+                $badge = trim((string) $badge);
+                if ($badge !== '') {
+                    $this->store->grantBadge($id, $badge, $actor['user_id'] ?? null, $expiresAt);
+                }
+            }
+
+            return $this->ok(['badges' => $this->store->badgesForUser($id, false)]);
+        }
+
+        $badge = trim((string) ($input['badge'] ?? ''));
+        if ($badge === '') {
+            return $this->error('badge is required.', 422);
+        }
+        $expiresAt = isset($input['expires_at']) ? (string) $input['expires_at'] : null;
+        $this->store->grantBadge($id, $badge, $actor['user_id'] ?? null, $expiresAt);
+
+        return $this->ok(['badges' => $this->store->badgesForUser($id, false)]);
+    }
+
+    /** Revoke one badge: DELETE /api/users/{id}/badges with {"badge": "x"}. */
+    public function revokeUserBadge(array $actor, int $id, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $badge = trim((string) ($input['badge'] ?? ''));
+        if ($badge === '') {
+            return $this->error('badge is required.', 422);
+        }
+        $removed = $this->store->revokeBadge($id, $badge);
+
+        return $this->ok(['removed' => $removed, 'badges' => $this->store->badgesForUser($id, false)]);
     }
 
     /** @return array{status: int, body: array<string, mixed>} */

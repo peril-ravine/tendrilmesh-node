@@ -1068,6 +1068,8 @@ final class Kernel
         $result = match (true) {
             $method === 'POST' && $action === 'register' => $this->authService->register($input),
             $method === 'POST' && $action === 'login' => $this->authService->login($input),
+            $method === 'POST' && $action === 'magic-link' => $this->authService->magicLink($input),
+            $method === 'POST' && $action === 'magic-login' => $this->authService->magicLogin($input),
             $method === 'POST' && $action === 'refresh' => $this->authService->refresh(
                 $this->bearerToken($authorization) ?? ''
             ),
@@ -1158,7 +1160,7 @@ final class Kernel
         string $rest,
         array $input,
     ): array {
-        if (preg_match('#^/(\d+)(?:/(role|permissions))?$#', $rest, $m) !== 1) {
+        if (preg_match('#^/(\d+)(?:/(role|permissions|badges))?$#', $rest, $m) !== 1) {
             return ['status' => 404, 'body' => ['error' => 'Not found']];
         }
         $id = (int) $m[1];
@@ -1168,6 +1170,9 @@ final class Kernel
             $method === 'GET' && $sub === 'permissions' => $d->userPermissions($actor, $id),
             $method === 'PUT' && $sub === 'role' => $d->setUserRole($actor, $id, $input),
             $method === 'PUT' && $sub === 'permissions' => $d->setUserPermissions($actor, $id, $input),
+            $method === 'GET' && $sub === 'badges' => $d->userBadges($actor, $id),
+            $method === 'PUT' && $sub === 'badges' => $d->userBadges($actor, $id, $input),
+            $method === 'DELETE' && $sub === 'badges' => $d->revokeUserBadge($actor, $id, $input),
             $method === 'PUT' && $sub === '' => $d->updateUser($actor, $id, $input),
             $method === 'DELETE' && $sub === '' => $d->deleteUser($actor, $id),
             default => ['status' => 405, 'body' => ['error' => 'Method not allowed']],

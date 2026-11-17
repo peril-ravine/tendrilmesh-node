@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Auth;
 
-use PDO;
 use Trellis\Node\Content\ContentStore;
 
 /**
@@ -50,6 +49,67 @@ final class AuthService
         $user = $this->store->findUser($userId);
 
         return $this->tokenResponse($user, 201);
+    }
+
+    /**
+     * Magic-link guest access: issue a single-use login token for an
+     * email, creating a passwordless account on first sight. There is
+     * no mailer on nodes, so the token is returned in the response —
+     * clients POST it to /api/auth/magic-login to complete sign-in.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function magicLink(array $input): array
+    {
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return $this->error('A valid email is required.');
+        }
+
+        $user = $this->store->findUserByEmailFull($email);
+        if ($user === null) {
+            $local = strstr($email, '@', true);
+            $this->store->createUser(
+                $local !== false && $local !== '' ? ucfirst($local) : 'Guest',
+                $email,
+                '!magic!',
+                'user'
+            );
+            $user = $this->store->findUserByEmailFull($email);
+        }
+        if ($user === null) {
+            return $this->error('Could not create account.', 500);
+        }
+
+        $token = $this->store->issueTokenForUser((int) $user['id'], 'magic-link', 'magic_link', 900);
+
+        return [
+            'status' => 200,
+            'body' => ['sent' => true, 'token' => $token, 'expires_in' => 900],
+        ];
+    }
+
+    /**
+     * Redeem a magic-link token for a full access+refresh session.
+     * Tokens are single-use and expire after 15 minutes.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function magicLogin(array $input): array
+    {
+        $token = trim((string) ($input['token'] ?? ''));
+        if ($token === '') {
+            return $this->error('token is required.');
+        }
+
+        $userId = $this->store->consumeMagicToken($token);
+        if ($userId === null) {
+            return $this->error('Invalid or expired magic link.', 401);
+        }
+
+        return $this->tokenResponse($this->store->findUser($userId));
     }
 
     /**

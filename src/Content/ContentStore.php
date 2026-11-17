@@ -226,6 +226,31 @@ final class ContentStore
         if (! in_array('preferences', $userColumns, true)) {
             $this->db->exec('ALTER TABLE users ADD COLUMN preferences TEXT');
         }
+        if (! in_array('parent_id', $userColumns, true)) {
+            $this->db->exec('ALTER TABLE users ADD COLUMN parent_id INTEGER');
+        }
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS user_permissions (
+                user_id INTEGER NOT NULL,
+                permission TEXT NOT NULL,
+                granted_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (user_id, permission)
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS user_badges (
+                user_id INTEGER NOT NULL,
+                badge TEXT NOT NULL,
+                granted_by INTEGER,
+                expires_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (user_id, badge)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_user_badges_badge ON user_badges (badge)');
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS reputation_history (
@@ -1423,6 +1448,28 @@ final class ContentStore
     }
 
     /**
+     * Consume a single-use magic-link token: returns the bound user id
+     * and deletes the token, or null when invalid/expired.
+     */
+    public function consumeMagicToken(string $token): ?int
+    {
+        $stmt = $this->db->prepare(
+            "SELECT id, user_id FROM api_tokens
+             WHERE token_hash = :hash AND kind = 'magic_link'
+               AND (expires_at IS NULL OR expires_at > datetime('now'))"
+        );
+        $stmt->execute(['hash' => hash('sha256', $token)]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($row === false || $row['user_id'] === null) {
+            return null;
+        }
+        $this->db->prepare('DELETE FROM api_tokens WHERE id = :id')->execute(['id' => $row['id']]);
+
+        return (int) $row['user_id'];
+    }
+
+    /**
      * Exchange a valid refresh token for a new access+refresh pair.
      * The used refresh token is revoked (rotation).
      *
@@ -1528,7 +1575,7 @@ final class ContentStore
     public function findUser(int $id): ?array
     {
         $stmt = $this->db->prepare(
-            'SELECT id, name, email, role, avatar_path, bio, reputation_score, last_activity, preferences, created_at, updated_at FROM users WHERE id = :id'
+            'SELECT id, name, email, role, avatar_path, bio, reputation_score, last_activity, preferences, parent_id, created_at, updated_at FROM users WHERE id = :id'
         );
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -1664,10 +1711,126 @@ final class ContentStore
             ->execute(['role' => $role, 'id' => $id]);
     }
 
+    // ------------------------------------------------------------------
+    // Granular permissions, badges, and sub-accounts (H.3 primitive 1)
+    // ------------------------------------------------------------------
+
+    /**
+     * Replace a user's explicit permission grants. The role still
+     * applies on top — permissions are additive capability flags
+     * (e.g. 'vendor', 'strata_council', 'buyer_approver').
+     *
+     * @param  array<int, string>  $permissions
+     */
+    public function setUserPermissions(int $userId, array $permissions, ?int $grantedBy = null): void
+    {
+        $this->db->prepare('DELETE FROM user_permissions WHERE user_id = :id')->execute(['id' => $userId]);
+        $stmt = $this->db->prepare(
+            'INSERT OR IGNORE INTO user_permissions (user_id, permission, granted_by) VALUES (:uid, :perm, :by)'
+        );
+        foreach ($permissions as $permission) {
+            $permission = trim((string) $permission);
+            if ($permission !== '') {
+                $stmt->execute(['uid' => $userId, 'perm' => $permission, 'by' => $grantedBy]);
+            }
+        }
+    }
+
+    /** @return array<int, string> */
+    public function userPermissions(int $userId): array
+    {
+        $stmt = $this->db->prepare('SELECT permission FROM user_permissions WHERE user_id = :id ORDER BY permission');
+        $stmt->execute(['id' => $userId]);
+
+        return array_map('strval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    public function grantBadge(int $userId, string $badge, ?int $grantedBy = null, ?string $expiresAt = null): void
+    {
+        $this->db->prepare(
+            'INSERT INTO user_badges (user_id, badge, granted_by, expires_at) VALUES (:uid, :badge, :by, :exp)
+             ON CONFLICT (user_id, badge) DO UPDATE SET granted_by = :by2, expires_at = :exp2'
+        )->execute([
+            'uid' => $userId, 'badge' => $badge, 'by' => $grantedBy, 'exp' => $expiresAt,
+            'by2' => $grantedBy, 'exp2' => $expiresAt,
+        ]);
+    }
+
+    public function revokeBadge(int $userId, string $badge): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM user_badges WHERE user_id = :uid AND badge = :badge');
+        $stmt->execute(['uid' => $userId, 'badge' => $badge]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Active (unexpired) badges for a user — the `has_badge` primitive.
+     *
+     * @return array<int, array{badge: string, granted_by: int|null, expires_at: string|null, created_at: string}>
+     */
+    public function badgesForUser(int $userId, bool $activeOnly = true): array
+    {
+        $sql = 'SELECT badge, granted_by, expires_at, created_at FROM user_badges WHERE user_id = :id';
+        if ($activeOnly) {
+            $sql .= " AND (expires_at IS NULL OR expires_at > datetime('now'))";
+        }
+        $sql .= ' ORDER BY badge';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['id' => $userId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** `has_badge` — true when the user holds an unexpired badge. */
+    public function hasBadge(int $userId, string $badge): bool
+    {
+        $stmt = $this->db->prepare(
+            "SELECT 1 FROM user_badges WHERE user_id = :uid AND badge = :badge
+             AND (expires_at IS NULL OR expires_at > datetime('now')) LIMIT 1"
+        );
+        $stmt->execute(['uid' => $userId, 'badge' => $badge]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** `has_any_badge` — true when the user holds any of the given badges. */
+    public function hasAnyBadge(int $userId, array $badges): bool
+    {
+        foreach ($badges as $badge) {
+            if ($this->hasBadge($userId, (string) $badge)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Link a sub-account to its parent (parent-child tenancy). */
+    public function setUserParent(int $userId, ?int $parentId): void
+    {
+        $this->db->prepare("UPDATE users SET parent_id = :pid, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['pid' => $parentId, 'id' => $userId]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function subAccounts(int $parentId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT id, name, email, role, created_at FROM users WHERE parent_id = :pid ORDER BY name'
+        );
+        $stmt->execute(['pid' => $parentId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
     public function deleteUser(int $id): bool
     {
         $this->db->prepare('DELETE FROM user_assets WHERE user_id = :id')->execute(['id' => $id]);
         $this->db->prepare('DELETE FROM api_tokens WHERE user_id = :id')->execute(['id' => $id]);
+        $this->db->prepare('DELETE FROM user_permissions WHERE user_id = :id')->execute(['id' => $id]);
+        $this->db->prepare('DELETE FROM user_badges WHERE user_id = :id')->execute(['id' => $id]);
+        $this->db->prepare('UPDATE users SET parent_id = NULL WHERE parent_id = :id')->execute(['id' => $id]);
         $stmt = $this->db->prepare('DELETE FROM users WHERE id = :id');
         $stmt->execute(['id' => $id]);
 

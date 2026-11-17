@@ -232,3 +232,143 @@ test('asset upload endpoint is wired and rejects missing file', function () {
     $anon = $kernel->handle('POST', '/api/assets/user', '', 'test.dev');
     expect($anon->status)->toBe(401);
 });
+
+test('granular permissions persist and merge with role', function () {
+    [$kernel] = dashboardKernel();
+    $admin = registerUser($kernel, 'root@test.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    $create = $kernel->handle('POST', '/api/users',
+        '{"name":"Vendor","email":"vendor@test.dev","password":"password123","role":"user"}',
+        'test.dev', [], null, $adminToken);
+    $vendorId = json_decode($create->body, true)['id'];
+
+    // Grant explicit permissions
+    $set = $kernel->handle('PUT', "/api/users/{$vendorId}/permissions",
+        '{"permissions":["vendor","buyer_approver"]}', 'test.dev', [], null, $adminToken);
+    expect($set->status)->toBe(200);
+
+    // GET returns role + grants
+    $perms = json_decode($kernel->handle('GET', "/api/users/{$vendorId}/permissions", '', 'test.dev',
+        [], null, $adminToken)->body, true);
+    expect($perms['permissions'])->toContain('user')
+        ->toContain('vendor')
+        ->toContain('buyer_approver');
+
+    // Replace (not append) on second PUT
+    $kernel->handle('PUT', "/api/users/{$vendorId}/permissions",
+        '{"permissions":"strata_council"}', 'test.dev', [], null, $adminToken);
+    $perms = json_decode($kernel->handle('GET', "/api/users/{$vendorId}/permissions", '', 'test.dev',
+        [], null, $adminToken)->body, true);
+    expect($perms['permissions'])->toContain('strata_council')
+        ->not->toContain('vendor');
+
+    // Non-admin cannot read or write permissions
+    $vendorReg = registerUser($kernel, 'vendor2@test.dev');
+    $vendorToken = 'Bearer '.$vendorReg['token'];
+    expect($kernel->handle('GET', "/api/users/{$vendorId}/permissions", '', 'test.dev',
+        [], null, $vendorToken)->status)->toBe(403)
+        ->and($kernel->handle('PUT', "/api/users/{$vendorId}/permissions",
+            '{"permissions":["admin"]}', 'test.dev', [], null, $vendorToken)->status)->toBe(403);
+});
+
+test('badges grant revoke expire and gate via hasBadge', function () {
+    [$kernel, $store] = dashboardKernel();
+    $admin = registerUser($kernel, 'root@test.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    $create = $kernel->handle('POST', '/api/users',
+        '{"name":"Maker","email":"maker@test.dev","password":"password123","role":"user"}',
+        'test.dev', [], null, $adminToken);
+    $makerId = json_decode($create->body, true)['id'];
+
+    // Grant a badge with expiry
+    $grant = $kernel->handle('PUT', "/api/users/{$makerId}/badges",
+        '{"badge":"laser_cutter_101","expires_at":"2099-01-01 00:00:00"}',
+        'test.dev', [], null, $adminToken);
+    expect($grant->status)->toBe(200);
+    expect($store->hasBadge($makerId, 'laser_cutter_101'))->toBeTrue();
+
+    // hasAnyBadge
+    expect($store->hasAnyBadge($makerId, ['woodshop', 'laser_cutter_101']))->toBeTrue()
+        ->and($store->hasAnyBadge($makerId, ['woodshop', 'metalshop']))->toBeFalse();
+
+    // Profile exposes badges for the holder
+    $makerReg = $kernel->handle('POST', '/api/auth/login',
+        '{"email":"maker@test.dev","password":"password123"}', 'test.dev');
+    $makerToken = 'Bearer '.json_decode($makerReg->body, true)['token'];
+    $profile = json_decode($kernel->handle('GET', '/api/profile', '', 'test.dev',
+        [], null, $makerToken)->body, true);
+    expect($profile['badges'])->toContain('laser_cutter_101');
+
+    // Expired badge does not count
+    $store->grantBadge($makerId, 'expired_cert', null, '2000-01-01 00:00:00');
+    expect($store->hasBadge($makerId, 'expired_cert'))->toBeFalse();
+
+    // Revoke removes it
+    $revoke = $kernel->handle('DELETE', "/api/users/{$makerId}/badges",
+        '{"badge":"laser_cutter_101"}', 'test.dev', [], null, $adminToken);
+    expect(json_decode($revoke->body, true)['removed'])->toBeTrue();
+    expect($store->hasBadge($makerId, 'laser_cutter_101'))->toBeFalse();
+
+    // Non-admin cannot manage badges
+    expect($kernel->handle('PUT', "/api/users/{$makerId}/badges",
+        '{"badge":"x"}', 'test.dev', [], null, $makerToken)->status)->toBe(403);
+});
+
+test('magic-link creates guest account and redeems single-use token', function () {
+    [$kernel, $store] = dashboardKernel();
+
+    // Request a magic link for a new email — guest account created
+    $req = $kernel->handle('POST', '/api/auth/magic-link',
+        '{"email":"guest@test.dev"}', 'test.dev');
+    $body = json_decode($req->body, true);
+    expect($req->status)->toBe(200)
+        ->and($body['token'])->toStartWith('tr_')
+        ->and($body['expires_in'])->toBe(900);
+    expect($store->findUserByEmail('guest@test.dev'))->not->toBeNull();
+
+    // Redeem for a full session
+    $login = $kernel->handle('POST', '/api/auth/magic-login',
+        json_encode(['token' => $body['token']]), 'test.dev');
+    $session = json_decode($login->body, true);
+    expect($login->status)->toBe(200)
+        ->and($session['token'])->toStartWith('tr_')
+        ->and($session['user']['email'])->toBe('guest@test.dev');
+
+    // Single-use: second redemption fails
+    $again = $kernel->handle('POST', '/api/auth/magic-login',
+        json_encode(['token' => $body['token']]), 'test.dev');
+    expect($again->status)->toBe(401);
+
+    // Session token works for /api/auth/me
+    $me = $kernel->handle('GET', '/api/auth/me', '', 'test.dev', [], null,
+        'Bearer '.$session['token']);
+    expect(json_decode($me->body, true)['email'])->toBe('guest@test.dev');
+
+    // Bad input rejected
+    expect($kernel->handle('POST', '/api/auth/magic-link',
+        '{"email":"not-an-email"}', 'test.dev')->status)->toBe(400);
+});
+
+test('sub-accounts link to parent and list correctly', function () {
+    [$kernel, $store] = dashboardKernel();
+    $admin = registerUser($kernel, 'root@test.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+    $adminId = $admin['user']['id'];
+
+    $create = $kernel->handle('POST', '/api/users',
+        '{"name":"Junior Buyer","email":"junior@test.dev","password":"password123","role":"user"}',
+        'test.dev', [], null, $adminToken);
+    $juniorId = json_decode($create->body, true)['id'];
+
+    $store->setUserParent($juniorId, $adminId);
+
+    expect($store->findUser($juniorId)['parent_id'])->toBe($adminId);
+    $subs = $store->subAccounts($adminId);
+    expect($subs)->toHaveCount(1)->and($subs[0]['email'])->toBe('junior@test.dev');
+
+    // Deleting the parent orphans (nulls) children rather than breaking FK
+    $store->deleteUser($adminId);
+    expect($store->findUser($juniorId)['parent_id'])->toBeNull();
+});
