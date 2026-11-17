@@ -1,0 +1,63 @@
+<div style="display:flex;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
+  <div class="content-item" style="flex:1;min-width:90px;text-align:center;">
+    <div style="font-size:1.4rem;font-weight:bold;">{{diag.summary.pass}}</div>
+    <div class="content-item-meta">Pass</div>
+  </div>
+  <div class="content-item" style="flex:1;min-width:90px;text-align:center;">
+    <div style="font-size:1.4rem;font-weight:bold;">{{diag.summary.warn}}</div>
+    <div class="content-item-meta">Warn</div>
+  </div>
+  <div class="content-item" style="flex:1;min-width:90px;text-align:center;">
+    <div style="font-size:1.4rem;font-weight:bold;">{{diag.summary.fail}}</div>
+    <div class="content-item-meta">Fail</div>
+  </div>
+</div>
+{{#if diag.ran_at}}
+<div class="content-item-meta" style="margin-bottom:8px;">Ran {{diag.ran_at}}{{#if diag.node}} · {{diag.node}}{{/if}}</div>
+{{/if}}
+
+<div class="diagnostics-section-label" style="margin:12px 0 6px;">SERVER CHECKS</div>
+{{#each diag.checks}}
+<div class="diagnostics-check diagnostics-{{status}}">
+  <span class="diagnostics-name">{{name}}</span>
+  <span class="diagnostics-detail">{{detail}}</span>
+</div>
+{{else}}
+<div class="content-item-meta">No check results — admin role required or checks unavailable.</div>
+{{/each}}
+
+<div class="diagnostics-section-label" style="margin:16px 0 6px;">WIDGET CHANNELS</div>
+<div data-probe-url="/profile" data-probe-label="Profile">…</div>
+<div data-probe-url="/page-config" data-probe-label="Page config">…</div>
+<div data-probe-url="/rendering-config" data-probe-label="Rendering config">…</div>
+<div data-probe-url="/stats" data-probe-label="Site stats">…</div>
+<div data-probe-url="/users" data-probe-label="User management">…</div>
+<div data-probe-url="/assets/user" data-probe-label="Media library">…</div>
+<div data-probe-url="/content/blog" data-probe-label="Blog">…</div>
+<div data-probe-url="/content/projects" data-probe-label="Projects">…</div>
+<div data-probe-url="/content/events" data-probe-label="Events">…</div>
+<div data-probe-url="/content/gallery" data-probe-label="Media gallery">…</div>
+<div data-probe-url="/content/merch" data-probe-label="Merch">…</div>
+<div data-probe-url="/content/statuses" data-probe-label="Statuses">…</div>
+<div data-probe-url="/content/songs" data-probe-label="Music library">…</div>
+<div data-probe-url="/content/venues" data-probe-label="Venues">…</div>
+<div data-probe-url="/content/timeline" data-probe-label="Timeline">…</div>
+<div data-probe-url="/admin/series" data-probe-label="Series">…</div>
+<div data-probe-url="/admin/comments" data-probe-label="Comments">…</div>
+<div data-probe-url="/admin/messages" data-probe-label="Messages">…</div>
+<div data-probe-url="/admin/fans" data-probe-label="Fans">…</div>
+<div data-probe-url="/admin/fan-groups" data-probe-label="Fan groups">…</div>
+<div data-probe-url="/admin/newsletter-subscribers" data-probe-label="Newsletter">…</div>
+<div data-probe-url="/admin/merch-sales" data-probe-label="Merch sales">…</div>
+<div data-probe-url="/admin/donations" data-probe-label="Donations">…</div>
+<div data-probe-url="/admin/payment-settings" data-probe-label="Payment settings">…</div>
+<div data-probe-url="/admin/website-requests" data-probe-label="Website requests">…</div>
+<div data-probe-url="/admin/site-config" data-probe-label="Site config">…</div>
+<div data-probe-url="/admin/analytics/summary" data-probe-label="Analytics">…</div>
+<div data-probe-url="/dashboard/logs" data-probe-label="Log viewer">…</div>
+<div data-probe-url="/support/tickets" data-probe-label="Support tickets">…</div>
+<div data-probe-url="/admin/nodes" data-probe-label="Node monitor">…</div>
+<div data-probe-url="/admin/nodes/metrics/summary" data-probe-label="Node metrics">…</div>
+<div data-probe-url="/reputation/token" data-probe-label="Reputation">…</div>
+<div data-probe-url="/digital-commons/resources" data-probe-label="Digital commons">…</div>
+<div data-probe-url="/admin/diagnostics" data-probe-label="Diagnostics">…</div>
