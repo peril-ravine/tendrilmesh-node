@@ -12,10 +12,12 @@ use Trellis\Node\Api\BookingApi;
 use Trellis\Node\Api\ClaimsApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
+use Trellis\Node\Api\CredentialsApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
+use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
@@ -120,6 +122,10 @@ final class Bootstrap
 
     public TenancyApi $tenancy;
 
+    public CredentialsApi $credentials;
+
+    public GeoApi $geo;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -170,6 +176,8 @@ final class Bootstrap
         $this->vault = new VaultApi($this->content, $encryptor);
         $this->media = new MediaApi($this->content);
         $this->tenancy = new TenancyApi($this->content, $this->sites);
+        $this->credentials = new CredentialsApi($this->content);
+        $this->geo = new GeoApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -207,6 +215,8 @@ final class Bootstrap
             $this->vault,
             $this->media,
             $this->tenancy,
+            $this->credentials,
+            $this->geo,
         );
     }
 }

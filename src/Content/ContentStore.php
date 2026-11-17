@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 11;
+    private const SCHEMA_VERSION = 13;
 
     public function __construct(
         string $dbPath,
@@ -1252,6 +1252,41 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+
+        // Verifiable credentials (P2 guild federation): issuer-attested
+        // claims about a subject, queryable cross-node via /api/credentials/verify.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS credentials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                type TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                payload TEXT NOT NULL DEFAULT '{}',
+                expires_at TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                revoked_reason TEXT,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_credentials_subject ON credentials (subject, type)');
+
+        // Geospatial content (P8): points/lines/polygons as first-class
+        // features with properties — watersheds, pickup zones, pins.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS geo_features (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection TEXT NOT NULL DEFAULT 'default',
+                kind TEXT NOT NULL,
+                geojson TEXT NOT NULL,
+                properties TEXT NOT NULL DEFAULT '{}',
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_geo_features_collection ON geo_features (collection)');
 
         // Generic expiring share links (P10/P11): token → resource.
         $this->db->exec(<<<'SQL'
@@ -9664,6 +9699,118 @@ final class ContentStore
     {
         $this->db->prepare("UPDATE tenants SET status = :s, updated_at = datetime('now') WHERE slug = :slug")
             ->execute(['s' => $status, 'slug' => $slug]);
+    }
+
+    // ------------------------------------------------------------------
+    // Verifiable credentials (P2 guild federation)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function credentialsFor(string $subject, ?string $type = null, bool $validOnly = true): array
+    {
+        $sql = 'SELECT * FROM credentials WHERE subject = :s'.($type !== null ? ' AND type = :t' : '');
+        if ($validOnly) {
+            $sql .= " AND revoked = 0 AND (expires_at IS NULL OR expires_at > datetime('now'))";
+        }
+        $sql .= ' ORDER BY created_at DESC';
+        $stmt = $this->db->prepare($sql);
+        $params = ['s' => $subject];
+        if ($type !== null) {
+            $params['t'] = $type;
+        }
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['payload'] = json_decode((string) $r['payload'], true) ?: [];
+            $r['valid'] = (int) $r['revoked'] === 0
+                && ($r['expires_at'] === null || $r['expires_at'] > gmdate('Y-m-d H:i:s'));
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findCredential(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM credentials WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['payload'] = json_decode((string) $row['payload'], true) ?: [];
+
+        return $row;
+    }
+
+    public function issueCredential(string $subject, string $type, string $issuer, array $payload, ?string $expiresAt, ?int $createdBy): int
+    {
+        $this->db->prepare(
+            'INSERT INTO credentials (subject, type, issuer, payload, expires_at, created_by) VALUES (:s, :t, :i, :p, :e, :cb)'
+        )->execute([
+            's' => $subject, 't' => $type, 'i' => $issuer,
+            'p' => json_encode($payload), 'e' => $expiresAt, 'cb' => $createdBy,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function revokeCredential(int $id, string $reason, ?int $byUserId = null): void
+    {
+        $this->db->prepare(
+            "UPDATE credentials SET revoked = 1, revoked_reason = :r, updated_at = datetime('now') WHERE id = :id"
+        )->execute(['r' => $reason, 'id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Geospatial features (P8)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function geoFeatures(?string $collection = null): array
+    {
+        $sql = 'SELECT * FROM geo_features'.($collection !== null ? ' WHERE collection = :c' : '').' ORDER BY id';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($collection !== null ? ['c' => $collection] : []);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['geojson'] = json_decode((string) $r['geojson'], true) ?: [];
+            $r['properties'] = json_decode((string) $r['properties'], true) ?: [];
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findGeoFeature(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM geo_features WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['geojson'] = json_decode((string) $row['geojson'], true) ?: [];
+        $row['properties'] = json_decode((string) $row['properties'], true) ?: [];
+
+        return $row;
+    }
+
+    public function createGeoFeature(string $collection, string $kind, array $geojson, array $properties, ?int $createdBy): int
+    {
+        $this->db->prepare(
+            'INSERT INTO geo_features (collection, kind, geojson, properties, created_by) VALUES (:c, :k, :g, :p, :cb)'
+        )->execute([
+            'c' => $collection, 'k' => $kind, 'g' => json_encode($geojson),
+            'p' => json_encode($properties), 'cb' => $createdBy,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function deleteGeoFeature(int $id): void
+    {
+        $this->db->prepare('DELETE FROM geo_features WHERE id = :id')->execute(['id' => $id]);
     }
 
     /** @param array<string, mixed> $item */

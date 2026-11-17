@@ -797,6 +797,8 @@ class CompiledApp {
       _5948: x0 => x0.key,
       _5949: x0 => x0.code,
       _6084: x0 => x0.pointerId,
+      _6109: (x0,x1,x2) => x0.createElementNS(x1,x2),
+      _6310: x0 => x0.style,
       _7061: x0 => x0.length,
       _7569: x0 => x0.ok,
       _9587: (x0,x1) => { x0.cssText = x1 },

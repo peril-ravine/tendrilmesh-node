@@ -9,10 +9,12 @@ use Trellis\Node\Api\BookingApi;
 use Trellis\Node\Api\ClaimsApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
+use Trellis\Node\Api\CredentialsApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
+use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
@@ -85,6 +87,8 @@ final class Kernel
         private readonly ?VaultApi $vault = null,
         private readonly ?MediaApi $media = null,
         private readonly ?TenancyApi $tenancy = null,
+        private readonly ?CredentialsApi $credentials = null,
+        private readonly ?GeoApi $geo = null,
     ) {}
 
     /**
@@ -647,6 +651,28 @@ final class Kernel
         if ($this->media !== null && str_starts_with($path, '/api/media')) {
             $input = json_decode($rawBody, true);
             $result = $this->media->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Geospatial features: /api/geo/*
+        if ($this->geo !== null && str_starts_with($path, '/api/geo')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->geo->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Verifiable credentials: /api/credentials/*
+        if ($this->credentials !== null && str_starts_with($path, '/api/credentials')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->credentials->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );
