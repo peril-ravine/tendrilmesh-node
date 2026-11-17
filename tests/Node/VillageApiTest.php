@@ -2579,10 +2579,27 @@ test('scene document publish/read is admin-gated and round-trips', function () {
         ->and($got['tiles'])->toHaveCount(1)
         ->and($got['published_at'] ?? null)->not->toBeNull();
 
-    // Wrong schema version → 422.
+    // v2 doc with a custom editor overlay → accepted and round-trips.
+    $doc2 = ['version' => 2, 'tiles' => $doc['tiles'], 'custom' => [
+        '0,0' => [['id' => 'shed_1', 'kind' => 'custom', 'label' => 'Shed',
+            'x' => 3, 'z' => 4, 'w' => 2, 'd' => 2, 'h' => 2,
+            'color' => 11186180]],
+    ]];
+    $put2 = villageCall($kernel, 'PUT', '/api/village/scene',
+        json_encode($doc2), $user['token']);
+    expect($put2->status)->toBe(200);
+    $got2 = villageBody(villageCall($kernel, 'GET', '/api/village/scene', null, null));
+    expect($got2['version'])->toBe(2)
+        ->and($got2['custom']['0,0'][0]['id'])->toBe('shed_1');
+
+    // Unknown schema version → 422; malformed custom → 422.
     $bad = villageCall($kernel, 'PUT', '/api/village/scene',
-        json_encode(['version' => 2, 'tiles' => []]), $user['token']);
+        json_encode(['version' => 3, 'tiles' => []]), $user['token']);
     expect($bad->status)->toBe(422);
+    $badCustom = villageCall($kernel, 'PUT', '/api/village/scene',
+        json_encode(['version' => 2, 'tiles' => [], 'custom' => 'nope']),
+        $user['token']);
+    expect($badCustom->status)->toBe(422);
 
     // DELETE → unpublished again.
     $del = villageCall($kernel, 'DELETE', '/api/village/scene', null, $user['token']);

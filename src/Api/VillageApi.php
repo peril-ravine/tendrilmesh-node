@@ -2357,11 +2357,17 @@ final class VillageApi
         }
         $version = $input['version'] ?? null;
         $tiles = $input['tiles'] ?? null;
-        // Schema version mirrors VillageSceneModel.current in the
+        $custom = $input['custom'] ?? null;
+        // Schema versions mirror VillageSceneModel.current in the
         // shared Dart package — bump both together on breaking changes.
-        if ($version !== 1 || ! is_array($tiles)) {
+        // v1 = static village tiles; v2 adds wild tiles, actors,
+        // interiors and the `custom` editor overlay.
+        if (! in_array($version, [1, 2], true) || ! is_array($tiles)) {
             return $this->error(
-                'Scene document must be {"version":1,"tiles":[...]}', 422);
+                'Scene document must be {"version":1|2,"tiles":[...]}', 422);
+        }
+        if ($custom !== null && ! is_array($custom)) {
+            return $this->error('custom must be an object keyed "gx,gy"', 422);
         }
         $encoded = json_encode($input);
         if ($encoded === false || strlen($encoded) > 4 * 1024 * 1024) {
