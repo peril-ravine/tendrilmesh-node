@@ -1,0 +1,30 @@
+<div data-detail-scope>
+  {{#if providers}}
+  <select data-set="pid" data-refresh
+    style="width:100%;margin-bottom:8px;padding:5px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.8rem;">
+    {{#each providers}}<option value="{{id}}">{{name}}</option>{{/each}}
+  </select>
+  {{else}}
+  <p class="client-manager-note" style="opacity:0.7;">No booking provider yet — finish setup to manage clients.</p>
+  {{/if}}
+
+  {{#each clients.clients}}
+  <div class="client-manager-row" style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+    <div style="flex:1;min-width:0;">
+      <div style="font-size:0.9rem;font-weight:600;">{{name}}</div>
+      <div style="font-size:0.72rem;opacity:0.65;">
+        {{appointments}} appts · last {{last_visit_label}} · next {{next_visit_label}}
+      </div>
+    </div>
+    <span style="font-size:0.7rem;padding:1px 6px;border-radius:8px;border:1px solid rgba(128,128,128,0.4);opacity:0.8;">
+      {{#ifeq intake_status submitted}}intake ✓{{else}}{{intake_status}}{{/ifeq}}
+    </span>
+    <button type="button" class="trellis-btn trellis-btn-sm"
+      data-detail="/booking/admin/intake?provider_id={{pid}}&client_user_id={{client_user_id}}">Intake</button>
+  </div>
+  {{else}}
+  {{#if providers}}<p class="client-manager-note" style="opacity:0.7;">No clients yet.</p>{{/if}}
+  {{/each}}
+
+  <div data-detail-out style="margin-top:12px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;display:none;"></div>
+</div>

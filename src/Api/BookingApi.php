@@ -967,11 +967,26 @@ final class BookingApi
             $intake = $this->store->bookingIntakeForClient((int) $c['client_user_id']);
             $c['intake_status'] = $intake['status'] ?? 'none';
             $c['intake_submitted_at'] = $intake['submitted_at'] ?? null;
+            // Human dates for templates — the WASM side has no date
+            // formatter, so labels ship precomputed.
+            $c['last_visit_label'] = $this->visitLabel($c['last_visit']);
+            $c['next_visit_label'] = $this->visitLabel($c['next_visit']);
         }
         unset($c);
         usort($byClient, static fn ($a, $b) => strcmp($a['name'], $b['name']));
 
         return $this->ok(['clients' => array_values($byClient)]);
+    }
+
+    /** "Mar 4, 2026" from an ISO timestamp, or '—' when unset. */
+    private function visitLabel(mixed $iso): string
+    {
+        if (! is_string($iso) || $iso === '') {
+            return '—';
+        }
+        $ts = strtotime($iso);
+
+        return $ts === false ? '—' : date('M j, Y', $ts);
     }
 
     // ------------------------------------------------------------------
