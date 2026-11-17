@@ -2706,3 +2706,94 @@ test('demographics: morale scales harvest productivity', function () {
     expect($read(100.0))->toBeGreaterThan(0.95)
         ->and($read(0.0))->toBeLessThan(0.85);
 });
+
+test('economics depth: craft skill and construction drag move productivity', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Skill', 'skill@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $read = function (array $extra, string $buildings = 'tavern') use ($kernel, $store, $slug) {
+        $store->kvSet('village_vitals_'.$slug, json_encode([
+            'food' => 80.0, 'water' => 80.0, 'shelter' => 80.0,
+            'morale' => 84.0, 'workers' => 2, 'explorers' => 1,
+            'autopilot' => false, 'autoTrade' => false, 'autoAid' => false,
+            'lastTick' => time() - 3600,
+        ] + $extra));
+
+        return (float) villageBody(villageCall($kernel, 'GET',
+            '/api/village/vitals', null, null,
+            ['buildings' => $buildings]))['productivity'];
+    };
+
+    // workers=2 leaves headroom: labor skill (max +15%) and a full
+    // slate of pending cottage sites (40% drag, floored at 60%)
+    // both move the needle.
+    $base = $read([]);
+    $skilled = $read(['skills' => ['farm' => 0.0, 'labor' => 10.0]]);
+    expect($skilled)->toBeGreaterThan($base);
+
+    // A slate of unfinished civic sites (reported through the
+    // buildings param, which is how pending work reaches the map)
+    // drags labor toward the 0.6 floor.
+    $dragged = $read(['skills' => ['farm' => 0.0, 'labor' => 10.0]],
+        'tavern,smithy,mill,school,market,shop,watchtower,chapel,storehouse');
+    expect($dragged)->toBeLessThan($skilled);
+});
+
+test('economics depth: aid posture surfaces as signals', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'Aid', 'aid@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 80.0, 'water' => 80.0, 'shelter' => 80.0,
+        'morale' => 80.0, 'workers' => 3, 'explorers' => 1,
+        'lastTick' => time(),
+    ]));
+    // One fresh ignored request, one still-open cry for help.
+    $store->kvSet('village_aid_req_'.$slug, json_encode([
+        'nextId' => 3,
+        'requests' => [
+            ['id' => 1, 'resource' => 'food', 'need' => 20.0,
+                'ts' => time() - 100000, 'status' => 'ignored'],
+            ['id' => 2, 'resource' => 'water', 'need' => 15.0,
+                'ts' => time() - 3600, 'status' => 'open'],
+        ],
+    ]));
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']));
+    $keys = collect($v['signals'])->pluck('key');
+    // Ignored wins over waiting — the sting is the louder signal.
+    expect($keys)->toContain('aid_ignored')
+        ->not->toContain('aid_waiting');
+});
+
+test('economics depth: households draw from the shared granary', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $member = villageRegister($kernel, 'House', 'house@example.com');
+    $store->setUserRole((int) $member['user']['id'], 'admin');
+    villageCall($kernel, 'POST', '/api/village/join', '{}', $member['token']);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $store->kvSet('village_vitals_'.$slug, json_encode([
+        'food' => 50.0, 'water' => 80.0, 'shelter' => 80.0,
+        'morale' => 80.0, 'grain' => 50.0, 'workers' => 3, 'explorers' => 1,
+        'autopilot' => false, 'autoTrade' => false, 'autoAid' => false,
+        'lastTick' => time() - 3600,
+    ]));
+    $v = villageBody(villageCall($kernel, 'GET', '/api/village/vitals', null, null,
+        ['buildings' => 'tavern']));
+
+    // 1 member + 6 founding NPCs = 7 residents → 2 households of ~4.
+    // The mill takes its share first, then each pantry draws 0.2/hr.
+    expect($v['households'])->toBe(2)
+        ->and((float) $v['grain'])->toBeLessThan(47.0)
+        ->and((float) $v['grain'])->toBeGreaterThan(40.0);
+});

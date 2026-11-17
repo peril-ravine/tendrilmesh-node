@@ -4322,7 +4322,7 @@ final class VillageApi
             // Price/shortage signals: members see the same warnings
             // the autopilot responds to — critical wants, thin
             // stockpiles, worked-out diggings.
-            $state['signals'] = $this->villageSignals($state, $nodes);
+            $state['signals'] = $this->villageSignals($slug, $state, $nodes);
             $state['demographics'] = [
                 'offset' => (int) ($state['demo_offset'] ?? 0),
                 'events' => array_slice(
@@ -5293,7 +5293,7 @@ final class VillageApi
      * @param  array<string, int>  $nodes
      * @return array<int, array{key: string, level: string, label: string}>
      */
-    private function villageSignals(array $state, array $nodes): array
+    private function villageSignals(string $slug, array $state, array $nodes): array
     {
         $signals = [];
         $labels = [
@@ -5329,6 +5329,25 @@ final class VillageApi
                     'label' => 'No reachable '.$kind
                         .' — the diggings are worked out'];
             }
+        }
+        // Aid posture: an unanswered cry for help is village-visible.
+        $aidLog = $this->aidRequests($slug);
+        $openAid = 0;
+        $ignoredAid = 0;
+        foreach (($aidLog['requests'] ?? []) as $r) {
+            if (($r['status'] ?? '') === 'open') {
+                $openAid++;
+            } elseif (($r['status'] ?? '') === 'ignored'
+                && time() - (int) ($r['ts'] ?? 0) < 345600) {
+                $ignoredAid++;
+            }
+        }
+        if ($ignoredAid > 0) {
+            $signals[] = ['key' => 'aid_ignored', 'level' => 'low',
+                'label' => 'Aid requests went unanswered — morale suffers'];
+        } elseif ($openAid > 0) {
+            $signals[] = ['key' => 'aid_waiting', 'level' => 'low',
+                'label' => 'Aid requests are still waiting for an answer'];
         }
 
         return $signals;
@@ -5416,8 +5435,41 @@ final class VillageApi
         // Morale feeds the fields: a happy, well-fed crew works
         // harder, a desperate one barely manages. The factor runs
         // 0.8 (morale 0) to 1.0 (morale 100) on top of headcount.
-        $labor = min(1.0, ((float) ($state['workers'] ?? 3)) / 4.0)
+        // Craft skill is the village's accumulated know-how — a
+        // seasoned crew punches above its headcount.
+        $skills = is_array($state['skills'] ?? null)
+            ? $state['skills'] : ['farm' => 0.0, 'labor' => 0.0];
+        $laborSkill = (float) ($skills['labor'] ?? 0);
+        $labor = min(1.0, ((float) ($state['workers'] ?? 3)) / 4.0
+            * (1.0 + $laborSkill * 0.015))
             * (0.8 + ((float) ($state['morale'] ?? 55)) / 500.0);
+
+        // Construction drag: every unfinished site pulls builders
+        // off the diggings — policy (what the village is raising)
+        // directly taxes production until the crews catch up.
+        $consRaw = $this->store->kvGet('village_construct_'.$slug);
+        $consMap = is_string($consRaw)
+            ? (json_decode($consRaw, true) ?: []) : [];
+        $pendingSites = 0;
+        $nowSites = time();
+        // Same crew-adjusted clock trackConstruction uses — the
+        // worker roster sets the build pace.
+        $buildCrew = 1.0 + ((float) ($state['workers'] ?? 3)) / 4.0;
+        foreach ($consMap as $id => $rec) {
+            if (! is_array($rec)) {
+                continue;
+            }
+            $kind = $this->constructionKind((string) $id);
+            $ready = (int) ($rec['start'] ?? 0)
+                + (int) round(
+                    (self::CONSTRUCTION_SECONDS[$kind] ?? 900) / $buildCrew);
+            if ($nowSites < $ready) {
+                $pendingSites++;
+            }
+        }
+        if ($pendingSites > 0) {
+            $labor *= max(0.6, 1.0 - 0.04 * $pendingSites);
+        }
         $state['productivity'] = round($labor, 3);
         // One catalog scan serves every labor share — the terrain
         // lookup is the expensive part, not the per-kind filtering.
@@ -5437,10 +5489,21 @@ final class VillageApi
         // A finished storehouse doubles material stockpile capacity —
         // rock, wood, ore, fiber and grain have somewhere to go.
         $matCap = $has('storehouse') ? 200.0 : 100.0;
+        $drawnTotal = 0.0;
         foreach ($drawn as $kind => $amount) {
+            $drawnTotal += $amount;
             $state[$kind] = min($matCap, round(
                 ((float) ($state[$kind] ?? 0.0)) + $amount, 2));
         }
+        // Know-how accrues with work: labor skill from every digging,
+        // farm skill from grain specifically. Capped at 10 — mastery,
+        // not infinity.
+        $skills['labor'] = min(10.0,
+            (float) ($skills['labor'] ?? 0) + $drawnTotal * 0.02);
+        $skills['farm'] = min(10.0,
+            (float) ($skills['farm'] ?? 0)
+            + (float) ($drawn['grain'] ?? 0) * 0.05);
+        $state['skills'] = $skills;
         $this->maybeExpeditionNews($slug, $debits);
 
         // Stockpile conversions — raw materials become village
@@ -5451,8 +5514,11 @@ final class VillageApi
         if ($grain > 0) {
             $milled = min($grain, 3.0 * $hours);
             $state['grain'] = round($grain - $milled, 2);
+            // Farm skill sweetens the mill — a practiced granary
+            // squeezes up to 10% more flour from the same grain.
+            $milling = 0.9 + min(10.0, (float) ($skills['farm'] ?? 0)) * 0.01;
             $state['food'] = round(min(100.0,
-                (float) $state['food'] + $milled * 0.9), 2);
+                (float) $state['food'] + $milled * $milling), 2);
         }
         $fiber = (float) ($state['fiber'] ?? 0);
         if ($fiber > 0) {
@@ -5462,6 +5528,21 @@ final class VillageApi
             $state['morale'] = round(min(100.0,
                 (float) $state['morale'] + 0.10 * $hours), 2);
         }
+
+        // Household economics: residents live in families of ~4
+        // sharing one pantry. Each household draws its keep from the
+        // village granary every tick — uncooked grain still feeds
+        // bellies (at half the milled yield), so a granary that only
+        // feeds the mill starves the families.
+        $households = max(1, intdiv($members + $npcPop + 3, 4));
+        $grainNow = (float) ($state['grain'] ?? 0);
+        $pantry = min($grainNow, 0.2 * $households * $hours);
+        if ($pantry > 0) {
+            $state['grain'] = round($grainNow - $pantry, 2);
+            $state['food'] = round(min(100.0,
+                (float) $state['food'] + $pantry * 0.5), 2);
+        }
+        $state['households'] = $households;
 
         // Autopilot: once per tick, run the village action that best
         // addresses the neediest vital — actions are communal effort
@@ -5563,6 +5644,22 @@ final class VillageApi
                 'The village is struggling — food, water or shelter is running low.');
         } elseif (! $struggling) {
             unset($state['struggling']);
+        }
+        // Aid posture: requests the mesh ignored leave a sting —
+        // the village called for help and nobody came. Recent
+        // neglect (marked ignored within the last ~4 days) drags
+        // morale while it is fresh.
+        $aidLog = $this->aidRequests($slug);
+        $neglected = 0;
+        foreach (($aidLog['requests'] ?? []) as $r) {
+            if (($r['status'] ?? '') === 'ignored'
+                && $now - (int) ($r['ts'] ?? 0) < 345600) {
+                $neglected++;
+            }
+        }
+        if ($neglected > 0) {
+            $state['morale'] = round(max(0.0,
+                ((float) $state['morale']) - 0.15 * $neglected * $hours), 2);
         }
         $this->maybeMemberDeparture($slug, $vid, $state);
         $this->maybeVillageDemographics($slug, $state,
@@ -5721,6 +5818,13 @@ final class VillageApi
         } elseif ($prosperity < 35 && $roll(6) < 0.30) {
             $offset--;
             $push('departure', -1, 'A family packs up and moves on.');
+        }
+
+        // Aging: even a healthy, growing village loses elders to
+        // time — a slow attrition the want-based rules never see.
+        if ($population > 8 && $roll(7) < 0.05) {
+            $offset--;
+            $push('death', -1, 'An elder passes; the village gathers to remember.');
         }
 
         // The drift is bounded: a village can't outgrow its housing
@@ -6542,6 +6646,12 @@ final class VillageApi
             $this->dispatchAid($slug, $toSlug, $need, $amount, $ref);
             $sent = true;
         }
+        if ($sent) {
+            // Sending aid is its own reward — a village that can
+            // spare for neighbors isn't drowning.
+            $state['morale'] = min(100.0,
+                ((float) ($state['morale'] ?? 55)) + 1.0);
+        }
         $state['autoAidAt'] = $sentAt;
 
         return $sent;
@@ -6758,6 +6868,10 @@ final class VillageApi
         }
         $state = $this->vitalsState($toSlug);
         $state[$resource] = min(100.0, ((float) ($state[$resource] ?? 50)) + $amount);
+        // Neighbors answered the call — relief lifts spirits, not
+        // just stomachs.
+        $state['morale'] = min(100.0,
+            ((float) ($state['morale'] ?? 55)) + 3.0);
         $this->store->kvSet('village_vitals_'.$toSlug, json_encode($state));
         $applied[$key] = true;
         if (count($applied) > 500) {
