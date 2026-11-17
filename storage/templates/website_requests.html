@@ -1,0 +1,74 @@
+<div class="tab-container" style="display:flex;gap:4px;margin-bottom:12px;">
+  <button type="button" class="tab-button active" data-tab="pending">Pending</button>
+  <button type="button" class="tab-button" data-tab="provisioned">Provisioned</button>
+  <button type="button" class="tab-button" data-tab="rejected">Rejected</button>
+  <button type="button" class="tab-button" data-tab="all">All</button>
+</div>
+
+<div data-tab-pane="pending">
+  {{#each pending.data}}
+  <div class="content-item" style="margin-bottom:10px;">
+    <div class="content-item-title">{{business_name}} · {{website_type}}</div>
+    <div class="content-item-meta">{{contact_name}} &lt;{{contact_email}}&gt; · status: {{status}}</div>
+    {{#if requested_config}}
+    <div class="content-item-meta">
+      {{#each requested_config.pages}}<span class="wr-tag">{{this}}</span> {{/each}}
+      {{#each requested_config.features}}<span class="wr-tag">{{this}}</span> {{/each}}
+      {{#if requested_config.plan}}plan: {{requested_config.plan}}{{/if}}
+    </div>
+    {{/if}}
+    {{#if website.domain}}<div class="content-item-meta">Provisioned: {{website.domain}} ({{website.status}})</div>{{/if}}
+    {{#if notes}}<div class="content-item-meta">Note: {{notes}}</div>{{/if}}
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <button type="button" class="btn-primary btn-small"
+        data-method="PUT" data-post="/admin/website-requests/{{id}}/approve"
+        data-prompt="Domain for the provisioned site:"
+        data-prompt-field="domain">✔ Approve</button>
+      <button type="button" class="btn-danger btn-small"
+        data-method="PUT" data-post="/admin/website-requests/{{id}}/reject"
+        data-prompt="Reason for rejection (optional):"
+        data-prompt-field="notes">✖ Reject</button>
+    </div>
+  </div>
+  {{else}}
+  <div class="content-item-meta">No pending requests.</div>
+  {{/each}}
+</div>
+
+<div data-tab-pane="provisioned" style="display:none;">
+  {{#each provisioned.data}}
+  <div class="content-item" style="margin-bottom:10px;">
+    <div class="content-item-title">{{business_name}} · {{website_type}}</div>
+    <div class="content-item-meta">{{contact_name}} &lt;{{contact_email}}&gt; · status: {{status}}</div>
+    {{#if website.domain}}<div class="content-item-meta">Provisioned: {{website.domain}} ({{website.status}})</div>{{/if}}
+    {{#if notes}}<div class="content-item-meta">Note: {{notes}}</div>{{/if}}
+  </div>
+  {{else}}
+  <div class="content-item-meta">No provisioned requests.</div>
+  {{/each}}
+</div>
+
+<div data-tab-pane="rejected" style="display:none;">
+  {{#each rejected.data}}
+  <div class="content-item" style="margin-bottom:10px;">
+    <div class="content-item-title">{{business_name}} · {{website_type}}</div>
+    <div class="content-item-meta">{{contact_name}} &lt;{{contact_email}}&gt; · status: {{status}}</div>
+    {{#if notes}}<div class="content-item-meta">Note: {{notes}}</div>{{/if}}
+  </div>
+  {{else}}
+  <div class="content-item-meta">No rejected requests.</div>
+  {{/each}}
+</div>
+
+<div data-tab-pane="all" style="display:none;">
+  {{#each all.data}}
+  <div class="content-item" style="margin-bottom:10px;">
+    <div class="content-item-title">{{business_name}} · {{website_type}}</div>
+    <div class="content-item-meta">{{contact_name}} &lt;{{contact_email}}&gt; · status: {{status}}</div>
+    {{#if website.domain}}<div class="content-item-meta">Provisioned: {{website.domain}} ({{website.status}})</div>{{/if}}
+    {{#if notes}}<div class="content-item-meta">Note: {{notes}}</div>{{/if}}
+  </div>
+  {{else}}
+  <div class="content-item-meta">No requests yet.</div>
+  {{/each}}
+</div>
