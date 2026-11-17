@@ -42,6 +42,7 @@ use Trellis\Node\Site\SiteConfigStore;
  *   DELETE /api/booking/admin/blocks/{id}
  *   GET    /api/booking/admin/calendar?provider_id=&from=&to=
  *   GET    /api/booking/admin/schedule?provider_id=&view=&cursor=&day=
+ *   GET    /api/booking/admin/week-grid?provider_id=
  *   PATCH  /api/booking/admin/appointments/{id}
  *   GET    /api/booking/admin/clients?provider_id=
  *   GET    /api/booking/admin/notes?provider_id=&client_user_id=&appointment_id=
@@ -364,6 +365,9 @@ final class BookingApi
         if ($method === 'GET' && $path === '/schedule') {
             return $this->schedule($query, $actor);
         }
+        if ($method === 'GET' && $path === '/week-grid') {
+            return $this->availabilityGrid($query, $actor);
+        }
 
         // appointment management
         if (preg_match('#^/appointments/(\d+)$#', $path, $m) === 1 && $method === 'PATCH') {
@@ -455,6 +459,9 @@ final class BookingApi
             }
         }
         $providerId = (int) ($input['provider_id'] ?? $existing['provider_id'] ?? 0);
+        if ($providerId <= 0 && $id === null) {
+            $providerId = $this->actorProviderId($actor);
+        }
         if ($providerId <= 0 || $this->store->findBookingProvider($providerId) === null) {
             return $this->error('provider_id is required and must reference a provider.');
         }
@@ -474,6 +481,19 @@ final class BookingApi
         }
         $startMin = $input['start_min'] ?? $existing['start_min'] ?? null;
         $endMin = $input['end_min'] ?? $existing['end_min'] ?? null;
+        // Template forms send "HH:MM" strings; convert to minutes.
+        foreach (['start' => 'start_min', 'end' => 'end_min'] as $strKey => $minKey) {
+            if (($input[$minKey] ?? null) === null && isset($input[$strKey]) && is_string($input[$strKey])) {
+                if (preg_match('/^(\d{1,2}):(\d{2})$/', trim($input[$strKey]), $tm) === 1) {
+                    $mins = ((int) $tm[1]) * 60 + (int) $tm[2];
+                    if ($strKey === 'start') {
+                        $startMin = $mins;
+                    } else {
+                        $endMin = $mins;
+                    }
+                }
+            }
+        }
         if ($startMin === null || $endMin === null
             || (int) $startMin < 0 || (int) $endMin > 1440
             || (int) $endMin <= (int) $startMin) {
@@ -485,6 +505,9 @@ final class BookingApi
         $serviceId = $input['service_id'] ?? $existing['service_id'] ?? null;
         if (array_key_exists('service_ids', $input)) {
             $raw = $input['service_ids'];
+            if (is_string($raw)) {
+                $raw = array_filter(array_map('trim', explode(',', $raw)), fn ($v) => $v !== '');
+            }
             $ids = is_array($raw) ? $raw : [];
             $ids = array_values(array_unique(array_map('intval', $ids)));
             $serviceIds = $ids === [] ? null : json_encode($ids);
@@ -518,13 +541,42 @@ final class BookingApi
     }
 
     /** Decode service_ids JSON for API consumers. @param array<string, mixed> $b */
+    private const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+    /** Decode service_ids JSON for API consumers. @param array<string, mixed> $b */
     private function publicBlock(array $b): array
     {
         $b['service_ids'] = isset($b['service_ids']) && $b['service_ids'] !== null && $b['service_ids'] !== ''
             ? json_decode((string) $b['service_ids'], true)
             : null;
+        $b['kind_label'] = ($b['kind'] ?? 'open') === 'off' ? 'Blocked' : 'Open';
+        $start = (int) ($b['start_min'] ?? 0);
+        $end = (int) ($b['end_min'] ?? 0);
+        $b['time_label'] = $this->hhmm($start).'-'.$this->hhmm($end);
+        if (($b['weekday'] ?? null) !== null && $b['weekday'] !== '') {
+            $wd = (int) $b['weekday'];
+            $b['when_label'] = (self::WEEKDAY_NAMES[$wd % 7] ?? '?').' weekly';
+        } else {
+            $b['when_label'] = (string) ($b['date'] ?? '');
+        }
+        $ids = $b['service_ids'];
+        $names = [];
+        foreach (is_array($ids) ? $ids : [] as $sid) {
+            $svc = $this->store->findBookingService((int) $sid);
+            if ($svc !== null) {
+                $names[] = (string) ($svc['name'] ?? $sid);
+            }
+        }
+        $b['skills_label'] = $names === [] ? 'All services' : implode(', ', $names);
+        $b['service_ids_csv'] = is_array($ids) ? implode(',', $ids) : '';
+        $b['active'] = (int) ($b['active'] ?? 1) === 1;
 
         return $b;
+    }
+
+    private function hhmm(int $mins): string
+    {
+        return sprintf('%02d:%02d', intdiv($mins, 60), $mins % 60);
     }
 
     /** @param array<string, mixed> $query */
@@ -1632,6 +1684,130 @@ final class BookingApi
     }
 
     /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
+    /**
+     * Fully-rendered current-week availability grid for the template
+     * widget: Sunday-first week in the provider timezone, 30-minute
+     * paint cells (06:00-22:00), positioned block bars, plus normalized
+     * block rows for the editors.
+     *
+     * @param  array<string, mixed>  $query
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function availabilityGrid(array $query, array $actor): array
+    {
+        $providerId = (int) ($query['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            $providerId = $this->actorProviderId($actor);
+        }
+        $provider = $providerId > 0 ? $this->store->findBookingProvider($providerId) : null;
+        if ($provider === null || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
+            return $this->error('Forbidden.', 403);
+        }
+
+        try {
+            $tz = new \DateTimeZone((string) ($provider['timezone'] ?? 'UTC'));
+        } catch (\Throwable) {
+            $tz = new \DateTimeZone('UTC');
+        }
+
+        $today = new \DateTimeImmutable('now', $tz);
+        $todayStr = $today->format('Y-m-d');
+        // Sunday-first week containing today (w: 0=Sun..6=Sat).
+        $weekStart = $today->modify('-'.((int) $today->format('w')).' days');
+
+        $blocks = array_map($this->publicBlock(...), $this->store->bookingBlocks($providerId));
+        $services = array_map(
+            fn (array $sv) => ['id' => (int) $sv['id'], 'label' => (string) ($sv['name'] ?? '')],
+            $this->store->bookingServices($providerId)
+        );
+
+        $dayStartMin = 360;
+        $dayEndMin = 1320;
+        $pxPerHour = 44.0;
+        $slotMin = 30;
+
+        $days = [];
+        for ($i = 0; $i < 7; $i++) {
+            $day = $weekStart->modify("+{$i} days");
+            $dateStr = $day->format('Y-m-d');
+            $weekday = (int) $day->format('w');
+
+            $cells = [];
+            for ($m = $dayStartMin; $m < $dayEndMin; $m += $slotMin) {
+                $cells[] = ['min' => $m, 'day' => (string) $i, 'date' => $dateStr];
+            }
+
+            $bars = [];
+            foreach ($blocks as $b) {
+                $isWeekly = ($b['weekday'] ?? null) !== null && $b['weekday'] !== '';
+                $matches = $isWeekly
+                    ? ((int) $b['weekday'] % 7) === $weekday
+                    : (string) ($b['date'] ?? '') === $dateStr;
+                if (! $matches) {
+                    continue;
+                }
+                $bs = max($dayStartMin, (int) $b['start_min']);
+                $be = min($dayEndMin, (int) $b['end_min']);
+                if ($be <= $bs) {
+                    continue;
+                }
+                $top = ($bs - $dayStartMin) / 60 * $pxPerHour;
+                $height = ($be - $bs) / 60 * $pxPerHour;
+                $bars[] = [
+                    'id' => (int) $b['id'],
+                    'kind_label' => $b['kind_label'],
+                    'text' => $b['time_label'].($isWeekly ? ' weekly' : ''),
+                    'bar_class' => ($b['kind'] ?? 'open') === 'off' ? 'avail-off' : 'avail-open',
+                    'inactive' => ! ($b['active'] ?? true),
+                    'style' => 'top:'.$top.'px;height:'.$height.'px;',
+                ];
+            }
+
+            $days[] = [
+                'date' => $dateStr,
+                'dow_label' => self::WEEKDAY_NAMES[$weekday].' '.$day->format('j'),
+                'is_today' => $dateStr === $todayStr,
+                'cells' => $cells,
+                'bars' => $bars,
+            ];
+        }
+
+        $split = function (array $rows, bool $weekly): array {
+            return array_values(array_map(
+                fn (array $b) => $b + [
+                    'edit_url' => '/booking/admin/blocks/'.(int) $b['id'],
+                    'delete_url' => '/booking/admin/blocks/'.(int) $b['id'],
+                ],
+                array_filter($rows, function (array $b) use ($weekly): bool {
+                    $isWeekly = ($b['weekday'] ?? null) !== null && $b['weekday'] !== '';
+
+                    return $isWeekly === $weekly;
+                })
+            ));
+        };
+
+        return $this->ok([
+            'provider_id' => $providerId,
+            'week_label' => $weekStart->format('M j').' - '.$weekStart->modify('+6 days')->format('M j, Y'),
+            'days' => $days,
+            'date_blocks' => $split($blocks, false),
+            'weekly_blocks' => $split($blocks, true),
+            'weekdays' => array_map(
+                fn (int $i) => [
+                    'value' => (string) $i,
+                    'label' => self::WEEKDAY_NAMES[$i],
+                    'selected' => $i === ((int) $today->format('w')),
+                ],
+                range(0, 6)
+            ),
+            'kinds' => [
+                ['value' => 'open', 'label' => '+ Hours'],
+                ['value' => 'off', 'label' => 'Block'],
+            ],
+            'services' => $services,
+        ]);
+    }
+
     private function actorProviderId(array $actor): int
     {
         foreach ($this->store->bookingProviders(activeOnly: true) as $p) {

@@ -1,0 +1,121 @@
+<div style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;overflow-y:auto;">
+  {{#if grid.week_label}}
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+    <span class="trellis-widget-title">Availability</span>
+    <div style="display:flex;align-items:center;gap:6px;">
+      <select name="provider_id" data-set="pid" data-refresh style="font-size:0.8rem;padding:2px 4px;">
+        {{#each providers}}
+        <option value="{{id}}">{{name}}</option>
+        {{/each}}
+      </select>
+      <span style="font-size:0.8rem;font-weight:600;">{{grid.week_label}}</span>
+      <button type="button" class="trellis-btn trellis-btn-sm" data-refresh>↻</button>
+    </div>
+  </div>
+
+  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px;">
+    <button type="button" class="trellis-btn trellis-btn-sm" data-var="tool=open">+ Hours</button>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-var="tool=off">Block</button>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-var="tool=vacation">Vacation</button>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-var="tool=">Clear</button>
+    <span style="font-size:0.72rem;opacity:0.6;">pick a tool, then drag across a day (vacation: click a day)</span>
+  </div>
+
+  <div data-paint-post="/booking/admin/blocks" style="display:flex;gap:4px;margin-bottom:10px;">
+    {{#each grid.days}}
+    <div style="flex:1;min-width:0;">
+      <div style="text-align:center;font-size:0.7rem;font-weight:600;padding:2px 0;{{#ifeq is_today true}}background:rgba(90,140,90,0.25);border-radius:4px;{{/ifeq}}">{{dow_label}}</div>
+      <div style="position:relative;height:704px;border:1px solid rgba(128,128,128,0.15);border-radius:4px;overflow:hidden;">
+        {{#each cells}}
+        <div data-paint data-day="{{day}}" data-min="{{min}}" data-date="{{date}}" style="height:22px;border-bottom:1px solid rgba(128,128,128,0.07);"></div>
+        {{/each}}
+        {{#each bars}}
+        <div class="{{bar_class}}" style="position:absolute;left:2px;right:2px;{{style}}{{#ifeq bar_class avail-off}}background:rgba(200,80,80,0.35);{{else}}background:rgba(90,160,90,0.3);{{/ifeq}}border-radius:3px;font-size:0.62rem;padding:1px 3px;overflow:hidden;white-space:nowrap;{{#ifeq inactive true}}opacity:0.45;{{/ifeq}}">{{text}}</div>
+        {{/each}}
+      </div>
+    </div>
+    {{/each}}
+  </div>
+
+  <div class="trellis-widget-title" style="margin-bottom:4px;">Weekly hours</div>
+  {{#if grid.weekly_blocks}}
+  <div style="display:flex;flex-direction:column;gap:4px;margin-bottom:8px;">
+    {{#each grid.weekly_blocks}}
+    <div style="display:flex;align-items:center;gap:8px;padding:4px 6px;border:1px solid rgba(128,128,128,0.15);border-radius:4px;font-size:0.78rem;">
+      <span style="font-weight:600;min-width:56px;">{{when_label}}</span>
+      <span style="opacity:0.75;">{{time_label}}</span>
+      <span style="{{#ifeq kind_label Blocked}}color:#c87878;{{else}}color:#5aa05a;{{/ifeq}}font-weight:600;">{{kind_label}}</span>
+      <span style="opacity:0.6;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{skills_label}}</span>
+      <span style="opacity:{{#ifeq active true}}1{{else}}0.4{{/ifeq}};">{{#ifeq active true}}active{{else}}inactive{{/ifeq}}</span>
+      {{#ifeq active true}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="{{edit_url}}" data-method="PUT" data-body='{"active":0}'>Deactivate</button>
+      {{else}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="{{edit_url}}" data-method="PUT" data-body='{"active":1}'>Activate</button>
+      {{/ifeq}}
+      <details style="position:relative;">
+        <summary style="cursor:pointer;font-size:0.72rem;opacity:0.7;list-style:none;">edit</summary>
+        <form data-form style="position:absolute;right:0;top:100%;z-index:5;background:var(--trellis-bg,#1a1a1a);border:1px solid rgba(128,128,128,0.3);border-radius:6px;padding:8px;display:flex;gap:6px;align-items:center;width:280px;">
+          <input name="service_ids" type="text" value="{{service_ids_csv}}" placeholder="service ids, comma-separated (empty = all)" style="flex:1;font-size:0.72rem;padding:4px 6px;">
+          <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="{{edit_url}}" data-method="PUT">Save</button>
+        </form>
+      </details>
+      <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="{{delete_url}}" data-confirm="Delete this availability block?">✕</button>
+    </div>
+    {{/each}}
+  </div>
+  {{else}}
+  <div style="font-size:0.75rem;opacity:0.6;margin-bottom:8px;">No recurring hours set — clients see no open slots.</div>
+  {{/if}}
+
+  <details style="margin-bottom:10px;">
+    <summary style="cursor:pointer;font-size:0.78rem;opacity:0.8;">+ Add weekly hours</summary>
+    <form data-form style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px;">
+      <input type="hidden" name="provider_id" value="{{grid.provider_id}}">
+      <input type="hidden" name="schedule_type" value="weekly">
+      <select name="kind" style="font-size:0.78rem;padding:3px 6px;">
+        {{#each grid.kinds}}<option value="{{value}}">{{label}}</option>{{/each}}
+      </select>
+      <select name="weekday" style="font-size:0.78rem;padding:3px 6px;">
+        {{#each grid.weekdays}}<option value="{{value}}"{{#ifeq selected true}} selected{{/ifeq}}>{{label}}</option>{{/each}}
+      </select>
+      <input name="start" type="time" value="09:00" style="font-size:0.78rem;padding:3px 6px;">
+      <input name="end" type="time" value="17:00" style="font-size:0.78rem;padding:3px 6px;">
+      <select name="service_id" style="font-size:0.78rem;padding:3px 6px;">
+        <option value="">All services</option>
+        {{#each grid.services}}<option value="{{id}}">{{label}}</option>{{/each}}
+      </select>
+      <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/booking/admin/blocks">Add</button>
+    </form>
+  </details>
+
+  <div class="trellis-widget-title" style="margin-bottom:4px;">Date overrides</div>
+  {{#if grid.date_blocks}}
+  <div style="display:flex;flex-direction:column;gap:4px;">
+    {{#each grid.date_blocks}}
+    <div style="display:flex;align-items:center;gap:8px;padding:4px 6px;border:1px solid rgba(128,128,128,0.15);border-radius:4px;font-size:0.78rem;">
+      <span style="font-weight:600;min-width:86px;">{{when_label}}</span>
+      <span style="opacity:0.75;">{{time_label}}</span>
+      <span style="{{#ifeq kind_label Blocked}}color:#c87878;{{else}}color:#5aa05a;{{/ifeq}}font-weight:600;">{{kind_label}}</span>
+      <span style="opacity:0.6;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{skills_label}}</span>
+      <span style="opacity:{{#ifeq active true}}1{{else}}0.4{{/ifeq}};">{{#ifeq active true}}active{{else}}inactive{{/ifeq}}</span>
+      {{#ifeq active true}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="{{edit_url}}" data-method="PUT" data-body='{"active":0}'>Deactivate</button>
+      {{else}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-post="{{edit_url}}" data-method="PUT" data-body='{"active":1}'>Activate</button>
+      {{/ifeq}}
+      <details style="position:relative;">
+        <summary style="cursor:pointer;font-size:0.72rem;opacity:0.7;list-style:none;">edit</summary>
+        <form data-form style="position:absolute;right:0;top:100%;z-index:5;background:var(--trellis-bg,#1a1a1a);border:1px solid rgba(128,128,128,0.3);border-radius:6px;padding:8px;display:flex;gap:6px;align-items:center;width:280px;">
+          <input name="service_ids" type="text" value="{{service_ids_csv}}" placeholder="service ids, comma-separated (empty = all)" style="flex:1;font-size:0.72rem;padding:4px 6px;">
+          <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="{{edit_url}}" data-method="PUT">Save</button>
+        </form>
+      </details>
+      <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="{{delete_url}}" data-confirm="Delete this availability block?">✕</button>
+    </div>
+    {{/each}}
+  </div>
+  {{else}}
+  <div style="font-size:0.75rem;opacity:0.6;">No date overrides yet — drag on the grid above to create them.</div>
+  {{/if}}
+  {{/if}}
+</div>
