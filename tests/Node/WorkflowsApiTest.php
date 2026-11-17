@@ -260,3 +260,44 @@ test('data patch merges and instance filters work', function () {
     // Unauthenticated rejected
     expect($kernel->handle('GET', '/api/workflows', '', 'wf.dev')->status)->toBe(401);
 });
+
+test('board endpoint returns pipelines with actor-filtered targets', function () {
+    [$kernel] = wfKernel();
+    $admin = wfRegister($kernel, 'root@wf.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+    $kernel->handle('POST', '/api/workflows', json_encode(wfDefinition()), 'wf.dev', [], null, $adminToken);
+
+    $start = $kernel->handle('POST', '/api/workflows/instances',
+        json_encode(['workflow' => 'editorial', 'subject_type' => 'article', 'subject_id' => '42']),
+        'wf.dev', [], null, $adminToken);
+    $inst = json_decode($start->body, true);
+
+    $board = json_decode($kernel->handle('GET', '/api/workflows/board', '', 'wf.dev', [], null, $adminToken)->body, true);
+    expect($board['board'])->toHaveCount(1);
+    $pipe = $board['board'][0];
+    expect($pipe['key'])->toBe('editorial')
+        ->and($pipe['stages'])->toHaveCount(4);
+    expect($pipe['instances'])->toHaveCount(1);
+    $row = $pipe['instances'][0];
+    expect($row['subject_id'])->toBe('42')
+        ->and($row['stage'])->toBe('pitch')
+        ->and($row['allowed_targets'])->toBe([['to' => 'draft', 'label' => 'Draft']]);
+
+    // Non-admin without 'contributor' permission sees no target into gated stage
+    $create = $kernel->handle('POST', '/api/users',
+        '{"name":"Reader","email":"r@wf.dev","password":"password123","role":"user"}',
+        'wf.dev', [], null, $adminToken);
+    $readerId = json_decode($create->body, true)['id'];
+    $login = $kernel->handle('POST', '/api/auth/login',
+        '{"email":"r@wf.dev","password":"password123"}', 'wf.dev');
+    $readerToken = 'Bearer '.json_decode($login->body, true)['token'];
+    $board2 = json_decode($kernel->handle('GET', '/api/workflows/board', '', 'wf.dev', [], null, $readerToken)->body, true);
+    expect($board2['board'][0]['instances'][0]['allowed_targets'])->toBe([]);
+
+    // Grant the permission → target appears
+    expect($readerId)->not->toBeNull();
+    $kernel->handle('PUT', "/api/users/{$readerId}/permissions",
+        '{"permissions":["contributor"]}', 'wf.dev', [], null, $adminToken);
+    $board3 = json_decode($kernel->handle('GET', '/api/workflows/board', '', 'wf.dev', [], null, $readerToken)->body, true);
+    expect($board3['board'][0]['instances'][0]['allowed_targets'])->toBe([['to' => 'draft', 'label' => 'Draft']]);
+});

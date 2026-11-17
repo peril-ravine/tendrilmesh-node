@@ -38,6 +38,12 @@
           <button type="button" class="trellis-btn trellis-btn-sm"
             data-method="PUT" data-prompt="Permissions for {{email}} (comma-separated):"
             data-prompt-field="permissions" data-post="/users/{{id}}/permissions">Perms</button>
+          <button type="button" class="trellis-btn trellis-btn-sm" title="Grant badge"
+            data-method="PUT" data-prompt="Badge to grant {{email}}:"
+            data-prompt-field="badge" data-post="/users/{{id}}/badges">Badge</button>
+          <button type="button" class="trellis-btn trellis-btn-sm" title="Revoke badge"
+            data-method="DELETE" data-prompt="Badge to revoke from {{email}}:"
+            data-prompt-field="badge" data-post="/users/{{id}}/badges">Revoke</button>
           <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
             data-method="DELETE" data-post="/users/{{id}}"
             data-confirm="Delete user {{email}}?">Delete</button>

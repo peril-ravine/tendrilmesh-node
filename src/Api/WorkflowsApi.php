@@ -64,6 +64,9 @@ final class WorkflowsApi
         if ($rest === '/' && $method === 'POST') {
             return $this->saveDefinition($actor, $input);
         }
+        if ($rest === '/board' && $method === 'GET') {
+            return $this->ok(['board' => $this->board($actor)]);
+        }
         if ($rest === '/instances' && $method === 'GET') {
             return $this->ok(['instances' => $this->store->workflowInstances($query)]);
         }
@@ -304,6 +307,75 @@ final class WorkflowsApi
             'status' => $status,
             'allowed_next' => $terminal ? [] : $this->allowedTargets($definition, $to),
         ]);
+    }
+
+    /**
+     * Board view for the workflow widget: every definition with its
+     * stages and active instances, each instance carrying the
+     * transitions THIS actor may take (permission/badge filtered).
+     *
+     * @param  array<string, mixed>  $actor
+     * @return list<array<string, mixed>>
+     */
+    private function board(array $actor): array
+    {
+        $caps = $this->capabilities($actor);
+        $isAdmin = $this->isAdmin($actor);
+        $board = [];
+
+        foreach ($this->store->workflows() as $workflow) {
+            $definition = $workflow['definition'] ?? [];
+            $labelOf = [];
+            $stages = [];
+            foreach (($definition['stages'] ?? []) as $stage) {
+                $key = (string) ($stage['key'] ?? '');
+                $label = (string) ($stage['label'] ?? $key);
+                $labelOf[$key] = $label;
+                $stages[] = [
+                    'key' => $key,
+                    'label' => $label,
+                    'terminal' => ! empty($stage['terminal']),
+                ];
+            }
+
+            $instances = [];
+            foreach ($this->store->workflowInstances(['workflow_id' => (int) $workflow['id']]) as $instance) {
+                if ($instance['status'] !== 'active') {
+                    continue;
+                }
+                $from = (string) $instance['current_stage'];
+                $targets = [];
+                foreach ($this->allowedTargets($definition, $from) as $to) {
+                    $stage = $this->findStage($definition, $to);
+                    if ($stage === null || ! $this->canAccessStage($stage, $caps, $isAdmin)) {
+                        continue;
+                    }
+                    $targets[] = [
+                        'to' => $to,
+                        'label' => (string) ($stage['label'] ?? $to),
+                    ];
+                }
+                $instances[] = [
+                    'id' => (int) $instance['id'],
+                    'subject_type' => (string) ($instance['subject_type'] ?? 'generic'),
+                    'subject_id' => $instance['subject_id'] ?? null,
+                    'stage' => $from,
+                    'stage_label' => $labelOf[$from] ?? $from,
+                    'allowed_targets' => $targets,
+                    'updated_at' => $instance['updated_at'] ?? null,
+                ];
+            }
+
+            $board[] = [
+                'id' => (int) $workflow['id'],
+                'key' => (string) $workflow['key'],
+                'name' => (string) $workflow['name'],
+                'stages' => $stages,
+                'instances' => $instances,
+            ];
+        }
+
+        return $board;
     }
 
     /** @return array{status: int, body: array<string, mixed>} */
