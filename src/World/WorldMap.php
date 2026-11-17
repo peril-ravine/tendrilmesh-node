@@ -77,6 +77,14 @@ class WorldMap
         ];
     }
 
+    /** Active terrain seed — restores from the saved map on first read. */
+    public function seed(): int
+    {
+        $this->cells();
+
+        return $this->seed;
+    }
+
     /** Current terrain radius in atlas cells. */
     public function radius(): int
     {

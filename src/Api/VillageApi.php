@@ -3087,7 +3087,8 @@ final class VillageApi
         ];
         $this->store->kvSet('village_geo_reports', json_encode($reports));
 
-        return $this->ok(['stored' => true]
+        return $this->ok(['stored' => true,
+            'world_seed' => $this->worldMap()->seed()]
             + ($relocate !== null ? ['relocate' => $relocate] : []));
     }
 
@@ -3118,7 +3119,13 @@ final class VillageApi
                 'geo' => ['x' => $gx, 'y' => $gy], 'source' => 'atlas'] + $meta
         );
         // The hub may answer with a reseed assignment — adopt it as
-        // this village's new atlas cell.
+        // this village's new atlas cell. A changed world_seed is the
+        // reseed signal: rebuild local terrain and drop explored fog.
+        $wseed = (int) ($resp['world_seed'] ?? 0);
+        if ($wseed > 0 && $wseed !== $this->worldMap()->seed()) {
+            $this->adoptWorldSeed($wseed);
+            $this->store->kvSet('village_world_remote', '');
+        }
         $relocate = $resp['relocate'] ?? null;
         if (is_array($relocate)) {
             $rx = max(-12, min(12, (int) ($relocate['x'] ?? $gx)));
@@ -7931,7 +7938,81 @@ final class VillageApi
      */
     private function worldMap(): WorldMap
     {
-        return $this->worldMap ??= new WorldMap($this->store);
+        $map = $this->worldMap ??= new WorldMap($this->store);
+        if (! $this->worldSeedSynced) {
+            $this->worldSeedSynced = true;
+            $this->syncWorldSeedFromHub($map);
+        }
+
+        return $map;
+    }
+
+    private bool $worldSeedSynced = false;
+
+    /**
+     * Peers mirror the hub's terrain: the world map is generated
+     * deterministically from a seed, so adopting the hub's seed
+     * reproduces its exact map locally. The hub's seed reaches peers
+     * through the cached /world payload (refreshed here when stale)
+     * and through the `world_seed` field on geo-report replies.
+     */
+    private function syncWorldSeedFromHub(WorldMap $map): void
+    {
+        if ($this->isHub() || $this->control === null) {
+            return;
+        }
+        $hub = $this->config->villageHubUrl;
+        if (! is_string($hub) || $hub === '') {
+            return;
+        }
+        $cacheKey = 'village_world_remote';
+        $raw = $this->store->kvGet($cacheKey);
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        $data = is_array($cached['data'] ?? null) ? $cached['data'] : null;
+        if ($data === null || time() - (int) ($cached['ts'] ?? 0) >= 300) {
+            try {
+                $data = $this->control->fetchRemoteJson(
+                    rtrim($hub, '/').'/api/village/world');
+            } catch (\Throwable) {
+                return;
+            }
+            if (! isset($data['seed'], $data['cells']) || ! is_array($data['cells'])) {
+                return;
+            }
+            $payload = [
+                'seed' => (int) $data['seed'],
+                'radius' => (int) ($data['radius'] ?? 8),
+                'cells' => $data['cells'],
+                'min_x' => (int) ($data['min_x'] ?? -10),
+                'max_x' => (int) ($data['max_x'] ?? 10),
+                'min_y' => (int) ($data['min_y'] ?? -10),
+                'max_y' => (int) ($data['max_y'] ?? 10),
+            ];
+            $this->store->kvSet($cacheKey,
+                json_encode(['ts' => time(), 'data' => $payload]));
+            $data = $payload;
+        }
+        $seed = (int) ($data['seed'] ?? 0);
+        if ($seed > 0 && $seed !== $map->seed()) {
+            $this->adoptWorldSeed($seed);
+        }
+    }
+
+    /**
+     * Rebuild the local terrain under a hub-issued seed and drop the
+     * explored map — fog-of-war cells refer to a world that no longer
+     * exists locally. Roads and buildings are village state and stay.
+     */
+    private function adoptWorldSeed(int $seed): void
+    {
+        ($this->worldMap ??= new WorldMap($this->store))->regenerate($seed);
+        $this->worldSeedSynced = true;
+        foreach ($this->store->villages() as $v) {
+            $slug = (string) $v['slug'];
+            if ($this->store->kvGet('village_explored_'.$slug) !== null) {
+                $this->store->kvSet('village_explored_'.$slug, '');
+            }
+        }
     }
 
     /** @var array<string, bool> atlas cell => is water (no village) */

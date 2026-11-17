@@ -29,7 +29,7 @@ use Trellis\Node\Reporting\ControlClient;
 use Trellis\Node\Site\SiteConfigStore;
 use Trellis\Node\World\WorldMap;
 
-function villageKernel(?ControlClient $control = null): array
+function villageKernel(?ControlClient $control = null, ?string $hubUrl = null): array
 {
     @unlink(sys_get_temp_dir().'/trellis-node-village-sqlite-'.getmypid().'.sqlite');
     $storage = sys_get_temp_dir().'/trellis-node-village-test-'.getmypid();
@@ -49,6 +49,7 @@ function villageKernel(?ControlClient $control = null): array
         region: 'us-east',
         storagePath: $storage,
         defaultSite: 'thevillage.test',
+        villageHubUrl: $hubUrl,
     );
     $store = new ContentStore(sys_get_temp_dir().'/trellis-node-village-sqlite-'.getmypid().'.sqlite');
     // First registered user becomes admin — seed one so test registrations
@@ -2888,4 +2889,57 @@ test('economics depth: households draw from the shared granary', function () {
     expect($v['households'])->toBe(2)
         ->and((float) $v['grain'])->toBeLessThan(47.0)
         ->and((float) $v['grain'])->toBeGreaterThan(40.0);
+});
+
+test('hub geo replies carry the world seed for reseed signalling', function () {
+    [$kernel] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $resp = villageBody(villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"peer-v","name":"Peer","geo":{"x":3,"y":3}}', null));
+    expect($resp['world_seed'] ?? null)->toBeInt()
+        ->and($resp['world_seed'])->toBeGreaterThan(0);
+});
+
+test('peer nodes adopt the hub world seed and drop explored fog', function () {
+    // The hub's world endpoint and geo replies carry seed 888888 —
+    // the peer must rebuild its local terrain to match and clear
+    // the explored map that referred to the old world.
+    $http = villageRoutedClient([
+        'hub.test:3400/api/village/world' => new Response(200, [], json_encode([
+            'seed' => 777777, 'radius' => 8,
+            'cells' => ['0,0' => 'meadow'],
+            'min_x' => -10, 'max_x' => 10, 'min_y' => -10, 'max_y' => 10,
+        ])),
+        'hub.test:3400/api/village/geo' => new Response(200, [], json_encode([
+            'stored' => true, 'world_seed' => 888888,
+        ])),
+    ]);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test-'.getmypid(),
+        defaultSite: 'thevillage.test',
+    );
+    $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
+
+    [$kernel, $store] = villageKernel($control, 'http://hub.test:3400');
+    // Fog over the old world exists before the hub's seed arrives.
+    $store->kvSet('village_explored_thevillage-test', '{"0,0":"Old Ground"}');
+    $store->kvSet('village_world_v1', json_encode([
+        'seed' => 111, 'radius' => 8, 'cells' => ['0,0' => 'meadow'],
+    ]));
+
+    // The atlas path reports geo to the hub and adopts its seed.
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    villageCall($kernel, 'GET', '/api/village/atlas', null, null);
+
+    $world = json_decode((string) $store->kvGet('village_world_v1'), true);
+    expect((int) ($world['seed'] ?? 0))->toBe(888888)
+        ->and($store->kvGet('village_explored_thevillage-test'))->toBe('');
 });
