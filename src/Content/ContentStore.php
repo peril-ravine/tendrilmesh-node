@@ -490,7 +490,7 @@ final class ContentStore
             CREATE TABLE IF NOT EXISTS booking_appointments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_id INTEGER NOT NULL,
-                client_user_id INTEGER NOT NULL,
+                client_user_id INTEGER,
                 service_id INTEGER,
                 starts_at TEXT NOT NULL,
                 ends_at TEXT NOT NULL,
@@ -499,6 +499,8 @@ final class ContentStore
                 manage_token TEXT,
                 intake_status TEXT NOT NULL DEFAULT 'none',
                 notes TEXT,
+                guest_name TEXT,
+                guest_email TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
@@ -506,6 +508,49 @@ final class ContentStore
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_provider ON booking_appointments (provider_id, starts_at)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
         $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
+
+        // Guest bookings: client_user_id became nullable and guest
+        // identity columns were added — rebuild pre-guest tables.
+        $apptColumns = array_column(
+            $this->db->query('PRAGMA table_info(booking_appointments)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('guest_email', $apptColumns, true)) {
+            $this->db->exec(<<<'SQL'
+                CREATE TABLE booking_appointments__new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider_id INTEGER NOT NULL,
+                    client_user_id INTEGER,
+                    service_id INTEGER,
+                    starts_at TEXT NOT NULL,
+                    ends_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'booked',
+                    price_cents INTEGER,
+                    manage_token TEXT,
+                    intake_status TEXT NOT NULL DEFAULT 'none',
+                    notes TEXT,
+                    guest_name TEXT,
+                    guest_email TEXT,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+            SQL);
+            $this->db->exec(
+                'INSERT INTO booking_appointments__new
+                 (id, provider_id, client_user_id, service_id, starts_at, ends_at,
+                  status, price_cents, manage_token, intake_status, notes,
+                  created_at, updated_at)
+                 SELECT id, provider_id, client_user_id, service_id, starts_at, ends_at,
+                        status, price_cents, manage_token, intake_status, notes,
+                        created_at, updated_at
+                 FROM booking_appointments'
+            );
+            $this->db->exec('DROP TABLE booking_appointments');
+            $this->db->exec('ALTER TABLE booking_appointments__new RENAME TO booking_appointments');
+            $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_provider ON booking_appointments (provider_id, starts_at)');
+            $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
+            $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_intake_forms (
@@ -6677,11 +6722,11 @@ final class ContentStore
 
             $this->db->prepare(
                 'INSERT INTO booking_appointments
-                 (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes)
-                 VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes)'
+                 (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes, guest_name, guest_email)
+                 VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes, :guest_name, :guest_email)'
             )->execute([
                 'provider_id' => (int) $input['provider_id'],
-                'client_user_id' => (int) $input['client_user_id'],
+                'client_user_id' => isset($input['client_user_id']) ? (int) $input['client_user_id'] : null,
                 'service_id' => $input['service_id'] ?? null,
                 'starts_at' => $starts,
                 'ends_at' => $ends,
@@ -6690,6 +6735,8 @@ final class ContentStore
                 'manage_token' => bin2hex(random_bytes(24)),
                 'intake_status' => $intakeStatus,
                 'notes' => $input['notes'] ?? null,
+                'guest_name' => $input['guest_name'] ?? null,
+                'guest_email' => $input['guest_email'] ?? null,
             ]);
             $id = (int) $this->db->lastInsertId();
             $this->db->commit();

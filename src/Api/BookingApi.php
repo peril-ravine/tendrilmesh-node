@@ -97,6 +97,24 @@ final class BookingApi
             return $this->ok($result);
         }
 
+        // ---- Guest booking + manage-token flows (unauthenticated) ----
+        if ($method === 'POST' && $path === '/api/booking/appointments'
+            && ($actor === null || (int) ($actor['user_id'] ?? 0) === 0)) {
+            return $this->bookGuest($input);
+        }
+        if (preg_match('#^/api/booking/appointments/manage/([a-f0-9]{48})$#', $path, $m) === 1
+            && $method === 'GET') {
+            return $this->showManagedAppointment($m[1]);
+        }
+        if (preg_match('#^/api/booking/appointments/manage/([a-f0-9]{48})/cancel$#', $path, $m) === 1
+            && $method === 'POST') {
+            return $this->cancelManagedAppointment($m[1]);
+        }
+        if (preg_match('#^/api/booking/appointments/manage/([a-f0-9]{48})/reschedule$#', $path, $m) === 1
+            && $method === 'POST') {
+            return $this->rescheduleManagedAppointment($m[1], $input);
+        }
+
         // ---- Client (authenticated) ---------------------------------
         if ($actor === null) {
             return $this->error('Authentication required.', 401);
@@ -155,6 +173,38 @@ final class BookingApi
     /** @param array<string, mixed> $input */
     private function book(array $input, int $clientUserId): array
     {
+        return $this->createAppointment($input, $clientUserId, null);
+    }
+
+    /**
+     * Guest booking — no account required. The appointment is created
+     * with guest identity and managed afterwards via its manage_token
+     * link (view / reschedule / cancel).
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function bookGuest(array $input): array
+    {
+        $name = trim((string) ($input['guest_name'] ?? $input['name'] ?? ''));
+        $email = strtolower(trim((string) ($input['guest_email'] ?? $input['email'] ?? '')));
+        if ($name === '' || mb_strlen($name) > 120) {
+            return $this->error('guest_name is required (max 120 characters).');
+        }
+        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return $this->error('A valid guest_email is required.');
+        }
+
+        return $this->createAppointment($input, null, ['name' => $name, 'email' => $email]);
+    }
+
+    /**
+     * Shared booking core for registered clients and guests.
+     *
+     * @param  array<string, mixed>  $input
+     * @param  array{name: string, email: string}|null  $guest
+     */
+    private function createAppointment(array $input, ?int $clientUserId, ?array $guest): array
+    {
         $providerId = (int) ($input['provider_id'] ?? 0);
         $provider = $this->store->findBookingProvider($providerId);
         if ($provider === null || (int) $provider['active'] !== 1) {
@@ -185,7 +235,9 @@ final class BookingApi
             return $this->error('That time is outside the provider\'s available hours.', 409);
         }
 
-        $intake = $this->store->bookingIntakeForClient($clientUserId);
+        $intake = $clientUserId !== null
+            ? $this->store->bookingIntakeForClient($clientUserId)
+            : null;
         $intakeDone = $intake !== null && $intake['status'] === 'submitted';
 
         try {
@@ -197,7 +249,9 @@ final class BookingApi
                 'ends_at' => $endsAt,
                 'price_cents' => $service['price_cents'] ?? null,
                 'notes' => $input['notes'] ?? null,
-                'intake_required' => ! $intakeDone,
+                'guest_name' => $guest['name'] ?? null,
+                'guest_email' => $guest['email'] ?? null,
+                'intake_required' => $clientUserId !== null && ! $intakeDone,
             ]);
         } catch (\RuntimeException $e) {
             return $this->error($e->getMessage(), 409);
@@ -205,7 +259,55 @@ final class BookingApi
             return $this->error($e->getMessage());
         }
 
-        return $this->ok(['appointment' => $this->clientAppointment($appt)], 201);
+        $out = $this->clientAppointment($appt);
+        $out['manage_token'] = $appt['manage_token'];
+
+        return $this->ok(['appointment' => $out], 201);
+    }
+
+    /**
+     * GET /api/booking/appointments/manage/{token} — guest manage view.
+     * The token is the capability: whoever holds the link may view,
+     * reschedule, and cancel the appointment.
+     */
+    private function showManagedAppointment(string $token): array
+    {
+        $appt = $this->store->findBookingAppointmentByToken($token);
+        if ($appt === null) {
+            return $this->error('Appointment not found.', 404);
+        }
+
+        return $this->ok(['appointment' => $this->practitionerAppointment($appt)]);
+    }
+
+    /** POST /api/booking/appointments/manage/{token}/cancel */
+    private function cancelManagedAppointment(string $token): array
+    {
+        $appt = $this->store->findBookingAppointmentByToken($token);
+        if ($appt === null) {
+            return $this->error('Appointment not found.', 404);
+        }
+        if (in_array($appt['status'], ['cancelled', 'completed', 'no_show'], true)) {
+            return $this->error('Appointment cannot be cancelled.', 409);
+        }
+        $this->store->updateBookingAppointment((int) $appt['id'], ['status' => 'cancelled']);
+
+        return $this->ok(['appointment' => $this->practitionerAppointment(
+            $this->store->findBookingAppointment((int) $appt['id']))]);
+    }
+
+    /** POST /api/booking/appointments/manage/{token}/reschedule */
+    private function rescheduleManagedAppointment(string $token, array $input): array
+    {
+        $appt = $this->store->findBookingAppointmentByToken($token);
+        if ($appt === null) {
+            return $this->error('Appointment not found.', 404);
+        }
+        if (! in_array($appt['status'], ['booked', 'confirmed'], true)) {
+            return $this->error('This appointment cannot be rescheduled.', 409);
+        }
+
+        return $this->applyReschedule($appt, $input);
     }
 
     /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
@@ -978,6 +1080,19 @@ final class BookingApi
             return $this->error('This appointment cannot be rescheduled.', 409);
         }
 
+        return $this->applyReschedule($appt, $input);
+    }
+
+    /**
+     * Shared reschedule core — patch building, conflict + availability
+     * checks, persistence. Used by the client endpoint and the
+     * manage-token guest flow.
+     *
+     * @param  array<string, mixed>  $appt
+     * @param  array<string, mixed>  $input
+     */
+    private function applyReschedule(array $appt, array $input): array
+    {
         $patch = [];
         if (isset($input['starts_at'])) {
             $patch['starts_at'] = (string) $input['starts_at'];
@@ -1004,22 +1119,22 @@ final class BookingApi
 
         $newStart = (string) ($patch['starts_at'] ?? $appt['starts_at']);
         $newEnd = (string) ($patch['ends_at'] ?? $appt['ends_at']);
-        if ($this->conflictsWithOthers((int) $appt['provider_id'], $newStart, $newEnd, $id)) {
+        if ($this->conflictsWithOthers((int) $appt['provider_id'], $newStart, $newEnd, (int) $appt['id'])) {
             return $this->error('That time is no longer available.', 409);
         }
         if ((isset($patch['starts_at']) || isset($patch['ends_at']))
             && ! $this->store->bookingSlotWithinAvailability(
                 (int) $appt['provider_id'],
                 $appt['service_id'] !== null ? (int) $appt['service_id'] : null,
-                $newStart, $newEnd, $id)) {
+                $newStart, $newEnd, (int) $appt['id'])) {
             return $this->error('That time is outside the provider\'s available hours.', 409);
         }
 
-        if (! $this->store->updateBookingAppointment($id, $patch)) {
+        if (! $this->store->updateBookingAppointment((int) $appt['id'], $patch)) {
             return $this->error('Appointment not found.', 404);
         }
 
-        return $this->ok(['appointment' => $this->clientAppointment($this->store->findBookingAppointment($id))]);
+        return $this->ok(['appointment' => $this->clientAppointment($this->store->findBookingAppointment((int) $appt['id']))]);
     }
 
     /** Whether [start, end) overlaps another live appointment for the provider. */
@@ -1895,10 +2010,14 @@ final class BookingApi
         $client = $this->store->findUser((int) $a['client_user_id']);
         $service = $a['service_id'] !== null ? $this->store->findBookingService((int) $a['service_id']) : null;
 
+        $guestName = $a['guest_name'] ?? null;
+        $guestEmail = $a['guest_email'] ?? null;
+
         return $this->clientAppointment($a) + [
-            'client_user_id' => (int) $a['client_user_id'],
-            'client_name' => $client['name'] ?? 'Client #'.$a['client_user_id'],
-            'client_email' => $client['email'] ?? null,
+            'client_user_id' => $a['client_user_id'] !== null ? (int) $a['client_user_id'] : null,
+            'is_guest' => $a['client_user_id'] === null,
+            'client_name' => $client['name'] ?? ($guestName !== null && $guestName !== '' ? $guestName : 'Guest'),
+            'client_email' => $client['email'] ?? ($guestEmail !== null && $guestEmail !== '' ? $guestEmail : null),
             'service_name' => $service['name'] ?? null,
             'manage_token' => $a['manage_token'],
             'notes' => $a['notes'],
