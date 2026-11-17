@@ -127,6 +127,7 @@ test('comments require moderation before appearing publicly', function () {
         ['status' => 'pending']);
     $comments = json_decode($pending->body, true)['data'];
     expect(count($comments))->toBe(1);
+    expect($comments[0]['date_label'])->toBe(substr((string) $comments[0]['created_at'], 0, 10));
     $id = $comments[0]['id'];
 
     expect(communityCall($kernel, 'PUT', "/api/admin/comments/{$id}/status",
@@ -175,6 +176,7 @@ test('admin can search fans and moderate comments', function () {
     $fans = json_decode($search->body, true);
     expect($fans['total'])->toBe(1);
     expect($fans['data'][0]['name'])->toBe('Alice');
+    expect($fans['data'][0]['joined_label'])->toBe(substr((string) $fans['data'][0]['join_date'], 0, 10));
 
     $city = communityCall($kernel, 'GET', '/api/admin/fans', null, $admin,
         ['city' => 'Austin']);

@@ -370,6 +370,7 @@ test('newsletter subscribe dedupes and admin can list subscribers', function () 
     $subs = json_decode($list->body, true)['subscribers'];
     expect(count($subs))->toBe(1);
     expect($subs[0]['email'])->toBe('fan@example.com');
+    expect($subs[0]['date_label'])->toBe(substr((string) $subs[0]['created_at'], 0, 10));
 });
 
 test('section list supports types filter, preview and flat html writes', function () {

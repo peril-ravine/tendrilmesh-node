@@ -206,10 +206,10 @@ final class CommunityApi
 
         try {
             return match (true) {
-                $method === 'GET' && $path === '/api/admin/fans' => $this->ok($this->store->fansPage($query)),
+                $method === 'GET' && $path === '/api/admin/fans' => $this->ok($this->withDateLabels($this->store->fansPage($query), 'join_date', 'joined_label')),
                 $method === 'PUT' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1 => $this->updateFan((int) $m[1], $input),
                 $method === 'DELETE' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1 => $this->deleteFan((int) $m[1]),
-                $method === 'GET' && $path === '/api/admin/comments' => $this->ok($this->store->commentsPage($query)),
+                $method === 'GET' && $path === '/api/admin/comments' => $this->ok($this->withDateLabels($this->store->commentsPage($query), 'created_at', 'date_label')),
                 $method === 'PUT' && preg_match('#^/api/admin/comments/(\d+)/status$#', $path, $m) === 1 => $this->setCommentStatus((int) $m[1], $input),
                 $method === 'DELETE' && preg_match('#^/api/admin/comments/(\d+)$#', $path, $m) === 1 => $this->deleteComment((int) $m[1]),
                 $method === 'GET' && $path === '/api/admin/fan-groups' => $this->ok($this->store->fanGroupsPage($query)),
@@ -228,6 +228,23 @@ final class CommunityApi
     // ------------------------------------------------------------------
     // Internals
     // ------------------------------------------------------------------
+
+    /**
+     * Add a YYYY-MM-DD label column to each row of a {data,total} page —
+     * templates can't substring dates client-side.
+     *
+     * @param  array{data: array<int, array<string, mixed>>, total: int}  $page
+     * @return array{data: array<int, array<string, mixed>>, total: int}
+     */
+    private function withDateLabels(array $page, string $source, string $label): array
+    {
+        foreach ($page['data'] as &$row) {
+            $row[$label] = substr((string) ($row[$source] ?? ''), 0, 10);
+        }
+        unset($row);
+
+        return $page;
+    }
 
     /** @param array<string, mixed> $input */
     private function updateFan(int $id, array $input): array

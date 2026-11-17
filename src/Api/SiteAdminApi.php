@@ -79,7 +79,12 @@ final class SiteAdminApi
                     (int) ($query['per_page'] ?? 50),
                 )),
                 $method === 'PUT' && preg_match('#^/api/admin/messages/(\d+)/status$#', $path, $m) === 1 => $this->setMessageStatus((int) $m[1], $input),
-                $method === 'GET' && $path === '/api/admin/newsletter-subscribers' => $this->ok(['subscribers' => $this->store->newsletterSubscribers()]),
+                $method === 'GET' && $path === '/api/admin/newsletter-subscribers' => $this->ok(['subscribers' => array_map(
+                    static fn (array $row): array => $row + [
+                        'date_label' => substr((string) ($row['created_at'] ?? ''), 0, 10),
+                    ],
+                    $this->store->newsletterSubscribers(),
+                )]),
                 default => null,
             };
         } catch (\RuntimeException $e) {
