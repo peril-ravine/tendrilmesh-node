@@ -1,0 +1,89 @@
+<div data-form>
+  {{#each schema.profile_fields}}
+    {{#ifeq type image}}
+    <div style="margin-bottom:14px;text-align:center;">
+      <label style="display:block;margin-bottom:4px;">{{label}}{{#if required}} *{{/if}}</label>
+      {{#if description}}<div style="font-size:0.72rem;opacity:0.6;margin-bottom:6px;">{{description}}</div>{{/if}}
+      <img src="{{#if user.avatar_url}}{{user.avatar_url}}{{else}}/assets/user/blank_avatar.jpg{{/if}}"
+        style="width:100px;height:100px;object-fit:cover;border-radius:4px;margin-bottom:8px;">
+      <div style="display:flex;gap:6px;justify-content:center;flex-wrap:wrap;">
+        {{#if user.avatar_url}}
+        <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+          data-method="DELETE" data-post="/profile/avatar">Remove Avatar</button>
+        {{/if}}
+        <details style="display:inline-block;">
+          <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">Upload New Avatar</summary>
+          <div style="margin-top:6px;">
+            <input type="file" name="avatar" data-file="avatar" accept="image/*" style="font-size:0.8rem;">
+            <button type="button" class="trellis-btn trellis-btn-sm" data-upload="/profile/avatar">Upload</button>
+          </div>
+        </details>
+        <details style="display:inline-block;">
+          <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">Choose from Existing</summary>
+          <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
+            {{#each assets}}
+            <div style="text-align:center;">
+              <img src="{{url}}" style="width:48px;height:48px;object-fit:cover;border-radius:4px;display:block;">
+              <button type="button" class="trellis-btn trellis-btn-sm"
+                data-method="POST" data-post="/profile/avatar/set"
+                data-body='{"asset_id":{{id}}}'>Use</button>
+            </div>
+            {{else}}<span style="font-size:0.8rem;opacity:0.6;">No image assets found.</span>{{/each}}
+          </div>
+        </details>
+      </div>
+    </div>
+    {{else}}
+    {{#ifeq type textarea}}
+    <div style="margin-bottom:12px;">
+      <label style="display:block;margin-bottom:4px;">{{label}}{{#if required}} *{{/if}}</label>
+      {{#if description}}<div style="font-size:0.72rem;opacity:0.6;margin-bottom:4px;">{{description}}</div>{{/if}}
+      <textarea name="{{name}}" class="trellis-input"
+        style="width:100%;min-height:80px;box-sizing:border-box;"{{#if maxLength}} maxlength="{{maxLength}}"{{/if}}>{{value}}</textarea>
+    </div>
+    {{else}}
+    {{#ifeq type url}}
+    <div style="margin-bottom:12px;">
+      <label style="display:block;margin-bottom:4px;">{{label}}{{#if required}} *{{/if}}</label>
+      {{#if description}}<div style="font-size:0.72rem;opacity:0.6;margin-bottom:4px;">{{description}}</div>{{/if}}
+      <input type="url" name="{{name}}" value="{{value}}" class="trellis-input" style="width:100%;box-sizing:border-box;">
+    </div>
+    {{else}}
+    {{#ifeq type email}}
+    <div style="margin-bottom:12px;">
+      <label style="display:block;margin-bottom:4px;">{{label}}{{#if required}} *{{/if}}</label>
+      {{#if description}}<div style="font-size:0.72rem;opacity:0.6;margin-bottom:4px;">{{description}}</div>{{/if}}
+      <input type="email" name="{{name}}" value="{{value}}" class="trellis-input" style="width:100%;box-sizing:border-box;">
+    </div>
+    {{else}}
+    <div style="margin-bottom:12px;">
+      <label style="display:block;margin-bottom:4px;">{{label}}{{#if required}} *{{/if}}</label>
+      {{#if description}}<div style="font-size:0.72rem;opacity:0.6;margin-bottom:4px;">{{description}}</div>{{/if}}
+      <input type="text" name="{{name}}" value="{{value}}" class="trellis-input" style="width:100%;box-sizing:border-box;">
+    </div>
+    {{/ifeq}}
+    {{/ifeq}}
+    {{/ifeq}}
+    {{/ifeq}}
+  {{/each}}
+
+  <div style="margin-bottom:12px;">
+    <label style="display:block;margin-bottom:4px;">Name *</label>
+    <input type="text" name="name" value="{{user.name}}" required class="trellis-input" style="width:100%;box-sizing:border-box;">
+  </div>
+  <div style="margin-bottom:12px;">
+    <label style="display:block;margin-bottom:4px;">Email *</label>
+    <input type="email" name="email" value="{{user.email}}" required class="trellis-input" style="width:100%;box-sizing:border-box;">
+  </div>
+  <div style="margin-bottom:12px;">
+    <label style="display:block;margin-bottom:4px;">New password (leave blank to keep)</label>
+    <input type="password" name="password" autocomplete="new-password" class="trellis-input" style="width:100%;box-sizing:border-box;">
+  </div>
+  <div style="margin-bottom:12px;">
+    <label style="display:block;margin-bottom:4px;">Confirm new password</label>
+    <input type="password" name="password_confirmation" autocomplete="new-password" class="trellis-input" style="width:100%;box-sizing:border-box;">
+  </div>
+
+  <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+    data-method="PUT" data-post="/auth/profile">Save Profile</button>
+</div>

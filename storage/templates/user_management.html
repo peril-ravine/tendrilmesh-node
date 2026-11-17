@@ -1,0 +1,65 @@
+<div data-detail-scope>
+  <div style="display:flex;gap:8px;align-items:center;padding:4px 0 10px;">
+    <input type="text" data-set="q" data-refresh placeholder="Search name or email…"
+      style="flex:1;padding:6px 10px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.85rem;">
+    <select data-set="role" data-refresh
+      style="padding:6px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.85rem;">
+      <option value="">All roles</option>
+      {{#each users.assignable_roles}}<option value="{{.}}">{{.}}</option>{{/each}}
+    </select>
+  </div>
+
+  <table class="data-table" style="width:100%;border-collapse:collapse;font-size:0.85rem;">
+    <thead>
+      <tr style="text-align:left;opacity:0.7;">
+        <th style="padding:4px 6px;">ID</th><th style="padding:4px 6px;">Name</th>
+        <th style="padding:4px 6px;">Email</th><th style="padding:4px 6px;">Role</th>
+        <th style="padding:4px 6px;">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{#each users.data}}
+      <tr style="border-top:1px solid rgba(128,128,128,0.12);">
+        <td style="padding:6px;">{{id}}</td>
+        <td style="padding:6px;">{{name}}</td>
+        <td style="padding:6px;">{{email}}</td>
+        <td style="padding:6px;" data-form>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <select name="role" style="padding:3px 6px;font-size:0.8rem;">
+              {{#each role_options}}<option value="{{value}}" {{#if selected}}selected{{/if}}>{{value}}</option>{{/each}}
+            </select>
+            <button type="button" class="trellis-btn trellis-btn-sm"
+              data-method="PUT" data-collect data-post="/users/{{id}}/role">Set</button>
+          </div>
+        </td>
+        <td style="padding:6px;">
+          <button type="button" class="trellis-btn trellis-btn-sm" title="View permissions"
+            data-detail="/users/{{id}}/permissions">🔑</button>
+          <button type="button" class="trellis-btn trellis-btn-sm"
+            data-method="PUT" data-prompt="Permissions for {{email}} (comma-separated):"
+            data-prompt-field="permissions" data-post="/users/{{id}}/permissions">Perms</button>
+          <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+            data-method="DELETE" data-post="/users/{{id}}"
+            data-confirm="Delete user {{email}}?">Delete</button>
+        </td>
+      </tr>
+      {{else}}<tr><td colspan="5" style="padding:12px;opacity:0.7;">No users match the current filters.</td></tr>{{/each}}
+    </tbody>
+  </table>
+
+  <div data-detail-out style="margin-top:10px;display:none;"></div>
+
+  <details style="margin-top:14px;">
+    <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ Add User</summary>
+    <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;display:flex;gap:6px;flex-wrap:wrap;">
+      <input name="name" placeholder="Name *" required style="padding:5px 8px;font-size:0.8rem;min-width:140px;">
+      <input name="email" type="email" placeholder="Email *" required style="padding:5px 8px;font-size:0.8rem;min-width:180px;">
+      <input name="password" type="password" placeholder="Password *" required style="padding:5px 8px;font-size:0.8rem;min-width:140px;">
+      <input name="password_confirmation" type="password" placeholder="Confirm password *" required style="padding:5px 8px;font-size:0.8rem;min-width:140px;">
+      <select name="role" style="padding:5px 8px;font-size:0.8rem;">
+        {{#each users.assignable_roles}}<option value="{{.}}">{{.}}</option>{{/each}}
+      </select>
+      <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/users">Create</button>
+    </div>
+  </details>
+</div>

@@ -234,12 +234,26 @@ final class DashboardApi
             return $this->error('Admin role required.', 403);
         }
 
-        return $this->ok($this->store->usersPage(
+        $page = $this->store->usersPage(
             isset($query['search']) ? (string) $query['search'] : null,
             isset($query['role']) ? (string) $query['role'] : null,
             (int) ($query['per_page'] ?? 20),
             (int) ($query['page'] ?? 1),
-        ));
+        );
+
+        // Assignable roles + per-user option lists for server-driven
+        // widget templates (the WASM side has no role logic).
+        $roles = self::ALLOWED_ROLES;
+        foreach ($page['data'] as &$u) {
+            $u['role_options'] = array_map(
+                fn (string $r) => ['value' => $r, 'selected' => ($u['role'] ?? null) === $r],
+                $roles
+            );
+        }
+        unset($u);
+        $page['assignable_roles'] = $roles;
+
+        return $this->ok($page);
     }
 
     /** @param array<string, mixed> $input @return array{status: int, body: array<string, mixed>} */
@@ -253,6 +267,9 @@ final class DashboardApi
         $email = strtolower(trim((string) ($input['email'] ?? '')));
         $password = (string) ($input['password'] ?? '');
         $role = (string) ($input['role'] ?? 'user');
+        if ($role === '') {
+            $role = 'user';
+        }
 
         if ($name === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
             return $this->error('Name and a valid email are required.');
@@ -364,7 +381,20 @@ final class DashboardApi
             return $this->error('User not found.', 404);
         }
 
-        return $this->ok(['permissions' => $input['permissions'] ?? []]);
+        // Accept a comma-separated string too — template widgets submit
+        // prompt text verbatim rather than JSON arrays.
+        $permissions = $input['permissions'] ?? [];
+        if (is_string($permissions)) {
+            $permissions = array_values(array_filter(
+                array_map('trim', explode(',', $permissions)),
+                fn (string $p) => $p !== ''
+            ));
+        }
+        if (! is_array($permissions)) {
+            return $this->error('permissions must be an array of strings.', 422);
+        }
+
+        return $this->ok(['permissions' => $permissions]);
     }
 
     /** @return array{status: int, body: array<string, mixed>} */
