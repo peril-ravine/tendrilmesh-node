@@ -194,3 +194,25 @@ test('public stats endpoint returns request log aggregates', function () {
         ->and($data)->toHaveKeys(['total_hits', 'unique_nodes', 'active_connections'])
         ->and($data['total_hits'])->toBeGreaterThanOrEqual(1);
 });
+
+test('admin nodes carry mesh-trust template fields', function () {
+    [$kernel, $store] = observabilityKernel();
+    $token = adminToken($kernel);
+    $store->upsertPeer('peer-xyz', 'http://peer.test:4000', 30.0);
+
+    $nodes = json_decode($kernel->handle('GET', '/api/admin/nodes', '', 'test.dev',
+        [], null, $token)->body, true);
+
+    $self = $nodes['nodes'][0];
+    expect($self['is_self'])->toBeTrue()
+        ->and($self['can_toggle'])->toBeFalse();
+
+    $peer = collect($nodes['nodes'])->firstWhere('id', 'peer-xyz');
+    expect($peer['can_toggle'])->toBeTrue()
+        ->and($peer['toggle_url'])->toBe('/admin/peers/peer-xyz/trust')
+        ->and($peer['address_label'])->toBe('peer.test:4000')
+        ->and($peer)->toHaveKeys(['trusted', 'display_trust_label', 'source_label', 'trusted_peers_count']);
+
+    expect($nodes['trusted_count'])->toBeInt()
+        ->and($nodes['total'])->toBe(count($nodes['nodes']));
+});

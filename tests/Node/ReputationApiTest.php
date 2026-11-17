@@ -254,3 +254,46 @@ test('trust establish rejects low-reputation peers', function () {
         'test.dev', [], null, $bobToken);
     expect($reverse->status)->toBe(403);
 });
+
+test('reputation me endpoints resolve the actor and carry template fields', function () {
+    [$kernel, $store] = reputationKernel();
+    [$userId, $token] = repUser($kernel, 'Me', 'me@test.dev');
+    $store->applyReputationDelta($userId, 25.0, 'admin_adjustment', null, []);
+
+    $me = json_decode($kernel->handle('GET', '/api/reputation/me', '', 'test.dev',
+        [], null, $token)->body, true);
+    expect($me['user_id'])->toBe($userId)
+        ->and($me['reputation_score'])->toEqual(25.0)
+        ->and($me['stats_rows'])->toBeArray()
+        ->and($me['stats_rows'][0])->toHaveKeys(['label', 'value']);
+
+    $hist = json_decode($kernel->handle('GET', '/api/reputation/me/history', '', 'test.dev',
+        [], null, $token)->body, true);
+    expect($hist['data'])->toHaveCount(1)
+        ->and($hist['data'][0]['reason'])->toBe('admin_adjustment');
+
+    // Unauthenticated me requests are rejected
+    expect($kernel->handle('GET', '/api/reputation/me', '', 'test.dev')->status)->toBe(401)
+        ->and($kernel->handle('GET', '/api/reputation/me/history', '', 'test.dev')->status)->toBe(401);
+});
+
+test('trust relationships carry flat peer fields for templates', function () {
+    [$kernel, $store] = reputationKernel();
+    [$aliceId, $aliceToken] = repUser($kernel, 'Alice', 'alice2@test.dev');
+    [$bobId, $bobToken] = repUser($kernel, 'Bob', 'bob2@test.dev');
+    $store->applyReputationDelta($aliceId, 15.0, 'admin_adjustment', null, []);
+    $store->applyReputationDelta($bobId, 20.0, 'admin_adjustment', null, []);
+
+    $gen = $kernel->handle('GET', '/api/reputation/token', '', 'test.dev', [], null, $bobToken);
+    $bobTokenStr = json_decode($gen->body, true)['token'];
+    $kernel->handle('POST', '/api/trust/establish',
+        json_encode(['peer_id' => $bobId, 'peer_reputation_token' => $bobTokenStr]),
+        'test.dev', [], null, $aliceToken);
+
+    $rels = json_decode($kernel->handle('GET', '/api/trust/relationships', '', 'test.dev',
+        ['status' => 'active'], null, $aliceToken)->body, true);
+    $row = $rels['data'][0];
+    expect($row['peer_id'])->toBe($bobId)
+        ->and($row['peer_name'])->toBe('Bob')
+        ->and($row['trust_label'])->toBeString();
+});

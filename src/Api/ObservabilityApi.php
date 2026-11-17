@@ -113,23 +113,51 @@ final class ObservabilityApi
             'reputation_score' => null,
             'geographic_region' => $this->config->region,
             'status' => 'active',
+            // Self has no peer-trust relationship — hide the toggle.
+            'is_self' => true,
+            'can_toggle' => false,
+            'trusted' => false,
+            'trust_label' => null,
+            'display_trust_label' => null,
+            'address_label' => $selfAddr['host'].':'.$selfAddr['port'],
+            'source_label' => 'self',
+            'trusted_peers_count' => null,
         ]];
 
+        $trustedCount = 0;
         foreach ($this->store->peers() as $peer) {
             $addr = $this->parseAddress((string) ($peer['address'] ?? ''));
             $lastSeen = strtotime((string) $peer['last_seen']) ?: 0;
+            $trustLevel = (float) ($peer['trust_level'] ?? 0);
+            $trusted = $trustLevel > 0;
+            $trustedCount += $trusted ? 1 : 0;
+            $addressLabel = ($addr['host'] ?? '').':'.($addr['port'] ?? '');
             $nodes[] = [
                 'id' => $peer['peer_id'],
+                'peer_id' => $peer['peer_id'],
                 'display_name' => $this->shortId((string) $peer['peer_id']),
                 'address' => $addr['host'] ?? '',
                 'port' => $addr['port'] ?? 0,
                 'access_level' => 'standard',
                 'reputation_score' => (float) $peer['reputation_score'],
-                'trust_level' => (float) ($peer['trust_level'] ?? 0),
+                'trust_level' => $trustLevel,
                 'trust_source' => $peer['trust_source'] ?? null,
                 'trusted_at' => $peer['trusted_at'] ?? null,
                 'geographic_region' => 'unknown',
                 'status' => (time() - $lastSeen) < 300 ? 'active' : 'stale',
+                // Template-ready trust fields (mirrors Control's
+                // formatNode so one template works on either backend).
+                'is_self' => false,
+                'can_toggle' => true,
+                'trusted' => $trusted,
+                'trust_label' => $this->peerTrustLabel($trustLevel, (string) ($peer['trust_source'] ?? '')),
+                'display_trust_label' => $trusted
+                    ? $this->fmtTrustLevel($trustLevel)
+                    : null,
+                'toggle_url' => '/admin/peers/'.rawurlencode((string) $peer['peer_id']).'/trust',
+                'address_label' => $addressLabel,
+                'source_label' => $peer['trust_source'] ?? '—',
+                'trusted_peers_count' => null,
             ];
         }
 
@@ -139,8 +167,27 @@ final class ObservabilityApi
                 'port' => $selfAddr['port'],
                 'uptime_seconds' => $selfAddr['uptime_seconds'],
             ],
+            'trusted_count' => $trustedCount,
+            'total' => count($nodes),
             'nodes' => $nodes,
         ];
+    }
+
+    /** Peer trust label with bootstrap marker, e.g. "3" or "2.5 ⭑". */
+    private function peerTrustLabel(float $level, string $source): ?string
+    {
+        if ($level <= 0) {
+            return null;
+        }
+
+        return $this->fmtTrustLevel($level).($source === 'bootstrap' ? ' ⭑' : '');
+    }
+
+    private function fmtTrustLevel(float $level): string
+    {
+        return $level == floor($level)
+            ? (string) (int) $level
+            : number_format($level, 1);
     }
 
     /** @return array{nodes: array<string, int>, trust_relationships: array<string, int>, reputation_distribution: array<string, int>} */

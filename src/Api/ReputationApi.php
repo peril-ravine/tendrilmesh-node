@@ -28,7 +28,7 @@ final class ReputationApi
 
     /**
      * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
-     * @return array{status: int, body: mixed}|null  null when the path is not ours
+     * @return array{status: int, body: mixed}|null null when the path is not ours
      */
     public function handle(
         string $method,
@@ -55,6 +55,23 @@ final class ReputationApi
     /** @return array{status: int, body: mixed} */
     private function reputation(string $method, string $rest, array $query, array $input, ?array $actor): array
     {
+        // /reputation/me(+ /history) resolves the actor — templates
+        // can't inject the current user id into endpoint paths.
+        if ($rest === 'me' && $method === 'GET') {
+            $uid = $actor['user_id'] ?? null;
+
+            return $uid === null
+                ? ['status' => 401, 'body' => ['error' => 'Unauthenticated']]
+                : $this->show((int) $uid);
+        }
+        if ($rest === 'me/history' && $method === 'GET') {
+            $uid = $actor['user_id'] ?? null;
+
+            return $uid === null
+                ? ['status' => 401, 'body' => ['error' => 'Unauthenticated']]
+                : $this->history((int) $uid, $query, $actor);
+        }
+
         if ($rest === 'token' && $method === 'GET') {
             return $this->generateToken($actor);
         }
@@ -105,6 +122,14 @@ final class ReputationApi
                 'uptime_percentage' => 0.0,
                 'user_satisfaction' => 0.0,
                 'network_contributions' => 0,
+            ],
+            // List-shaped rows for templates (maps can't be iterated).
+            'stats_rows' => [
+                ['label' => 'successful tasks', 'value' => 0],
+                ['label' => 'failed tasks', 'value' => 0],
+                ['label' => 'uptime percentage', 'value' => 0.0],
+                ['label' => 'user satisfaction', 'value' => 0.0],
+                ['label' => 'network contributions', 'value' => 0],
             ],
             'last_activity' => $user['last_activity'] ?? null,
         ]];
@@ -366,12 +391,32 @@ final class ReputationApi
             return ['status' => 401, 'body' => ['error' => 'Unauthenticated']];
         }
 
-        return ['status' => 200, 'body' => $this->store->trustRelationshipsForUser(
+        $result = $this->store->trustRelationshipsForUser(
             (int) $actor['user_id'],
             (string) ($query['status'] ?? 'active'),
-            (int) ($query['per_page'] ?? 20),
+            (int) ($query['per_page'] ?? 50),
             (int) ($query['page'] ?? 1),
-        )];
+        );
+        // Flat peer fields for templates (peer is already the "other"
+        // user relative to the viewer, resolved in decodeTrustRow).
+        foreach ($result['data'] as &$row) {
+            $peer = $row['peer'] ?? null;
+            $row['peer_id'] = $peer['id'] ?? null;
+            $row['peer_name'] = $peer['name'] ?? 'User #'.($peer['id'] ?? '?');
+            $row['trust_label'] = $row['trust_level'] > 0
+                ? $this->fmtTrust($row['trust_level'])
+                : '—';
+        }
+        unset($row);
+
+        return ['status' => 200, 'body' => $result];
+    }
+
+    private function fmtTrust(float $level): string
+    {
+        return $level == floor($level)
+            ? (string) (int) $level
+            : number_format($level, 1);
     }
 
     /** @return array{status: int, body: mixed} */
