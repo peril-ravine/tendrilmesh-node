@@ -2943,3 +2943,54 @@ test('peer nodes adopt the hub world seed and drop explored fog', function () {
     expect((int) ($world['seed'] ?? 0))->toBe(888888)
         ->and($store->kvGet('village_explored_thevillage-test'))->toBe('');
 });
+
+test('control superadmin proxy becomes exclusive mayor on the hub village', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    // An incumbent mayor (e.g. a seeded node admin) holds the seat.
+    $old = villageRegister($kernel, 'Old', 'oldmayor@example.com');
+    $store->setUserRole((int) $old['user']['id'], 'admin');
+    $om = $store->joinVillage($vId, (int) $old['user']['id']);
+    $store->setMembershipRole((int) $om['id'], 'mayor');
+
+    // The Control superadmin arrives via signed proxy claims — first
+    // /me contact seats them as mayor and demotes the incumbent.
+    $resp = $kernel->handle('GET', '/api/village/me', '', 'thevillage.test',
+        [], null, null, [], null,
+        ['email' => 'boss@control.test', 'name' => 'Boss', 'role' => 'superAdmin']);
+    expect($resp->status)->toBe(200);
+    $me = json_decode($resp->body, true);
+    expect($me['member']['role'] ?? null)->toBe('mayor');
+
+    $members = collect($store->villageMembers($vId));
+    expect($members->where('role', 'mayor'))->toHaveCount(1)
+        ->and($members->firstWhere('role', 'elder')['user_id'] ?? null)
+        ->toBe((int) $old['user']['id']);
+});
+
+test('proxy admins do not auto-seat as mayor on peer (non-hub) nodes', function () {
+    $http = villageRoutedClient([]);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'village-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://village.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir().'/trellis-node-village-test-'.getmypid(),
+        defaultSite: 'thevillage.test',
+        villageHubUrl: 'http://hub.test:3400',
+    );
+    $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]));
+    [$kernel] = villageKernel($control, 'http://hub.test:3400');
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $resp = $kernel->handle('GET', '/api/village/me', '', 'thevillage.test',
+        [], null, null, [], null,
+        ['email' => 'boss@control.test', 'name' => 'Boss', 'role' => 'superAdmin']);
+    $me = json_decode($resp->body, true);
+    expect($me['member'] ?? null)->toBeNull();
+});

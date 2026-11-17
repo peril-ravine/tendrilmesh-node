@@ -409,12 +409,15 @@ final class VillageApi
 
         // Node admins own their village — seat them as mayor on first
         // contact instead of showing a Join petition they would only
-        // approve themselves. Restricted to real node logins ('access'
-        // tokens): proxy actors are Control-side identities and must
-        // not silently gain mayor seats on every village they view.
+        // approve themselves. Proxy actors are Control-side identities:
+        // they must not gain mayor seats on every village they view,
+        // but on the hub node (The Village) the Control superadmin IS
+        // the village's mayor — seat them exclusively there.
+        $kind = $actor['kind'] ?? '';
+        $hubProxy = $kind === 'proxy' && $this->isHub();
         if ($membership === null && $this->isAdmin($actor)
-            && ($actor['kind'] ?? '') === 'access') {
-            $membership = $this->adminMembership($village, $actor);
+            && ($kind === 'access' || $hubProxy)) {
+            $membership = $this->adminMembership($village, $actor, $hubProxy);
             $this->broadcastVillageUpdate('membership', [
                 'village' => $village['slug'],
                 'user_id' => $actor['user_id'],
@@ -467,8 +470,11 @@ final class VillageApi
         }
 
         // The node owner (admin) is always the Mayor of their own village.
+        // On the hub, a Control superadmin proxy joins as the exclusive
+        // mayor — the seat belongs to Control, not to node accounts.
         if ($this->isAdmin($actor)) {
-            $membership = $this->adminMembership($village, $actor);
+            $hubProxy = ($actor['kind'] ?? '') === 'proxy' && $this->isHub();
+            $membership = $this->adminMembership($village, $actor, $hubProxy);
             $this->broadcastVillageUpdate('membership', [
                 'village' => $village['slug'],
                 'user_id' => $actor['user_id'],
@@ -2278,10 +2284,21 @@ final class VillageApi
      * @param  array<string, mixed>  $actor
      * @return array<string, mixed>
      */
-    private function adminMembership(array $village, array $actor): array
+    private function adminMembership(array $village, array $actor, bool $exclusive = false): array
     {
-        $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id'])
-            ?? $this->store->joinVillage((int) $village['id'], (int) $actor['user_id']);
+        $vid = (int) $village['id'];
+        if ($exclusive) {
+            // Exactly one mayor — the Control superadmin's seat on the
+            // hub supersedes any incumbent (same rule as host toggle).
+            foreach ($this->store->villageMembers($vid) as $m) {
+                if (($m['role'] ?? '') === 'mayor'
+                    && (int) $m['user_id'] !== (int) $actor['user_id']) {
+                    $this->store->setMembershipRole((int) $m['id'], 'elder');
+                }
+            }
+        }
+        $membership = $this->store->villageMembership($vid, (int) $actor['user_id'])
+            ?? $this->store->joinVillage($vid, (int) $actor['user_id']);
         if (($membership['role'] ?? '') !== 'mayor') {
             $this->store->setMembershipRole((int) $membership['id'], 'mayor');
             $membership['role'] = 'mayor';
