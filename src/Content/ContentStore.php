@@ -1768,9 +1768,14 @@ final class ContentStore
             $stmt->bindValue($k, $v);
         }
         $stmt->execute();
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['line'] = "[{$row['timestamp']}] [{$row['level']}] {$row['method']} {$row['path']} → {$row['status']} ({$row['duration_ms']}ms)";
+        }
+        unset($row);
 
         return [
-            'logs' => $stmt->fetchAll(PDO::FETCH_ASSOC),
+            'logs' => $rows,
             'total' => $total,
             'page' => $page,
             'limit' => $limit,

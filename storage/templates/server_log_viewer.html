@@ -1,0 +1,21 @@
+<div style="display:flex;flex-direction:column;height:100%;">
+  <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;">
+    <span style="font-size:0.8rem;">Level:</span>
+    <select name="level" data-set="level" data-refresh style="font-size:0.8rem;padding:2px 4px;">
+      <option value="">All levels</option>
+      <option value="ERROR">Error</option>
+      <option value="WARNING">Warning</option>
+      <option value="INFO">Info</option>
+      <option value="DEBUG">Debug</option>
+    </select>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-refresh style="margin-left:auto;">↻</button>
+    <span style="font-size:0.75rem;opacity:0.6;">{{logs.total}} entries</span>
+  </div>
+  <div style="flex:1;overflow-y:auto;font-family:monospace;font-size:0.78rem;line-height:1.4;white-space:pre-wrap;color:inherit;">
+    {{#each logs.logs}}
+    <div>{{line}}</div>
+    {{else}}
+    <div style="opacity:0.6;font-family:sans-serif;">No log entries.</div>
+    {{/each}}
+  </div>
+</div>
