@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 13;
+    private const SCHEMA_VERSION = 17;
 
     public function __construct(
         string $dbPath,
@@ -1173,6 +1173,52 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ballot_votes_ballot ON ballot_votes (ballot_id, option_key)');
 
+        // Blind rubric scorecards (P9 depth): reviewers score opaque
+        // submission refs against weighted criteria; identities stay
+        // hidden until close.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS scorecards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                description TEXT,
+                criteria TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                closes_at TEXT,
+                results TEXT,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                closed_at TEXT
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS scorecard_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scorecard_id INTEGER NOT NULL,
+                submission_ref TEXT NOT NULL,
+                reviewer_id INTEGER NOT NULL,
+                scores TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(scorecard_id, submission_ref, reviewer_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_scorecard_entries_card ON scorecard_entries (scorecard_id, submission_ref)');
+
+        // Proxy voting (P9 depth): member delegates their ballot vote
+        // to another member; the proxy's single ballot vote carries
+        // aggregated weight.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS proxy_delegations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ballot_id INTEGER NOT NULL,
+                delegator_id INTEGER NOT NULL,
+                proxy_id INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(ballot_id, delegator_id)
+            )
+        SQL);
+
         // Privacy vault (P10): field-encrypted records for any PII kind
         // (income docs, case files), immutable access log, retention
         // expiry, and expiring share links.
@@ -1287,6 +1333,66 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_geo_features_collection ON geo_features (collection)');
+
+        // Group buys (P6 depth): pooled purchases that activate when a
+        // quantity threshold is met before the deadline.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS group_buys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                catalog_item_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                target_qty INTEGER NOT NULL,
+                price_cents INTEGER NOT NULL,
+                deadline TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                filled_at TEXT
+            )
+        SQL);
+        // Conflict-of-interest index (P10 depth): plaintext party names
+        // linked to encrypted vault items so admins can detect
+        // overlapping cases without decrypting contents.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS vault_parties (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vault_item_id INTEGER NOT NULL,
+                party_name TEXT NOT NULL,
+                party_kind TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vault_parties_name ON vault_parties (party_name)');
+
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_group_buys_status ON group_buys (status, deadline)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS group_buy_participants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_buy_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                qty INTEGER NOT NULL DEFAULT 1,
+                order_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(group_buy_id, user_id)
+            )
+        SQL);
+
+        // B2B customer terms (P6 depth): per-customer payment terms
+        // (prepaid/net30/net60), credit limit, PO requirement. Enforced
+        // at checkout.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS customer_terms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL UNIQUE,
+                terms TEXT NOT NULL DEFAULT 'prepaid',
+                credit_limit_cents INTEGER,
+                po_required INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
 
         // Generic expiring share links (P10/P11): token → resource.
         $this->db->exec(<<<'SQL'
@@ -9394,6 +9500,401 @@ final class ContentStore
         });
     }
 
+    /** Active proxy delegations count for a voter on a ballot. */
+    public function proxyWeightFor(int $ballotId, int $proxyUserId): int
+    {
+        $stmt = $this->db->prepare(
+            'SELECT COUNT(*) FROM proxy_delegations WHERE ballot_id = :b AND proxy_id = :p AND active = 1 AND delegator_id != :p'
+        );
+        $stmt->execute(['b' => $ballotId, 'p' => $proxyUserId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    public function delegateProxy(int $ballotId, int $delegatorId, int $proxyId): void
+    {
+        $this->db->prepare(
+            'INSERT INTO proxy_delegations (ballot_id, delegator_id, proxy_id) VALUES (:b, :d, :p)
+             ON CONFLICT(ballot_id, delegator_id) DO UPDATE SET proxy_id = :p2, active = 1'
+        )->execute(['b' => $ballotId, 'd' => $delegatorId, 'p' => $proxyId, 'p2' => $proxyId]);
+    }
+
+    public function revokeProxy(int $ballotId, int $delegatorId): void
+    {
+        $this->db->prepare(
+            'UPDATE proxy_delegations SET active = 0 WHERE ballot_id = :b AND delegator_id = :d'
+        )->execute(['b' => $ballotId, 'd' => $delegatorId]);
+    }
+
+    // ------------------------------------------------------------------
+    // Blind scorecards (P9 depth)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function scorecards(?string $status = null): array
+    {
+        $sql = 'SELECT * FROM scorecards'.($status !== null ? ' WHERE status = :s' : '').' ORDER BY id DESC';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($status !== null ? ['s' => $status] : []);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['criteria'] = json_decode((string) $r['criteria'], true) ?: [];
+            $r['results'] = $r['results'] !== null ? json_decode((string) $r['results'], true) : null;
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findScorecard(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM scorecards WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['criteria'] = json_decode((string) $row['criteria'], true) ?: [];
+        $row['results'] = $row['results'] !== null ? json_decode((string) $row['results'], true) : null;
+
+        return $row;
+    }
+
+    public function createScorecard(string $title, ?string $description, array $criteria, ?string $closesAt, ?int $createdBy): int
+    {
+        $this->db->prepare(
+            'INSERT INTO scorecards (title, description, criteria, closes_at, created_by)
+             VALUES (:t, :d, :c, :e, :cb)'
+        )->execute([
+            't' => $title, 'd' => $description, 'c' => json_encode($criteria),
+            'e' => $closesAt, 'cb' => $createdBy,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** Upsert a reviewer's scores for a submission (one per reviewer per submission). */
+    public function submitScore(int $scorecardId, string $submissionRef, int $reviewerId, array $scores): void
+    {
+        $this->db->prepare(
+            'INSERT INTO scorecard_entries (scorecard_id, submission_ref, reviewer_id, scores)
+             VALUES (:c, :r, :u, :s)
+             ON CONFLICT(scorecard_id, submission_ref, reviewer_id)
+             DO UPDATE SET scores = :s2'
+        )->execute([
+            'c' => $scorecardId, 'r' => $submissionRef, 'u' => $reviewerId,
+            's' => json_encode($scores), 's2' => json_encode($scores),
+        ]);
+    }
+
+    /**
+     * Entries grouped by submission. Reviewer identities are only
+     * included when $deanonymize is true (post-close/admin view).
+     *
+     * @return list<array{submission_ref: string, scores: list<array<string, mixed>>, aggregate: array<string, float>}>
+     */
+    public function scorecardResults(int $scorecardId, bool $deanonymize = false): array
+    {
+        $card = $this->findScorecard($scorecardId);
+        $criteria = $card['criteria'] ?? [];
+        $weights = [];
+        foreach ($criteria as $c) {
+            $weights[$c['key'] ?? $c['label']] = (float) ($c['weight'] ?? 1);
+        }
+        $stmt = $this->db->prepare(
+            'SELECT submission_ref, reviewer_id, scores FROM scorecard_entries WHERE scorecard_id = :c ORDER BY submission_ref, id'
+        );
+        $stmt->execute(['c' => $scorecardId]);
+        $byRef = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $ref = $row['submission_ref'];
+            $scores = json_decode((string) $row['scores'], true) ?: [];
+            $entry = ['scores' => $scores];
+            if ($deanonymize) {
+                $entry['reviewer_id'] = (int) $row['reviewer_id'];
+            }
+            $byRef[$ref][] = $entry;
+        }
+        $out = [];
+        foreach ($byRef as $ref => $entries) {
+            // Weighted aggregate per criterion across reviewers.
+            $sums = [];
+            $wsums = [];
+            foreach ($entries as $e) {
+                foreach ($e['scores'] as $key => $val) {
+                    $w = $weights[$key] ?? 1.0;
+                    $sums[$key] = ($sums[$key] ?? 0) + ((float) $val) * $w;
+                    $wsums[$key] = ($wsums[$key] ?? 0) + $w;
+                }
+            }
+            $agg = [];
+            foreach ($sums as $k => $sum) {
+                $agg[$k] = round($sum / ($wsums[$k] ?? 1), 2);
+            }
+            $out[] = ['submission_ref' => $ref, 'scores' => $entries, 'aggregate' => $agg];
+        }
+
+        return $out;
+    }
+
+    public function closeScorecard(int $id): void
+    {
+        $results = ['submissions' => $this->scorecardResults($id, deanonymize: true)];
+        $this->db->prepare(
+            "UPDATE scorecards SET status = 'closed', results = :r, closed_at = datetime('now') WHERE id = :id"
+        )->execute(['r' => json_encode($results), 'id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Group buys (P6 depth)
+    // ------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    public function groupBuys(?string $status = null): array
+    {
+        $sql = 'SELECT g.*, c.name AS item_name, c.sku
+                FROM group_buys g LEFT JOIN catalog_items c ON c.id = g.catalog_item_id'
+            .($status !== null ? ' WHERE g.status = :s' : '')
+            .' ORDER BY g.id DESC';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($status !== null ? ['s' => $status] : []);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['committed_qty'] = $this->groupBuyCommittedQty((int) $r['id']);
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findGroupBuy(int $id): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT g.*, c.name AS item_name, c.sku FROM group_buys g
+             LEFT JOIN catalog_items c ON c.id = g.catalog_item_id WHERE g.id = :id'
+        );
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        $row['committed_qty'] = $this->groupBuyCommittedQty($id);
+        $row['participants'] = $this->groupBuyParticipants($id);
+
+        return $row;
+    }
+
+    public function groupBuyCommittedQty(int $id): int
+    {
+        $stmt = $this->db->prepare('SELECT COALESCE(SUM(qty),0) FROM group_buy_participants WHERE group_buy_id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function groupBuyParticipants(int $id): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT p.*, u.name AS user_name, u.email FROM group_buy_participants p
+             LEFT JOIN users u ON u.id = p.user_id WHERE p.group_buy_id = :id ORDER BY p.qty DESC'
+        );
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Join a group buy; fills automatically when committed qty reaches
+     * the target. Returns [status, group_buy_row].
+     */
+    public function joinGroupBuy(int $id, int $userId, int $qty): array
+    {
+        return $this->transaction(function () use ($id, $userId, $qty) {
+            $gb = $this->findGroupBuy($id);
+            if ($gb === null || $gb['status'] !== 'open') {
+                return ['error' => 'Group buy not open.', 'status' => 404];
+            }
+            if (! empty($gb['deadline']) && strtotime((string) $gb['deadline']) <= time()) {
+                $this->db->prepare("UPDATE group_buys SET status='expired' WHERE id=:id")->execute(['id' => $id]);
+
+                return ['error' => 'Group buy deadline passed.', 'status' => 410];
+            }
+            $this->db->prepare(
+                'INSERT INTO group_buy_participants (group_buy_id, user_id, qty) VALUES (:g, :u, :q)
+                 ON CONFLICT(group_buy_id, user_id) DO UPDATE SET qty = qty + :q2'
+            )->execute(['g' => $id, 'u' => $userId, 'q' => $qty, 'q2' => $qty]);
+
+            $committed = $this->groupBuyCommittedQty($id);
+            if ($committed >= (int) $gb['target_qty']) {
+                $this->db->prepare(
+                    "UPDATE group_buys SET status='filled', filled_at=datetime('now') WHERE id=:id"
+                )->execute(['id' => $id]);
+            }
+
+            return ['group_buy' => $this->findGroupBuy($id)];
+        });
+    }
+
+    public function createGroupBuy(int $catalogItemId, string $title, int $targetQty, int $priceCents, ?string $deadline, ?int $createdBy): int
+    {
+        $this->db->prepare(
+            'INSERT INTO group_buys (catalog_item_id, title, target_qty, price_cents, deadline, created_by)
+             VALUES (:c, :t, :q, :p, :d, :cb)'
+        )->execute([
+            'c' => $catalogItemId, 't' => $title, 'q' => $targetQty, 'p' => $priceCents,
+            'd' => $deadline, 'cb' => $createdBy,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function setGroupBuyStatus(int $id, string $status): void
+    {
+        $this->db->prepare('UPDATE group_buys SET status = :s WHERE id = :id')
+            ->execute(['s' => $status, 'id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Federated search sources (P12)
+    // ------------------------------------------------------------------
+
+    /**
+     * Published content items matching q across collection/slug/data.
+     * Data is JSON — matched as text.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function searchContentItems(string $q, int $limit = 20): array
+    {
+        $like = '%'.strtolower($q).'%';
+        $stmt = $this->db->prepare(
+            "SELECT id, collection, slug, data FROM content_items
+             WHERE status = 'published'
+               AND (lower(collection) LIKE :q1 OR lower(slug) LIKE :q2 OR lower(data) LIKE :q3)
+             ORDER BY updated_at DESC LIMIT :lim"
+        );
+        $stmt->bindValue(':q1', $like);
+        $stmt->bindValue(':q2', $like);
+        $stmt->bindValue(':q3', $like);
+        $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $data = json_decode((string) $r['data'], true) ?: [];
+            $r['title'] = $data['title'] ?? $data['name'] ?? $r['slug'];
+            unset($r['data']);
+        }
+
+        return $rows;
+    }
+
+    /** Catalog items matching q on sku/name/description. */
+    public function searchCatalogItems(string $q, int $limit = 20): array
+    {
+        $like = '%'.strtolower($q).'%';
+        $stmt = $this->db->prepare(
+            "SELECT id, sku, name, kind, price_cents, currency FROM catalog_items
+             WHERE active = 1 AND (lower(sku) LIKE :q1 OR lower(name) LIKE :q2 OR lower(COALESCE(description,'')) LIKE :q3)
+             LIMIT :lim"
+        );
+        $stmt->bindValue(':q1', $like);
+        $stmt->bindValue(':q2', $like);
+        $stmt->bindValue(':q3', $like);
+        $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Geo features whose properties mention q. */
+    public function searchGeoFeatures(string $q, int $limit = 20): array
+    {
+        $like = '%'.strtolower($q).'%';
+        $stmt = $this->db->prepare(
+            'SELECT id, collection, kind, properties FROM geo_features
+             WHERE lower(properties) LIKE :q1 OR lower(collection) LIKE :q2 LIMIT :lim'
+        );
+        $stmt->bindValue(':q1', $like);
+        $stmt->bindValue(':q2', $like);
+        $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['properties'] = json_decode((string) $r['properties'], true) ?: [];
+        }
+
+        return $rows;
+    }
+
+    /** Published media assets matching q on title. */
+    public function searchMediaAssets(string $q, int $limit = 20): array
+    {
+        $like = '%'.strtolower($q).'%';
+        $stmt = $this->db->prepare(
+            "SELECT id, title, kind, path, duration_sec FROM media_assets
+             WHERE lower(COALESCE(title,'')) LIKE :q LIMIT :lim"
+        );
+        $stmt->bindValue(':q', $like);
+        $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // B2B customer terms (P6 depth)
+    // ------------------------------------------------------------------
+
+    /** @return array<string, mixed>|null */
+    public function customerTerms(int $userId): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM customer_terms WHERE user_id = :u AND active = 1');
+        $stmt->execute(['u' => $userId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function upsertCustomerTerms(int $userId, string $terms, ?int $creditLimitCents, bool $poRequired): void
+    {
+        $this->db->prepare(
+            'INSERT INTO customer_terms (user_id, terms, credit_limit_cents, po_required)
+             VALUES (:u, :t, :c, :p)
+             ON CONFLICT(user_id) DO UPDATE SET terms = :t2, credit_limit_cents = :c2, po_required = :p2, updated_at = datetime(\'now\')'
+        )->execute([
+            'u' => $userId, 't' => $terms, 'c' => $creditLimitCents, 'p' => $poRequired ? 1 : 0,
+            't2' => $terms, 'c2' => $creditLimitCents, 'p2' => $poRequired ? 1 : 0,
+        ]);
+    }
+
+    /** All customer terms rows joined with user email (admin view). */
+    public function customerTermsAll(): array
+    {
+        $stmt = $this->db->query(
+            'SELECT t.*, u.name AS user_name, u.email FROM customer_terms t
+             JOIN users u ON u.id = t.user_id ORDER BY t.id DESC LIMIT 500'
+        );
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Outstanding net-terms exposure for a customer: totals of orders
+     * on deferred terms not yet paid/cancelled/refunded.
+     */
+    public function customerOpenExposureCents(int $userId): int
+    {
+        $stmt = $this->db->prepare(
+            "SELECT COALESCE(SUM(total_cents),0) FROM orders
+             WHERE user_id = :u AND payment_terms != 'prepaid'
+               AND status NOT IN ('paid','cancelled','refunded')"
+        );
+        $stmt->execute(['u' => $userId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
     // ------------------------------------------------------------------
     // Privacy vault + share links (P10)
     // ------------------------------------------------------------------
@@ -9409,6 +9910,47 @@ final class ContentStore
         )->execute(['o' => $ownerId, 'k' => $kind, 'l' => $label, 'f' => $encryptedFields, 'r' => $retentionDays, 'e' => $expires]);
 
         return (int) $this->db->lastInsertId();
+    }
+
+    /** Attach searchable party names to a vault item (COI index). */
+    public function addVaultParties(int $itemId, array $parties): void
+    {
+        $stmt = $this->db->prepare(
+            'INSERT INTO vault_parties (vault_item_id, party_name, party_kind) VALUES (:i, :n, :k)'
+        );
+        foreach ($parties as $p) {
+            $name = is_array($p) ? trim((string) ($p['name'] ?? '')) : trim((string) $p);
+            if ($name === '') {
+                continue;
+            }
+            $stmt->execute([
+                'i' => $itemId, 'n' => $name,
+                'k' => is_array($p) ? ($p['kind'] ?? null) : null,
+            ]);
+        }
+    }
+
+    /**
+     * COI lookup: vault items whose party names match the query.
+     * Metadata only — never returns decrypted fields.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function vaultPartyConflicts(string $query, int $limit = 50): array
+    {
+        $like = '%'.strtolower($query).'%';
+        $stmt = $this->db->prepare(
+            "SELECT DISTINCT vp.vault_item_id, vp.party_name, vp.party_kind, vi.kind AS item_kind, vi.label, vi.owner_id
+             FROM vault_parties vp JOIN vault_items vi ON vi.id = vp.vault_item_id
+             WHERE vi.status = 'active' AND (lower(vp.party_name) LIKE :q OR lower(vp.party_kind) LIKE :q2)
+             LIMIT :lim"
+        );
+        $stmt->bindValue(':q', $like);
+        $stmt->bindValue(':q2', $like);
+        $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** Metadata only — fields stay encrypted. */

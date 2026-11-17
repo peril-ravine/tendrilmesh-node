@@ -25,6 +25,7 @@ use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
+use Trellis\Node\Api\SearchApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
@@ -126,6 +127,8 @@ final class Bootstrap
 
     public GeoApi $geo;
 
+    public SearchApi $search;
+
     public Kernel $kernel;
 
     public function __construct()
@@ -178,6 +181,7 @@ final class Bootstrap
         $this->tenancy = new TenancyApi($this->content, $this->sites);
         $this->credentials = new CredentialsApi($this->content);
         $this->geo = new GeoApi($this->content);
+        $this->search = new SearchApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
             $this->assets,
@@ -217,6 +221,7 @@ final class Bootstrap
             $this->tenancy,
             $this->credentials,
             $this->geo,
+            $this->search,
         );
     }
 }

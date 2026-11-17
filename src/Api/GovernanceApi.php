@@ -22,6 +22,13 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  *   POST   /ballots/{id}/vote          {option, weight?} — cast/revise
  *   DELETE /ballots/{id}/vote          retract my vote
  *   POST   /ballots/{id}/close         close + compute results (admin)
+ *   POST   /ballots/{id}/proxy         {proxy_email} delegate my vote
+ *   DELETE /ballots/{id}/proxy         revoke my delegation
+ *   GET    /scorecards[?status]        list blind scorecards
+ *   POST   /scorecards                 create {title,criteria[],closes_at?} (admin)
+ *   GET    /scorecards/{id}            detail + blind results
+ *   POST   /scorecards/{id}/entries    {submission_ref,scores{}} review
+ *   POST   /scorecards/{id}/close      close + deanonymized results (admin)
  */
 final class GovernanceApi
 {
@@ -53,6 +60,28 @@ final class GovernanceApi
         }
         if (preg_match('#^/ballots/(\d+)/close$#', $rest, $m) === 1 && $method === 'POST') {
             return $this->close($actor, (int) $m[1]);
+        }
+        if (preg_match('#^/ballots/(\d+)/proxy$#', $rest, $m) === 1 && $method === 'POST') {
+            return $this->delegate($actor, (int) $m[1], $input);
+        }
+        if (preg_match('#^/ballots/(\d+)/proxy$#', $rest, $m) === 1 && $method === 'DELETE') {
+            return $this->undelegate($actor, (int) $m[1]);
+        }
+
+        if ($rest === '/scorecards' && $method === 'GET') {
+            return $this->ok(['scorecards' => $this->store->scorecards($query['status'] ?? null)]);
+        }
+        if ($rest === '/scorecards' && $method === 'POST') {
+            return $this->createScorecard($actor, $input);
+        }
+        if (preg_match('#^/scorecards/(\d+)$#', $rest, $m) === 1 && $method === 'GET') {
+            return $this->scorecardDetail((int) $m[1], $actor);
+        }
+        if (preg_match('#^/scorecards/(\d+)/entries$#', $rest, $m) === 1 && $method === 'POST') {
+            return $this->scoreEntry($actor, (int) $m[1], $input);
+        }
+        if (preg_match('#^/scorecards/(\d+)/close$#', $rest, $m) === 1 && $method === 'POST') {
+            return $this->closeScorecard($actor, (int) $m[1]);
         }
 
         return $this->error('Not found.', 404);
@@ -150,7 +179,11 @@ final class GovernanceApi
         if (! in_array($option, $validKeys, true)) {
             return $this->error('Invalid option.', 422);
         }
-        $weight = max(1, min(100, (int) ($input['weight'] ?? 1)));
+        // Proxy delegations add weight: 1 own vote + 1 per active delegation.
+        $proxyBonus = $actor !== null
+            ? $this->store->proxyWeightFor($id, (int) $actor['user_id'])
+            : 0;
+        $weight = max(1, min(100, (int) ($input['weight'] ?? 1))) + $proxyBonus;
         $this->store->castBallotVote($id, (int) $actor['user_id'], $option, $weight);
         $this->broadcast($id, 'governance.vote.cast', [
             'ballot_id' => $id, 'user_id' => $actor['user_id'], 'option' => $option, 'weight' => $weight,
@@ -192,6 +225,142 @@ final class GovernanceApi
         ]);
 
         return $this->ballotDetail($id, $actor);
+    }
+
+    /** Delegate my vote on a ballot to another member. */
+    private function delegate(?array $actor, int $id, array $input): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $ballot = $this->store->findBallot($id);
+        if ($ballot === null || ($ballot['status'] ?? '') !== 'open') {
+            return $this->error('Ballot not found or closed.', 404);
+        }
+        $email = strtolower(trim((string) ($input['proxy_email'] ?? '')));
+        $proxy = $email !== '' ? $this->store->findUserByEmail($email) : null;
+        if ($proxy === null || (int) $proxy['id'] === (int) $actor['user_id']) {
+            return $this->error('A different proxy member is required.', 422);
+        }
+        $this->store->delegateProxy($id, (int) $actor['user_id'], (int) $proxy['id']);
+        $this->broadcast($id, 'governance.proxy.delegated', [
+            'ballot_id' => $id, 'delegator_id' => $actor['user_id'], 'proxy_id' => $proxy['id'],
+        ]);
+
+        return $this->ballotDetail($id, $actor);
+    }
+
+    /** @param  array<string, mixed>  $actor */
+    private function undelegate(?array $actor, int $id): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $this->store->revokeProxy($id, (int) $actor['user_id']);
+
+        return $this->ballotDetail($id, $actor);
+    }
+
+    // ------------------------------------------------------------------
+    // Blind scorecards
+    // ------------------------------------------------------------------
+
+    /** @param  array<string, mixed>|null  $actor  @param  array<string, mixed>  $input */
+    private function createScorecard(?array $actor, array $input): array
+    {
+        if ($actor === null || ! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $title = trim((string) ($input['title'] ?? ''));
+        $criteria = $input['criteria'] ?? null;
+        if ($title === '' || ! is_array($criteria) || $criteria === []) {
+            return $this->error('title and at least one criterion are required.', 422);
+        }
+        $normalized = [];
+        foreach ($criteria as $c) {
+            $key = is_array($c) ? trim((string) ($c['key'] ?? $c['label'] ?? '')) : '';
+            if ($key === '') {
+                return $this->error('Each criterion needs a key/label.', 422);
+            }
+            $normalized[] = [
+                'key' => $key,
+                'label' => is_array($c) ? (string) ($c['label'] ?? $key) : $key,
+                'weight' => max(0.1, (float) (is_array($c) ? ($c['weight'] ?? 1) : 1)),
+            ];
+        }
+        $id = $this->store->createScorecard(
+            $title,
+            isset($input['description']) ? (string) $input['description'] : null,
+            $normalized,
+            isset($input['closes_at']) ? (string) $input['closes_at'] : null,
+            $actor['user_id'] ?? null,
+        );
+
+        return $this->ok(['scorecard' => $this->store->findScorecard($id)], 201);
+    }
+
+    private function scorecardDetail(int $id, ?array $actor): array
+    {
+        $card = $this->store->findScorecard($id);
+        if ($card === null) {
+            return $this->error('Scorecard not found.', 404);
+        }
+        // Blind until close: reviewer identities hidden for everyone;
+        // deanonymized results only after close.
+        $deanon = ($card['status'] ?? '') === 'closed';
+        $card['results_view'] = $this->store->scorecardResults($id, deanonymize: $deanon);
+
+        return $this->ok(['scorecard' => $card]);
+    }
+
+    /** @param  array<string, mixed>|null  $actor  @param  array<string, mixed>  $input */
+    private function scoreEntry(?array $actor, int $id, array $input): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $card = $this->store->findScorecard($id);
+        if ($card === null || ($card['status'] ?? '') !== 'open') {
+            return $this->error('Scorecard not found or closed.', 404);
+        }
+        $ref = trim((string) ($input['submission_ref'] ?? ''));
+        $scores = $input['scores'] ?? null;
+        if ($ref === '' || ! is_array($scores) || $scores === []) {
+            return $this->error('submission_ref and scores are required.', 422);
+        }
+        $validKeys = array_column($card['criteria'], 'key');
+        foreach ($scores as $k => $v) {
+            if (! in_array($k, $validKeys, true) || ! is_numeric($v)) {
+                return $this->error("Invalid score for criterion '{$k}'.", 422);
+            }
+        }
+        $this->store->submitScore($id, $ref, (int) $actor['user_id'], $scores);
+        $this->broadcastScorecard($id, 'governance.score.submitted', ['scorecard_id' => $id]);
+
+        return $this->scorecardDetail($id, $actor);
+    }
+
+    /** @param  array<string, mixed>|null  $actor */
+    private function closeScorecard(?array $actor, int $id): array
+    {
+        if ($actor === null || ! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $card = $this->store->findScorecard($id);
+        if ($card === null) {
+            return $this->error('Scorecard not found.', 404);
+        }
+        if (($card['status'] ?? '') === 'open') {
+            $this->store->closeScorecard($id);
+            $this->broadcastScorecard($id, 'governance.scorecard.closed', ['scorecard_id' => $id]);
+        }
+
+        return $this->scorecardDetail($id, $actor);
+    }
+
+    private function broadcastScorecard(int $id, string $event, array $data): void
+    {
+        $this->realtime?->broadcast($event, ["governance.scorecard.{$id}"], $data);
     }
 
     private function broadcast(int $ballotId, string $event, mixed $data): void

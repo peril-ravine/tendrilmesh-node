@@ -173,6 +173,10 @@ final class DigitalCommonsApi
                 $input[$key] = null;
             }
         }
+        $dsError = $this->validateDataset($input);
+        if ($dsError !== null) {
+            return ['status' => 422, 'body' => ['error' => $dsError]];
+        }
 
         $id = $this->store->createDcResource($input, $actor['user_id'] ?? null);
 
@@ -283,9 +287,73 @@ final class DigitalCommonsApi
             return ['status' => 403, 'body' => ['error' => 'Forbidden']];
         }
 
+        $merged = array_merge($resource, $input);
+        $dsError = $this->validateDataset($merged);
+        if ($dsError !== null) {
+            return ['status' => 422, 'body' => ['error' => $dsError]];
+        }
         $this->store->updateDcResource($id, $input);
 
         return ['status' => 200, 'body' => $this->store->findDcResource($id)];
+    }
+
+    /**
+     * Dataset resources (type 'dataset') carry a typed tabular payload:
+     * {"columns":[{"key","label","type"}],"rows":[{...}]}. Returns an
+     * error string or null.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function validateDataset(array $input): ?string
+    {
+        if (($input['type'] ?? '') !== 'dataset') {
+            return null;
+        }
+        $payload = $input['payload'] ?? null;
+        if (is_string($payload)) {
+            $payload = json_decode($payload, true);
+        }
+        $dataset = is_array($payload) ? ($payload['dataset'] ?? $payload) : null;
+        if (! is_array($dataset) || ! isset($dataset['rows']) || ! is_array($dataset['rows'])) {
+            return 'dataset resources require payload.rows (array of row objects)';
+        }
+        $columns = $dataset['columns'] ?? null;
+        // Columns may be strings, {key,label,type} objects, or absent.
+        $colKeys = null;
+        $colCount = null;
+        if (is_array($columns) && $columns !== []) {
+            $colKeys = [];
+            foreach ($columns as $c) {
+                if (is_string($c)) {
+                    $colKeys[] = $c;
+                } elseif (is_array($c) && isset($c['key'])) {
+                    $colKeys[] = (string) $c['key'];
+                }
+            }
+            $colCount = count($columns);
+        }
+        foreach ($dataset['rows'] as $i => $row) {
+            if (! is_array($row)) {
+                return "dataset row {$i} must be an array";
+            }
+            $isPositional = array_keys($row) === range(0, count($row) - 1);
+            if ($isPositional) {
+                if ($colCount !== null && count($row) > $colCount) {
+                    return "dataset row {$i} has more values than columns";
+                }
+
+                continue;
+            }
+            if ($colKeys !== null) {
+                foreach (array_keys($row) as $rk) {
+                    if (! in_array($rk, $colKeys, true)) {
+                        return "dataset row {$i} has unknown column '{$rk}'";
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     /**

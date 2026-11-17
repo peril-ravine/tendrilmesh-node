@@ -71,8 +71,8 @@ final class StorefrontApi
             return $this->admin($method, $rest, $query, $input, $actor);
         }
 
-        if ($actor === null && ! in_array($rest, ['/catalog', '/auctions'], true)
-            && ! preg_match('#^/(catalog|auctions)/\d+$#', $rest)) {
+        if ($actor === null && ! in_array($rest, ['/catalog', '/auctions', '/group-buys'], true)
+            && ! preg_match('#^/(catalog|auctions|group-buys)/\d+$#', $rest)) {
             return $this->error('Authentication required.', 401);
         }
 
@@ -87,9 +87,13 @@ final class StorefrontApi
             $rest === '/orders/mine' && $method === 'GET' => $this->myOrders($actor),
             preg_match('#^/orders/(\d+)/pay$#', $rest, $m) === 1 && $method === 'POST' => $this->pay($actor, (int) $m[1], $input),
             preg_match('#^/orders/(\d+)$#', $rest, $m) === 1 && $method === 'GET' => $this->orderDetail($actor, (int) $m[1]),
+            $rest === '/terms/mine' && $method === 'GET' => $this->myTerms($actor),
             $rest === '/subscriptions/mine' && $method === 'GET' => $this->mySubscriptions($actor),
             $rest === '/subscriptions' && $method === 'POST' => $this->subscribe($actor, $input),
             preg_match('#^/subscriptions/(\d+)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->unsubscribe($actor, (int) $m[1]),
+            $rest === '/group-buys' && $method === 'GET' => $this->ok(['group_buys' => $this->store->groupBuys($query['status'] ?? null)]),
+            preg_match('#^/group-buys/(\d+)$#', $rest, $m) === 1 && $method === 'GET' => $this->groupBuyDetail((int) $m[1]),
+            preg_match('#^/group-buys/(\d+)/join$#', $rest, $m) === 1 && $method === 'POST' => $this->joinGroupBuy($actor, (int) $m[1], $input),
             $rest === '/auctions' && $method === 'GET' => $this->auctions($query),
             preg_match('#^/auctions/(\d+)/bid$#', $rest, $m) === 1 && $method === 'POST' => $this->bid($actor, (int) $m[1], $input),
             preg_match('#^/auctions/(\d+)$#', $rest, $m) === 1 && $method === 'GET' => $this->auctionDetail((int) $m[1]),
@@ -191,12 +195,38 @@ final class StorefrontApi
         if ($lines === []) {
             return $this->error('Cart is empty.', 422);
         }
+        // B2B terms: an active customer_terms record is authoritative.
+        $uid = $actor['user_id'] ?? null;
+        $termsRow = $uid !== null ? $this->store->customerTerms((int) $uid) : null;
+        $paymentTerms = $termsRow !== null
+            ? (string) $termsRow['terms']
+            : (string) ($input['payment_terms'] ?? 'prepaid');
+        if (! in_array($paymentTerms, ['prepaid', 'net30', 'net60'], true)) {
+            return $this->error('Invalid payment terms.', 422);
+        }
+        $poNumber = isset($input['po_number']) ? (string) $input['po_number'] : null;
+        if ($termsRow !== null && (int) $termsRow['po_required'] === 1 && ($poNumber === null || $poNumber === '')) {
+            return $this->error('A PO number is required for this account.', 422);
+        }
+        // Estimate order total for the credit check (tax/ship applied after).
+        $estCents = 0;
+        foreach ($items as $l) {
+            $estCents += (int) ($l['unit_price_cents'] ?? 0) * (int) $l['qty'];
+        }
+        $estCents += (int) ($input['tax_cents'] ?? 0) + (int) ($input['shipping_cents'] ?? 0);
+        if ($termsRow !== null && $termsRow['credit_limit_cents'] !== null) {
+            $exposure = $this->store->customerOpenExposureCents((int) $uid);
+            if ($exposure + $estCents > (int) $termsRow['credit_limit_cents']) {
+                return $this->error('Order would exceed your credit limit.', 422);
+            }
+        }
+
         $orderId = $this->store->createOrder(
-            $actor['user_id'] ?? null,
+            $uid,
             $input['guest_email'] ?? null,
             $lines,
-            (string) ($input['payment_terms'] ?? 'prepaid'),
-            isset($input['po_number']) ? (string) $input['po_number'] : null,
+            $paymentTerms,
+            $poNumber,
             (int) ($input['tax_cents'] ?? 0),
             (int) ($input['shipping_cents'] ?? 0),
             $input['meta'] ?? null,
@@ -271,6 +301,35 @@ final class StorefrontApi
         return $this->ok(['payment' => $this->store->findPayment($pid)], 201);
     }
 
+    private function myTerms(?array $actor): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $terms = $this->store->customerTerms((int) $actor['user_id']);
+
+        return $this->ok(['terms' => $terms]);
+    }
+
+    private function adminUpsertTerms(array $input): array
+    {
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        $terms = (string) ($input['terms'] ?? 'prepaid');
+        if ($email === '' || ! in_array($terms, ['prepaid', 'net30', 'net60'], true)) {
+            return $this->error('email and valid terms (prepaid|net30|net60) are required.', 422);
+        }
+        $user = $this->store->findUserByEmail($email);
+        if ($user === null) {
+            return $this->error('User not found.', 404);
+        }
+        $limit = isset($input['credit_limit_cents']) ? max(0, (int) $input['credit_limit_cents']) : null;
+        $this->store->upsertCustomerTerms(
+            (int) $user['id'], $terms, $limit, (bool) ($input['po_required'] ?? false)
+        );
+
+        return $this->ok(['terms' => $this->store->customerTerms((int) $user['id'])], 201);
+    }
+
     private function mySubscriptions(?array $actor): array
     {
         if ($actor === null) {
@@ -311,6 +370,34 @@ final class StorefrontApi
         $this->store->cancelSubscription($id);
 
         return $this->ok(['cancelled' => $id]);
+    }
+
+    private function groupBuyDetail(int $id): array
+    {
+        $gb = $this->store->findGroupBuy($id);
+        if ($gb === null) {
+            return $this->error('Group buy not found.', 404);
+        }
+
+        return $this->ok(['group_buy' => $gb]);
+    }
+
+    private function joinGroupBuy(?array $actor, int $id, array $input): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $qty = max(1, (int) ($input['qty'] ?? 1));
+        $result = $this->store->joinGroupBuy($id, (int) $actor['user_id'], $qty);
+        if (isset($result['error'])) {
+            return $this->error($result['error'], $result['status']);
+        }
+        $gb = $result['group_buy'];
+        $this->realtime?->broadcast('store.groupbuy.updated', ['store.groupbuys'], [
+            'group_buy_id' => $id, 'status' => $gb['status'], 'committed_qty' => $gb['committed_qty'],
+        ]);
+
+        return $this->ok(['group_buy' => $gb]);
     }
 
     private function auctions(array $query): array
@@ -379,6 +466,11 @@ final class StorefrontApi
             preg_match('#^/payments/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPaymentStatus((int) $m[1], $input),
             $rest === '/payouts' && $method === 'GET' => $this->ok(['payouts' => $this->store->payouts($query['payee'] ?? null)]),
             preg_match('#^/payouts/(\d+)/paid$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPayoutPaid((int) $m[1]),
+            $rest === '/terms' && $method === 'GET' => $this->ok(['terms' => $this->store->customerTermsAll()]),
+            $rest === '/terms' && $method === 'POST' => $this->adminUpsertTerms($input),
+            $rest === '/group-buys' && $method === 'GET' => $this->ok(['group_buys' => $this->store->groupBuys($query['status'] ?? null)]),
+            $rest === '/group-buys' && $method === 'POST' => $this->adminUpsertGroupBuy($input),
+            preg_match('#^/group-buys/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminGroupBuyStatus((int) $m[1], $input),
             $rest === '/auctions' && $method === 'POST' => $this->adminUpsertAuction($input),
             preg_match('#^/auctions/(\d+)/close$#', $rest, $m) === 1 && $method === 'POST' => $this->adminCloseAuction((int) $m[1]),
             default => $this->error('Not found.', 404),
@@ -441,6 +533,38 @@ final class StorefrontApi
         $this->store->markPayoutPaid($id);
 
         return $this->ok(['id' => $id, 'status' => 'paid']);
+    }
+
+    private function adminUpsertGroupBuy(array $input): array
+    {
+        $itemId = (int) ($input['catalog_item_id'] ?? 0);
+        $title = trim((string) ($input['title'] ?? ''));
+        $target = (int) ($input['target_qty'] ?? 0);
+        $price = (int) ($input['price_cents'] ?? -1);
+        if ($itemId <= 0 || $title === '' || $target <= 0 || $price < 0) {
+            return $this->error('catalog_item_id, title, target_qty, price_cents are required.', 422);
+        }
+        $id = $this->store->createGroupBuy(
+            $itemId, $title, $target, $price,
+            isset($input['deadline']) ? (string) $input['deadline'] : null,
+            null
+        );
+
+        return $this->ok(['id' => $id], 201);
+    }
+
+    private function adminGroupBuyStatus(int $id, array $input): array
+    {
+        $status = (string) ($input['status'] ?? '');
+        if (! in_array($status, ['open', 'filled', 'cancelled', 'expired'], true)) {
+            return $this->error('Invalid status.', 422);
+        }
+        if ($this->store->findGroupBuy($id) === null) {
+            return $this->error('Group buy not found.', 404);
+        }
+        $this->store->setGroupBuyStatus($id, $status);
+
+        return $this->ok(['id' => $id, 'status' => $status]);
     }
 
     private function adminUpsertAuction(array $input): array

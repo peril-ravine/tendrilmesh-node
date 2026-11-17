@@ -22,6 +22,7 @@ use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
+use Trellis\Node\Api\SearchApi;
 use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
@@ -89,6 +90,7 @@ final class Kernel
         private readonly ?TenancyApi $tenancy = null,
         private readonly ?CredentialsApi $credentials = null,
         private readonly ?GeoApi $geo = null,
+        private readonly ?SearchApi $search = null,
     ) {}
 
     /**
@@ -652,6 +654,17 @@ final class Kernel
             $input = json_decode($rawBody, true);
             $result = $this->media->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Federated search source: /api/search
+        if ($this->search !== null && $path === '/api/search') {
+            $result = $this->search->handle(
+                $method, $path, $query,
+                json_decode($rawBody, true) ?: [],
                 $this->resolveActor($authorization, $proxyActor)
             );
 

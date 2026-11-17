@@ -242,3 +242,110 @@ test('subscriptions and auctions with anti-sniping', function () {
     expect($closed['auction']['status'])->toBe('closed')
         ->and($closed['auction']['winning_bid_id'])->not->toBeNull();
 });
+
+test('group buys: threshold fill, join, expiry, admin control', function () {
+    [$kernel] = storeKernel();
+    $admin = storeRegister($kernel, 'gboss@store.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+    $kernel->handle('POST', '/api/users',
+        '{"name":"Joiner","email":"joiner@store.dev","password":"password123","role":"user"}',
+        'store.dev', [], null, $adminToken);
+    $joinerToken = storeToken($kernel, 'joiner@store.dev');
+
+    // Catalog item + group buy targeting 10 units
+    $item = storeBody($kernel->handle('POST', '/api/admin/store/catalog',
+        json_encode(['sku' => 'KIT-1', 'name' => 'Greenhouse Kit', 'kind' => 'good', 'price_cents' => 90000]),
+        'store.dev', [], null, $adminToken));
+    $itemId = $item['id'];
+    expect($itemId)->not->toBeNull();
+
+    $gb = storeBody($kernel->handle('POST', '/api/admin/store/group-buys',
+        json_encode(['catalog_item_id' => $itemId, 'title' => 'Co-op greenhouse',
+            'target_qty' => 10, 'price_cents' => 75000,
+            'deadline' => '2099-01-01 00:00:00']),
+        'store.dev', [], null, $adminToken));
+    $gbId = $gb['id'];
+    expect($gbId)->not->toBeNull();
+
+    // Public listing shows committed 0
+    $list = storeBody($kernel->handle('GET', '/api/store/group-buys', '', 'store.dev'));
+    $row = collect($list['group_buys'])->firstWhere('id', $gbId);
+    expect($row['committed_qty'])->toBe(0);
+
+    // Join 6 then 4 → fills at 10
+    storeBody($kernel->handle('POST', "/api/store/group-buys/{$gbId}/join",
+        '{"qty":6}', 'store.dev', [], null, $joinerToken));
+    $mid = storeBody($kernel->handle('GET', "/api/store/group-buys/{$gbId}", '', 'store.dev'));
+    expect($mid['group_buy']['status'])->toBe('open')
+        ->and($mid['group_buy']['committed_qty'])->toBe(6);
+    $done = storeBody($kernel->handle('POST', "/api/store/group-buys/{$gbId}/join",
+        '{"qty":4}', 'store.dev', [], null, $joinerToken));
+    expect($done['group_buy']['status'])->toBe('filled');
+
+    // Closed to further joins
+    expect($kernel->handle('POST', "/api/store/group-buys/{$gbId}/join",
+        '{"qty":1}', 'store.dev', [], null, $joinerToken)->status)->toBe(404);
+
+    // Second buy with past deadline → join expires it
+    $gb2 = storeBody($kernel->handle('POST', '/api/admin/store/group-buys',
+        json_encode(['catalog_item_id' => $itemId, 'title' => 'Old drive',
+            'target_qty' => 5, 'price_cents' => 1000,
+            'deadline' => '2020-01-01 00:00:00']),
+        'store.dev', [], null, $adminToken));
+    expect($kernel->handle('POST', "/api/store/group-buys/{$gb2['id']}/join",
+        '{"qty":1}', 'store.dev', [], null, $joinerToken)->status)->toBe(410);
+
+    // Admin cancel
+    $kernel->handle('PUT', "/api/admin/store/group-buys/{$gbId}/status",
+        '{"status":"cancelled"}', 'store.dev', [], null, $adminToken);
+    $after = storeBody($kernel->handle('GET', '/api/admin/store/group-buys', '', 'store.dev', [], null, $adminToken));
+    expect(collect($after['group_buys'])->firstWhere('id', $gbId)['status'])->toBe('cancelled');
+});
+
+test('B2B terms: net30 + PO + credit limit enforced at checkout', function () {
+    [$kernel] = storeKernel();
+    $admin = storeRegister($kernel, 'terms@store.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+    $kernel->handle('POST', '/api/users',
+        '{"name":"Biz","email":"biz@store.dev","password":"password123","role":"user"}',
+        'store.dev', [], null, $adminToken);
+    $bizToken = storeToken($kernel, 'biz@store.dev');
+
+    storeBody($kernel->handle('POST', '/api/admin/store/catalog',
+        json_encode(['sku' => 'PART-9', 'name' => 'Hydraulic Part', 'kind' => 'good', 'price_cents' => 100000]),
+        'store.dev', [], null, $adminToken));
+
+    // Grant net30 terms, PO required, $1500 credit limit
+    $terms = storeBody($kernel->handle('POST', '/api/admin/store/terms',
+        json_encode(['email' => 'biz@store.dev', 'terms' => 'net30',
+            'credit_limit_cents' => 150000, 'po_required' => true]),
+        'store.dev', [], null, $adminToken));
+    expect($terms['terms']['terms'])->toBe('net30');
+
+    // /terms/mine reflects it
+    $mine = storeBody($kernel->handle('GET', '/api/store/terms/mine', '', 'store.dev', [], null, $bizToken));
+    expect((int) $mine['terms']['po_required'])->toBe(1);
+
+    // Order without PO → 422
+    storeBody($kernel->handle('POST', '/api/store/cart/items',
+        '{"sku":"PART-9","qty":1}', 'store.dev', [], null, $bizToken));
+    expect($kernel->handle('POST', '/api/store/checkout',
+        '{}', 'store.dev', [], null, $bizToken)->status)->toBe(422);
+
+    // With PO but over credit ($1000 order vs $1500 limit is fine actually —
+    // qty 1 = $1000 < $1500 → passes; bump qty to exceed)
+    $checkout = storeBody($kernel->handle('POST', '/api/store/cart/items',
+        '{"sku":"PART-9","qty":1}', 'store.dev', [], null, $bizToken));
+    // cart now has 2 units = $2000 > $1500 limit → still 422
+    expect($kernel->handle('POST', '/api/store/checkout',
+        '{"po_number":"PO-100"}', 'store.dev', [], null, $bizToken)->status)->toBe(422);
+
+    // Reduce cart to 1 unit → $1000 within limit → net30 order created
+    $items = storeBody($kernel->handle('GET', '/api/store/cart', '', 'store.dev', [], null, $bizToken));
+    $rowId = $items['items'][0]['id'];
+    $kernel->handle('PATCH', "/api/store/cart/items/{$rowId}", '{"qty":1}', 'store.dev', [], null, $bizToken);
+    $ok = storeBody($kernel->handle('POST', '/api/store/checkout',
+        '{"po_number":"PO-100"}', 'store.dev', [], null, $bizToken));
+    expect($ok['order']['payment_terms'])->toBe('net30')
+        ->and($ok['order']['po_number'])->toBe('PO-100');
+});

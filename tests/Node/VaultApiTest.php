@@ -194,3 +194,31 @@ test('retention purge removes expired items', function () {
     expect($purge['purged'])->toBe(1)
         ->and($store->findVaultItem($id))->toBeNull();
 });
+
+test('vault: COI party index + conflicts endpoint', function () {
+    [$kernel] = vaultKernel();
+    $admin = vaultRegister($kernel, 'clerk@vault.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    // Case file with parties
+    $create = vaultBody($kernel->handle('POST', '/api/vault/items',
+        json_encode(['kind' => 'case_file', 'label' => 'Case 12',
+            'fields' => ['summary' => 'contract dispute'],
+            'parties' => [['name' => 'Acme Holdings', 'kind' => 'company'], 'Jane Doe']]),
+        'vault.dev', [], null, $adminToken));
+    expect($create['id'])->not->toBeNull();
+
+    // Non-admin denied
+    $kernel->handle('POST', '/api/users',
+        '{"name":"Viewer","email":"view@vault.dev","password":"password123","role":"user"}',
+        'vault.dev', [], null, $adminToken);
+    $viewToken = 'Bearer '.json_decode($kernel->handle('POST', '/api/auth/login',
+        '{"email":"view@vault.dev","password":"password123"}', 'vault.dev')->body, true)['token'];
+    expect($kernel->handle('GET', '/api/vault/conflicts', '', 'vault.dev', ['q' => 'acme'], null, $viewToken)->status)->toBe(403);
+
+    // Admin finds conflict by partial name
+    $conf = vaultBody($kernel->handle('GET', '/api/vault/conflicts', '', 'vault.dev', ['q' => 'acme'], null, $adminToken));
+    expect($conf['conflicts'])->toHaveCount(1)
+        ->and($conf['conflicts'][0]['party_name'])->toBe('Acme Holdings')
+        ->and($conf['conflicts'][0])->not->toHaveKey('fields');
+});

@@ -192,3 +192,68 @@ test('quorum failure and winner resolution', function () {
     expect($c2['ballot']['status'])->toBe('carried')
         ->and($c2['ballot']['results']['winner'])->toBe('x');
 });
+
+test('proxy delegation adds vote weight; scorecards blind until close', function () {
+    [$kernel] = govKernel();
+    $admin = govRegister($kernel, 'admin2@gov.dev'); // first = admin
+    $adminToken = 'Bearer '.$admin['token'];
+
+    $kernel->handle('POST', '/api/users',
+        '{"name":"Alice","email":"alice@gov.dev","password":"password123","role":"user"}',
+        'gov.dev', [], null, $adminToken);
+    $kernel->handle('POST', '/api/users',
+        '{"name":"Bob","email":"bob@gov.dev","password":"password123","role":"user"}',
+        'gov.dev', [], null, $adminToken);
+    $aliceToken = 'Bearer '.json_decode($kernel->handle('POST', '/api/auth/login',
+        '{"email":"alice@gov.dev","password":"password123"}', 'gov.dev')->body, true)['token'];
+    $bobToken = 'Bearer '.json_decode($kernel->handle('POST', '/api/auth/login',
+        '{"email":"bob@gov.dev","password":"password123"}', 'gov.dev')->body, true)['token'];
+
+    // Ballot
+    $ballot = govBody($kernel->handle('POST', '/api/governance/ballots',
+        '{"title":"Fund the tool library","options":["yes","no"],"quorum":1}',
+        'gov.dev', [], null, $adminToken));
+    $bid = $ballot['ballot']['id'];
+
+    // Alice delegates to Bob; Bob votes → weight 2 (self + delegation)
+    govBody($kernel->handle('POST', "/api/governance/ballots/{$bid}/proxy",
+        '{"proxy_email":"bob@gov.dev"}', 'gov.dev', [], null, $aliceToken));
+    $voted = govBody($kernel->handle('POST', "/api/governance/ballots/{$bid}/vote",
+        '{"option":"yes"}', 'gov.dev', [], null, $bobToken));
+    $closedBallot = govBody($kernel->handle('POST', "/api/governance/ballots/{$bid}/close",
+        '', 'gov.dev', [], null, $adminToken));
+    // Bob's vote carries weight 2 (self + Alice's delegation)
+    expect($closedBallot['ballot']['results']['tally']['yes'])->toBe(2);
+
+    // Scorecard: criteria + blind entries
+    $card = govBody($kernel->handle('POST', '/api/governance/scorecards',
+        json_encode(['title' => 'Festival artist jury',
+            'criteria' => [['key' => 'craft', 'weight' => 2], ['key' => 'fit', 'weight' => 1]]]),
+        'gov.dev', [], null, $adminToken));
+    $cid = $card['scorecard']['id'];
+
+    $kernel->handle('POST', "/api/governance/scorecards/{$cid}/entries",
+        '{"submission_ref":"app-001","scores":{"craft":9,"fit":7}}',
+        'gov.dev', [], null, $adminToken);
+    $kernel->handle('POST', "/api/governance/scorecards/{$cid}/entries",
+        '{"submission_ref":"app-001","scores":{"craft":8,"fit":8}}',
+        'gov.dev', [], null, $aliceToken);
+
+    // Open card: results blind (no reviewer ids)
+    $open = govBody($kernel->handle('GET', "/api/governance/scorecards/{$cid}", '', 'gov.dev'));
+    $entries = $open['scorecard']['results_view'][0]['scores'];
+    expect($entries[0])->not->toHaveKey('reviewer_id');
+    // weighted aggregate: craft (9*2+8*2)/4=8.5, fit (7+8)/2=7.5
+    expect($open['scorecard']['results_view'][0]['aggregate']['craft'])->toBe(8.5);
+
+    // Invalid criterion rejected
+    expect($kernel->handle('POST', "/api/governance/scorecards/{$cid}/entries",
+        '{"submission_ref":"app-002","scores":{"bogus":5}}',
+        'gov.dev', [], null, $aliceToken)->status)->toBe(422);
+
+    // Close → deanonymized results stored
+    $closed = govBody($kernel->handle('POST', "/api/governance/scorecards/{$cid}/close",
+        '', 'gov.dev', [], null, $adminToken));
+    expect($closed['scorecard']['status'])->toBe('closed');
+    expect($closed['scorecard']['results']['submissions'])->toHaveCount(1);
+});

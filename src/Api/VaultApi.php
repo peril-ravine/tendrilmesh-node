@@ -56,6 +56,9 @@ final class VaultApi
         if ($rest === '/items' && $method === 'GET') {
             return $this->ok(['items' => $this->store->vaultItems((int) $actor['user_id'], $query['kind'] ?? null)]);
         }
+        if ($rest === '/conflicts' && $method === 'GET') {
+            return $this->conflicts($actor, $query);
+        }
         if ($rest === '/items' && $method === 'POST') {
             return $this->createItem($actor, $input);
         }
@@ -107,9 +110,27 @@ final class VaultApi
             (string) $this->encryptor->encrypt((string) json_encode($fields)),
             $retention
         );
+        if (isset($input['parties']) && is_array($input['parties'])) {
+            $this->store->addVaultParties($id, $input['parties']);
+        }
         $this->store->logVaultAccess($id, (int) $actor['user_id'], $actor['name'] ?? null, 'create');
 
         return $this->ok(['id' => $id], 201);
+    }
+
+    /** COI check: which vault items involve a party matching q? Admin only. */
+    private function conflicts(?array $actor, array $query): array
+    {
+        if ($actor === null || ! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $q = trim((string) ($query['q'] ?? ''));
+        if ($q === '') {
+            return $this->error('q is required.', 422);
+        }
+        $this->store->logVaultAccess(0, (int) $actor['user_id'], $actor['name'] ?? null, 'conflict_check');
+
+        return $this->ok(['conflicts' => $this->store->vaultPartyConflicts($q)]);
     }
 
     /** @param  array<string, mixed>  $actor */
