@@ -68,6 +68,8 @@ final class SocialApi
             preg_match('#^communities/([a-z0-9-]+)$#', $rest, $m) === 1 => $this->community($method, $m[1], '', $input, $userId, $query),
             preg_match('#^follow/(\d+)(?:/(accept))?$#', $rest, $m) === 1 => $this->followAction($method, (int) $m[1], $m[2] ?? '', $userId),
             preg_match('#^profile/(\d+)$#', $rest, $m) === 1 => $this->profile($method, (int) $m[1], $userId),
+            $rest === 'admin/reports' => $this->adminReports($method, $query, $userId),
+            preg_match('#^admin/reports/(\d+)/(resolve|reopen)$#', $rest, $m) === 1 => $this->adminReportAction($method, (int) $m[1], $m[2], $userId),
             default => null,
         };
     }
@@ -91,6 +93,7 @@ final class SocialApi
             'user' => $this->store->publicUser($user),
             'onboarded' => (bool) ($user['preferences']['social_onboarded'] ?? false),
             'friend_count' => count($friends),
+            'is_admin' => in_array($user['role'] ?? '', ['admin', 'superadmin'], true),
             'villages' => $this->store->userVillages($userId),
         ]);
     }
@@ -651,6 +654,86 @@ final class SocialApi
     }
 
     // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // Admin moderation — report review queue
+    // ------------------------------------------------------------------
+
+    /**
+     * Node admins only. Returns the user array, null when
+     * unauthenticated, false when authenticated but not admin.
+     *
+     * @return array<string, mixed>|false|null
+     */
+    private function requireAdmin(?int $userId)
+    {
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return null;
+        }
+        if (! in_array($user['role'] ?? '', ['admin', 'superadmin'], true)) {
+            return false;
+        }
+
+        return $user;
+    }
+
+    /**
+     * GET /api/social/admin/reports?all=1 — open report queue by default;
+     * `all` includes reviewed items.
+     */
+    private function adminReports(string $method, array $query, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $admin = $this->requireAdmin($userId);
+        if ($admin === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($admin === false) {
+            return $this->error('Admin access required', 403);
+        }
+        $openOnly = ! in_array($query['all'] ?? '', ['1', 'true'], true);
+        $reports = $this->store->socialReportsForAdmin($openOnly);
+        $open = 0;
+        foreach ($reports as &$r) {
+            $r['post_deleted'] = ($r['post_id'] ?? null) === null;
+            $r['reviewed'] = ($r['reviewed_at'] ?? null) !== null;
+            if (! $r['reviewed']) {
+                $open++;
+            }
+        }
+        unset($r);
+
+        return $this->ok([
+            'reports' => $reports,
+            'open_count' => $open,
+        ]);
+    }
+
+    /** POST /api/social/admin/reports/{id}/resolve|reopen */
+    private function adminReportAction(string $method, int $reportId, string $action,
+        ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $admin = $this->requireAdmin($userId);
+        if ($admin === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($admin === false) {
+            return $this->error('Admin access required', 403);
+        }
+        if ($action === 'resolve') {
+            $this->store->resolveSocialReport($reportId);
+        } else {
+            $this->store->reopenSocialReport($reportId);
+        }
+
+        return $this->ok(['report_id' => $reportId, 'action' => $action]);
+    }
 
     /** Resolve a Control proxy identity to its shadow user, same as VillageApi. */
     private function actorFromProxyClaims(?array $claims): ?array

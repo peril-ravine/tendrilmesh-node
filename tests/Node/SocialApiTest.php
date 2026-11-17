@@ -595,3 +595,45 @@ test('post edit: author only, validates body', function () {
         json_encode(['body' => 'Edited text']), $a['token']));
     expect($res['post']['body'])->toBe('Edited text');
 });
+
+test('admin reports queue: list, resolve, reopen; non-admins forbidden', function () {
+    [$kernel, $store] = socialKernel();
+    $admin = $store->findUserByEmail('system@thesocial.test');
+    $adminToken = 'Bearer '.$store->issueTokenForUser((int) $admin['id'], 'admin', 'access', 3600);
+    $a = socialRegister($kernel, 'Mia', 'mia@example.com');
+    $b = socialRegister($kernel, 'Ned', 'ned@example.com');
+
+    $post = socialBody(socialCall($kernel, 'POST', '/api/social/posts',
+        json_encode(['body' => 'Reported content']), $a['token']));
+    $pid = $post['post']['id'];
+    socialCall($kernel, 'POST', "/api/social/posts/{$pid}/report",
+        json_encode(['reason' => 'spam']), $b['token']);
+
+    // Non-admin and anonymous are rejected.
+    expect(socialCall($kernel, 'GET', '/api/social/admin/reports', null, $b['token'])->status)->toBe(403)
+        ->and(socialCall($kernel, 'GET', '/api/social/admin/reports', null, null)->status)->toBe(401);
+
+    // Admin sees the open report with post + author context.
+    $queue = socialBody(socialCall($kernel, 'GET', '/api/social/admin/reports', null, $adminToken));
+    expect($queue['open_count'])->toBe(1)
+        ->and($queue['reports'])->toHaveCount(1)
+        ->and($queue['reports'][0]['reason'])->toBe('spam')
+        ->and($queue['reports'][0]['post_body'])->toBe('Reported content')
+        ->and($queue['reports'][0]['author_name'])->toBe('Mia')
+        ->and($queue['reports'][0]['reporter_name'])->toBe('Ned')
+        ->and($queue['reports'][0]['post_deleted'])->toBeFalse()
+        ->and($queue['reports'][0]['reviewed'])->toBeFalse();
+
+    // Resolve drops it from the open queue; ?all=1 still shows it.
+    $rid = $queue['reports'][0]['id'];
+    expect(socialCall($kernel, 'POST', "/api/social/admin/reports/{$rid}/resolve", '{}', $adminToken)->status)->toBe(200);
+    $queue2 = socialBody(socialCall($kernel, 'GET', '/api/social/admin/reports', null, $adminToken));
+    expect($queue2['reports'])->toBeEmpty()->and($queue2['open_count'])->toBe(0);
+    $all = socialBody(socialCall($kernel, 'GET', '/api/social/admin/reports', null, $adminToken, ['all' => '1']));
+    expect($all['reports'])->toHaveCount(1)->and($all['reports'][0]['reviewed'])->toBeTrue();
+
+    // Reopen restores it to the open queue.
+    socialCall($kernel, 'POST', "/api/social/admin/reports/{$rid}/reopen", '{}', $adminToken);
+    $queue3 = socialBody(socialCall($kernel, 'GET', '/api/social/admin/reports', null, $adminToken));
+    expect($queue3['open_count'])->toBe(1);
+});

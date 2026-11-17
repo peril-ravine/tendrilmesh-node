@@ -1126,6 +1126,14 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_post ON social_reports (post_id)');
+        $reportColumns = array_column(
+            $this->db->query('PRAGMA table_info(social_reports)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('reviewed_at', $reportColumns, true)) {
+            $this->db->exec('ALTER TABLE social_reports ADD COLUMN reviewed_at TEXT');
+        }
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_reviewed ON social_reports (reviewed_at)');
     }
 
     /**
@@ -6007,6 +6015,44 @@ final class ContentStore
         $this->db->prepare(
             'INSERT INTO social_reports (reporter_user_id, post_id, reason) VALUES (:u, :p, :r)'
         )->execute(['u' => $reporterId, 'p' => $postId, 'r' => $reason]);
+    }
+
+    /**
+     * Admin review queue: open reports joined to the reported post and
+     * both parties' display names. Deleted posts still surface via LEFT
+     * JOIN so moderators see orphaned reports.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function socialReportsForAdmin(bool $openOnly = true, int $limit = 100): array
+    {
+        $sql = 'SELECT r.id, r.reason, r.created_at, r.reviewed_at,
+                    r.reporter_user_id, ru.name AS reporter_name,
+                    p.id AS post_id, p.body AS post_body, p.created_at AS post_created_at,
+                    p.author_user_id, au.name AS author_name, au.avatar_path AS author_avatar
+                FROM social_reports r
+                LEFT JOIN social_posts p ON p.id = r.post_id
+                LEFT JOIN users ru ON ru.id = r.reporter_user_id
+                LEFT JOIN users au ON au.id = p.author_user_id';
+        if ($openOnly) {
+            $sql .= ' WHERE r.reviewed_at IS NULL';
+        }
+        $sql .= ' ORDER BY r.id DESC LIMIT '.(int) $limit;
+
+        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function resolveSocialReport(int $id): void
+    {
+        $this->db->prepare('UPDATE social_reports SET reviewed_at = :t WHERE id = :id')
+            ->execute(['t' => date('c'), 'id' => $id]);
+    }
+
+    /** Unreview a report (reopen the queue item). */
+    public function reopenSocialReport(int $id): void
+    {
+        $this->db->prepare('UPDATE social_reports SET reviewed_at = NULL WHERE id = :id')
+            ->execute(['id' => $id]);
     }
 
     /**
