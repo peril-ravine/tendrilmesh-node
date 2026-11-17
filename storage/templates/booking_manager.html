@@ -1,0 +1,50 @@
+{{#if providers}}
+<select data-set="pid" data-refresh
+  style="width:100%;margin-bottom:8px;padding:5px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.8rem;">
+  {{#each providers}}<option value="{{id}}">{{name}}</option>{{/each}}
+</select>
+{{else}}
+<p class="booking-manager-note" style="opacity:0.7;">No booking provider yet — finish setup to start taking appointments.</p>
+{{/if}}
+
+{{#each appointments.appointments}}
+<div class="booking-manager-row" style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+  <div style="min-width:110px;font-size:0.85rem;">{{when_label}}</div>
+  <div style="flex:1;min-width:0;">
+    <div style="font-size:0.9rem;font-weight:600;">{{client_name}} · {{service_name}}</div>
+    <div style="font-size:0.72rem;opacity:0.65;">{{status}}{{#if intake_label}} · {{intake_label}}{{/if}}</div>
+  </div>
+  {{#ifeq status booked}}
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"status":"confirmed"}'>Confirm</button>
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"status":"completed"}'>Complete</button>
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"status":"no_show"}'>No-show</button>
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"status":"cancelled"}'>Cancel</button>
+  {{/ifeq}}
+  {{#ifeq status confirmed}}
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"status":"completed"}'>Complete</button>
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"status":"no_show"}'>No-show</button>
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"status":"cancelled"}'>Cancel</button>
+  {{/ifeq}}
+  {{#ifeq intake_status required}}
+  <button type="button" class="trellis-btn trellis-btn-sm"
+    data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
+    data-body='{"intake_status":"waived"}'>Waive intake</button>
+  {{/ifeq}}
+</div>
+{{else}}
+{{#if providers}}<p class="booking-manager-note" style="opacity:0.7;">No appointments scheduled.</p>{{/if}}
+{{/each}}

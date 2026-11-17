@@ -1360,7 +1360,29 @@ final class BookingApi
             'manage_token' => $a['manage_token'],
             'notes' => $a['notes'],
             'created_at' => $a['created_at'],
+            // Display-ready fields for server-driven templates — the
+            // WASM side has no date formatter.
+            'when_label' => $this->whenLabel($a['starts_at'] ?? null),
+            'intake_label' => match ($a['intake_status'] ?? 'none') {
+                'submitted', 'waived' => 'intake ✓',
+                'required' => 'intake pending',
+                default => '',
+            },
         ];
+    }
+
+    /** "Mar 4 · 2:30pm" from an ISO timestamp, or the raw value. */
+    private function whenLabel(mixed $iso): string
+    {
+        if (! is_string($iso) || $iso === '') {
+            return '—';
+        }
+        $ts = strtotime($iso);
+        if ($ts === false) {
+            return $iso;
+        }
+
+        return date('M j', $ts).' · '.date('g:ia', $ts);
     }
 
     private function publicIntake(?array $row): ?array
