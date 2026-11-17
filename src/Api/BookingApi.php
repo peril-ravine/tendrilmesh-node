@@ -41,6 +41,7 @@ use Trellis\Node\Site\SiteConfigStore;
  *   PUT    /api/booking/admin/blocks/{id}
  *   DELETE /api/booking/admin/blocks/{id}
  *   GET    /api/booking/admin/calendar?provider_id=&from=&to=
+ *   GET    /api/booking/admin/schedule?provider_id=&view=&cursor=&day=
  *   PATCH  /api/booking/admin/appointments/{id}
  *   GET    /api/booking/admin/clients?provider_id=
  *   GET    /api/booking/admin/notes?provider_id=&client_user_id=&appointment_id=
@@ -360,6 +361,9 @@ final class BookingApi
         if ($method === 'GET' && $path === '/calendar') {
             return $this->calendar($query, $actor);
         }
+        if ($method === 'GET' && $path === '/schedule') {
+            return $this->schedule($query, $actor);
+        }
 
         // appointment management
         if (preg_match('#^/appointments/(\d+)$#', $path, $m) === 1 && $method === 'PATCH') {
@@ -544,6 +548,315 @@ final class BookingApi
         $appts = array_map(fn (array $a) => $this->practitionerAppointment($a), $this->store->bookingAppointments($filters));
 
         return $this->ok(['appointments' => $appts]);
+    }
+
+    /**
+     * Rendered calendar period for server-driven templates: month cells,
+     * week columns with positioned bars, or a single day — plus the
+     * selected day's appointment list. Dates/times are computed in the
+     * provider's timezone (appointments are stored UTC).
+     *
+     * @param  array<string, mixed>  $query
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function schedule(array $query, array $actor): array
+    {
+        $providerId = (int) ($query['provider_id'] ?? 0);
+        if ($providerId <= 0) {
+            $providerId = $this->actorProviderId($actor);
+        }
+        $provider = $providerId > 0 ? $this->store->findBookingProvider($providerId) : null;
+        if ($provider === null || (! $this->isProviderOwner($providerId, $actor) && ! $this->isAdmin($actor))) {
+            return $this->error('Forbidden.', 403);
+        }
+
+        $viewParam = (string) ($query['view'] ?? 'month');
+        $view = in_array($viewParam, ['month', 'week', 'day'], true) ? $viewParam : 'month';
+
+        try {
+            $tz = new \DateTimeZone((string) ($provider['timezone'] ?? 'UTC'));
+        } catch (\Throwable) {
+            $tz = new \DateTimeZone('UTC');
+        }
+        $utcTz = new \DateTimeZone('UTC');
+
+        $today = new \DateTimeImmutable('now', $tz);
+        $todayStr = $today->format('Y-m-d');
+
+        // cursor: 'YYYY-MM' or 'YYYY-MM-DD' — normalized to a day.
+        $cursorRaw = trim((string) ($query['cursor'] ?? ''));
+        $cursorDay = null;
+        if (preg_match('/^\d{4}-\d{2}(-\d{2})?$/', $cursorRaw) === 1) {
+            $candidate = strlen($cursorRaw) === 7 ? $cursorRaw.'-01' : $cursorRaw;
+            $dt = \DateTimeImmutable::createFromFormat('!Y-m-d', $candidate, $tz);
+            if ($dt !== false && $dt->format('Y-m-d') === $candidate) {
+                $cursorDay = $candidate;
+            }
+        }
+        $cursorDay ??= $todayStr;
+        $cursor = new \DateTimeImmutable($cursorDay.' 12:00:00', $tz);
+
+        $dayParam = trim((string) ($query['day'] ?? ''));
+        $selectedDay = preg_match('/^\d{4}-\d{2}-\d{2}$/', $dayParam) === 1 ? $dayParam : null;
+
+        // Period bounds (provider-local dates).
+        if ($view === 'month') {
+            $monthStart = $cursor->modify('first day of this month');
+            $periodStart = $monthStart->modify('-'.((int) $monthStart->format('w')).' days');
+            $periodEnd = $monthStart->modify('last day of this month');
+        } elseif ($view === 'week') {
+            $periodStart = $cursor->modify('-'.((int) $cursor->format('w')).' days');
+            $periodEnd = $periodStart->modify('+6 days');
+        } else {
+            $periodStart = $cursor->modify('midnight');
+            $periodEnd = $periodStart;
+        }
+
+        // Fetch a padded window (provider-local → UTC) so tz edges are covered.
+        $fromUtc = $periodStart->modify('-1 day')->setTimezone($utcTz)->format('Y-m-d H:i:s');
+        $toUtc = $periodEnd->modify('+2 days')->setTimezone($utcTz)->format('Y-m-d H:i:s');
+        $rows = $this->store->bookingAppointments([
+            'provider_id' => $providerId,
+            'from' => $fromUtc,
+            'to' => $toUtc,
+            'limit' => 500,
+        ]);
+
+        // Group appointments by provider-local day.
+        $byDay = [];
+        foreach ($rows as $a) {
+            $local = $this->scheduleLocal($a, $tz, $utcTz);
+            if ($local === null) {
+                continue;
+            }
+            $byDay[$local['day']][] = $local['appt'] + ['_start' => $local['start'], '_end' => $local['end']];
+        }
+        foreach ($byDay as &$list) {
+            usort($list, fn (array $x, array $y) => strcmp((string) $x['_start']->format('Y-m-d H:i:s'), (string) $y['_start']->format('Y-m-d H:i:s')));
+        }
+        unset($list);
+
+        $out = [
+            'view' => $view,
+            'period_label' => $this->schedulePeriodLabel($view, $periodStart, $periodEnd),
+            'prev_cursor' => $this->scheduleCursor($view, $periodStart, '-1'),
+            'next_cursor' => $this->scheduleCursor($view, $periodStart, '+1'),
+            'today_cursor' => $view === 'month' ? $today->format('Y-m') : $todayStr,
+            'today_day' => $todayStr,
+        ];
+
+        if ($view === 'month') {
+            $out['cells'] = $this->scheduleMonthCells($monthStart, $byDay, $todayStr, $selectedDay);
+        } elseif ($view === 'week') {
+            $week = $this->scheduleWeekDays($periodStart, $byDay, $todayStr, $selectedDay);
+            $out['days'] = $week['days'];
+            $out['week_height_px'] = $week['height_px'];
+        } else {
+            $dayKey = $periodStart->format('Y-m-d');
+            $out['day_detail'] = $this->scheduleDayDetail($periodStart, $byDay[$dayKey] ?? [], $tz);
+        }
+
+        if ($view !== 'day' && $selectedDay !== null) {
+            $selDate = \DateTimeImmutable::createFromFormat('!Y-m-d', $selectedDay, $tz);
+            if ($selDate !== false) {
+                $out['selected'] = $this->scheduleDayDetail($selDate, $byDay[$selectedDay] ?? [], $tz);
+            }
+        }
+
+        return $this->ok(['schedule' => $out]);
+    }
+
+    /**
+     * Appointment row + local start/end for schedule rendering.
+     *
+     * @return array{day: string, start: \DateTimeImmutable, end: \DateTimeImmutable, appt: array<string, mixed>}|null
+     */
+    private function scheduleLocal(array $a, \DateTimeZone $tz, \DateTimeZone $utcTz): ?array
+    {
+        $start = \DateTimeImmutable::createFromFormat('Y-m-d H:i:s', (string) ($a['starts_at'] ?? ''), $utcTz);
+        if ($start === false) {
+            $start = strtotime((string) ($a['starts_at'] ?? ''));
+            $start = $start === false ? null : (new \DateTimeImmutable('@'.$start))->setTimezone($utcTz);
+        }
+        if (! $start instanceof \DateTimeImmutable) {
+            return null;
+        }
+        $start = $start->setTimezone($tz);
+        $endRaw = (string) ($a['ends_at'] ?? '');
+        $end = $endRaw !== '' ? \DateTimeImmutable::createFromFormat('Y-m-d H:i:s', $endRaw, $utcTz) : false;
+        $end = $end instanceof \DateTimeImmutable ? $end->setTimezone($tz) : $start->modify('+30 minutes');
+
+        return [
+            'day' => $start->format('Y-m-d'),
+            'start' => $start,
+            'end' => $end,
+            'appt' => $this->scheduleApptRow($a, $start, $end),
+        ];
+    }
+
+    /** Display row for a day-detail list (status actions included). */
+    private function scheduleApptRow(array $a, \DateTimeImmutable $start, \DateTimeImmutable $end): array
+    {
+        $pub = $this->practitionerAppointment($a);
+
+        return $pub + [
+            'time_label' => $start->format('g:ia'),
+            'end_label' => $end->format('g:ia'),
+            'start_min' => ((int) $start->format('G')) * 60 + (int) $start->format('i'),
+            'end_min' => ((int) $end->format('G')) * 60 + (int) $end->format('i'),
+            'day' => $start->format('Y-m-d'),
+        ];
+    }
+
+    /** @param array<string, list<array<string, mixed>>> $byDay */
+    private function scheduleMonthCells(\DateTimeImmutable $monthStart, array $byDay, string $todayStr, ?string $selectedDay): array
+    {
+        $cells = [];
+        $lead = (int) $monthStart->format('w'); // 0=Sunday
+        for ($i = 0; $i < $lead; $i++) {
+            $cells[] = ['blank' => true];
+        }
+        $daysInMonth = (int) $monthStart->format('t');
+        for ($d = 1; $d <= $daysInMonth; $d++) {
+            $date = $monthStart->format('Y-m-').str_pad((string) $d, 2, '0', STR_PAD_LEFT);
+            $isToday = $date === $todayStr;
+            $isSel = $date === $selectedDay;
+            $bg = $isSel ? 'rgba(90,140,90,0.35)' : ($isToday ? 'rgba(90,140,90,0.15)' : 'transparent');
+            $cells[] = [
+                'blank' => false,
+                'date' => $date,
+                'day_num' => $d,
+                'is_today' => $isToday,
+                'is_selected' => $isSel,
+                'count' => count($byDay[$date] ?? []),
+                'cell_style' => 'min-height:44px;border-radius:6px;border:1px solid rgba(128,128,128,0.25);'
+                    .'background:'.$bg.';cursor:pointer;display:flex;flex-direction:column;'
+                    .'align-items:center;justify-content:flex-start;padding:2px;font-size:0.8rem;color:inherit;',
+                'num_style' => $isToday ? 'font-weight:700;' : '',
+            ];
+        }
+
+        return $cells;
+    }
+
+    /**
+     * Week columns with pre-positioned appointment bars.
+     *
+     * @param  array<string, list<array<string, mixed>>>  $byDay
+     * @return array{days: list<array<string, mixed>>, height_px: int}
+     */
+    private function scheduleWeekDays(\DateTimeImmutable $weekStart, array $byDay, string $todayStr, ?string $selectedDay): array
+    {
+        $pxPerHour = 44.0;
+        $weekdays = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+
+        // Visible hour range: data ± 1h, clamped to the day; default 8–19.
+        $minMin = 1440;
+        $maxMin = 0;
+        for ($di = 0; $di < 7; $di++) {
+            $day = $weekStart->modify('+'.$di.' days')->format('Y-m-d');
+            foreach ($byDay[$day] ?? [] as $a) {
+                $minMin = min($minMin, (int) $a['start_min']);
+                $maxMin = max($maxMin, (int) $a['end_min']);
+            }
+        }
+        $startHour = $minMin === 1440 ? 8 : max(0, intdiv($minMin, 60) - 1);
+        $endHour = $maxMin === 0 ? 19 : min(24, intdiv($maxMin + 59, 60) + 1);
+        if ($endHour <= $startHour) {
+            $endHour = $startHour + 1;
+        }
+        $rangeStart = $startHour * 60;
+        $rangeEnd = $endHour * 60;
+        $spanMin = $rangeEnd - $rangeStart;
+        $heightPx = (int) round($spanMin / 60 * $pxPerHour);
+        $yFor = fn (int $min) => ($min - $rangeStart) / 60 * $pxPerHour;
+
+        $days = [];
+        for ($di = 0; $di < 7; $di++) {
+            $date = $weekStart->modify('+'.$di.' days');
+            $dayKey = $date->format('Y-m-d');
+            $isToday = $dayKey === $todayStr;
+            $isSel = $dayKey === $selectedDay;
+            $bars = [];
+            foreach ($byDay[$dayKey] ?? [] as $a) {
+                $status = (string) ($a['status'] ?? 'booked');
+                $cancelled = $status === 'cancelled' || $status === 'no_show';
+                $sMin = max($rangeStart, min((int) $a['start_min'], $rangeStart + $spanMin));
+                $eMin = min($rangeEnd, max((int) $a['end_min'], $sMin + 15));
+                $top = $yFor($sMin) + 1;
+                $h = max(16.0, min(200.0, $yFor($eMin) - $yFor($sMin) - 2));
+                $bars[] = [
+                    'bar_style' => 'position:absolute;left:2px;right:2px;top:'.round($top, 1).'px;height:'.round($h, 1).'px;'
+                        .'border:none;border-left:3px solid '.($cancelled ? 'rgba(180,80,80,0.7)' : 'rgba(90,140,90,0.8)').';'
+                        .'border-radius:4px;font-size:0.6rem;text-align:left;padding:1px 4px;overflow:hidden;cursor:pointer;'
+                        .'color:inherit;background:'.($cancelled ? 'rgba(180,80,80,0.12)' : ($status === 'completed' ? 'rgba(90,140,90,0.15)' : 'rgba(90,140,90,0.28)')).';'
+                        .($cancelled ? 'opacity:0.55;' : ''),
+                    'bar_label' => $a['time_label'].' '.($a['client_name'] ?? 'Client'),
+                    'bar_title' => ($a['client_name'] ?? 'Client').' · '.($a['service_name'] ?? 'Session').' · '.$status,
+                ];
+            }
+            $days[] = [
+                'date' => $dayKey,
+                'weekday_label' => $weekdays[(int) $date->format('w')],
+                'day_num' => (int) $date->format('j'),
+                'is_today' => $isToday,
+                'is_selected' => $isSel,
+                'header_style' => 'border:none;border-radius:8px 8px 0 0;padding:4px 2px;cursor:pointer;'
+                    .'font-size:0.75rem;color:inherit;display:flex;flex-direction:column;align-items:center;'
+                    .'background:'.($isSel ? 'rgba(90,140,90,0.3)' : ($isToday ? 'rgba(90,140,90,0.15)' : 'transparent')).';',
+                'num_style' => $isToday ? 'font-weight:700;' : '',
+                'cell_height_px' => $heightPx,
+                'bars' => $bars,
+            ];
+        }
+
+        return ['days' => $days, 'height_px' => $heightPx];
+    }
+
+    /**
+     * Day-detail block: title + appointment rows for status actions.
+     *
+     * @param  list<array<string, mixed>>  $dayAppts
+     * @return array{title: string, appointments: list<array<string, mixed>>}
+     */
+    private function scheduleDayDetail(\DateTimeImmutable $day, array $dayAppts, \DateTimeZone $tz): array
+    {
+        $rows = array_map(fn (array $a) => [
+            'id' => $a['id'],
+            'time_label' => $a['time_label'],
+            'end_label' => $a['end_label'],
+            'client_name' => $a['client_name'] ?? 'Client',
+            'service_name' => $a['service_name'] ?? 'Session',
+            'status' => $a['status'] ?? 'booked',
+            'intake_label' => $a['intake_label'] ?? '',
+        ], $dayAppts);
+
+        return [
+            'title' => $day->format('D F j'),
+            'appointments' => $rows,
+        ];
+    }
+
+    private function schedulePeriodLabel(string $view, \DateTimeImmutable $start, \DateTimeImmutable $end): string
+    {
+        return match ($view) {
+            'week' => $start->format('M j').' – '.($start->format('Y') === $end->format('Y')
+                ? ($start->format('m') === $end->format('m') ? $end->format('j') : $end->format('M j')).', '.$end->format('Y')
+                : $end->format('M j, Y')),
+            'day' => $start->format('D F j'),
+            default => $start->format('F Y'),
+        };
+    }
+
+    /** Prev/next cursor in the view's own format. */
+    private function scheduleCursor(string $view, \DateTimeImmutable $periodStart, string $direction): string
+    {
+        $step = $view === 'month' ? ($direction === '-1' ? '-1 month' : '+1 month')
+            : ($view === 'week' ? ($direction === '-1' ? '-7 days' : '+7 days')
+            : ($direction === '-1' ? '-1 day' : '+1 day'));
+        $target = $periodStart->modify($step);
+
+        return $view === 'month' ? $target->format('Y-m') : $target->format('Y-m-d');
     }
 
     /** @param array<string, mixed> $input */
