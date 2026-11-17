@@ -1,0 +1,160 @@
+<div style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;">
+  <div data-tab-bar style="display:flex;gap:12px;padding:10px 16px;border-bottom:1px solid var(--border,#e9ecef);">
+    <button type="button" class="trellis-btn trellis-btn-sm" data-tab="pages">Pages and Routes</button>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-tab="users">User configuration</button>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-tab="website">Website configuration</button>
+    <span style="flex:1"></span>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-refresh>↻ Refresh</button>
+  </div>
+
+  <div data-tab-pane="pages" style="flex:1;overflow:hidden;">
+   <div style="display:flex;height:100%;">
+    {{#if ws.page}}
+    <div style="width:220px;border-right:1px solid var(--border,#e9ecef);overflow-y:auto;padding:12px;">
+      <div style="font-weight:600;margin-bottom:8px;">Pages</div>
+      {{#each ws.pages}}
+      <button type="button" class="trellis-btn trellis-btn-sm" data-var="page={{slug}}" style="display:block;width:100%;text-align:left;margin-bottom:4px;{{#ifeq selected true}}font-weight:700;{{/ifeq}}">{{title}}</button>
+      {{/each}}
+    </div>
+    <div style="flex:1;overflow-y:auto;padding:16px;">
+      <h3 style="margin:0 0 12px 0;">Active Layout: {{ws.route}}</h3>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px;">
+        {{#each ws.sections}}
+        <div style="display:flex;justify-content:space-between;align-items:center;border:1px solid rgba(128,128,128,0.2);border-radius:6px;padding:10px 12px;">
+          <div>
+            <strong>🧩 {{type}}</strong>
+            <small style="color:#64748b;display:block;">ID: {{id}}{{#if preview}} — {{preview}}{{/if}}</small>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            {{#if editor}}
+            <details style="position:relative;">
+              <summary style="cursor:pointer;font-size:0.75rem;opacity:0.8;list-style:none;">✏️ Edit content</summary>
+              <div style="position:absolute;right:0;top:100%;z-index:6;background:var(--trellis-bg,#1a1a1a);border:1px solid rgba(128,128,128,0.3);border-radius:6px;padding:12px;width:340px;max-height:60vh;overflow-y:auto;">
+                <div style="font-size:0.78rem;font-weight:600;margin-bottom:8px;">Edit content — {{editor.type}}</div>
+                <form data-form style="display:flex;flex-direction:column;gap:8px;">
+                  {{#ifeq editor.method POST}}
+                  <input type="hidden" name="page_slug" value="{{ws.page}}">
+                  <input type="hidden" name="section_id" value="{{id}}">
+                  <input type="hidden" name="type" value="{{type}}">
+                  <input type="hidden" name="status" value="published">
+                  <input type="hidden" name="share_scope" value="public">
+                  {{/ifeq}}
+                  {{#each editor.fields}}
+                  {{#ifeq input textarea}}
+                  <label style="font-size:0.72rem;">{{label}}<textarea name="{{key}}" rows="3" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.78rem;">{{value}}</textarea></label>
+                  {{else}}
+                  {{#ifeq input checkbox}}
+                  <label style="font-size:0.72rem;display:flex;gap:6px;align-items:center;"><input type="checkbox" name="{{key}}" {{#ifeq value 1}}checked{{/ifeq}}> {{label}}</label>
+                  {{else}}
+                  <label style="font-size:0.72rem;">{{label}}<input type="{{input}}" name="{{key}}" value="{{value}}" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.78rem;"></label>
+                  {{/ifeq}}
+                  {{/ifeq}}
+                  {{/each}}
+                  <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="{{editor.save_url}}" data-method="{{editor.method}}">Save content</button>
+                </form>
+              </div>
+            </details>
+            {{/if}}
+            <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/pages/{{ws.page}}/sections/{{id}}" data-confirm="Delete this section?">❌</button>
+          </div>
+        </div>
+        {{/each}}
+      </div>
+      <div data-drop-post="/admin/page-workspace/sections" data-drop-body='{"page":"{{page}}"}' style="border:2px dashed var(--accent,#2b9348);border-radius:6px;padding:24px;text-align:center;">
+        <strong>(+) Drag element from palette here</strong> to append to page mapping.
+      </div>
+    </div>
+    <div style="width:260px;border-left:1px solid var(--border,#e9ecef);overflow-y:auto;padding:12px;">
+      <div style="font-weight:600;margin-bottom:8px;">Component Palette</div>
+      {{#each palette.components}}
+      <div draggable="true" data-drag-type="{{type}}" style="padding:10px;margin-bottom:8px;border:1px solid rgba(128,128,128,0.2);border-radius:6px;cursor:grab;">
+        <strong style="display:block;font-size:0.8rem;">{{label}}</strong>
+        <small style="color:#64748b;">{{desc}}</small>
+      </div>
+      {{/each}}
+    </div>
+    {{else}}
+    <div style="padding:24px;opacity:0.6;">Loading workspace…</div>
+    {{/if}}
+   </div>
+  </div>
+
+  <div data-tab-pane="users" style="flex:1;overflow-y:auto;padding:16px;display:none;">
+    <h3 style="margin:0 0 12px 0;">👥 User organization</h3>
+    <div style="font-size:0.8rem;opacity:0.7;margin-bottom:12px;">Organize users into departments, teams, and design groups.</div>
+
+    <details style="margin-bottom:14px;">
+      <summary style="cursor:pointer;font-size:0.82rem;opacity:0.85;">+ New organization unit</summary>
+      <form data-form style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+        <input name="name" type="text" placeholder="Name" style="padding:5px 8px;font-size:0.8rem;">
+        <select name="type" style="padding:5px 8px;font-size:0.8rem;">
+          <option value="department">department</option>
+          <option value="team">team</option>
+          <option value="group">group</option>
+        </select>
+        <input name="description" type="text" placeholder="Description (optional)" style="padding:5px 8px;font-size:0.8rem;">
+        <select name="parent_id" style="padding:5px 8px;font-size:0.8rem;">
+          <option value="">No parent</option>
+          {{#each orgs.organization_units}}<option value="{{id}}">{{name}}</option>{{/each}}
+        </select>
+        <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/organization-units">Create</button>
+      </form>
+    </details>
+
+    {{#each orgs.organization_units}}
+    <div style="border:1px solid rgba(128,128,128,0.2);border-radius:6px;padding:12px;margin-bottom:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div>
+          <strong>{{name}}</strong>
+          <small style="color:#64748b;display:block;">{{type}} · {{members_count}} member(s){{#if parent_name}} · under {{parent_name}}{{/if}}</small>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <details style="position:relative;">
+            <summary style="cursor:pointer;font-size:0.75rem;opacity:0.8;list-style:none;">Members</summary>
+            <div style="position:absolute;right:0;top:100%;z-index:6;background:var(--trellis-bg,#1a1a1a);border:1px solid rgba(128,128,128,0.3);border-radius:6px;padding:12px;width:360px;">
+              <div style="font-size:0.78rem;font-weight:600;margin-bottom:8px;">Members</div>
+              {{#each member_rows}}
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;font-size:0.78rem;">
+                <span>{{name}} <small style="opacity:0.6;">{{email}}{{#if title}} · {{title}}{{/if}}</small></span>
+                <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="{{remove_url}}" data-confirm="Remove this member?">✕</button>
+              </div>
+              {{else}}
+              <div style="font-size:0.75rem;opacity:0.6;">No members yet.</div>
+              {{/each}}
+              <form data-form style="display:flex;gap:6px;align-items:center;margin-top:8px;">
+                <select name="user_id" style="flex:1;font-size:0.75rem;padding:4px 6px;">
+                  {{#each member_options}}<option value="{{value}}">{{label}}</option>{{/each}}
+                </select>
+                <input name="title" type="text" placeholder="Title" style="width:90px;font-size:0.75rem;padding:4px 6px;">
+                <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/organization-units/{{id}}/members">Add</button>
+              </form>
+            </div>
+          </details>
+          <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/organization-units/{{id}}" data-confirm="Delete this organization unit?">🗑</button>
+        </div>
+      </div>
+    </div>
+    {{else}}
+    <div style="font-size:0.8rem;opacity:0.6;">No organization units yet.</div>
+    {{/each}}
+  </div>
+
+  <div data-tab-pane="website" style="flex:1;overflow-y:auto;padding:16px;display:none;">
+    <h3 style="margin:0 0 16px 0;">⚙️ General settings</h3>
+    <form data-form style="display:flex;flex-direction:column;gap:10px;max-width:560px;margin-bottom:24px;">
+      <label style="font-size:0.78rem;font-weight:600;">Site title<input name="site_title" type="text" value="{{site.site.title}}" style="width:100%;margin-top:3px;padding:6px 8px;font-size:0.82rem;"></label>
+      <label style="font-size:0.78rem;font-weight:600;">Site description<textarea name="site_description" rows="3" style="width:100%;margin-top:3px;padding:6px 8px;font-size:0.82rem;">{{site.site.description}}</textarea></label>
+      <label style="font-size:0.78rem;font-weight:600;">Theme<input name="site_theme" type="text" value="{{site.site.theme}}" style="width:100%;margin-top:3px;padding:6px 8px;font-size:0.82rem;"></label>
+      <div><button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/site-config" data-method="PUT">💾 Save general settings</button></div>
+    </form>
+
+    <h3 style="margin:0 0 8px 0;padding-top:16px;border-top:1px solid var(--border,#e9ecef);">🎨 Theme &amp; design tokens</h3>
+    <div style="font-size:0.75rem;opacity:0.6;margin-bottom:8px;">category.key inputs — saved together.</div>
+    <form data-form style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-bottom:12px;">
+      {{#each tokens.token_rows}}
+      <label style="font-size:0.72rem;">{{category}}.{{key}}<input type="text" name="{{dot_key}}" value="{{value}}" style="width:100%;margin-top:2px;padding:5px 8px;font-size:0.78rem;"></label>
+      {{/each}}
+      <div style="grid-column:1/-1;"><button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/design-tokens" data-method="PUT">💾 Save design tokens</button></div>
+    </form>
+  </div>
+</div>
