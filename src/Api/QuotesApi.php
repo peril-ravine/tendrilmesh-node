@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Api;
 
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Geo\GeoMath;
 
 /**
  * Generic quote engine — priced estimates from named rate cards.
@@ -151,13 +152,8 @@ final class QuotesApi
         if ($lat1 === 0.0 && $lng1 === 0.0) {
             return null;
         }
-        $r = 6371.0;
-        $dLat = deg2rad($lat2 - $lat1);
-        $dLng = deg2rad($lng2 - $lng1);
-        $a = sin($dLat / 2) ** 2
-            + cos(deg2rad($lat1)) * cos(deg2rad($lat2)) * sin($dLng / 2) ** 2;
 
-        return round($r * 2 * atan2(sqrt($a), sqrt(1 - $a)), 3);
+        return round(GeoMath::haversineKm($lat1, $lng1, $lat2, $lng2), 3);
     }
 
     private function saveCard(array $input): array
