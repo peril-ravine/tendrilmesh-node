@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 20;
+    private const SCHEMA_VERSION = 21;
 
     public function __construct(
         string $dbPath,
@@ -1476,6 +1476,37 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_entry ON ledger_lines (entry_id)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_account ON ledger_lines (account_id)');
+
+        // Outbound webhooks / IoT bridge (wildcard hardware pillar):
+        // domain events fan out to registered HTTPS endpoints with
+        // HMAC-SHA256 signatures. Deliveries are queued then attempted;
+        // failures retry via /api/admin/webhooks/drain.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS outgoing_webhooks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                events TEXT NOT NULL DEFAULT '[]',
+                secret TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                description TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                webhook_id INTEGER NOT NULL REFERENCES outgoing_webhooks(id),
+                event TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                response_code INTEGER,
+                last_error TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                delivered_at TEXT
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status ON webhook_deliveries (status, created_at)');
 
         // Generic expiring share links (P10/P11): token → resource.
         $this->db->exec(<<<'SQL'
@@ -10355,6 +10386,130 @@ final class ContentStore
             'total_credits_cents' => $totalCredits,
             'balanced' => $totalDebits === $totalCredits,
         ];
+    }
+
+    // ------------------------------------------------------------------
+    // Outbound webhooks / IoT bridge
+    // ------------------------------------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function outgoingWebhooks(): array
+    {
+        $rows = $this->db->query('SELECT * FROM outgoing_webhooks ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['events'] = json_decode((string) $r['events'], true) ?: [];
+            unset($r['secret']); // never expose signing secrets
+        }
+
+        return $rows;
+    }
+
+    public function createOutgoingWebhook(string $url, array $events, ?string $description = null): array
+    {
+        $secret = bin2hex(random_bytes(24));
+        $this->db->prepare(
+            'INSERT INTO outgoing_webhooks (url, events, secret, description) VALUES (:u, :e, :s, :d)'
+        )->execute([
+            'u' => $url,
+            'e' => json_encode(array_values($events)),
+            's' => $secret,
+            'd' => $description,
+        ]);
+        $id = (int) $this->db->lastInsertId();
+
+        return ['id' => $id, 'secret' => $secret];
+    }
+
+    /** Webhooks (with secrets) subscribed to an event — internal use. */
+    public function webhooksForEvent(string $event): array
+    {
+        $rows = $this->db->query('SELECT * FROM outgoing_webhooks WHERE active = 1')->fetchAll(PDO::FETCH_ASSOC);
+        $out = [];
+        foreach ($rows as $r) {
+            $events = json_decode((string) $r['events'], true) ?: [];
+            if (in_array('*', $events, true) || in_array($event, $events, true)) {
+                $out[] = $r;
+            }
+        }
+
+        return $out;
+    }
+
+    public function setWebhookActive(int $id, bool $active): void
+    {
+        $this->db->prepare('UPDATE outgoing_webhooks SET active = :a WHERE id = :i')
+            ->execute(['a' => $active ? 1 : 0, 'i' => $id]);
+    }
+
+    public function deleteOutgoingWebhook(int $id): void
+    {
+        $this->db->prepare('DELETE FROM webhook_deliveries WHERE webhook_id = :i')->execute(['i' => $id]);
+        $this->db->prepare('DELETE FROM outgoing_webhooks WHERE id = :i')->execute(['i' => $id]);
+    }
+
+    public function queueWebhookDelivery(int $webhookId, string $event, array $payload): int
+    {
+        $this->db->prepare(
+            'INSERT INTO webhook_deliveries (webhook_id, event, payload) VALUES (:w, :e, :p)'
+        )->execute(['w' => $webhookId, 'e' => $event, 'p' => json_encode($payload)]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function webhookDelivery(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM webhook_deliveries WHERE id = :i');
+        $stmt->execute(['i' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function pendingWebhookDeliveries(int $limit = 50): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT * FROM webhook_deliveries WHERE status = 'pending' ORDER BY id LIMIT {$limit}"
+        );
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function webhookDeliveries(?string $status = null, int $limit = 200): array
+    {
+        if ($status !== null) {
+            $stmt = $this->db->prepare(
+                "SELECT * FROM webhook_deliveries WHERE status = :s ORDER BY id DESC LIMIT {$limit}"
+            );
+            $stmt->execute(['s' => $status]);
+        } else {
+            $stmt = $this->db->query("SELECT * FROM webhook_deliveries ORDER BY id DESC LIMIT {$limit}");
+        }
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function markWebhookDelivery(int $id, string $status, ?int $responseCode, ?string $error): void
+    {
+        $this->db->prepare(
+            "UPDATE webhook_deliveries SET status = :s, attempts = attempts + 1,
+                response_code = :rc, last_error = :e,
+                delivered_at = CASE WHEN :s2 = 'delivered' THEN datetime('now') ELSE delivered_at END
+             WHERE id = :i"
+        )->execute(['s' => $status, 's2' => $status, 'rc' => $responseCode, 'e' => $error, 'i' => $id]);
+    }
+
+    /** Signing secret for a delivery's webhook (internal). */
+    public function webhookSecret(int $webhookId): ?string
+    {
+        $stmt = $this->db->prepare('SELECT secret FROM outgoing_webhooks WHERE id = :i');
+        $stmt->execute(['i' => $webhookId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : (string) $row['secret'];
     }
 
     // ------------------------------------------------------------------

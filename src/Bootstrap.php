@@ -37,6 +37,7 @@ use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VaultApi;
 use Trellis\Node\Api\VillageApi;
+use Trellis\Node\Api\WebhooksApi;
 use Trellis\Node\Api\WorkflowsApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
@@ -133,6 +134,8 @@ final class Bootstrap
 
     public LedgerApi $ledger;
 
+    public WebhooksApi $webhooks;
+
     public SearchApi $search;
 
     public Kernel $kernel;
@@ -180,7 +183,8 @@ final class Bootstrap
         $this->workflows = new WorkflowsApi($this->content, $realtime);
         $this->scheduling = new SchedulingApi($this->content, $realtime);
         $this->claims = new ClaimsApi($this->content, $realtime);
-        $this->storefront = new StorefrontApi($this->content, $realtime);
+        $this->webhooks = new WebhooksApi($this->content);
+        $this->storefront = new StorefrontApi($this->content, $realtime, $this->webhooks);
         $this->governance = new GovernanceApi($this->content, $realtime);
         $this->vault = new VaultApi($this->content, $encryptor);
         $this->media = new MediaApi($this->content);
@@ -232,6 +236,7 @@ final class Bootstrap
             $this->search,
             $this->capabilities,
             $this->ledger,
+            $this->webhooks,
         );
     }
 }

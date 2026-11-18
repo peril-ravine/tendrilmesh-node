@@ -54,6 +54,7 @@ final class StorefrontApi
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?WebhooksApi $webhooks = null,
     ) {}
 
     /** @return array{status: int, body: mixed} */
@@ -329,9 +330,23 @@ final class StorefrontApi
         ]);
         if (in_array($status, ['captured', 'released'], true)) {
             $this->store->updateOrderStatus($orderId, 'paid');
+            $this->emitInvoicePaid($orderId, $pid, $amount, $status);
         }
 
         return $this->ok(['payment' => $this->store->findPayment($pid)], 201);
+    }
+
+    private function emitInvoicePaid(int $orderId, int $paymentId, int $amountCents, string $status): void
+    {
+        if ($this->webhooks === null) {
+            return;
+        }
+        $this->webhooks->emit('invoice.paid', [
+            'order_id' => $orderId,
+            'payment_id' => $paymentId,
+            'amount_cents' => $amountCents,
+            'status' => $status,
+        ]);
     }
 
     private function adminUpsertTaxRate(array $input): array
@@ -593,6 +608,7 @@ final class StorefrontApi
             $payment = $this->store->findPayment($id);
             if ($payment !== null) {
                 $this->store->updateOrderStatus((int) $payment['order_id'], 'paid');
+                $this->emitInvoicePaid((int) $payment['order_id'], $id, (int) $payment['amount_cents'], $status);
             }
         }
 

@@ -34,6 +34,7 @@ use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VaultApi;
 use Trellis\Node\Api\VillageApi;
+use Trellis\Node\Api\WebhooksApi;
 use Trellis\Node\Api\WorkflowsApi;
 use Trellis\Node\Assets\AssetServer;
 use Trellis\Node\Auth\ApiAuth;
@@ -95,6 +96,7 @@ final class Kernel
         private readonly ?SearchApi $search = null,
         private readonly ?CapabilitiesApi $capabilities = null,
         private readonly ?LedgerApi $ledger = null,
+        private readonly ?WebhooksApi $webhooks = null,
     ) {}
 
     /**
@@ -679,6 +681,17 @@ final class Kernel
         if ($this->geo !== null && str_starts_with($path, '/api/geo')) {
             $input = json_decode($rawBody, true);
             $result = $this->geo->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Outbound webhooks / IoT bridge: /api/admin/webhooks/*
+        if ($this->webhooks !== null && str_starts_with($path, '/api/admin/webhooks')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->webhooks->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );
