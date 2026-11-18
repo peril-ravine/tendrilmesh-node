@@ -11451,6 +11451,38 @@ final class ContentStore
         $this->db->prepare('DELETE FROM geo_features WHERE id = :id')->execute(['id' => $id]);
     }
 
+    /**
+     * Patch a feature: `geojson` replaces the geometry when provided;
+     * `properties` merges shallowly over existing keys (null deletes).
+     *
+     * @param  array<string, mixed>|null  $geojson
+     * @param  array<string, mixed>|null  $properties
+     */
+    public function updateGeoFeature(int $id, ?array $geojson, ?array $properties): void
+    {
+        $feature = $this->findGeoFeature($id);
+        if ($feature === null) {
+            return;
+        }
+        $props = $feature['properties'];
+        if ($properties !== null) {
+            foreach ($properties as $k => $v) {
+                if ($v === null) {
+                    unset($props[$k]);
+                } else {
+                    $props[$k] = $v;
+                }
+            }
+        }
+        $this->db->prepare(
+            'UPDATE geo_features SET geojson = :g, properties = :p, updated_at = datetime(\'now\') WHERE id = :id'
+        )->execute([
+            'g' => json_encode($geojson ?? $feature['geojson']),
+            'p' => json_encode($props),
+            'id' => $id,
+        ]);
+    }
+
     /** @param array<string, mixed> $item */
     private function slugFor(array $item): string
     {

@@ -20,6 +20,7 @@ use Trellis\Node\Geo\GeoMath;
  * Routes (all under /api/geo):
  *   GET    /features?collection=    list (public)
  *   POST   /features                create (auth)
+ *   PATCH  /features/{id}           update geometry/properties (creator or admin)
  *   DELETE /features/{id}           remove (creator or admin)
  *   GET    /near?lat&lng&radius_km&collection=  zone + radius match
  */
@@ -38,6 +39,9 @@ final class GeoApi
         }
         if ($rest === '/features' && $method === 'POST') {
             return $this->create($actor, $input);
+        }
+        if (preg_match('#^/features/(\d+)$#', $rest, $m) === 1 && $method === 'PATCH') {
+            return $this->update($actor, (int) $m[1], $input);
         }
         if (preg_match('#^/features/(\d+)$#', $rest, $m) === 1 && $method === 'DELETE') {
             return $this->remove($actor, (int) $m[1]);
@@ -94,6 +98,45 @@ final class GeoApi
         $this->store->deleteGeoFeature($id);
 
         return $this->ok(['deleted' => $id]);
+    }
+
+    /**
+     * Live-update a feature — position fixes from field devices, status
+     * flips on dispatch pins, housekeeping state on cabin markers.
+     * `properties` merges shallowly (null deletes a key).
+     *
+     * @param  array<string, mixed>|null  $actor  @param  array<string, mixed>  $input
+     */
+    private function update(?array $actor, int $id, array $input): array
+    {
+        if ($actor === null) {
+            return $this->error('Authentication required.', 401);
+        }
+        $feature = $this->store->findGeoFeature($id);
+        if ($feature === null) {
+            return $this->error('Feature not found.', 404);
+        }
+        $isOwner = $actor !== null
+            && ($actor['user_id'] ?? null) !== null
+            && (int) $feature['created_by'] === (int) $actor['user_id'];
+        if (! $isOwner && ! $this->isAdmin($actor)) {
+            return $this->error('Only the creator or an admin can update.', 403);
+        }
+        $geojson = $input['geojson'] ?? null;
+        if ($geojson !== null) {
+            $type = is_array($geojson) ? ($geojson['type'] ?? null) : null;
+            if (! in_array($type, ['Point', 'LineString', 'Polygon', 'MultiPoint', 'MultiLineString', 'MultiPolygon'], true)) {
+                return $this->error('geojson.type must be a supported GeoJSON geometry.', 422);
+            }
+        }
+        $properties = $input['properties'] ?? null;
+        $this->store->updateGeoFeature(
+            $id,
+            is_array($geojson) ? $geojson : null,
+            is_array($properties) ? $properties : null,
+        );
+
+        return $this->ok(['feature' => $this->store->findGeoFeature($id)]);
     }
 
     /** Zone containment + haversine proximity. */
