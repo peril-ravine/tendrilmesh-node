@@ -8,6 +8,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Response as ResponseFactory;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Trellis\Node\Bootstrap;
+use Trellis\Node\Http\ProxyIdentity;
 use Trellis\Node\Http\Response as NodeResponse;
 
 /**
@@ -24,7 +25,8 @@ final class NodeBridgeController
 {
     public function __invoke(Request $request, ?string $any = null)
     {
-        $kernel = app(Bootstrap::class)->kernel;
+        $app = app(Bootstrap::class);
+        $kernel = $app->kernel;
 
         $path = '/'.ltrim($request->path(), '/');
         if ($path === '/') {
@@ -77,19 +79,11 @@ final class NodeBridgeController
      */
     private function proxyActor(Request $request): ?array
     {
-        $secret = (string) env('TRELLIS_VILLAGE_PROXY_SECRET', '');
-        $encoded = $request->headers->get('x-village-actor');
-        $sig = $request->headers->get('x-village-sig');
-        if ($secret === '' || ! is_string($encoded) || ! is_string($sig)) {
-            return null;
-        }
-        $expected = hash_hmac('sha256', $encoded, $secret);
-        if (! hash_equals($expected, $sig)) {
-            return null;
-        }
-        $claims = json_decode((string) base64_decode($encoded, true), true);
-
-        return is_array($claims) ? $claims : null;
+        return ProxyIdentity::verify(
+            $request->headers->get('x-village-actor'),
+            $request->headers->get('x-village-sig'),
+            (string) ($app->config->proxySecret ?? ''),
+        );
     }
 
     private function toSymfony(NodeResponse $response): mixed
