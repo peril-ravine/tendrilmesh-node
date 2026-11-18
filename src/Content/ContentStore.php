@@ -9294,6 +9294,19 @@ final class ContentStore
         $stmt->execute(['k' => $sessionKey]);
         $cart = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($cart === false) {
+            // A prior checkout leaves a closed cart row behind for this
+            // session; session_key is UNIQUE so a plain INSERT would 500.
+            // Clear its items (already converted to an order) and reopen.
+            $this->db->prepare(
+                'DELETE FROM cart_items WHERE cart_id IN (SELECT id FROM carts WHERE session_key = :k)'
+            )->execute(['k' => $sessionKey]);
+            $this->db->prepare(
+                "UPDATE carts SET status = 'open', user_id = :u, updated_at = datetime('now') WHERE session_key = :k2"
+            )->execute(['u' => $userId, 'k2' => $sessionKey]);
+            $stmt->execute(['k' => $sessionKey]);
+            $cart = $stmt->fetch(PDO::FETCH_ASSOC);
+        }
+        if ($cart === false) {
             $this->db->prepare('INSERT INTO carts (session_key, user_id) VALUES (:k, :u)')
                 ->execute(['k' => $sessionKey, 'u' => $userId]);
             $cart = ['id' => (int) $this->db->lastInsertId(), 'session_key' => $sessionKey, 'user_id' => $userId, 'status' => 'open'];

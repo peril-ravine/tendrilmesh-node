@@ -305,3 +305,34 @@ test('rate engine: server computes tax and shipping from configured rates', func
         ->and((int) $order['order']['shipping_cents'])->toBe(0)   // free over $100
         ->and((int) $order['order']['tax_cents'])->toBe(1900);    // 19% of $100
 });
+
+test('repeat purchase after checkout does not 500 on closed cart', function () {
+    [$kernel] = storeKernel();
+    $admin = storeRegister($kernel, 'shop@store.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+    $kernel->handle('POST', '/api/users',
+        '{"name":"Buyer","email":"buyer2@store.dev","password":"password123","role":"user"}',
+        'store.dev', [], null, $adminToken);
+    $buyerToken = storeToken($kernel, 'buyer2@store.dev');
+
+    $kernel->handle('POST', '/api/admin/store/catalog',
+        json_encode(['sku' => 'TEE-1', 'name' => 'Tee', 'kind' => 'good', 'price_cents' => 3000, 'stock' => 5]),
+        'store.dev', [], null, $adminToken);
+
+    // First purchase: add → checkout.
+    $add1 = $kernel->handle('POST', '/api/store/cart/items',
+        json_encode(['sku' => 'TEE-1', 'qty' => 1]), 'store.dev', [], null, $buyerToken);
+    expect($add1->status)->toBe(200);
+    $checkout1 = $kernel->handle('POST', '/api/store/checkout', '{}', 'store.dev', [], null, $buyerToken);
+    expect($checkout1->status)->toBe(201);
+
+    // Second purchase: cart row exists but is checked_out — must reopen, not 500.
+    $add2 = $kernel->handle('POST', '/api/store/cart/items',
+        json_encode(['sku' => 'TEE-1', 'qty' => 2]), 'store.dev', [], null, $buyerToken);
+    expect($add2->status)->toBe(200);
+    $cart = storeBody($add2);
+    expect(collect($cart['items'])->firstWhere('qty', 2))->not->toBeNull();
+
+    $checkout2 = $kernel->handle('POST', '/api/store/checkout', '{}', 'store.dev', [], null, $buyerToken);
+    expect($checkout2->status)->toBe(201);
+});
