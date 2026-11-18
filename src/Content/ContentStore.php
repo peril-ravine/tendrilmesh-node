@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 19;
+    private const SCHEMA_VERSION = 20;
 
     public function __construct(
         string $dbPath,
@@ -1435,6 +1435,47 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_shipping_rates_region ON shipping_rates (region, method, active)');
+
+        // Double-entry ledger (wildcard pillar): immutable journal entries.
+        // Every entry's debits must equal credits — enforced in a
+        // transaction at post time. Entries are never updated or deleted;
+        // corrections are reversing entries.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS ledger_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL DEFAULT 'asset',
+                currency TEXT NOT NULL DEFAULT 'CAD',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS ledger_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memo TEXT NOT NULL,
+                ref_type TEXT,
+                ref_id TEXT,
+                posted_by INTEGER,
+                posted_at TEXT NOT NULL DEFAULT (datetime('now')),
+                reversing_entry_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_entries_ref ON ledger_entries (ref_type, ref_id)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS ledger_lines (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_id INTEGER NOT NULL REFERENCES ledger_entries(id),
+                account_id INTEGER NOT NULL REFERENCES ledger_accounts(id),
+                debit_cents INTEGER NOT NULL DEFAULT 0,
+                credit_cents INTEGER NOT NULL DEFAULT 0,
+                memo TEXT
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_entry ON ledger_lines (entry_id)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_account ON ledger_lines (account_id)');
 
         // Generic expiring share links (P10/P11): token → resource.
         $this->db->exec(<<<'SQL'
@@ -10106,6 +10147,214 @@ final class ContentStore
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         return $row === false ? null : $row;
+    }
+
+    // ------------------------------------------------------------------
+    // Double-entry ledger
+    // ------------------------------------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function ledgerAccounts(): array
+    {
+        return $this->db->query('SELECT * FROM ledger_accounts ORDER BY code')->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function ledgerAccountByCode(string $code): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM ledger_accounts WHERE code = :c');
+        $stmt->execute(['c' => $code]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function createLedgerAccount(string $code, string $name, string $type = 'asset', string $currency = 'CAD'): int
+    {
+        $this->db->prepare(
+            'INSERT INTO ledger_accounts (code, name, type, currency) VALUES (:c, :n, :t, :cur)'
+        )->execute(['c' => $code, 'n' => $name, 't' => $type, 'cur' => $currency]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /**
+     * Post a balanced journal entry atomically. Every line must have
+     * exactly one of debit_cents/credit_cents > 0, and total debits must
+     * equal total credits. Returns the entry id, or throws on imbalance.
+     *
+     * @param  array<int, array{account_id?: int, account_code?: string, debit_cents?: int, credit_cents?: int, memo?: string}>  $lines
+     */
+    public function postLedgerEntry(string $memo, array $lines, ?string $refType = null, ?string $refId = null, ?int $postedBy = null, ?int $reversingEntryId = null): int
+    {
+        if (count($lines) < 2) {
+            throw new \InvalidArgumentException('A journal entry needs at least two lines.');
+        }
+        $debit = 0;
+        $credit = 0;
+        $normalized = [];
+        foreach ($lines as $line) {
+            $d = max(0, (int) ($line['debit_cents'] ?? 0));
+            $c = max(0, (int) ($line['credit_cents'] ?? 0));
+            if (($d > 0) === ($c > 0)) {
+                throw new \InvalidArgumentException('Each line must have exactly one of debit or credit.');
+            }
+            $accountId = (int) ($line['account_id'] ?? 0);
+            if ($accountId === 0 && isset($line['account_code'])) {
+                $acct = $this->ledgerAccountByCode((string) $line['account_code']);
+                if ($acct === null) {
+                    throw new \InvalidArgumentException('Unknown account code: '.$line['account_code']);
+                }
+                $accountId = (int) $acct['id'];
+            }
+            if ($accountId === 0) {
+                throw new \InvalidArgumentException('Each line needs account_id or account_code.');
+            }
+            $debit += $d;
+            $credit += $c;
+            $normalized[] = [$accountId, $d, $c, $line['memo'] ?? null];
+        }
+        if ($debit !== $credit || $debit === 0) {
+            throw new \InvalidArgumentException("Entry does not balance: debits {$debit} != credits {$credit}.");
+        }
+
+        return $this->transaction(function () use ($memo, $normalized, $refType, $refId, $postedBy, $reversingEntryId): int {
+            $this->db->prepare(
+                'INSERT INTO ledger_entries (memo, ref_type, ref_id, posted_by, reversing_entry_id)
+                 VALUES (:m, :rt, :ri, :pb, :rev)'
+            )->execute(['m' => $memo, 'rt' => $refType, 'ri' => $refId, 'pb' => $postedBy, 'rev' => $reversingEntryId]);
+            $entryId = (int) $this->db->lastInsertId();
+            $stmt = $this->db->prepare(
+                'INSERT INTO ledger_lines (entry_id, account_id, debit_cents, credit_cents, memo)
+                 VALUES (:e, :a, :d, :c, :m)'
+            );
+            foreach ($normalized as [$accountId, $d, $c, $lineMemo]) {
+                $stmt->execute(['e' => $entryId, 'a' => $accountId, 'd' => $d, 'c' => $c, 'm' => $lineMemo]);
+            }
+
+            return $entryId;
+        });
+    }
+
+    /**
+     * Reverse a posted entry: creates a new entry with debits/credits
+     * swapped, linked via reversing_entry_id. The original is untouched.
+     */
+    public function reverseLedgerEntry(int $entryId, ?int $postedBy = null): int
+    {
+        $lines = $this->ledgerEntryLines($entryId);
+        if ($lines === []) {
+            throw new \InvalidArgumentException('Entry not found.');
+        }
+        $reversal = array_map(fn ($l) => [
+            'account_id' => (int) $l['account_id'],
+            'debit_cents' => (int) $l['credit_cents'],
+            'credit_cents' => (int) $l['debit_cents'],
+        ], $lines);
+
+        return $this->postLedgerEntry('Reversal of entry #'.$entryId, $reversal, null, null, $postedBy, $entryId);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function ledgerEntries(?string $refType = null, ?string $refId = null, int $limit = 200): array
+    {
+        if ($refType !== null) {
+            $stmt = $this->db->prepare(
+                'SELECT * FROM ledger_entries WHERE ref_type = :rt AND ref_id = :ri ORDER BY id DESC LIMIT '.(int) $limit
+            );
+            $stmt->execute(['rt' => $refType, 'ri' => $refId]);
+        } else {
+            $stmt = $this->db->query('SELECT * FROM ledger_entries ORDER BY id DESC LIMIT '.(int) $limit);
+        }
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function ledgerEntryLines(int $entryId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT l.*, a.code AS account_code, a.name AS account_name
+             FROM ledger_lines l JOIN ledger_accounts a ON a.id = l.account_id
+             WHERE l.entry_id = :e ORDER BY l.id'
+        );
+        $stmt->execute(['e' => $entryId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function ledgerEntryWithLines(int $entryId): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM ledger_entries WHERE id = :e');
+        $stmt->execute(['e' => $entryId]);
+        $entry = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($entry === false) {
+            return null;
+        }
+        $entry['lines'] = $this->ledgerEntryLines($entryId);
+
+        return $entry;
+    }
+
+    /**
+     * Account balance in cents: debits minus credits for normal
+     * (asset/expense) accounts; credits minus debits for
+     * liability/equity/income accounts. `natural` = the sign that
+     * represents a "positive" balance for the account type.
+     *
+     * @return array<string, mixed>
+     */
+    public function ledgerAccountBalance(int $accountId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT COALESCE(SUM(debit_cents),0) AS debits, COALESCE(SUM(credit_cents),0) AS credits
+             FROM ledger_lines WHERE account_id = :a'
+        );
+        $stmt->execute(['a' => $accountId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $acct = $this->db->prepare('SELECT * FROM ledger_accounts WHERE id = :a');
+        $acct->execute(['a' => $accountId]);
+        $account = $acct->fetch(PDO::FETCH_ASSOC);
+
+        $debits = (int) $row['debits'];
+        $credits = (int) $row['credits'];
+        $debitNormal = in_array($account['type'] ?? 'asset', ['asset', 'expense'], true);
+        $balance = $debitNormal ? $debits - $credits : $credits - $debits;
+
+        return [
+            'account_id' => $accountId,
+            'debits_cents' => $debits,
+            'credits_cents' => $credits,
+            'balance_cents' => $balance,
+        ];
+    }
+
+    /**
+     * Trial balance: every account with its debit/credit totals and
+     * balance. In a correctly posted ledger, total debits == total credits.
+     *
+     * @return array<string, mixed>
+     */
+    public function ledgerTrialBalance(): array
+    {
+        $accounts = $this->ledgerAccounts();
+        $rows = [];
+        $totalDebits = 0;
+        $totalCredits = 0;
+        foreach ($accounts as $acct) {
+            $bal = $this->ledgerAccountBalance((int) $acct['id']);
+            $rows[] = $acct + $bal;
+            $totalDebits += $bal['debits_cents'];
+            $totalCredits += $bal['credits_cents'];
+        }
+
+        return [
+            'accounts' => $rows,
+            'total_debits_cents' => $totalDebits,
+            'total_credits_cents' => $totalCredits,
+            'balanced' => $totalDebits === $totalCredits,
+        ];
     }
 
     // ------------------------------------------------------------------

@@ -17,6 +17,7 @@ use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
+use Trellis\Node\Api\LedgerApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
@@ -93,6 +94,7 @@ final class Kernel
         private readonly ?GeoApi $geo = null,
         private readonly ?SearchApi $search = null,
         private readonly ?CapabilitiesApi $capabilities = null,
+        private readonly ?LedgerApi $ledger = null,
     ) {}
 
     /**
@@ -677,6 +679,17 @@ final class Kernel
         if ($this->geo !== null && str_starts_with($path, '/api/geo')) {
             $input = json_decode($rawBody, true);
             $result = $this->geo->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Double-entry ledger: /api/admin/ledger/*
+        if ($this->ledger !== null && str_starts_with($path, '/api/admin/ledger')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->ledger->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );

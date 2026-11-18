@@ -20,6 +20,7 @@ use Trellis\Node\Api\DigitalCommonsApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
+use Trellis\Node\Api\LedgerApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
@@ -130,6 +131,8 @@ final class Bootstrap
 
     public CapabilitiesApi $capabilities;
 
+    public LedgerApi $ledger;
+
     public SearchApi $search;
 
     public Kernel $kernel;
@@ -185,6 +188,7 @@ final class Bootstrap
         $this->credentials = new CredentialsApi($this->content);
         $this->geo = new GeoApi($this->content);
         $this->capabilities = new CapabilitiesApi($this->content);
+        $this->ledger = new LedgerApi($this->content);
         $this->search = new SearchApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
@@ -227,6 +231,7 @@ final class Bootstrap
             $this->geo,
             $this->search,
             $this->capabilities,
+            $this->ledger,
         );
     }
 }
