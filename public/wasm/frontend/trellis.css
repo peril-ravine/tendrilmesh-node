@@ -2931,3 +2931,150 @@ a.node-card:hover {
 .tpl-detail-key { min-width: 110px; color: var(--text-muted, #9aa88f); text-transform: uppercase; font-size: 10px; letter-spacing: 0.03em; padding-top: 1px; }
 .tpl-detail-val { flex: 1; white-space: pre-wrap; }
 .tpl-detail-empty { opacity: 0.5; }
+
+/* ------------------------------------------------------------------
+   Generic section patterns added for real-site coverage:
+   split hero, logo cloud, process steps. All token-driven.
+   ------------------------------------------------------------------ */
+
+.hero-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 48px;
+  align-items: center;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 64px 24px;
+}
+
+.hero-split-text .hero-eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  font-size: 0.85rem;
+  color: var(--text-light, #8e8e9f);
+  margin: 0 0 12px;
+}
+
+.hero-split-title {
+  font-size: clamp(2rem, 4vw, 3.25rem);
+  line-height: 1.1;
+  margin: 0 0 16px;
+  color: var(--text-dark, #e5e7eb);
+}
+
+.hero-split-tagline {
+  font-size: 1.15rem;
+  color: var(--text-light, #8e8e9f);
+  margin: 0 0 24px;
+  max-width: 46ch;
+}
+
+.hero-split-media {
+  border-radius: var(--radius-md, 12px);
+  overflow: hidden;
+}
+
+.hero-split-img {
+  width: 100%;
+  height: 100%;
+  min-height: 280px;
+  object-fit: cover;
+  display: block;
+}
+
+@media (max-width: 768px) {
+  .hero-split {
+    grid-template-columns: 1fr;
+    gap: 32px;
+    padding: 40px 20px;
+  }
+}
+
+/* Logo cloud — partner/client logo strip */
+.logo-cloud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 32px 48px;
+  padding: 24px 20px 48px;
+  max-width: 1100px;
+  margin: 0 auto;
+}
+
+.logo-cloud-item {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.75;
+  transition: opacity 0.15s ease;
+}
+
+.logo-cloud-item:hover {
+  opacity: 1;
+}
+
+.logo-cloud-item img {
+  max-height: 48px;
+  max-width: 160px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  filter: grayscale(1);
+}
+
+.logo-cloud-item:hover img {
+  filter: none;
+}
+
+/* Process steps — numbered "how it works" */
+.process-steps {
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 48px 24px;
+}
+
+.steps-title {
+  text-align: center;
+  margin: 0 0 40px;
+  color: var(--text-dark, #e5e7eb);
+}
+
+.steps-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 32px;
+}
+
+.process-step {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.process-step-number {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 1rem;
+  color: var(--color-primary, var(--primary, #39ff14));
+  border: 2px solid var(--color-primary, var(--primary, #39ff14));
+  background: transparent;
+}
+
+.process-step-title {
+  margin: 4px 0 8px;
+  font-size: 1.05rem;
+  color: var(--text-dark, #e5e7eb);
+}
+
+.process-step-desc {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--text-light, #8e8e9f);
+}
