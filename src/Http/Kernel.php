@@ -91,8 +91,8 @@ final class Kernel
         private readonly ?TenancyApi $tenancy = null,
         private readonly ?CredentialsApi $credentials = null,
         private readonly ?GeoApi $geo = null,
-        private readonly ?CapabilitiesApi $capabilities = null,
         private readonly ?SearchApi $search = null,
+        private readonly ?CapabilitiesApi $capabilities = null,
     ) {}
 
     /**

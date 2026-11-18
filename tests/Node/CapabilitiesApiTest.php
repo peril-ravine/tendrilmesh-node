@@ -106,8 +106,8 @@ function capabilitiesKernel(): array
         new TenancyApi($store, $sites),
         new CredentialsApi($store),
         null, // geo
-        new CapabilitiesApi($store),
         null, // search
+        new CapabilitiesApi($store),
     );
 
     return [$kernel, $store];
