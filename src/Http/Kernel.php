@@ -6,6 +6,7 @@ namespace Trellis\Node\Http;
 
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\BookingApi;
+use Trellis\Node\Api\CapabilitiesApi;
 use Trellis\Node\Api\ClaimsApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
@@ -90,6 +91,7 @@ final class Kernel
         private readonly ?TenancyApi $tenancy = null,
         private readonly ?CredentialsApi $credentials = null,
         private readonly ?GeoApi $geo = null,
+        private readonly ?CapabilitiesApi $capabilities = null,
         private readonly ?SearchApi $search = null,
     ) {}
 
@@ -675,6 +677,17 @@ final class Kernel
         if ($this->geo !== null && str_starts_with($path, '/api/geo')) {
             $input = json_decode($rawBody, true);
             $result = $this->geo->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Capability tokens: /api/capabilities/*
+        if ($this->capabilities !== null && str_starts_with($path, '/api/capabilities')) {
+            $input = json_decode($rawBody, true);
+            $result = $this->capabilities->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );

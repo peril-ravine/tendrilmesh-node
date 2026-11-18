@@ -35,6 +35,18 @@ final class AssetServer
         'wav' => 'audio/wav',
         'ogg' => 'audio/ogg',
         'flac' => 'audio/flac',
+        'm4a' => 'audio/mp4',
+        'mp4' => 'video/mp4',
+        'm4v' => 'video/mp4',
+        'mov' => 'video/quicktime',
+        'webm' => 'video/webm',
+        // HLS (HTTP Live Streaming): playlist + segments. Range requests
+        // are handled by Response, so .ts segments seek correctly.
+        'm3u8' => 'application/vnd.apple.mpegurl',
+        'm3u' => 'application/vnd.apple.mpegurl',
+        'ts' => 'video/mp2t',
+        'm4s' => 'video/iso.segment',
+        'aac' => 'audio/aac',
         'pdf' => 'application/pdf',
         'txt' => 'text/plain',
         'xml' => 'application/xml',

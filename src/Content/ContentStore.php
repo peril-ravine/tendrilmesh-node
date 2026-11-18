@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 17;
+    private const SCHEMA_VERSION = 19;
 
     public function __construct(
         string $dbPath,
@@ -81,6 +81,11 @@ final class ContentStore
                 token_hash TEXT NOT NULL UNIQUE,
                 user_id INTEGER,
                 kind TEXT NOT NULL DEFAULT 'service',
+                capability TEXT,
+                subject_type TEXT,
+                subject_id TEXT,
+                uses INTEGER NOT NULL DEFAULT 0,
+                max_uses INTEGER,
                 expires_at TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 last_used_at TEXT
@@ -103,7 +108,16 @@ final class ContentStore
             $this->db->query('PRAGMA table_info(api_tokens)')->fetchAll(PDO::FETCH_ASSOC),
             'name'
         );
-        foreach (['user_id' => 'INTEGER', 'kind' => "TEXT NOT NULL DEFAULT 'service'", 'expires_at' => 'TEXT'] as $col => $type) {
+        foreach ([
+            'user_id' => 'INTEGER',
+            'kind' => "TEXT NOT NULL DEFAULT 'service'",
+            'capability' => 'TEXT',
+            'subject_type' => 'TEXT',
+            'subject_id' => 'TEXT',
+            'uses' => 'INTEGER NOT NULL DEFAULT 0',
+            'max_uses' => 'INTEGER',
+            'expires_at' => 'TEXT',
+        ] as $col => $type) {
             if (! in_array($col, $columns, true)) {
                 $this->db->exec("ALTER TABLE api_tokens ADD COLUMN {$col} {$type}");
             }
@@ -1394,6 +1408,34 @@ final class ContentStore
             )
         SQL);
 
+        // Tax + shipping rate engine (P6 depth): region-scoped rates.
+        // region NULL = default/fallback rate.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS tax_rates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                region TEXT,
+                rate_percent REAL NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_tax_rates_region ON tax_rates (region, active)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS shipping_rates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                region TEXT,
+                method TEXT,
+                base_cents INTEGER NOT NULL DEFAULT 0,
+                per_kg_cents INTEGER NOT NULL DEFAULT 0,
+                free_over_cents INTEGER,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_shipping_rates_region ON shipping_rates (region, method, active)');
+
         // Generic expiring share links (P10/P11): token → resource.
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS share_links (
@@ -2086,6 +2128,96 @@ final class ContentStore
             'access' => $this->issueTokenForUser($userId, 'access-token', 'access', 86400),
             'refresh' => $this->issueTokenForUser($userId, 'refresh-token', 'refresh', 2592000),
         ];
+    }
+
+    /**
+     * Issue a scoped capability token (kind='capability'). Returns the raw
+     * token — shown once; only its SHA-256 hash is stored. Optionally bound
+     * to a user, a named capability, and a subject (e.g. an appointment or
+     * folio). `max_uses` null = unlimited redemptions until expiry/revoke.
+     */
+    public function issueCapabilityToken(
+        string $name,
+        string $capability,
+        ?string $subjectType = null,
+        ?string $subjectId = null,
+        ?int $userId = null,
+        ?int $ttlSeconds = null,
+        ?int $maxUses = null,
+    ): string {
+        $token = 'ct_'.bin2hex(random_bytes(24));
+        $this->db->prepare(
+            "INSERT INTO api_tokens
+                (name, token_hash, user_id, kind, capability, subject_type, subject_id, max_uses, expires_at)
+             VALUES (:name, :hash, :user_id, 'capability', :cap, :stype, :sid, :max_uses,
+                     CASE WHEN :ttl IS NULL THEN NULL ELSE datetime('now', :ttl2) END)"
+        )->execute([
+            'name' => $name,
+            'hash' => hash('sha256', $token),
+            'user_id' => $userId,
+            'cap' => $capability,
+            'stype' => $subjectType,
+            'sid' => $subjectId,
+            'max_uses' => $maxUses,
+            'ttl' => $ttlSeconds === null ? null : "+{$ttlSeconds} seconds",
+            'ttl2' => $ttlSeconds === null ? null : "+{$ttlSeconds} seconds",
+        ]);
+
+        return $token;
+    }
+
+    /**
+     * Redeem a capability token: validates kind/expiry/use-count and
+     * increments `uses`. Returns token metadata or null when invalid.
+     *
+     * @return array{id: int, name: string, user_id: int|null, capability: string,
+     *               subject_type: string|null, subject_id: string|null}|null
+     */
+    public function redeemCapabilityToken(string $token): ?array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT id, name, user_id, capability, subject_type, subject_id, uses, max_uses
+             FROM api_tokens
+             WHERE token_hash = :hash AND kind = 'capability'
+               AND (expires_at IS NULL OR expires_at > datetime('now'))"
+        );
+        $stmt->execute(['hash' => hash('sha256', $token)]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($row === false) {
+            return null;
+        }
+        if ($row['max_uses'] !== null && (int) $row['uses'] >= (int) $row['max_uses']) {
+            return null;
+        }
+
+        $this->db->prepare('UPDATE api_tokens SET uses = uses + 1, last_used_at = datetime(\'now\') WHERE id = :id')
+            ->execute(['id' => $row['id']]);
+
+        return [
+            'id' => (int) $row['id'],
+            'name' => (string) $row['name'],
+            'user_id' => $row['user_id'] === null ? null : (int) $row['user_id'],
+            'capability' => (string) $row['capability'],
+            'subject_type' => $row['subject_type'],
+            'subject_id' => $row['subject_id'],
+        ];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function listCapabilityTokens(): array
+    {
+        return $this->db->query(
+            "SELECT id, name, user_id, capability, subject_type, subject_id,
+                    uses, max_uses, expires_at, created_at, last_used_at
+             FROM api_tokens WHERE kind = 'capability' ORDER BY id DESC LIMIT 500"
+        )->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function revokeCapabilityToken(int $id): void
+    {
+        $this->db->prepare("DELETE FROM api_tokens WHERE id = :id AND kind = 'capability'")
+            ->execute(['id' => $id]);
     }
 
     /**
@@ -9893,6 +10025,87 @@ final class ContentStore
         $stmt->execute(['u' => $userId]);
 
         return (int) $stmt->fetchColumn();
+    }
+
+    // ------------------------------------------------------------------
+    // Tax + shipping rate engine (P6 depth)
+    // ------------------------------------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function taxRates(): array
+    {
+        return $this->db->query('SELECT * FROM tax_rates ORDER BY id DESC LIMIT 500')
+            ->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function shippingRates(): array
+    {
+        return $this->db->query('SELECT * FROM shipping_rates ORDER BY id DESC LIMIT 500')
+            ->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function upsertTaxRate(string $name, ?string $region, float $ratePercent): int
+    {
+        $this->db->prepare(
+            'INSERT INTO tax_rates (name, region, rate_percent) VALUES (:n, :r, :p)'
+        )->execute(['n' => $name, 'r' => $region, 'p' => $ratePercent]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function upsertShippingRate(
+        string $name, ?string $region, ?string $method,
+        int $baseCents, int $perKgCents, ?int $freeOverCents,
+    ): int {
+        $this->db->prepare(
+            'INSERT INTO shipping_rates (name, region, method, base_cents, per_kg_cents, free_over_cents)
+             VALUES (:n, :r, :m, :b, :k, :f)'
+        )->execute([
+            'n' => $name, 'r' => $region, 'm' => $method,
+            'b' => $baseCents, 'k' => $perKgCents, 'f' => $freeOverCents,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /**
+     * All applicable active tax rates for a region: exact region matches
+     * stack with the region-NULL defaults (e.g. GST + PST). Empty when no
+     * rates configured.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function taxRatesFor(?string $region): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM tax_rates WHERE active = 1 AND (region = :r OR region IS NULL)
+             ORDER BY (region IS NOT NULL) DESC, id'
+        );
+        $stmt->execute(['r' => $region]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Best-match active shipping rate: region+method, then region-only,
+     * then method-only, then default (all NULLs). Null = no shipping
+     * configured (manual/free shipping).
+     *
+     * @return array<string, mixed>|null
+     */
+    public function shippingRateFor(?string $region, ?string $method): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM shipping_rates WHERE active = 1
+               AND (region = :r OR region IS NULL)
+               AND (method = :m OR method IS NULL)
+             ORDER BY (region IS NOT NULL) DESC, (method IS NOT NULL) DESC, id LIMIT 1'
+        );
+        $stmt->execute(['r' => $region, 'm' => $method]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
     }
 
     // ------------------------------------------------------------------

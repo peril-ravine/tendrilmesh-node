@@ -195,6 +195,39 @@ final class StorefrontApi
         if ($lines === []) {
             return $this->error('Cart is empty.', 422);
         }
+        // Rate engine: when tax/shipping rates are configured, the server
+        // computes both from the order subtotal + destination. Client-
+        // supplied cents are only honored when no rates exist.
+        $subtotalCents = 0;
+        foreach ($items as $l) {
+            $subtotalCents += (int) ($l['unit_price_cents'] ?? 0) * (int) $l['qty'];
+        }
+        $taxCents = (int) ($input['tax_cents'] ?? 0);
+        $shipCents = (int) ($input['shipping_cents'] ?? 0);
+        if ($this->store->taxRates() !== [] || $this->store->shippingRates() !== []) {
+            $dest = is_array($input['destination'] ?? null) ? $input['destination'] : [];
+            $region = isset($dest['region']) ? (string) $dest['region'] : null;
+            $method = isset($dest['method']) ? (string) $dest['method'] : null;
+            $weightKg = (float) ($dest['weight_kg'] ?? 0);
+
+            $shipRate = $this->store->shippingRateFor($region, $method);
+            $shipCents = 0;
+            if ($shipRate !== null) {
+                $shipCents = (int) $shipRate['base_cents']
+                    + (int) round($weightKg * (int) $shipRate['per_kg_cents']);
+                if ($shipRate['free_over_cents'] !== null
+                    && $subtotalCents >= (int) $shipRate['free_over_cents']) {
+                    $shipCents = 0;
+                }
+            }
+            // Tax rates stack: region match + defaults (GST + PST).
+            $combinedRate = 0.0;
+            foreach ($this->store->taxRatesFor($region) as $taxRate) {
+                $combinedRate += (float) $taxRate['rate_percent'];
+            }
+            $taxCents = (int) round($subtotalCents * $combinedRate / 100);
+        }
+
         // B2B terms: an active customer_terms record is authoritative.
         $uid = $actor['user_id'] ?? null;
         $termsRow = $uid !== null ? $this->store->customerTerms((int) $uid) : null;
@@ -213,7 +246,7 @@ final class StorefrontApi
         foreach ($items as $l) {
             $estCents += (int) ($l['unit_price_cents'] ?? 0) * (int) $l['qty'];
         }
-        $estCents += (int) ($input['tax_cents'] ?? 0) + (int) ($input['shipping_cents'] ?? 0);
+        $estCents += $taxCents + $shipCents;
         if ($termsRow !== null && $termsRow['credit_limit_cents'] !== null) {
             $exposure = $this->store->customerOpenExposureCents((int) $uid);
             if ($exposure + $estCents > (int) $termsRow['credit_limit_cents']) {
@@ -227,8 +260,8 @@ final class StorefrontApi
             $lines,
             $paymentTerms,
             $poNumber,
-            (int) ($input['tax_cents'] ?? 0),
-            (int) ($input['shipping_cents'] ?? 0),
+            $taxCents,
+            $shipCents,
             $input['meta'] ?? null,
         );
         if ($orderId === 0) {
@@ -299,6 +332,40 @@ final class StorefrontApi
         }
 
         return $this->ok(['payment' => $this->store->findPayment($pid)], 201);
+    }
+
+    private function adminUpsertTaxRate(array $input): array
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        $rate = (float) ($input['rate_percent'] ?? -1);
+        if ($name === '' || $rate < 0 || $rate > 100) {
+            return $this->error('name and rate_percent (0-100) are required.', 422);
+        }
+        $id = $this->store->upsertTaxRate(
+            $name,
+            isset($input['region']) ? (string) $input['region'] : null,
+            $rate,
+        );
+
+        return $this->ok(['id' => $id], 201);
+    }
+
+    private function adminUpsertShippingRate(array $input): array
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        if ($name === '') {
+            return $this->error('name is required.', 422);
+        }
+        $id = $this->store->upsertShippingRate(
+            $name,
+            isset($input['region']) ? (string) $input['region'] : null,
+            isset($input['method']) ? (string) $input['method'] : null,
+            max(0, (int) ($input['base_cents'] ?? 0)),
+            max(0, (int) ($input['per_kg_cents'] ?? 0)),
+            isset($input['free_over_cents']) ? max(0, (int) $input['free_over_cents']) : null,
+        );
+
+        return $this->ok(['id' => $id], 201);
     }
 
     private function myTerms(?array $actor): array
@@ -468,6 +535,10 @@ final class StorefrontApi
             preg_match('#^/payouts/(\d+)/paid$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPayoutPaid((int) $m[1]),
             $rest === '/terms' && $method === 'GET' => $this->ok(['terms' => $this->store->customerTermsAll()]),
             $rest === '/terms' && $method === 'POST' => $this->adminUpsertTerms($input),
+            $rest === '/tax-rates' && $method === 'GET' => $this->ok(['tax_rates' => $this->store->taxRates()]),
+            $rest === '/tax-rates' && $method === 'POST' => $this->adminUpsertTaxRate($input),
+            $rest === '/shipping-rates' && $method === 'GET' => $this->ok(['shipping_rates' => $this->store->shippingRates()]),
+            $rest === '/shipping-rates' && $method === 'POST' => $this->adminUpsertShippingRate($input),
             $rest === '/group-buys' && $method === 'GET' => $this->ok(['group_buys' => $this->store->groupBuys($query['status'] ?? null)]),
             $rest === '/group-buys' && $method === 'POST' => $this->adminUpsertGroupBuy($input),
             preg_match('#^/group-buys/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminGroupBuyStatus((int) $m[1], $input),

@@ -9,6 +9,7 @@ use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Api\BookingApi;
+use Trellis\Node\Api\CapabilitiesApi;
 use Trellis\Node\Api\ClaimsApi;
 use Trellis\Node\Api\CommerceApi;
 use Trellis\Node\Api\CommunityApi;
@@ -127,6 +128,8 @@ final class Bootstrap
 
     public GeoApi $geo;
 
+    public CapabilitiesApi $capabilities;
+
     public SearchApi $search;
 
     public Kernel $kernel;
@@ -181,6 +184,7 @@ final class Bootstrap
         $this->tenancy = new TenancyApi($this->content, $this->sites);
         $this->credentials = new CredentialsApi($this->content);
         $this->geo = new GeoApi($this->content);
+        $this->capabilities = new CapabilitiesApi($this->content);
         $this->search = new SearchApi($this->content);
         $this->kernel = new Kernel(
             $this->config,
@@ -222,6 +226,7 @@ final class Bootstrap
             $this->credentials,
             $this->geo,
             $this->search,
+            $this->capabilities,
         );
     }
 }

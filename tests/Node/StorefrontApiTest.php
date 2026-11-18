@@ -349,3 +349,37 @@ test('B2B terms: net30 + PO + credit limit enforced at checkout', function () {
     expect($ok['order']['payment_terms'])->toBe('net30')
         ->and($ok['order']['po_number'])->toBe('PO-100');
 });
+
+test('rate engine: server computes tax and shipping from configured rates', function () {
+    [$kernel] = storeKernel();
+    $admin = storeRegister($kernel, 'rates@store.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    storeBody($kernel->handle('POST', '/api/admin/store/catalog',
+        json_encode(['sku' => 'WIDGET-1', 'name' => 'Widget', 'kind' => 'good', 'price_cents' => 10000]),
+        'store.dev', [], null, $adminToken));
+
+    // 12% GST default + BC regional 7% PST + flat $10 shipping w/ free >$100
+    storeBody($kernel->handle('POST', '/api/admin/store/tax-rates',
+        json_encode(['name' => 'GST', 'rate_percent' => 12]), 'store.dev', [], null, $adminToken));
+    storeBody($kernel->handle('POST', '/api/admin/store/tax-rates',
+        json_encode(['name' => 'PST', 'region' => 'BC', 'rate_percent' => 7]), 'store.dev', [], null, $adminToken));
+    storeBody($kernel->handle('POST', '/api/admin/store/shipping-rates',
+        json_encode(['name' => 'Flat', 'base_cents' => 1000, 'per_kg_cents' => 0, 'free_over_cents' => 10000]),
+        'store.dev', [], null, $adminToken));
+
+    $token = storeToken($kernel, 'rates@store.dev');
+    storeBody($kernel->handle('POST', '/api/store/cart/items',
+        '{"sku":"WIDGET-1","qty":1}', 'store.dev', [], null, $token));
+
+    // Subtotal $100 → free shipping threshold hit; BC stacks GST 12% + PST 7%.
+    $order = storeBody($kernel->handle('POST', '/api/store/checkout', json_encode([
+        'destination' => ['region' => 'BC', 'weight_kg' => 2, 'method' => 'courier'],
+        // client tries to sneak in bogus cents — server must ignore them
+        'tax_cents' => 1, 'shipping_cents' => 1,
+    ]), 'store.dev', [], null, $token));
+
+    expect($order['order']['subtotal_cents'])->toBe(10000)
+        ->and((int) $order['order']['shipping_cents'])->toBe(0)   // free over $100
+        ->and((int) $order['order']['tax_cents'])->toBe(1900);    // 19% of $100
+});
