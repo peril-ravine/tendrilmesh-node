@@ -71,11 +71,21 @@ final class AssetServer
 
         // Prevent path traversal
         $real = realpath($candidate);
-        if ($real === false || ! str_starts_with($real, realpath($base) ?: $base)) {
-            return null;
+        if ($real !== false && str_starts_with($real, realpath($base) ?: $base) && is_file($real)) {
+            return $real;
         }
 
-        return is_file($real) ? $real : null;
+        // Canonical fallback: the compiled frontend/dashboard bundles ship
+        // inside the trellis-node package (public/wasm) so every node serves
+        // byte-identical assets. storage/wasm stays as a per-node override
+        // for staged rollouts — it is checked first.
+        $bundledBase = dirname(__DIR__, 2).'/public/wasm';
+        $bundled = realpath($bundledBase) === false ? false : realpath("{$bundledBase}/{$rel}");
+        if ($bundled !== false && str_starts_with($bundled, realpath($bundledBase)) && is_file($bundled)) {
+            return $bundled;
+        }
+
+        return null;
     }
 
     /**

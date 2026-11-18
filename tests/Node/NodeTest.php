@@ -51,6 +51,18 @@ test('checksum verification detects tampering', function () {
     unlink($path);
 });
 
+test('localPath falls back to the bundle shipped in the package', function () {
+    // testConfig's storagePath is an empty temp dir — no storage/wasm —
+    // so resolution must reach trellis-node/public/wasm.
+    $server = new AssetServer(testConfig());
+    $path = $server->localPath('frontend/trellis.css');
+
+    expect($path)->not->toBeNull()
+        ->and($path)->toContain('public/wasm/frontend/trellis.css')
+        ->and($server->localPath('frontend/does-not-exist.wasm'))->toBeNull()
+        ->and($server->localPath('../etc/passwd'))->toBeNull();
+});
+
 test('mime type resolution', function () {
     $server = new AssetServer(testConfig());
     expect($server->mimeFor('/a/main.wasm'))->toBe('application/wasm')

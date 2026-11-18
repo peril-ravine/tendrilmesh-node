@@ -59,6 +59,14 @@ final class SiteShell
         $customCss = $isFrontend ? self::customCssStyle($site['customCss'] ?? null) : '';
         // Cache-bust WASM/CSS on every deploy — filemtime changes per build.
         $wasmFile = rtrim($storagePath, '/')."/wasm/{$app}/main.wasm";
+        if (! is_file($wasmFile)) {
+            // No per-node override — version against the bundle shipped
+            // inside the trellis-node package.
+            $bundled = dirname(__DIR__, 2)."/public/wasm/{$app}/main.wasm";
+            if (is_file($bundled)) {
+                $wasmFile = $bundled;
+            }
+        }
         $wasmV = is_file($wasmFile) ? '?v='.filemtime($wasmFile) : '';
 
         // Optional per-site theme layer (e.g. TPR's noir/CRT). Lives at
