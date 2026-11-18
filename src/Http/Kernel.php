@@ -23,6 +23,7 @@ use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
 use Trellis\Node\Api\SearchApi;
@@ -30,6 +31,7 @@ use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
+use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
@@ -99,6 +101,8 @@ final class Kernel
         private readonly ?LedgerApi $ledger = null,
         private readonly ?WebhooksApi $webhooks = null,
         private readonly ?ManifestsApi $manifests = null,
+        private readonly ?QuotesApi $quotes = null,
+        private readonly ?TelemetryApi $telemetry = null,
     ) {}
 
     /**
@@ -707,6 +711,30 @@ final class Kernel
             $result = $this->manifests->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Quote engine: /api/quotes/* + /api/admin/quotes/*
+        if ($this->quotes !== null && (str_starts_with($path, '/api/quotes') || str_starts_with($path, '/api/admin/quotes'))) {
+            $input = json_decode($rawBody, true);
+            $result = $this->quotes->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Telemetry ingest + rules: /api/telemetry + /api/admin/telemetry/*
+        if ($this->telemetry !== null && (str_starts_with($path, '/api/telemetry') || str_starts_with($path, '/api/admin/telemetry'))) {
+            $input = json_decode($rawBody, true);
+            $rawToken = $authorization !== null && stripos($authorization, 'bearer ') === 0
+                ? substr($authorization, 7) : null;
+            $result = $this->telemetry->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor), $rawToken
             );
 
             return Response::json($result['body'], $result['status']);

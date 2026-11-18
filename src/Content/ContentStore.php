@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 23;
+    private const SCHEMA_VERSION = 24;
 
     public function __construct(
         string $dbPath,
@@ -1557,6 +1557,48 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_manifest_entries_manifest ON manifest_entries (manifest_id)');
+
+        // Rate cards (generic quote engine): named pricing rules for
+        // fares, rentals, guide rates — distance/time/unit metered.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS rate_cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'fare',
+                config TEXT NOT NULL DEFAULT '{}',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
+        // Telemetry ingest (IoT/sensor pillar): readings + threshold
+        // rules that fan out to outbound webhooks as telemetry.alert.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS telemetry_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                op TEXT NOT NULL DEFAULT 'gt',
+                threshold REAL NOT NULL,
+                event TEXT NOT NULL DEFAULT 'telemetry.alert',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_telemetry_rules_match ON telemetry_rules (source, metric, active)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS telemetry_readings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                value REAL NOT NULL,
+                unit TEXT,
+                payload TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_telemetry_readings_source ON telemetry_readings (source, metric, created_at)');
 
         // Generic expiring share links (P10/P11): token → resource.
         $this->db->exec(<<<'SQL'
@@ -10704,6 +10746,139 @@ final class ContentStore
             'within_payload' => $withinPayload,
             'within_seats' => $withinSeats,
         ];
+    }
+
+    // ------------------------------------------------------------------
+    // Rate cards + telemetry (wildcard quote/IoT pillars)
+    // ------------------------------------------------------------------
+
+    /** @return array<string, mixed>|null */
+    public function findRateCardByKey(string $key): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM rate_cards WHERE key = :k');
+        $stmt->execute(['k' => $key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function rateCards(bool $activeOnly = false): array
+    {
+        $sql = 'SELECT * FROM rate_cards'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY key';
+
+        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function upsertRateCard(array $data): int
+    {
+        $this->db->prepare(
+            'INSERT INTO rate_cards (key, name, kind, config, active) VALUES (:k, :n, :kind, :c, :a)
+             ON CONFLICT(key) DO UPDATE SET name=excluded.name, kind=excluded.kind,
+               config=excluded.config, active=excluded.active'
+        )->execute([
+            'k' => $data['key'],
+            'n' => $data['name'],
+            'kind' => $data['kind'] ?? 'fare',
+            'c' => json_encode($data['config'] ?? []),
+            'a' => $data['active'] ?? 1,
+        ]);
+        $row = $this->findRateCardByKey((string) $data['key']);
+
+        return (int) $row['id'];
+    }
+
+    // -- telemetry ----------------------------------------------------
+
+    public function createTelemetryRule(array $data): int
+    {
+        $this->db->prepare(
+            'INSERT INTO telemetry_rules (source, metric, op, threshold, event, active)
+             VALUES (:s, :m, :o, :t, :e, :a)'
+        )->execute([
+            's' => $data['source'],
+            'm' => $data['metric'],
+            'o' => $data['op'] ?? 'gt',
+            't' => $data['threshold'],
+            'e' => $data['event'] ?? 'telemetry.alert',
+            'a' => $data['active'] ?? 1,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function setTelemetryRuleActive(int $id, bool $active): void
+    {
+        $this->db->prepare('UPDATE telemetry_rules SET active = :a WHERE id = :i')
+            ->execute(['a' => $active ? 1 : 0, 'i' => $id]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function telemetryRules(bool $activeOnly = true): array
+    {
+        $sql = 'SELECT * FROM telemetry_rules'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY id';
+
+        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function recordTelemetryReading(string $source, string $metric, float $value, ?string $unit, ?array $payload): int
+    {
+        $this->db->prepare(
+            'INSERT INTO telemetry_readings (source, metric, value, unit, payload) VALUES (:s, :m, :v, :u, :p)'
+        )->execute([
+            's' => $source, 'm' => $metric, 'v' => $value, 'u' => $unit,
+            'p' => $payload === null ? null : json_encode($payload),
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function telemetryReadings(?string $source, ?string $metric, int $limit = 100): array
+    {
+        $sql = 'SELECT * FROM telemetry_readings WHERE 1=1';
+        $params = [];
+        if ($source !== null) {
+            $sql .= ' AND source = :s';
+            $params['s'] = $source;
+        }
+        if ($metric !== null) {
+            $sql .= ' AND metric = :m';
+            $params['m'] = $metric;
+        }
+        $sql .= ' ORDER BY id DESC LIMIT '.max(1, min($limit, 1000));
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Rules whose source/metric match and whose threshold the value breaches. */
+    public function telemetryBreaches(string $source, string $metric, float $value): array
+    {
+        $breached = [];
+        foreach ($this->telemetryRules(true) as $rule) {
+            if ($rule['source'] !== $source && $rule['source'] !== '*') {
+                continue;
+            }
+            if ($rule['metric'] !== $metric && $rule['metric'] !== '*') {
+                continue;
+            }
+            $t = (float) $rule['threshold'];
+            $hit = match ($rule['op']) {
+                'gt' => $value > $t,
+                'gte' => $value >= $t,
+                'lt' => $value < $t,
+                'lte' => $value <= $t,
+                'eq' => abs($value - $t) < 0.000001,
+                default => false,
+            };
+            if ($hit) {
+                $breached[] = $rule;
+            }
+        }
+
+        return $breached;
     }
 
     // ------------------------------------------------------------------

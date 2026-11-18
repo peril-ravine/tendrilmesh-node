@@ -26,6 +26,7 @@ use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
 use Trellis\Node\Api\SearchApi;
@@ -33,6 +34,7 @@ use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
+use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
@@ -139,6 +141,10 @@ final class Bootstrap
 
     public ManifestsApi $manifests;
 
+    public QuotesApi $quotes;
+
+    public TelemetryApi $telemetry;
+
     public SearchApi $search;
 
     public Kernel $kernel;
@@ -188,6 +194,8 @@ final class Bootstrap
         $this->claims = new ClaimsApi($this->content, $realtime);
         $this->webhooks = new WebhooksApi($this->content);
         $this->manifests = new ManifestsApi($this->content);
+        $this->quotes = new QuotesApi($this->content);
+        $this->telemetry = new TelemetryApi($this->content, $this->webhooks);
         $this->storefront = new StorefrontApi($this->content, $realtime, $this->webhooks);
         $this->governance = new GovernanceApi($this->content, $realtime);
         $this->vault = new VaultApi($this->content, $encryptor);
@@ -242,6 +250,8 @@ final class Bootstrap
             $this->ledger,
             $this->webhooks,
             $this->manifests,
+            $this->quotes,
+            $this->telemetry,
         );
     }
 }
