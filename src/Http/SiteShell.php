@@ -52,6 +52,8 @@ final class SiteShell
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
         $wsUrl = self::e(self::reverbWsUrl());
+        $fontLinks = self::fontLinks($site['fonts'] ?? []);
+        $customCss = self::customCssStyle($site['customCss'] ?? null);
         // Cache-bust WASM/CSS on every deploy — filemtime changes per build.
         $wasmFile = rtrim($storagePath, '/')."/wasm/{$app}/main.wasm";
         $wasmV = is_file($wasmFile) ? '?v='.filemtime($wasmFile) : '';
@@ -106,7 +108,9 @@ final class SiteShell
             <meta name="api-url" content="{$apiUrl}">
             <meta name="ws-url" content="{$wsUrl}">
             <meta name="domain" content="{$host}">
+            {$fontLinks}
             {$stylesheets}
+            {$customCss}
         </head>
         <body class="app-{$app}">
             <div id="app"></div>
@@ -124,6 +128,69 @@ final class SiteShell
         </body>
         </html>
         HTML;
+    }
+
+    /**
+     * Google Fonts <link> tags for `site.fonts` — each entry is a family
+     * name optionally followed by `:weights` (e.g. "Inter:400;700;800")
+     * or a map {family, weights}. Keeps typography pixel-exact without
+     * a separate CSS file: the whole look stays inside the site JSON.
+     *
+     * @param  array<int, mixed>  $fonts
+     */
+    private static function fontLinks(array $fonts): string
+    {
+        if ($fonts === []) {
+            return '';
+        }
+        $links = '<link rel="preconnect" href="https://fonts.googleapis.com">'
+            .'<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>';
+        foreach ($fonts as $entry) {
+            $family = '';
+            $weights = '';
+            if (is_string($entry)) {
+                $parts = explode(':', $entry, 2);
+                $family = trim($parts[0]);
+                $weights = isset($parts[1]) ? trim($parts[1]) : '';
+            } elseif (is_array($entry)) {
+                $family = trim((string) ($entry['family'] ?? ''));
+                $weights = trim((string) ($entry['weights'] ?? ''));
+            }
+            if ($family === '') {
+                continue;
+            }
+            $href = 'https://fonts.googleapis.com/css2?family='
+                .str_replace(' ', '+', $family);
+            if ($weights !== '') {
+                $href .= ':wght@'.str_replace(';', ';', $weights);
+            }
+            $href .= '&display=swap';
+            $links .= '<link rel="stylesheet" href="'.self::e($href).'">';
+        }
+
+        return $links;
+    }
+
+    /**
+     * Inline `site.customCss` as a <style> block after the shared
+     * stylesheets. This is the JSON-native replacement for per-site
+     * site.css files: arbitrary rules live in the site definition so a
+     * site can be generated end-to-end from JSON alone.
+     *
+     * `</style` sequences are stripped so the CSS can't break out of
+     * the element.
+     */
+    private static function customCssStyle(mixed $css): string
+    {
+        if (! is_string($css) || trim($css) === '') {
+            return '';
+        }
+        // Drop markup that could break out of or abuse the style element:
+        // </style sequences and whole <script> blocks.
+        $css = (string) preg_replace('#</\s*style#i', '', $css);
+        $css = (string) preg_replace('#<script\b.*?</script>#is', '', $css);
+
+        return '<style id="site-custom-css">'."\n".$css."\n".'</style>';
     }
 
     /**

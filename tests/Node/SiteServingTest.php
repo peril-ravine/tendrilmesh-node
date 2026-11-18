@@ -163,6 +163,29 @@ test('kernel returns the dashboard shell for /dashboard', function () {
         ->and($response->body)->not->toContain('/wasm/dashboard/styles.css');
 });
 
+test('shell inlines site.customCss and site.fonts from the site definition', function () {
+    seedSiteDefinition();
+    // Rewrite the seeded def with theme extras.
+    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
+    $def['site']['customCss'] = ".hero-section { letter-spacing: -0.02em; }\n</style><script>alert(1)</script>";
+    $def['site']['fonts'] = ['Inter:400;700', ['family' => 'Playfair Display', 'weights' => '400;600']];
+    file_put_contents("{$dir}/test.dev.json", json_encode($def));
+
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/', '', 'test.dev');
+    $body = $response->body;
+
+    expect($body)->toContain('id="site-custom-css"')
+        ->and($body)->toContain('letter-spacing: -0.02em')
+        ->and($body)->toContain('family=Inter:wght@400;700')
+        ->and($body)->toContain('family=Playfair+Display:wght@400;600')
+        // </style breakout is stripped — no injected script survives
+        ->and($body)->not->toContain('</style><script>')
+        ->and($body)->not->toContain('alert(1)');
+});
+
 test('frontend shell links frontend stylesheets', function () {
     seedSiteDefinition();
     $kernel = testKernel();
