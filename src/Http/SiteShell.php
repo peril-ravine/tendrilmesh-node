@@ -52,8 +52,11 @@ final class SiteShell
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
         $wsUrl = self::e(self::reverbWsUrl());
-        $fontLinks = self::fontLinks($site['fonts'] ?? []);
-        $customCss = self::customCssStyle($site['customCss'] ?? null);
+        // Site-specific theming is frontend-only — dashboards keep the
+        // shared generic look regardless of the site's public face.
+        $isFrontend = $app === 'frontend';
+        $fontLinks = $isFrontend ? self::fontLinks($site['fonts'] ?? []) : '';
+        $customCss = $isFrontend ? self::customCssStyle($site['customCss'] ?? null) : '';
         // Cache-bust WASM/CSS on every deploy — filemtime changes per build.
         $wasmFile = rtrim($storagePath, '/')."/wasm/{$app}/main.wasm";
         $wasmV = is_file($wasmFile) ? '?v='.filemtime($wasmFile) : '';

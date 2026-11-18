@@ -186,6 +186,22 @@ test('shell inlines site.customCss and site.fonts from the site definition', fun
         ->and($body)->not->toContain('alert(1)');
 });
 
+test('dashboard shell omits site.customCss and site.fonts', function () {
+    seedSiteDefinition();
+    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
+    $def['site']['customCss'] = '.hero-section { letter-spacing: -0.02em; }';
+    $def['site']['fonts'] = ['Inter:400;700'];
+    file_put_contents("{$dir}/test.dev.json", json_encode($def));
+
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/dashboard', '', 'test.dev');
+
+    expect($response->body)->not->toContain('site-custom-css')
+        ->and($response->body)->not->toContain('fonts.googleapis.com');
+});
+
 test('frontend shell links frontend stylesheets', function () {
     seedSiteDefinition();
     $kernel = testKernel();
