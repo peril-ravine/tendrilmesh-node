@@ -238,3 +238,48 @@ test('non-holder cannot modify another users booking; shifts roster works', func
     expect($kernel->handle('DELETE', "/api/schedule/shifts/{$shift['id']}", '', 'sched.dev', [], null, $tokenB)->status)->toBe(403);
     expect($kernel->handle('DELETE', "/api/schedule/shifts/{$shift['id']}", '', 'sched.dev', [], null, $tokenA)->status)->toBe(200);
 });
+
+test('group bookings: atomic multi-asset lock (constraint scheduling)', function () {
+    [$kernel] = schedKernel();
+    $admin = schedRegister($kernel, 'mgr@clinic.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    // Triple-lock assets: operatory room + provider + xray suite
+    foreach ([
+        ['key' => 'op3', 'name' => 'Operatory 3'],
+        ['key' => 'dentist.k', 'name' => 'Dr. K'],
+        ['key' => 'xray.a', 'name' => 'X-Ray Suite A'],
+    ] as $a) {
+        $kernel->handle('POST', '/api/schedule/assets',
+            json_encode($a), 'sched.dev', [], null, $adminToken);
+    }
+
+    // Atomic triple booking
+    $group = schedBody($kernel->handle('POST', '/api/schedule/bookings', json_encode([
+        'assets' => ['op3', 'dentist.k', 'xray.a'],
+        'starts_at' => '2026-03-02T09:00:00Z',
+        'ends_at' => '2026-03-02T09:30:00Z',
+        'ref_type' => 'appointment', 'ref_id' => 'APT-1',
+        'note' => 'hygiene + dentist check',
+    ]), 'sched.dev', [], null, $adminToken));
+    expect($group['group_id'] ?? null)->not->toBeNull()
+        ->and($group['bookings'])->toHaveCount(3);
+
+    // Any single asset conflicting → whole group rejected
+    $kernel->handle('POST', '/api/schedule/bookings', json_encode([
+        'asset' => 'op3', 'starts_at' => '2026-03-02T10:00:00Z', 'ends_at' => '2026-03-02T10:30:00Z',
+    ]), 'sched.dev', [], null, $adminToken);
+    $clash = $kernel->handle('POST', '/api/schedule/bookings', json_encode([
+        'assets' => ['op3', 'dentist.k', 'xray.a'],
+        'starts_at' => '2026-03-02T09:15:00Z',
+        'ends_at' => '2026-03-02T09:45:00Z',
+    ]), 'sched.dev', [], null, $adminToken);
+    expect($clash->status)->toBe(409);
+
+    // Verify no partial bookings leaked: only the direct op3 booking exists in window
+    $list = schedBody($kernel->handle('GET', '/api/schedule/bookings', '', 'sched.dev',
+        [], null, $adminToken));
+    // 3 group bookings + 1 direct op3 booking; the rejected clash added none
+    expect($list['bookings'])->toHaveCount(4)
+        ->and(array_sum(array_map(fn ($b) => $b['group_id'] !== null ? 1 : 0, $list['bookings'])))->toBe(3);
+});

@@ -128,6 +128,10 @@ final class SchedulingApi
     /** @param  array<string, mixed>  $actor  @param  array<string, mixed>  $input */
     private function book(array $actor, array $input): array
     {
+        $multi = $input['assets'] ?? $input['asset_ids'] ?? null;
+        if (is_array($multi) && $multi !== []) {
+            return $this->bookGroup($actor, $multi, $input);
+        }
         $asset = $this->resolveAsset($input);
         if ($asset === null) {
             return $this->error('Unknown asset.', 404);
@@ -183,6 +187,99 @@ final class SchedulingApi
         ]);
 
         return $this->ok(['id' => $id['id'], 'asset' => $asset['key'], 'starts_at' => $start, 'ends_at' => $end]);
+    }
+
+    /**
+     * Atomic multi-asset booking — the generic constraint lock. Every
+     * listed asset (key or id) must be free for the same window; if any
+     * conflicts, nothing is booked. One booking row per asset, linked
+     * by booking_groups.id. Covers triple-lock patterns (room +
+     * provider + equipment) and any N-resource claim.
+     *
+     * @param  array<int, mixed>  $refs
+     * @param  array<string, mixed>  $input
+     */
+    private function bookGroup(array $actor, array $refs, array $input): array
+    {
+        [$start, $end] = $this->parseRange($input);
+        if ($start === null) {
+            return $this->error('Valid starts_at and ends_at (ISO 8601) are required.', 422);
+        }
+
+        $assets = [];
+        foreach ($refs as $ref) {
+            $asset = is_int($ref) || ctype_digit((string) $ref)
+                ? $this->store->findScheduleAsset((int) $ref)
+                : $this->store->findScheduleAssetByKey(trim((string) $ref));
+            if ($asset === null) {
+                return $this->error('Unknown asset: '.(string) $ref, 404);
+            }
+            if (empty($asset['active'])) {
+                return $this->error("Asset '{$asset['name']}' is inactive.", 409);
+            }
+            $assets[] = $asset;
+        }
+        // De-dupe by asset id
+        $assets = array_values(array_unique($assets, SORT_REGULAR));
+
+        $status = (string) ($input['status'] ?? 'confirmed');
+        if (! in_array($status, ['held', 'confirmed'], true)) {
+            $status = 'confirmed';
+        }
+
+        $result = $this->store->transaction(function () use ($assets, $start, $end, $input, $actor, $status) {
+            foreach ($assets as $asset) {
+                $conflicts = $this->store->scheduleConflicts((int) $asset['id'], $start, $end);
+                if ($conflicts !== []) {
+                    return ['conflict' => ['asset' => $asset, 'booking' => $conflicts[0]]];
+                }
+            }
+            $groupId = $this->store->createBookingGroup(
+                $input['note'] ?? null, $actor['user_id'] ?? null
+            );
+            $ids = [];
+            foreach ($assets as $asset) {
+                $ids[] = $this->store->createScheduleBooking([
+                    'asset_id' => (int) $asset['id'],
+                    'starts_at' => $start,
+                    'ends_at' => $end,
+                    'holder_user_id' => $actor['user_id'] ?? ($input['holder_user_id'] ?? null),
+                    'holder_label' => $input['holder_label'] ?? ($actor['name'] ?? null),
+                    'ref_type' => $input['ref_type'] ?? null,
+                    'ref_id' => isset($input['ref_id']) ? (string) $input['ref_id'] : null,
+                    'status' => $status,
+                    'note' => $input['note'] ?? null,
+                    'created_by' => $actor['user_id'] ?? null,
+                    'group_id' => $groupId,
+                ]);
+            }
+
+            return ['group_id' => $groupId, 'ids' => $ids];
+        });
+
+        if (isset($result['conflict'])) {
+            $c = $result['conflict'];
+
+            return $this->error(
+                "Asset '{$c['asset']['name']}' is already booked {$c['booking']['starts_at']} → {$c['booking']['ends_at']}.",
+                409,
+                ['conflict' => $c['booking'], 'asset' => $c['asset']['key']]
+            );
+        }
+
+        $bookings = $this->store->bookingGroupBookings($result['group_id']);
+        foreach ($assets as $asset) {
+            $this->realtime?->broadcast('schedule.booking.created', ["schedule.{$asset['key']}"], [
+                'booking' => null, 'group_id' => $result['group_id'], 'at' => gmdate('c'),
+            ]);
+        }
+
+        return $this->ok([
+            'group_id' => $result['group_id'],
+            'bookings' => $bookings,
+            'starts_at' => $start,
+            'ends_at' => $end,
+        ], 201);
     }
 
     /** @param  array<string, mixed>  $actor  @param  array<string, mixed>  $input */

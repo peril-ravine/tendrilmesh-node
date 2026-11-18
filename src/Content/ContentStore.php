@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 22;
+    private const SCHEMA_VERSION = 23;
 
     public function __construct(
         string $dbPath,
@@ -699,6 +699,25 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_asset ON schedule_bookings (asset_id, starts_at)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_holder ON schedule_bookings (holder_user_id, starts_at)');
+        // Multi-asset group bookings (constraint scheduling: e.g. dental
+        // triple-lock room+provider+equipment). A group atomically holds
+        // one booking per asset for the same window.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS booking_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note TEXT,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $cols = array_column(
+            $this->db->query('PRAGMA table_info(schedule_bookings)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('group_id', $cols, true)) {
+            $this->db->exec('ALTER TABLE schedule_bookings ADD COLUMN group_id INTEGER');
+        }
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_group ON schedule_bookings (group_id)');
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS schedule_shifts (
@@ -8568,9 +8587,10 @@ final class ContentStore
         $this->db->prepare(
             'INSERT INTO schedule_bookings
              (asset_id, starts_at, ends_at, holder_user_id, holder_label,
-              ref_type, ref_id, status, note, created_by)
-             VALUES (:aid,:start,:end,:huid,:hlabel,:rtype,:rid,:status,:note,:by)'
+              ref_type, ref_id, status, note, created_by, group_id)
+             VALUES (:aid,:start,:end,:huid,:hlabel,:rtype,:rid,:status,:note,:by,:gid)'
         )->execute([
+            'gid' => $input['group_id'] ?? null,
             'aid' => (int) $input['asset_id'],
             'start' => (string) $input['starts_at'],
             'end' => (string) $input['ends_at'],
@@ -8584,6 +8604,27 @@ final class ContentStore
         ]);
 
         return (int) $this->db->lastInsertId();
+    }
+
+    public function createBookingGroup(?string $note = null, ?int $createdBy = null): int
+    {
+        $this->db->prepare('INSERT INTO booking_groups (note, created_by) VALUES (:n, :cb)')
+            ->execute(['n' => $note, 'cb' => $createdBy]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function bookingGroupBookings(int $groupId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT b.*, a.key AS asset_key, a.name AS asset_name
+             FROM schedule_bookings b JOIN schedule_assets a ON a.id = b.asset_id
+             WHERE b.group_id = :g ORDER BY b.id'
+        );
+        $stmt->execute(['g' => $groupId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @return array<string, mixed>|null */

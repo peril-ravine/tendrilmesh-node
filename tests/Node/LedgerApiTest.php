@@ -217,3 +217,37 @@ test('ledger: balanced entries post, imbalance rejected, reversal works, trial b
         'ledger.dev', ['ref_type' => 'loan', 'ref_id' => 'LN-001'], null, $adminToken));
     expect($byRef['entries'])->toHaveCount(1);
 });
+
+test('amortization: exact-cent schedule sums to principal, zero-rate works', function () {
+    [$kernel] = ledgerKernel();
+    $reg = $kernel->handle('POST', '/api/auth/register',
+        '{"name":"Dir","email":"dir@fund.dev","password":"password123"}', 'ledger.dev');
+    $adminToken = 'Bearer '.json_decode($reg->body, true)['token'];
+
+    $bad = $kernel->handle('GET', '/api/admin/ledger/amortize', '', 'ledger.dev',
+        ['principal_cents' => 0, 'apr_percent' => 5, 'term_months' => 12], null, $adminToken);
+    expect($bad->status)->toBe(422);
+
+    // $10,000 @ 6% APR, 12 months
+    $r = ledgerBody($kernel->handle('GET', '/api/admin/ledger/amortize', '', 'ledger.dev',
+        ['principal_cents' => 1000000, 'apr_percent' => 6, 'term_months' => 12], null, $adminToken));
+    expect($r['schedule'])->toHaveCount(12)
+        ->and($r['final_balance_cents'])->toBe(0)
+        ->and($r['monthly_payment_cents'])->toBeGreaterThan(0);
+    // Exactness: sum of principal portions == original principal
+    $sumPrincipal = array_sum(array_column($r['schedule'], 'principal_cents'));
+    $sumInterest = array_sum(array_column($r['schedule'], 'interest_cents'));
+    expect($sumPrincipal)->toBe(1000000)
+        ->and($r['total_interest_cents'])->toBe($sumInterest)
+        ->and($r['total_paid_cents'])->toBe(1000000 + $sumInterest);
+    // Payment consistency: every period's payment = principal + interest parts
+    foreach ($r['schedule'] as $row) {
+        expect($row['payment_cents'])->toBe($row['principal_cents'] + $row['interest_cents']);
+    }
+
+    // Zero APR: equal split, last period absorbs remainder
+    $z = ledgerBody($kernel->handle('GET', '/api/admin/ledger/amortize', '', 'ledger.dev',
+        ['principal_cents' => 100001, 'apr_percent' => 0, 'term_months' => 3], null, $adminToken));
+    expect(array_sum(array_column($z['schedule'], 'principal_cents')))->toBe(100001)
+        ->and(array_sum(array_column($z['schedule'], 'interest_cents')))->toBe(0);
+});

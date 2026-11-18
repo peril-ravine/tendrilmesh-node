@@ -60,8 +60,71 @@ final class LedgerApi
             preg_match('#^/entries/(\d+)/reverse$#', $rest, $m) === 1 && $method === 'POST' => $this->reverse((int) $m[1], $input, $actor),
             preg_match('#^/entries/(\d+)$#', $rest, $m) === 1 && $method === 'GET' => $this->entryDetail((int) $m[1]),
             $rest === '/trial-balance' && $method === 'GET' => $this->ok($this->store->ledgerTrialBalance()),
+            $rest === '/amortize' && $method === 'GET' => $this->amortize($query),
             default => $this->error('Not found.', 404),
         };
+    }
+
+    /**
+     * Decimal-exact amortization preview — pure computation, no posting.
+     * Integer-cent math throughout: monthly payment rounded half-up,
+     * per-period interest rounded half-up, final period absorbs the
+     * remainder so principal + interest always sum exactly to the
+     * original principal. Query: principal_cents, apr_percent, term_months.
+     */
+    private function amortize(array $query): array
+    {
+        $principal = (int) ($query['principal_cents'] ?? 0);
+        $apr = (float) ($query['apr_percent'] ?? -1);
+        $months = (int) ($query['term_months'] ?? 0);
+        if ($principal <= 0 || $apr < 0 || $months < 1 || $months > 600) {
+            return $this->error('principal_cents>0, apr_percent>=0, 1<=term_months<=600 required.', 422);
+        }
+
+        $monthlyRate = $apr / 100 / 12;
+        if ($monthlyRate == 0.0) {
+            $payment = (int) ceil($principal / $months);
+        } else {
+            $factor = (1 + $monthlyRate) ** $months;
+            $payment = (int) round($principal * $monthlyRate * $factor / ($factor - 1));
+        }
+
+        $balance = $principal;
+        $schedule = [];
+        $totalInterest = 0;
+        for ($m = 1; $m <= $months; $m++) {
+            $isLast = $m === $months;
+            $interest = $isLast ? 0 : (int) round($balance * $monthlyRate);
+            if ($isLast) {
+                // Final payment: whatever remains of balance + accrued interest
+                $interest = (int) round($balance * $monthlyRate);
+                $principalPart = $balance;
+                $paymentM = $principalPart + $interest;
+            } else {
+                $principalPart = min($payment - $interest, $balance);
+                $paymentM = $principalPart + $interest;
+            }
+            $balance -= $principalPart;
+            $totalInterest += $interest;
+            $schedule[] = [
+                'period' => $m,
+                'payment_cents' => $paymentM,
+                'principal_cents' => $principalPart,
+                'interest_cents' => $interest,
+                'balance_cents' => max(0, $balance),
+            ];
+        }
+
+        return $this->ok([
+            'principal_cents' => $principal,
+            'apr_percent' => $apr,
+            'term_months' => $months,
+            'monthly_payment_cents' => $schedule[0]['payment_cents'],
+            'total_interest_cents' => $totalInterest,
+            'total_paid_cents' => $principal + $totalInterest,
+            'final_balance_cents' => $schedule[$months - 1]['balance_cents'],
+            'schedule' => $schedule,
+        ]);
     }
 
     private function createAccount(array $input): array
