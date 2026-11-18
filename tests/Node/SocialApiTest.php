@@ -75,7 +75,6 @@ function socialKernel(): array
 
     return [$kernel, $store];
 }
-
 function socialCall(Kernel $kernel, string $method, string $path, ?string $body, ?string $token, array $query = []): object
 {
     return $kernel->handle($method, $path, $body ?? '', 'thesocial.test', $query, null, $token);

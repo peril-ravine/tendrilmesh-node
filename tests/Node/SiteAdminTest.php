@@ -80,7 +80,6 @@ function adminKernel(): array
 
     return [$kernel, $store];
 }
-
 function siteAdminToken(Kernel $kernel): string
 {
     $response = $kernel->handle('POST', '/api/auth/register',

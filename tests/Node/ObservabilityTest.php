@@ -54,7 +54,6 @@ function observabilityKernel(): array
 
     return [$kernel, $store];
 }
-
 function adminToken(Kernel $kernel): string
 {
     $response = $kernel->handle('POST', '/api/auth/register',

@@ -2,55 +2,15 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Client;
-use Monolog\Handler\NullHandler;
-use Monolog\Logger;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\Tests\Support\KernelFactory;
 
 function dashboardKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-dashboard-test-'.getmypid().'.sqlite');
-    $config = new NodeConfig(
-        controlUrl: 'http://control.test',
-        publicKey: 'test-pubkey',
-        displayName: 'test-node',
-        signingKey: 'shared-signing-key',
-        address: 'http://node.test:3000',
-        port: 3000,
-        region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-site-test-'.getmypid(),
-    );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-dashboard-test-'.getmypid().'.sqlite');
-    $logger = new Logger('test', [new NullHandler]);
-    $auth = new ApiAuth($store);
-    $authService = new AuthService($store);
-    $dashboard = new DashboardApi($store, $config);
-
-    $kernel = new Kernel(
-        $config,
-        new AssetServer($config),
-        new GossipClient($config, new Client, $logger),
-        $logger,
-        new SiteConfigStore($config),
-        new ContentMerger($store),
-        $store,
-        $auth,
-        $authService,
-        $dashboard,
-    );
+    [$kernel, $store] = KernelFactory::make('dashboard');
 
     return [$kernel, $store];
 }
-
 function registerUser(Kernel $kernel, string $email, string $role = 'user'): array
 {
     $response = $kernel->handle('POST', '/api/auth/register',

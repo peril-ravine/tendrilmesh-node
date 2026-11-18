@@ -106,7 +106,6 @@ function tenancyKernel(): array
 
     return [$kernel, $store];
 }
-
 function tenancyBody($response): array
 {
     return json_decode($response->body, true);

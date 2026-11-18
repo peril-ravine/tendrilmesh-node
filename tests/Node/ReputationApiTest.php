@@ -2,65 +2,15 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Client;
-use Monolog\Handler\NullHandler;
-use Monolog\Logger;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\Tests\Support\KernelFactory;
 
 function reputationKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-reputation-test-'.getmypid().'.sqlite');
-    if (function_exists('seedSiteDefinition')) {
-        seedSiteDefinition();
-    }
-    $config = new NodeConfig(
-        controlUrl: 'http://control.test',
-        publicKey: 'test-pubkey',
-        displayName: 'test-node',
-        signingKey: 'shared-signing-key',
-        address: 'http://node.test:3000',
-        port: 3000,
-        region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-site-test-'.getmypid(),
-    );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-reputation-test-'.getmypid().'.sqlite');
-    $logger = new Logger('test', [new NullHandler]);
-    $auth = new ApiAuth($store);
-    $authService = new AuthService($store);
-    $dashboard = new DashboardApi($store, $config);
-    $observability = new ObservabilityApi($store, $config);
-    $reputation = new ReputationApi($store, $config);
-
-    $kernel = new Kernel(
-        $config,
-        new AssetServer($config),
-        new GossipClient($config, new Client, $logger),
-        $logger,
-        new SiteConfigStore($config),
-        new ContentMerger($store),
-        $store,
-        $auth,
-        $authService,
-        $dashboard,
-        $observability,
-        null,
-        $reputation,
-    );
+    [$kernel, $store] = KernelFactory::make('reputation');
 
     return [$kernel, $store];
 }
-
 /** Register a user and return [userId, bearerToken]. */
 function repUser(Kernel $kernel, string $name, string $email): array
 {

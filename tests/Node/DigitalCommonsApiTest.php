@@ -2,66 +2,16 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Client;
-use Monolog\Handler\NullHandler;
-use Monolog\Logger;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\DigitalCommonsApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\Tests\Support\KernelFactory;
 
 function commonsKernel(): array
 {
-    $storage = sys_get_temp_dir().'/trellis-node-commons-test-'.getmypid();
-    @unlink($storage.'/content.sqlite');
-    foreach (glob($storage.'/dc-files/*') ?: [] as $f) {
-        unlink($f);
-    }
-
-    $config = new NodeConfig(
-        controlUrl: 'http://control.test',
-        publicKey: 'test-pubkey',
-        displayName: 'test-node',
-        signingKey: 'shared-signing-key',
-        address: 'http://node.test:3000',
-        port: 3000,
-        region: 'us-east',
-        storagePath: $storage,
-    );
-    $store = new ContentStore($storage.'/content.sqlite');
-    $logger = new Logger('test', [new NullHandler]);
-    $auth = new ApiAuth($store);
-    $authService = new AuthService($store);
-
-    $kernel = new Kernel(
-        $config,
-        new AssetServer($config),
-        new GossipClient($config, new Client, $logger),
-        $logger,
-        new SiteConfigStore($config),
-        new ContentMerger($store),
-        $store,
-        $auth,
-        $authService,
-        new DashboardApi($store, $config),
-        new ObservabilityApi($store, $config),
-        null,
-        new ReputationApi($store, $config),
-        new DigitalCommonsApi($store, $config),
-    );
+    [$kernel, $store] = KernelFactory::make('digitalcommons');
 
     return [$kernel, $store];
 }
-
 /** Register a user, bump reputation, return [userId, bearerToken]. */
 function commonsUser(Kernel $kernel, ContentStore $store, string $name, string $email, float $score = 15.0): array
 {

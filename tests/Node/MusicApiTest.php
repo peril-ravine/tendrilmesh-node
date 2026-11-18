@@ -2,77 +2,15 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Client;
-use Monolog\Handler\NullHandler;
-use Monolog\Logger;
-use Trellis\Node\Api\CommunityApi;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\DigitalCommonsApi;
-use Trellis\Node\Api\EventsApi;
-use Trellis\Node\Api\MusicApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\SeriesApi;
-use Trellis\Node\Api\SiteAdminApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\Tests\Support\KernelFactory;
 
 function musicKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-music-sqlite-'.getmypid().'.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-music-test-'.getmypid();
-    is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
-    file_put_contents("{$storage}/site-definitions/music.dev.json", json_encode([
-        'site' => ['title' => 'Music', 'domain' => 'music.dev'],
-        'pages' => [['slug' => 'home', 'route' => '/', 'title' => 'Home', 'sections' => []]],
-    ]));
-
-    $config = new NodeConfig(
-        controlUrl: 'http://control.test',
-        publicKey: 'test-pubkey',
-        displayName: 'music-node',
-        signingKey: 'shared-signing-key',
-        address: 'http://music.test:3000',
-        port: 3000,
-        region: 'us-east',
-        storagePath: $storage,
-    );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-music-sqlite-'.getmypid().'.sqlite');
-    $logger = new Logger('test', [new NullHandler]);
-    $auth = new ApiAuth($store);
-    $sites = new SiteConfigStore($config);
-
-    $kernel = new Kernel(
-        $config,
-        new AssetServer($config),
-        new GossipClient($config, new Client, $logger),
-        $logger,
-        $sites,
-        new ContentMerger($store),
-        $store,
-        $auth,
-        new AuthService($store),
-        new DashboardApi($store, $config),
-        new ObservabilityApi($store, $config),
-        new SiteAdminApi($sites, $store),
-        new ReputationApi($store, $config),
-        new DigitalCommonsApi($store, $config),
-        new CommunityApi($store),
-        new SeriesApi($store),
-        new EventsApi($store),
-        new MusicApi($store),
-    );
+    [$kernel, $store] = KernelFactory::make('music');
 
     return [$kernel, $store];
 }
-
 function musicCall(Kernel $kernel, string $method, string $path, ?string $body, ?string $token, array $query = []): object
 {
     return $kernel->handle($method, $path, $body ?? '', 'music.dev', $query, null, $token);

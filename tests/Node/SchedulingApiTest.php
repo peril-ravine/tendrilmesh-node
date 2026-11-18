@@ -2,90 +2,15 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Client;
-use Monolog\Handler\NullHandler;
-use Monolog\Logger;
-use Trellis\Node\Api\BookingApi;
-use Trellis\Node\Api\CommerceApi;
-use Trellis\Node\Api\CommunityApi;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\DiagnosticsApi;
-use Trellis\Node\Api\DigitalCommonsApi;
-use Trellis\Node\Api\EventsApi;
-use Trellis\Node\Api\MessagingApi;
-use Trellis\Node\Api\MusicApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\SchedulingApi;
-use Trellis\Node\Api\SeriesApi;
-use Trellis\Node\Api\SiteAdminApi;
-use Trellis\Node\Api\SocialApi;
-use Trellis\Node\Api\VillageApi;
-use Trellis\Node\Api\WorkflowsApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\Tests\Support\KernelFactory;
 
 function schedKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-sched-test-'.getmypid().'.sqlite');
-    $config = new NodeConfig(
-        controlUrl: 'http://control.test',
-        publicKey: 'test-pubkey',
-        displayName: 'sched-node',
-        signingKey: 'shared-signing-key',
-        address: 'http://sched.test:3000',
-        port: 3000,
-        region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-sched-site-'.getmypid(),
-    );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-sched-test-'.getmypid().'.sqlite');
-    $logger = new Logger('test', [new NullHandler]);
-    $auth = new ApiAuth($store);
-    $sites = new SiteConfigStore($config);
-
-    $kernel = new Kernel(
-        $config,
-        new AssetServer($config),
-        new GossipClient($config, new Client, $logger),
-        $logger,
-        $sites,
-        new ContentMerger($store),
-        $store,
-        $auth,
-        new AuthService($store),
-        new DashboardApi($store, $config),
-        new ObservabilityApi($store, $config),
-        new SiteAdminApi($sites, $store),
-        new ReputationApi($store, $config),
-        new DigitalCommonsApi($store, $config),
-        new CommunityApi($store),
-        new SeriesApi($store),
-        new EventsApi($store),
-        new MusicApi($store),
-        new MessagingApi($store),
-        new CommerceApi($store),
-        null, // timeline
-        null, // realtime
-        new DiagnosticsApi($store, $config, new AssetServer($config), $sites),
-        null, // control
-        new VillageApi($store, $config, null, null),
-        new BookingApi($store, $sites),
-        new SocialApi($store),
-        null, // templates
-        new WorkflowsApi($store),
-        new SchedulingApi($store),
-    );
+    [$kernel, $store] = KernelFactory::make('scheduling');
 
     return [$kernel, $store];
 }
-
 function schedRegister(Kernel $kernel, string $email): array
 {
     $response = $kernel->handle('POST', '/api/auth/register',
