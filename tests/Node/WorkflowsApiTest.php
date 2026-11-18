@@ -301,3 +301,47 @@ test('board endpoint returns pipelines with actor-filtered targets', function ()
     $board3 = json_decode($kernel->handle('GET', '/api/workflows/board', '', 'wf.dev', [], null, $readerToken)->body, true);
     expect($board3['board'][0]['instances'][0]['allowed_targets'])->toBe([['to' => 'draft', 'label' => 'Draft']]);
 });
+
+test('temporal FSM: stage timeout auto-transitions via sweep', function () {
+    [$kernel] = wfKernel();
+    $admin = wfRegister($kernel, 'timer@wf.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+    $body = fn ($r) => json_decode($r->body, true);
+
+    $kernel->handle('POST', '/api/workflows', json_encode([
+        'key' => 'lease', 'name' => 'Lease',
+        'definition' => [
+            'stages' => [
+                ['key' => 'pending', 'label' => 'Pending', 'timeout' => ['after_seconds' => 1, 'to' => 'expired', 'note' => 'auto-expire']],
+                ['key' => 'active', 'label' => 'Active'],
+                ['key' => 'expired', 'label' => 'Expired', 'terminal' => true],
+            ],
+            'transitions' => [['from' => 'pending', 'to' => 'active'], ['from' => 'pending', 'to' => 'expired'], ['from' => 'active', 'to' => 'expired']],
+        ],
+    ]), 'wf.dev', [], null, $adminToken);
+
+    $inst = $body($kernel->handle('POST', '/api/workflows/instances',
+        '{"workflow":"lease","subject_type":"lease","subject_id":"L-1"}',
+        'wf.dev', [], null, $adminToken));
+    $id = $inst['id'];
+
+    $early = $body($kernel->handle('POST', '/api/workflows/sweep', '{}', 'wf.dev', [], null, $adminToken));
+    expect($early['swept']['fired'])->toBe(0);
+
+    sleep(2);
+
+    $late = $body($kernel->handle('POST', '/api/workflows/sweep', '{}', 'wf.dev', [], null, $adminToken));
+    expect($late['swept']['fired'])->toBe(1)
+        ->and($late['swept']['transitions'][0]['to'])->toBe('expired');
+
+    $detail = $body($kernel->handle('GET', "/api/workflows/instances/{$id}", '', 'wf.dev', [], null, $adminToken));
+    expect($detail['status'])->toBe('completed')
+        ->and($detail['current_stage'])->toBe('expired');
+    $last = end($detail['transitions']);
+    expect($last['note'])->toContain('timeout')
+        ->and($last['actor_id'])->toBeNull();
+
+    $pleb = wfRegister($kernel, 'pleb@wf.dev');
+    expect($kernel->handle('POST', '/api/workflows/sweep', '{}', 'wf.dev', [], null,
+        'Bearer '.$pleb['token'])->status)->toBe(403);
+});

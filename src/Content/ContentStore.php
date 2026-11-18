@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 24;
+    private const SCHEMA_VERSION = 27;
 
     public function __construct(
         string $dbPath,
@@ -288,6 +288,7 @@ final class ContentStore
                 current_stage TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'active',
                 data TEXT NOT NULL DEFAULT '{}',
+                stage_entered_at TEXT NOT NULL DEFAULT (datetime('now')),
                 created_by INTEGER,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -307,6 +308,16 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_wf_transitions_instance ON workflow_transitions (instance_id, id)');
+        // Temporal FSM: track when the instance entered its current
+        // stage so timeout sweeps can fire automatic transitions.
+        $wfCols = array_column(
+            $this->db->query('PRAGMA table_info(workflow_instances)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('stage_entered_at', $wfCols, true)) {
+            $this->db->exec("ALTER TABLE workflow_instances ADD COLUMN stage_entered_at TEXT NOT NULL DEFAULT ''");
+            $this->db->exec("UPDATE workflow_instances SET stage_entered_at = updated_at WHERE stage_entered_at = ''");
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS reputation_history (
@@ -373,6 +384,11 @@ final class ContentStore
         );
         if (! in_array('payload', $dcCols, true)) {
             $this->db->exec('ALTER TABLE dc_resources ADD COLUMN payload TEXT');
+        }
+        // Content-addressed attestation (X.5): sha256 over the canonical
+        // resource content so downstream copies are tamper-evident.
+        if (! in_array('content_hash', $dcCols, true)) {
+            $this->db->exec('ALTER TABLE dc_resources ADD COLUMN content_hash TEXT');
         }
 
         // Pull-request style edit proposals (P3): community members
@@ -1270,6 +1286,15 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vault_items_owner ON vault_items (owner_id, status)');
+        // Attribute-level restriction (X.4): JSON list of field names
+        // masked unless the reader holds vault.reveal permission.
+        $vaultCols = array_column(
+            $this->db->query('PRAGMA table_info(vault_items)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('restricted_fields', $vaultCols, true)) {
+            $this->db->exec('ALTER TABLE vault_items ADD COLUMN restricted_fields TEXT');
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS vault_access_log (
@@ -2862,15 +2887,26 @@ final class ContentStore
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
-    public function updateWorkflowInstance(int $id, string $stage, string $status, array $data): void
+    public function updateWorkflowInstance(int $id, string $stage, string $status, array $data, bool $touchStage = false): void
     {
+        $stageTouch = $touchStage ? ", stage_entered_at = datetime('now')" : '';
         $this->db->prepare(
             "UPDATE workflow_instances SET current_stage = :stage, status = :status, data = :data,
-             updated_at = datetime('now') WHERE id = :id"
+             updated_at = datetime('now'){$stageTouch} WHERE id = :id"
         )->execute([
             'stage' => $stage, 'status' => $status,
             'data' => json_encode($data, JSON_THROW_ON_ERROR), 'id' => $id,
         ]);
+    }
+
+    /** Active instances with the fields the timeout sweeper needs. */
+    public function activeWorkflowInstances(): array
+    {
+        return $this->db->query(
+            "SELECT id, workflow_id, subject_type, subject_id, current_stage, status,
+                    stage_entered_at, data, created_by
+             FROM workflow_instances WHERE status = 'active' ORDER BY id"
+        )->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function deleteUser(int $id): bool
@@ -3869,6 +3905,61 @@ final class ContentStore
         return $row === false ? null : $this->decodeDcResource($row);
     }
 
+    /**
+     * Canonical content hash for a dc_resource row — sha256 over the
+     * attested fields with recursively key-sorted JSON. Any downstream
+     * copy can be verified bit-for-bit via /resources/{id}/verify.
+     */
+    public function dcContentHash(array $row): string
+    {
+        $payload = $row['payload'] ?? null;
+        if (is_string($payload)) {
+            $payload = json_decode($payload, true);
+        }
+        $canonical = [
+            'name' => $row['name'] ?? null,
+            'type' => $row['type'] ?? null,
+            'category' => $row['category'] ?? null,
+            'description' => $row['description'] ?? null,
+            'license' => $row['license'] ?? null,
+            'permission_level' => $row['permission_level'] ?? null,
+            'tags' => $row['tags'] ?? null,
+            'payload' => $payload,
+            'file_path' => $row['file_path'] ?? null,
+            'original_name' => $row['original_name'] ?? null,
+            'file_size' => $row['file_size'] ?? null,
+            'mime' => $row['mime'] ?? null,
+        ];
+        $this->canonicalize($canonical);
+
+        return hash('sha256', json_encode($canonical, JSON_UNESCAPED_SLASHES));
+    }
+
+    private function canonicalize(array &$data): void
+    {
+        foreach ($data as &$v) {
+            if (is_array($v)) {
+                $this->canonicalize($v);
+            }
+        }
+        if (! array_is_list($data)) {
+            ksort($data);
+        }
+    }
+
+    /** Persist the content hash for a resource row (post-write). */
+    public function stampDcContentHash(int $id): void
+    {
+        $row = $this->db->prepare('SELECT * FROM dc_resources WHERE id = :id');
+        $row->execute(['id' => $id]);
+        $r = $row->fetch(PDO::FETCH_ASSOC);
+        if ($r === false) {
+            return;
+        }
+        $this->db->prepare('UPDATE dc_resources SET content_hash = :h WHERE id = :id')
+            ->execute(['h' => $this->dcContentHash($r), 'id' => $id]);
+    }
+
     /** @param array<string, mixed> $input */
     public function createDcResource(array $input, ?int $ownerId): int
     {
@@ -3887,8 +3978,10 @@ final class ContentStore
             'payload' => isset($input['payload']) && is_array($input['payload'])
                 ? json_encode($input['payload']) : null,
         ]);
+        $id = (int) $this->db->lastInsertId();
+        $this->stampDcContentHash($id);
 
-        return (int) $this->db->lastInsertId();
+        return $id;
     }
 
     /** @param array<string, mixed> $updates */
@@ -3919,6 +4012,7 @@ final class ContentStore
 
         $stmt = $this->db->prepare('UPDATE dc_resources SET '.implode(', ', $sets).", updated_at = datetime('now') WHERE id = :id");
         $stmt->execute($params);
+        $this->stampDcContentHash($id);
 
         return $stmt->rowCount() > 0;
     }
@@ -3936,6 +4030,7 @@ final class ContentStore
         $this->db->prepare(
             "UPDATE dc_resources SET file_path = :path, original_name = :name, file_size = :size, mime = :mime, updated_at = datetime('now') WHERE id = :id"
         )->execute(['path' => $path, 'name' => $originalName, 'size' => $size, 'mime' => $mime, 'id' => $id]);
+        $this->stampDcContentHash($id);
     }
 
     public function rateDcResource(int $id, int $userId, int $rating): void
@@ -10896,6 +10991,21 @@ final class ContentStore
         )->execute(['o' => $ownerId, 'k' => $kind, 'l' => $label, 'f' => $encryptedFields, 'r' => $retentionDays, 'e' => $expires]);
 
         return (int) $this->db->lastInsertId();
+    }
+
+    public function setVaultRestrictedFields(int $id, array $fields): void
+    {
+        $this->db->prepare('UPDATE vault_items SET restricted_fields = :f, updated_at = datetime(\'now\') WHERE id = :id')
+            ->execute(['f' => json_encode(array_values($fields)), 'id' => $id]);
+    }
+
+    /** @return list<string> */
+    public static function vaultRestrictedFields(array $item): array
+    {
+        $raw = $item['restricted_fields'] ?? null;
+        $decoded = is_string($raw) ? json_decode($raw, true) : $raw;
+
+        return is_array($decoded) ? array_map('strval', $decoded) : [];
     }
 
     /** Attach searchable party names to a vault item (COI index). */

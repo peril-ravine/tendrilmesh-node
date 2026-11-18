@@ -62,6 +62,9 @@ final class VaultApi
         if ($rest === '/items' && $method === 'POST') {
             return $this->createItem($actor, $input);
         }
+        if (preg_match('#^/items/(\d+)/reveal$#', $rest, $m) === 1 && $method === 'POST') {
+            return $this->revealItem($actor, (int) $m[1]);
+        }
         if (preg_match('#^/items/(\d+)/access-log$#', $rest, $m) === 1 && $method === 'GET') {
             return $this->accessLog($actor, (int) $m[1]);
         }
@@ -69,7 +72,7 @@ final class VaultApi
             return $this->share($actor, (int) $m[1], $input);
         }
         if (preg_match('#^/items/(\d+)$#', $rest, $m) === 1 && $method === 'GET') {
-            return $this->readItem($actor, (int) $m[1]);
+            return $this->readItem($actor, (int) $m[1], isset($query['reveal']) && $query['reveal'] !== '0' && $query['reveal'] !== 'false');
         }
         if (preg_match('#^/items/(\d+)$#', $rest, $m) === 1 && $method === 'PATCH') {
             return $this->updateItem($actor, (int) $m[1], $input);
@@ -113,6 +116,9 @@ final class VaultApi
         if (isset($input['parties']) && is_array($input['parties'])) {
             $this->store->addVaultParties($id, $input['parties']);
         }
+        if (isset($input['restricted_fields']) && is_array($input['restricted_fields'])) {
+            $this->store->setVaultRestrictedFields($id, $input['restricted_fields']);
+        }
         $this->store->logVaultAccess($id, (int) $actor['user_id'], $actor['name'] ?? null, 'create');
 
         return $this->ok(['id' => $id], 201);
@@ -134,18 +140,55 @@ final class VaultApi
     }
 
     /** @param  array<string, mixed>  $actor */
-    private function readItem(array $actor, int $id): array
+    private function readItem(array $actor, int $id, bool $reveal = false): array
     {
         $item = $this->thisItem($actor, $id);
         if ($item === null) {
             return $this->error('Not found.', 404);
         }
-        $this->store->logVaultAccess($id, (int) $actor['user_id'], $actor['name'] ?? null, 'read');
+        $restricted = ContentStore::vaultRestrictedFields($item);
+        $canReveal = $this->canReveal($actor, $item);
+        $fields = $this->decryptFields($item);
+        $masked = [];
+        if (! $canReveal && $restricted !== [] && is_array($fields)) {
+            foreach ($restricted as $f) {
+                if (array_key_exists($f, $fields)) {
+                    $masked[] = $f;
+                    $fields[$f] = '•••restricted•••';
+                }
+            }
+        }
+        $action = $reveal && $canReveal && $restricted !== [] ? 'reveal' : 'read';
+        // 'reveal' implies the reader explicitly asked for sensitive
+        // fields; log it distinctly for the clinical-access audit trail.
+        $this->store->logVaultAccess($id, (int) $actor['user_id'], $actor['name'] ?? null, $action);
 
         return $this->ok([
             'item' => $this->publicMeta($item),
-            'fields' => $this->decryptFields($item),
+            'fields' => $fields,
+            'restricted_fields' => $restricted,
+            'masked_fields' => $masked,
         ]);
+    }
+
+    /** Explicit reveal endpoint — same masking rules, distinct audit action. */
+    private function revealItem(array $actor, int $id): array
+    {
+        return $this->readItem($actor, $id, true);
+    }
+
+    /** Owner, admin, or holder of the vault.reveal permission. */
+    private function canReveal(array $actor, array $item): bool
+    {
+        if ((int) $item['owner_id'] === (int) $actor['user_id']) {
+            return true;
+        }
+        if ($this->isAdmin($actor)) {
+            return true;
+        }
+        $uid = $actor['user_id'] ?? null;
+
+        return $uid !== null && in_array('vault.reveal', $this->store->userPermissions((int) $uid), true);
     }
 
     /** @param  array<string, mixed>  $actor  @param  array<string, mixed>  $input */
@@ -282,7 +325,13 @@ final class VaultApi
             return null;
         }
         if ((int) $item['owner_id'] !== (int) $actor['user_id'] && ! $this->isAdmin($actor)) {
-            return null;
+            // Shared-read access: vault.read permission sees the item
+            // with restricted_fields masked unless vault.reveal held.
+            $uid = $actor['user_id'] ?? null;
+            $perms = $uid === null ? [] : $this->store->userPermissions((int) $uid);
+            if (! in_array('vault.read', $perms, true)) {
+                return null;
+            }
         }
 
         return $item;

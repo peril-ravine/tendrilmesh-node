@@ -50,6 +50,7 @@ final class WorkflowsApi
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?WebhooksApi $webhooks = null,
     ) {}
 
     /** @return array{status: int, body: mixed} */
@@ -70,6 +71,13 @@ final class WorkflowsApi
         }
         if ($rest === '/board' && $method === 'GET') {
             return $this->ok(['board' => $this->board($actor)]);
+        }
+        if ($rest === '/sweep' && $method === 'POST') {
+            if (! $this->isAdmin($actor)) {
+                return $this->error('Admin role required.', 403);
+            }
+
+            return $this->ok(['swept' => $this->sweep()]);
         }
         if ($rest === '/instances' && $method === 'GET') {
             return $this->ok(['instances' => $this->store->workflowInstances($query)]);
@@ -306,7 +314,8 @@ final class WorkflowsApi
 
         $this->store->updateWorkflowInstance(
             $id, $to, $status,
-            array_merge($instance['data'], isset($input['data']) && is_array($input['data']) ? $input['data'] : [])
+            array_merge($instance['data'], isset($input['data']) && is_array($input['data']) ? $input['data'] : []),
+            true
         );
         $this->store->addWorkflowTransition($id, $from, $to, $actor['user_id'] ?? null, $note);
         $this->realtime?->broadcast('workflow.transition', ["workflows.{$workflow['key']}"], [
@@ -321,6 +330,92 @@ final class WorkflowsApi
             'status' => $status,
             'allowed_next' => $terminal ? [] : $this->allowedTargets($definition, $to),
         ]);
+    }
+
+    /**
+     * Temporal FSM sweeper: fire stage timeouts. A stage may declare
+     * `"timeout": {"after_seconds": N, "to": "stage_key", "note"?: "..."}`.
+     * Instances idle in that stage past the deadline auto-transition
+     * (actor NULL, transition note "timeout"). Loops until stable so
+     * chained instant timeouts resolve in one sweep. Each fired timeout
+     * emits `workflow.timeout` through the webhook bridge.
+     *
+     * @return array{fired: int, transitions: list<array<string, mixed>>}
+     */
+    private function sweep(): array
+    {
+        $fired = [];
+        // Cap passes so a pathological definition can't loop forever.
+        for ($pass = 0; $pass < 50; $pass++) {
+            $changed = false;
+            foreach ($this->store->activeWorkflowInstances() as $inst) {
+                $workflow = $this->store->findWorkflowById((int) $inst['workflow_id']);
+                if ($workflow === null) {
+                    continue;
+                }
+                $definition = $workflow['definition'];
+                $stage = $this->findStage($definition, (string) $inst['current_stage']);
+                $timeout = is_array($stage) ? ($stage['timeout'] ?? null) : null;
+                if (! is_array($timeout)) {
+                    continue;
+                }
+                $after = (int) ($timeout['after_seconds'] ?? 0);
+                $to = trim((string) ($timeout['to'] ?? ''));
+                if ($after <= 0 || $to === '') {
+                    continue;
+                }
+                // stage_entered_at is stored as SQLite datetime('now')
+                // (UTC, 'Y-m-d H:i:s') — normalize to ISO+Z for strtotime.
+                $rawTs = str_replace(' ', 'T', (string) ($inst['stage_entered_at'] ?? ''));
+                $entered = $rawTs === '' ? false : strtotime($rawTs.'Z');
+                if ($entered === false || (time() - $entered) < $after) {
+                    continue;
+                }
+                // Timeout target must be a legal transition.
+                if (! in_array($to, $this->allowedTargets($definition, (string) $inst['current_stage']), true)) {
+                    continue;
+                }
+                $targetStage = $this->findStage($definition, $to);
+                if ($targetStage === null) {
+                    continue;
+                }
+                $terminal = ! empty($targetStage['terminal']);
+                $note = 'timeout: '.($timeout['note'] ?? "auto after {$after}s");
+                $this->store->updateWorkflowInstance(
+                    (int) $inst['id'], $to, $terminal ? 'completed' : 'active',
+                    json_decode((string) $inst['data'], true) ?: [], true
+                );
+                $this->store->addWorkflowTransition(
+                    (int) $inst['id'], (string) $inst['current_stage'], $to, null, $note
+                );
+                $this->realtime?->broadcast('workflow.transition', ["workflows.{$workflow['key']}"], [
+                    'instance_id' => (int) $inst['id'], 'workflow' => $workflow['key'],
+                    'from' => $inst['current_stage'], 'to' => $to,
+                    'status' => $terminal ? 'completed' : 'active',
+                    'actor' => null, 'note' => $note, 'at' => gmdate('c'),
+                ]);
+                $this->webhooks?->emit('workflow.timeout', [
+                    'instance_id' => (int) $inst['id'],
+                    'workflow' => $workflow['key'],
+                    'from' => $inst['current_stage'],
+                    'to' => $to,
+                    'subject_type' => $inst['subject_type'],
+                    'subject_id' => $inst['subject_id'],
+                ]);
+                $fired[] = [
+                    'instance_id' => (int) $inst['id'],
+                    'workflow' => $workflow['key'],
+                    'from' => $inst['current_stage'],
+                    'to' => $to,
+                ];
+                $changed = true;
+            }
+            if (! $changed) {
+                break;
+            }
+        }
+
+        return ['fired' => count($fired), 'transitions' => $fired];
     }
 
     /**

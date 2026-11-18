@@ -189,10 +189,10 @@ final class Bootstrap
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
         $this->social = new SocialApi($this->content);
         $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);
-        $this->workflows = new WorkflowsApi($this->content, $realtime);
+        $this->webhooks = new WebhooksApi($this->content);
+        $this->workflows = new WorkflowsApi($this->content, $realtime, $this->webhooks);
         $this->scheduling = new SchedulingApi($this->content, $realtime);
         $this->claims = new ClaimsApi($this->content, $realtime);
-        $this->webhooks = new WebhooksApi($this->content);
         $this->manifests = new ManifestsApi($this->content);
         $this->quotes = new QuotesApi($this->content);
         $this->telemetry = new TelemetryApi($this->content, $this->webhooks);

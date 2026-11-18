@@ -265,3 +265,26 @@ test('edit proposals: create, list, merge applies changes, decline works', funct
     expect(json_decode($dec->body, true)['status'])->toBe('declined')
         ->and($store->findDcResource($rid)['name'])->toBe('Species Counts');
 });
+
+test('content-addressed attestation: verify detects tampering', function () {
+    [$kernel, $store] = commonsKernel();
+    [, $token] = commonsUser($kernel, $store, 'Pub', 'pub@test.dev');
+
+    $create = $kernel->handle('POST', '/api/digital-commons/resources',
+        json_encode(['name' => 'Fee Guide 2026', 'type' => 'dataset', 'category' => 'reference',
+            'payload' => ['columns' => ['code', 'fee'], 'rows' => [['D0120', 10500]]]]),
+        'test.dev', [], null, $token);
+    $id = json_decode($create->body, true)['id'];
+
+    $v = json_decode($kernel->handle('GET', "/api/digital-commons/resources/{$id}/verify",
+        '', 'test.dev', [], null, $token)->body, true);
+    expect($v['verified'])->toBeTrue()
+        ->and($v['content_hash'])->toHaveLength(64);
+
+    // Tamper directly in DB → verify must fail
+    $store->db()->prepare('UPDATE dc_resources SET payload = ? WHERE id = ?')
+        ->execute([json_encode(['columns' => ['code'], 'rows' => [['X']]]), $id]);
+    $v2 = json_decode($kernel->handle('GET', "/api/digital-commons/resources/{$id}/verify",
+        '', 'test.dev', [], null, $token)->body, true);
+    expect($v2['verified'])->toBeFalse();
+});

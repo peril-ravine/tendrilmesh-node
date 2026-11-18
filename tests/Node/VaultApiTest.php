@@ -222,3 +222,48 @@ test('vault: COI party index + conflicts endpoint', function () {
         ->and($conf['conflicts'][0]['party_name'])->toBe('Acme Holdings')
         ->and($conf['conflicts'][0])->not->toHaveKey('fields');
 });
+
+test('vault: attribute-level field restriction with vault.read/vault.reveal', function () {
+    [$kernel, $store] = vaultKernel();
+    $admin = vaultRegister($kernel, 'dentist@vault.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    // Clinician creates a chart with restricted clinical notes
+    $create = vaultBody($kernel->handle('POST', '/api/vault/items',
+        json_encode(['kind' => 'chart', 'label' => 'Perio Chart',
+            'fields' => ['patient' => 'A. Smith', 'billing_code' => 'D1110', 'clinical_notes' => '2mm pockets UR'],
+            'restricted_fields' => ['clinical_notes']]),
+        'vault.dev', [], null, $adminToken));
+    $itemId = $create['id'];
+
+    // Owner reads everything
+    $own = vaultBody($kernel->handle('GET', "/api/vault/items/{$itemId}", '', 'vault.dev', [], null, $adminToken));
+    expect($own['fields']['clinical_notes'])->toBe('2mm pockets UR')
+        ->and($own['masked_fields'])->toBe([]);
+
+    // Receptionist: vault.read only → field masked
+    $rec = json_decode($kernel->handle('POST', '/api/users',
+        '{"name":"Reception","email":"rec@vault.dev","password":"password123","role":"user"}',
+        'vault.dev', [], null, $adminToken)->body, true);
+    $store->setUserPermissions((int) $rec['id'], ['vault.read']);
+    $recToken = vaultToken($kernel, 'rec@vault.dev');
+    $masked = vaultBody($kernel->handle('GET', "/api/vault/items/{$itemId}", '', 'vault.dev', [], null, $recToken));
+    expect($masked['fields']['clinical_notes'])->toBe('•••restricted•••')
+        ->and($masked['fields']['billing_code'])->toBe('D1110')
+        ->and($masked['masked_fields'])->toBe(['clinical_notes']);
+
+    // Same receptionist has no access at all without vault.read
+    $kernel->handle('POST', '/api/users',
+        '{"name":"Temp","email":"temp@vault.dev","password":"password123","role":"user"}',
+        'vault.dev', [], null, $adminToken);
+    $tempToken = vaultToken($kernel, 'temp@vault.dev');
+    expect($kernel->handle('GET', "/api/vault/items/{$itemId}", '', 'vault.dev', [], null, $tempToken)->status)->toBe(404);
+
+    // Grant vault.reveal → explicit reveal endpoint returns plaintext + logs 'reveal'
+    $store->setUserPermissions((int) $rec['id'], ['vault.read', 'vault.reveal']);
+    $reveal = vaultBody($kernel->handle('POST', "/api/vault/items/{$itemId}/reveal", '{}', 'vault.dev', [], null, $recToken));
+    expect($reveal['fields']['clinical_notes'])->toBe('2mm pockets UR')
+        ->and($reveal['masked_fields'])->toBe([]);
+    $log = vaultBody($kernel->handle('GET', "/api/vault/items/{$itemId}/access-log", '', 'vault.dev', [], null, $adminToken));
+    expect(collect($log['log'])->pluck('action')->all())->toContain('reveal');
+});

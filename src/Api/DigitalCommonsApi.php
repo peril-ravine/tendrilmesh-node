@@ -270,10 +270,40 @@ final class DigitalCommonsApi
             $action === 'rate' && $method === 'POST' => $this->rate($id, $input, $actor),
             $action === 'share' && $method === 'POST' => $this->share($id, $resource),
             $action === 'permissions' => ['status' => 200, 'body' => ['permissions' => $resource['permission_level']]],
+            $action === 'verify' => ['status' => 200, 'body' => $this->verifyResource($resource)],
             $action === 'proposals' && $method === 'GET' => $this->listProposals($id, isset($query['status']) ? (string) $query['status'] : null),
             $action === 'proposals' && $method === 'POST' => $this->createProposal($id, $input, $actor, $resource),
             default => ['status' => 404, 'body' => ['error' => 'Not found']],
         };
+    }
+
+    /**
+     * Content-addressed attestation: recompute the canonical hash over
+     * the stored resource fields and compare to the stamped hash. Any
+     * node (or downstream copy) can verify integrity without trusting
+     * the publisher — the hash IS the attestation.
+     *
+     * @param  array<string, mixed>  $resource
+     * @return array<string, mixed>
+     */
+    private function verifyResource(array $resource): array
+    {
+        // decodeDcResource already json_decodes payload/tags for API
+        // output; the store hash was computed over the raw row, so
+        // re-stamp semantics: compare against a fresh raw read.
+        $raw = $this->store->db()
+            ->query('SELECT * FROM dc_resources WHERE id = '.(int) $resource['id'])
+            ->fetch(\PDO::FETCH_ASSOC);
+        $stored = $raw['content_hash'] ?? null;
+        $computed = $raw === false ? null : $this->store->dcContentHash($raw);
+
+        return [
+            'id' => (int) $resource['id'],
+            'name' => $resource['name'] ?? null,
+            'content_hash' => $stored,
+            'computed_hash' => $computed,
+            'verified' => $stored !== null && $computed !== null && hash_equals((string) $stored, (string) $computed),
+        ];
     }
 
     /**
