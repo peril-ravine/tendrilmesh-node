@@ -617,59 +617,33 @@ final class Kernel
 
         // Workflow engine: /api/workflows/* (definitions, instances,
         // gated transitions with audit trail)
-        if ($this->workflows !== null && str_starts_with($path, '/api/workflows')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->workflows->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->workflows, ['/api/workflows'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Serialized asset scheduling + rosters: /api/schedule/*
-        if ($this->scheduling !== null && str_starts_with($path, '/api/schedule')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->scheduling->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->scheduling, ['/api/schedule'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Commerce ledger: /api/store/* + /api/admin/store/*
-        if ($this->storefront !== null
-            && (str_starts_with($path, '/api/store') || str_starts_with($path, '/api/admin/store'))) {
-            $input = json_decode($rawBody, true);
-            $result = $this->storefront->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->storefront, ['/api/store', '/api/admin/store'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Governance ballots: /api/governance/*
-        if ($this->governance !== null && str_starts_with($path, '/api/governance')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->governance->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->governance, ['/api/governance'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Rich media + markers: /api/media/*
-        if ($this->media !== null && str_starts_with($path, '/api/media')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->media->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->media, ['/api/media'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Federated search source: /api/search
@@ -684,47 +658,27 @@ final class Kernel
         }
 
         // Geospatial features: /api/geo/*
-        if ($this->geo !== null && str_starts_with($path, '/api/geo')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->geo->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->geo, ['/api/geo'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Outbound webhooks / IoT bridge: /api/admin/webhooks/*
-        if ($this->webhooks !== null && str_starts_with($path, '/api/admin/webhooks')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->webhooks->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->webhooks, ['/api/admin/webhooks'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Load manifests: /api/manifests/*
-        if ($this->manifests !== null && ($path === '/api/manifests' || str_starts_with($path, '/api/manifests/'))) {
-            $input = json_decode($rawBody, true);
-            $result = $this->manifests->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->manifests, ['/api/manifests', '/api/manifests/'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Quote engine: /api/quotes/* + /api/admin/quotes/*
-        if ($this->quotes !== null && (str_starts_with($path, '/api/quotes') || str_starts_with($path, '/api/admin/quotes'))) {
-            $input = json_decode($rawBody, true);
-            $result = $this->quotes->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->quotes, ['/api/quotes', '/api/admin/quotes'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Telemetry ingest + rules: /api/telemetry + /api/admin/telemetry/*
@@ -741,69 +695,39 @@ final class Kernel
         }
 
         // Double-entry ledger: /api/admin/ledger/*
-        if ($this->ledger !== null && str_starts_with($path, '/api/admin/ledger')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->ledger->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->ledger, ['/api/admin/ledger'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Capability tokens: /api/capabilities/*
-        if ($this->capabilities !== null && str_starts_with($path, '/api/capabilities')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->capabilities->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->capabilities, ['/api/capabilities'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Verifiable credentials: /api/credentials/*
-        if ($this->credentials !== null && str_starts_with($path, '/api/credentials')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->credentials->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->credentials, ['/api/credentials'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Sub-tenancy: /api/tenants/*
-        if ($this->tenancy !== null && str_starts_with($path, '/api/tenants')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->tenancy->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->tenancy, ['/api/tenants'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Privacy vault + share links: /api/vault/*
-        if ($this->vault !== null && str_starts_with($path, '/api/vault')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->vault->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->vault, ['/api/vault'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Atomic claims + domain events: /api/claims/*
-        if ($this->claims !== null && str_starts_with($path, '/api/claims')) {
-            $input = json_decode($rawBody, true);
-            $result = $this->claims->handle(
-                $method, $path, $query, is_array($input) ? $input : [],
-                $this->resolveActor($authorization, $proxyActor)
-            );
-
-            return Response::json($result['body'], $result['status']);
+        if (($r = $this->dispatchSimple($this->claims, ['/api/claims'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
         }
 
         // Reputation & trust API: /api/reputation/* + /api/trust/*
@@ -1600,6 +1524,41 @@ final class Kernel
      *
      * @return array<string, mixed>|null
      */
+    /**
+     * Dispatch to an API using the standard {status, body} contract.
+     * Returns null when no prefix matches so the next dispatcher runs.
+     *
+     * @param  list<string>  $prefixes
+     */
+    private function dispatchSimple(
+        ?object $api,
+        array $prefixes,
+        string $method,
+        string $path,
+        array $query,
+        string $rawBody,
+        ?string $authorization,
+        ?array $proxyActor,
+    ): ?Response {
+        if ($api === null) {
+            return null;
+        }
+        foreach ($prefixes as $prefix) {
+            if (! str_starts_with($path, $prefix)) {
+                continue;
+            }
+            $input = json_decode($rawBody, true);
+            $result = $api->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        return null;
+    }
+
     private function resolveActor(?string $authorization, ?array $proxyActor): ?array
     {
         $actor = $this->auth?->actor($authorization);
