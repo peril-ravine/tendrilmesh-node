@@ -21,6 +21,7 @@ use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\LedgerApi;
+use Trellis\Node\Api\ManifestsApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
@@ -136,6 +137,8 @@ final class Bootstrap
 
     public WebhooksApi $webhooks;
 
+    public ManifestsApi $manifests;
+
     public SearchApi $search;
 
     public Kernel $kernel;
@@ -184,6 +187,7 @@ final class Bootstrap
         $this->scheduling = new SchedulingApi($this->content, $realtime);
         $this->claims = new ClaimsApi($this->content, $realtime);
         $this->webhooks = new WebhooksApi($this->content);
+        $this->manifests = new ManifestsApi($this->content);
         $this->storefront = new StorefrontApi($this->content, $realtime, $this->webhooks);
         $this->governance = new GovernanceApi($this->content, $realtime);
         $this->vault = new VaultApi($this->content, $encryptor);
@@ -237,6 +241,7 @@ final class Bootstrap
             $this->capabilities,
             $this->ledger,
             $this->webhooks,
+            $this->manifests,
         );
     }
 }

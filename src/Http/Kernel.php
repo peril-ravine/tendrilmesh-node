@@ -18,6 +18,7 @@ use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\LedgerApi;
+use Trellis\Node\Api\ManifestsApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
@@ -97,6 +98,7 @@ final class Kernel
         private readonly ?CapabilitiesApi $capabilities = null,
         private readonly ?LedgerApi $ledger = null,
         private readonly ?WebhooksApi $webhooks = null,
+        private readonly ?ManifestsApi $manifests = null,
     ) {}
 
     /**
@@ -692,6 +694,17 @@ final class Kernel
         if ($this->webhooks !== null && str_starts_with($path, '/api/admin/webhooks')) {
             $input = json_decode($rawBody, true);
             $result = $this->webhooks->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+
+            return Response::json($result['body'], $result['status']);
+        }
+
+        // Load manifests: /api/manifests/*
+        if ($this->manifests !== null && ($path === '/api/manifests' || str_starts_with($path, '/api/manifests/'))) {
+            $input = json_decode($rawBody, true);
+            $result = $this->manifests->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor)
             );

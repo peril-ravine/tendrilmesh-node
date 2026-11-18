@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 21;
+    private const SCHEMA_VERSION = 22;
 
     public function __construct(
         string $dbPath,
@@ -1507,6 +1507,37 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status ON webhook_deliveries (status, created_at)');
+
+        // Load manifests (wildcard aviation/hospitality pillar): a named
+        // vehicle/aircraft/vessel with a max payload; entries are weighed
+        // cargo/passengers. Center-of-gravity stays advisory — callers
+        // supply per-entry moment arms when they need CG math.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS manifests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'aircraft',
+                max_payload_kg REAL NOT NULL,
+                max_entries INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'open',
+                metadata TEXT,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS manifest_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                manifest_id INTEGER NOT NULL REFERENCES manifests(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'cargo',
+                weight_kg REAL NOT NULL,
+                moment_arm REAL,
+                position TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_manifest_entries_manifest ON manifest_entries (manifest_id)');
 
         // Generic expiring share links (P10/P11): token → resource.
         $this->db->exec(<<<'SQL'
@@ -10510,6 +10541,128 @@ final class ContentStore
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         return $row === false ? null : (string) $row['secret'];
+    }
+
+    // ------------------------------------------------------------------
+    // Load manifests (weight & balance)
+    // ------------------------------------------------------------------
+
+    /** @return array<string, mixed>|null */
+    public function findManifest(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM manifests WHERE id = :i');
+        $stmt->execute(['i' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function manifests(?string $status = null): array
+    {
+        if ($status !== null) {
+            $stmt = $this->db->prepare('SELECT * FROM manifests WHERE status = :s ORDER BY id DESC');
+            $stmt->execute(['s' => $status]);
+        } else {
+            $stmt = $this->db->query('SELECT * FROM manifests ORDER BY id DESC');
+        }
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function createManifest(array $data): int
+    {
+        $this->db->prepare(
+            'INSERT INTO manifests (name, kind, max_payload_kg, max_entries, status, metadata, created_by)
+             VALUES (:n, :k, :m, :me, :s, :md, :cb)'
+        )->execute([
+            'n' => $data['name'],
+            'k' => $data['kind'] ?? 'aircraft',
+            'm' => $data['max_payload_kg'],
+            'me' => $data['max_entries'] ?? 0,
+            's' => $data['status'] ?? 'open',
+            'md' => isset($data['metadata']) ? json_encode($data['metadata']) : null,
+            'cb' => $data['created_by'] ?? null,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function setManifestStatus(int $id, string $status): void
+    {
+        $this->db->prepare('UPDATE manifests SET status = :s WHERE id = :i')
+            ->execute(['s' => $status, 'i' => $id]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function manifestEntries(int $manifestId): array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM manifest_entries WHERE manifest_id = :m ORDER BY id');
+        $stmt->execute(['m' => $manifestId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function addManifestEntry(int $manifestId, array $data): int
+    {
+        $this->db->prepare(
+            'INSERT INTO manifest_entries (manifest_id, label, kind, weight_kg, moment_arm, position)
+             VALUES (:m, :l, :k, :w, :ma, :p)'
+        )->execute([
+            'm' => $manifestId,
+            'l' => $data['label'],
+            'k' => $data['kind'] ?? 'cargo',
+            'w' => $data['weight_kg'],
+            'ma' => $data['moment_arm'] ?? null,
+            'p' => $data['position'] ?? null,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function removeManifestEntry(int $entryId): void
+    {
+        $this->db->prepare('DELETE FROM manifest_entries WHERE id = :i')->execute(['i' => $entryId]);
+    }
+
+    /**
+     * Advisory weight-and-balance summary: totals, remaining payload,
+     * headroom %, and centroid when every entry supplies a moment arm
+     * (distance from datum, same units as weight×arm products).
+     *
+     * @return array{total_weight_kg: float, entry_count: int, remaining_kg: float, headroom_pct: float, centroid: ?float, balanced: bool}
+     */
+    public function manifestSummary(array $manifest, array $entries): array
+    {
+        $total = 0.0;
+        $moments = 0.0;
+        $armed = true;
+        foreach ($entries as $e) {
+            $w = (float) $e['weight_kg'];
+            $total += $w;
+            $arm = $e['moment_arm'] ?? null;
+            if ($arm === null) {
+                $armed = false;
+            } else {
+                $moments += $w * (float) $arm;
+            }
+        }
+        $max = (float) $manifest['max_payload_kg'];
+        $maxEntries = (int) ($manifest['max_entries'] ?? 0);
+        $centroid = ($armed && $total > 0.0) ? $moments / $total : null;
+        $withinPayload = $total <= $max;
+        $withinSeats = $maxEntries === 0 || count($entries) <= $maxEntries;
+
+        return [
+            'total_weight_kg' => round($total, 3),
+            'entry_count' => count($entries),
+            'remaining_kg' => round(max(0.0, $max - $total), 3),
+            'headroom_pct' => $max > 0 ? round(max(0.0, ($max - $total) / $max) * 100, 1) : 0.0,
+            'centroid' => $centroid === null ? null : round($centroid, 3),
+            'balanced' => $withinPayload && $withinSeats,
+            'within_payload' => $withinPayload,
+            'within_seats' => $withinSeats,
+        ];
     }
 
     // ------------------------------------------------------------------
