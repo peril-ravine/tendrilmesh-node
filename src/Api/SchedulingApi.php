@@ -70,6 +70,9 @@ final class SchedulingApi
         if ($rest === '/availability' && $method === 'GET') {
             return $this->availability($query);
         }
+        if ($rest === '/solve' && $method === 'POST') {
+            return $this->solve($input);
+        }
         if ($rest === '/shifts' && $method === 'GET') {
             return $this->ok(['shifts' => $this->store->scheduleShifts($query)]);
         }
@@ -199,6 +202,110 @@ final class SchedulingApi
      * @param  array<int, mixed>  $refs
      * @param  array<string, mixed>  $input
      */
+    /**
+     * Constraint solver (X.2): find ONE valid assignment of distinct
+     * assets across requirement pools for a window. Each requirement is
+     * {any_of: [asset keys|ids], count: n, label?} — e.g. "1 cabin from
+     * cabins 1-20 + 1 guide from guides + 2 heli seats". Assets already
+     * booked (incl. buffer) are excluded; no asset may satisfy two
+     * requirements. Backtracking search, smallest pool first.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: mixed}
+     */
+    private function solve(array $input): array
+    {
+        [$start, $end] = $this->parseRange($input);
+        if ($start === null) {
+            return $this->error('Valid starts_at and ends_at (ISO 8601) are required.', 422);
+        }
+        $reqs = $input['requirements'] ?? null;
+        if (! is_array($reqs) || $reqs === []) {
+            return $this->error('requirements[] is required.', 422);
+        }
+
+        // Expand each requirement into its free candidate assets.
+        $pools = [];
+        foreach ($reqs as $i => $req) {
+            $refs = $req['any_of'] ?? $req['assets'] ?? null;
+            if (! is_array($refs) || $refs === []) {
+                return $this->error("requirements[{$i}].any_of[] is required.", 422);
+            }
+            $need = max(1, (int) ($req['count'] ?? 1));
+            $candidates = [];
+            foreach ($refs as $ref) {
+                $asset = is_int($ref) || ctype_digit((string) $ref)
+                    ? $this->store->findScheduleAsset((int) $ref)
+                    : $this->store->findScheduleAssetByKey(trim((string) $ref));
+                if ($asset === null || empty($asset['active'])) {
+                    continue;
+                }
+                if ($this->store->scheduleConflicts((int) $asset['id'], $start, $end) !== []) {
+                    continue;
+                }
+                $candidates[] = $asset;
+            }
+            if (count($candidates) < $need) {
+                return $this->error("No valid assignment: requirement '".($req['label'] ?? $i)."' needs {$need}, only ".count($candidates).' free.', 422);
+            }
+            $pools[] = ['label' => (string) ($req['label'] ?? 'req'.$i), 'need' => $need, 'candidates' => $candidates];
+        }
+        // Smallest pools first for efficient backtracking.
+        usort($pools, fn ($a, $b) => count($a['candidates']) <=> count($b['candidates']));
+
+        $used = [];
+        $assignment = [];
+        $solveReq = function (int $idx) use (&$solveReq, &$used, &$assignment, $pools): bool {
+            if ($idx >= count($pools)) {
+                return true;
+            }
+            $pool = $pools[$idx];
+            $picked = [];
+            $try = function (int $ci, int $left) use (&$try, &$picked, $pool, &$used, &$solveReq, $idx, &$assignment): bool {
+                if ($left === 0) {
+                    foreach ($picked as $a) {
+                        $used[(int) $a['id']] = true;
+                    }
+                    $assignment[$pool['label']] = array_map(fn ($a) => $a['key'], $picked);
+                    if ($solveReq($idx + 1)) {
+                        return true;
+                    }
+                    unset($assignment[$pool['label']]);
+                    foreach ($picked as $a) {
+                        unset($used[(int) $a['id']]);
+                    }
+
+                    return false;
+                }
+                for ($j = $ci; $j <= count($pool['candidates']) - $left; $j++) {
+                    $a = $pool['candidates'][$j];
+                    if (isset($used[(int) $a['id']])) {
+                        continue;
+                    }
+                    $picked[] = $a;
+                    if ($try($j + 1, $left - 1)) {
+                        return true;
+                    }
+                    array_pop($picked);
+                }
+
+                return false;
+            };
+
+            return $try(0, $pool['need']);
+        };
+
+        if (! $solveReq(0)) {
+            return $this->error('No valid combination satisfies all requirements.', 422);
+        }
+
+        return $this->ok([
+            'starts_at' => $start,
+            'ends_at' => $end,
+            'assignment' => $assignment,
+        ]);
+    }
+
     private function bookGroup(array $actor, array $refs, array $input): array
     {
         [$start, $end] = $this->parseRange($input);

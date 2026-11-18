@@ -283,3 +283,49 @@ test('group bookings: atomic multi-asset lock (constraint scheduling)', function
     expect($list['bookings'])->toHaveCount(4)
         ->and(array_sum(array_map(fn ($b) => $b['group_id'] !== null ? 1 : 0, $list['bookings'])))->toBe(3);
 });
+
+test('solve: finds valid resource combination across pools', function () {
+    [$kernel] = schedKernel();
+    $admin = schedRegister($kernel, 'ops@lodge.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    // Pools: 3 cabins, 2 guides, 4 heli seats
+    foreach (['cabin-1', 'cabin-2', 'cabin-3'] as $k) {
+        $kernel->handle('POST', '/api/schedule/assets', json_encode(['key' => $k, 'name' => $k]), 'sched.dev', [], null, $adminToken);
+    }
+    foreach (['guide-a', 'guide-b'] as $k) {
+        $kernel->handle('POST', '/api/schedule/assets', json_encode(['key' => $k, 'name' => $k]), 'sched.dev', [], null, $adminToken);
+    }
+    foreach (['seat-1', 'seat-2', 'seat-3', 'seat-4'] as $k) {
+        $kernel->handle('POST', '/api/schedule/assets', json_encode(['key' => $k, 'name' => $k]), 'sched.dev', [], null, $adminToken);
+    }
+
+    // Book guide-a and cabin-1 in the target window
+    $kernel->handle('POST', '/api/schedule/bookings', json_encode([
+        'assets' => ['guide-a', 'cabin-1'],
+        'starts_at' => '2026-03-02T10:00:00Z', 'ends_at' => '2026-03-02T12:00:00Z',
+    ]), 'sched.dev', [], null, $adminToken);
+
+    $sol = schedBody($kernel->handle('POST', '/api/schedule/solve', json_encode([
+        'starts_at' => '2026-03-02T10:00:00Z', 'ends_at' => '2026-03-02T12:00:00Z',
+        'requirements' => [
+            ['label' => 'cabin', 'any_of' => ['cabin-1', 'cabin-2', 'cabin-3'], 'count' => 1],
+            ['label' => 'guide', 'any_of' => ['guide-a', 'guide-b'], 'count' => 1],
+            ['label' => 'seats', 'any_of' => ['seat-1', 'seat-2', 'seat-3', 'seat-4'], 'count' => 2],
+        ],
+    ]), 'sched.dev', [], null, $adminToken));
+
+    expect($sol['assignment']['cabin'])->toHaveCount(1)
+        ->and($sol['assignment']['guide'])->toBe(['guide-b']) // guide-a is busy
+        ->and($sol['assignment']['seats'])->toHaveCount(2)
+        ->and($sol['assignment']['cabin'][0])->not->toBe('cabin-1'); // cabin-1 busy
+
+    // Impossible: need 2 guides, only guide-b free
+    $impossible = $kernel->handle('POST', '/api/schedule/solve', json_encode([
+        'starts_at' => '2026-03-02T10:00:00Z', 'ends_at' => '2026-03-02T12:00:00Z',
+        'requirements' => [
+            ['label' => 'guides', 'any_of' => ['guide-a', 'guide-b'], 'count' => 2],
+        ],
+    ]), 'sched.dev', [], null, $adminToken);
+    expect($impossible->status)->toBe(422);
+});
