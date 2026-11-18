@@ -191,16 +191,41 @@ final class VaultApi
         return $uid !== null && in_array('vault.reveal', $this->store->userPermissions((int) $uid), true);
     }
 
+    /** Owner-or-admin gate for mutations — vault.read must not write. */
+    private function writableItem(array $actor, int $id): ?array
+    {
+        $item = $this->store->findVaultItem($id);
+        if ($item === null || ($item['status'] ?? '') !== 'active') {
+            return null;
+        }
+        if ((int) $item['owner_id'] !== (int) $actor['user_id'] && ! $this->isAdmin($actor)) {
+            return null;
+        }
+
+        return $item;
+    }
+
     /** @param  array<string, mixed>  $actor  @param  array<string, mixed>  $input */
     private function updateItem(array $actor, int $id, array $input): array
     {
-        $item = $this->thisItem($actor, $id);
+        $item = $this->writableItem($actor, $id);
         if ($item === null) {
             return $this->error('Not found.', 404);
         }
+        $merge = $input['fields_merge'] ?? null;
+        if (is_array($merge)) {
+            // Granular patch (e.g. one odontogram tooth, one note field):
+            // deep-merge into the decrypted fields and re-encrypt whole.
+            $current = $this->decryptFields($item);
+            $merged = $this->mergeFields(is_array($current) ? $current : [], $merge);
+            $this->store->updateVaultItemFields($id, (string) $this->encryptor->encrypt((string) json_encode($merged)));
+            $this->store->logVaultAccess($id, (int) $actor['user_id'], $actor['name'] ?? null, 'update');
+
+            return $this->readItem($actor, $id);
+        }
         $fields = $input['fields'] ?? null;
         if (! is_array($fields)) {
-            return $this->error('fields object is required.', 422);
+            return $this->error('fields or fields_merge object is required.', 422);
         }
         $this->store->updateVaultItemFields($id, (string) $this->encryptor->encrypt((string) json_encode($fields)));
         $this->store->logVaultAccess($id, (int) $actor['user_id'], $actor['name'] ?? null, 'update');
@@ -208,10 +233,32 @@ final class VaultApi
         return $this->readItem($actor, $id);
     }
 
+    /**
+     * Recursive merge for fields_merge: nested maps merge, scalars
+     * overwrite, null deletes the key.
+     *
+     * @param  array<string, mixed>  $base  @param  array<string, mixed>  $patch
+     * @return array<string, mixed>
+     */
+    private function mergeFields(array $base, array $patch): array
+    {
+        foreach ($patch as $k => $v) {
+            if ($v === null) {
+                unset($base[$k]);
+            } elseif (is_array($v) && isset($base[$k]) && is_array($base[$k])) {
+                $base[$k] = $this->mergeFields($base[$k], $v);
+            } else {
+                $base[$k] = $v;
+            }
+        }
+
+        return $base;
+    }
+
     /** @param  array<string, mixed>  $actor */
     private function deleteItem(array $actor, int $id): array
     {
-        $item = $this->thisItem($actor, $id);
+        $item = $this->writableItem($actor, $id);
         if ($item === null) {
             return $this->error('Not found.', 404);
         }
@@ -235,7 +282,7 @@ final class VaultApi
     /** @param  array<string, mixed>  $actor  @param  array<string, mixed>  $input */
     private function share(array $actor, int $id, array $input): array
     {
-        $item = $this->thisItem($actor, $id);
+        $item = $this->writableItem($actor, $id);
         if ($item === null) {
             return $this->error('Not found.', 404);
         }

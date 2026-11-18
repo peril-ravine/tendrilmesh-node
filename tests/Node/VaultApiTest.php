@@ -184,3 +184,48 @@ test('vault: attribute-level field restriction with vault.read/vault.reveal', fu
     $log = vaultBody($kernel->handle('GET', "/api/vault/items/{$itemId}/access-log", '', 'vault.dev', [], null, $adminToken));
     expect(collect($log['log'])->pluck('action')->all())->toContain('reveal');
 });
+
+test('vault: fields_merge deep-patches encrypted fields; vault.read cannot write', function () {
+    [$kernel, $store] = vaultKernel();
+    $admin = vaultRegister($kernel, 'clinician@vault.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+
+    $create = vaultBody($kernel->handle('POST', '/api/vault/items',
+        json_encode(['kind' => 'patient_chart', 'label' => 'Chart 42',
+            'fields' => ['patient' => 'J. Doe', 'odontogram' => ['11' => 'MOD', '12' => null], 'perio' => ['6' => 3]],
+            'restricted_fields' => ['odontogram', 'perio']]),
+        'vault.dev', [], null, $adminToken));
+    $itemId = $create['id'];
+
+    // Granular merge: set tooth 46, update perio site 6, leave rest intact
+    $merged = vaultBody($kernel->handle('PATCH', "/api/vault/items/{$itemId}",
+        json_encode(['fields_merge' => ['odontogram' => ['46' => 'AMALGAM'], 'perio' => ['6' => 4]]]),
+        'vault.dev', [], null, $adminToken));
+    expect($merged['fields']['odontogram']['46'])->toBe('AMALGAM')
+        ->and($merged['fields']['odontogram']['11'])->toBe('MOD')
+        ->and($merged['fields']['perio']['6'])->toBe(4)
+        ->and($merged['fields']['patient'])->toBe('J. Doe');
+
+    // null deletes a key
+    $cleared = vaultBody($kernel->handle('PATCH', "/api/vault/items/{$itemId}",
+        json_encode(['fields_merge' => ['odontogram' => ['11' => null]]]),
+        'vault.dev', [], null, $adminToken));
+    expect($cleared['fields']['odontogram'])->not->toHaveKey('11')
+        ->and($cleared['fields']['odontogram']['46'])->toBe('AMALGAM');
+
+    // Raw row still ciphertext
+    expect($store->findVaultItem($itemId)['fields'])->toStartWith('enc:v1:');
+
+    // vault.read holder can read but NOT write
+    $rec = json_decode($kernel->handle('POST', '/api/users',
+        '{"name":"Hygienist","email":"hyg@vault.dev","password":"password123","role":"user"}',
+        'vault.dev', [], null, $adminToken)->body, true);
+    $store->setUserPermissions((int) $rec['id'], ['vault.read']);
+    $recToken = vaultToken($kernel, 'hyg@vault.dev');
+    $read = vaultBody($kernel->handle('GET', "/api/vault/items/{$itemId}", '', 'vault.dev', [], null, $recToken));
+    expect($read['fields']['odontogram'])->toBe('•••restricted•••')
+        ->and($read['fields']['patient'])->toBe('J. Doe');
+    expect($kernel->handle('PATCH', "/api/vault/items/{$itemId}",
+        '{"fields_merge":{"odontogram":{"11":"X"}}}', 'vault.dev', [], null, $recToken)->status)->toBe(404);
+    expect($kernel->handle('DELETE', "/api/vault/items/{$itemId}", '', 'vault.dev', [], null, $recToken)->status)->toBe(404);
+});
