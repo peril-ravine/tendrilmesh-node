@@ -5,7 +5,8 @@ declare(strict_types=1);
 namespace Trellis\Node\Gossip;
 
 use GuzzleHttp\Client;
-use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Promise\Utils;
 use Psr\Log\LoggerInterface;
 use Trellis\Core\Gossip\GossipMessage;
 use Trellis\Core\Gossip\GossipValidator;
@@ -107,13 +108,24 @@ final class GossipClient
         $forwarded['hop_count'] = (int) $message['hop_count'] + 1;
         $forwarded['signature'] = $this->validator->sign($forwarded);
 
-        $contacted = 0;
+        // Fan out in parallel — a dead peer must not serialize 10s
+        // timeouts across FAN_OUT peers inside a request handler.
+        $promises = [];
         foreach (array_slice($peerUrls, 0, GossipMessage::FAN_OUT) as $url) {
-            try {
-                $this->http->post("{$url}/api/p2p/gossip", ['json' => $forwarded, 'timeout' => 10]);
+            $promises[$url] = $this->http->postAsync("{$url}/api/p2p/gossip", [
+                'json' => $forwarded,
+                'timeout' => 3,
+                'connect_timeout' => 2,
+            ]);
+        }
+
+        $contacted = 0;
+        foreach (Utils::settle($promises)->wait() as $url => $result) {
+            if ($result['state'] === PromiseInterface::FULFILLED) {
                 $contacted++;
-            } catch (GuzzleException $e) {
-                $this->logger->debug('Gossip fan-out: peer unreachable', ['url' => $url, 'error' => $e->getMessage()]);
+            } else {
+                $reason = $result['reason'] instanceof \Throwable ? $result['reason']->getMessage() : 'unknown';
+                $this->logger->debug('Gossip fan-out: peer unreachable', ['url' => $url, 'error' => $reason]);
             }
         }
 
