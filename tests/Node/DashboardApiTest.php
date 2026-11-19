@@ -338,3 +338,30 @@ test('sub-accounts link to parent and list correctly', function () {
     $store->deleteUser($adminId);
     expect($store->findUser($juniorId)['parent_id'])->toBeNull();
 });
+
+test('signed proxy actor can use dashboard admin endpoints', function () {
+    [$kernel] = dashboardKernel();
+    $admin = registerUser($kernel, 'root@test.dev');
+
+    $proxyActor = [
+        'uid' => $admin['user']['id'],
+        'email' => 'superadmin@control.test',
+        'name' => 'Control Superadmin',
+        'role' => 'superAdmin',
+    ];
+
+    // Trellis-Control's remote proxy asserts identity via X-Village-Actor
+    // claims passed as $proxyActor — dashboard API must honor them.
+    $users = $kernel->handle('GET', '/api/users', '', 'test.dev',
+        ['per_page' => '5'], null, null, [], null, $proxyActor);
+    expect($users->status)->toBe(200);
+
+    $profile = $kernel->handle('GET', '/api/profile', '', 'test.dev',
+        [], null, null, [], null, $proxyActor);
+    expect($profile->status)->toBe(200);
+
+    // Non-privileged proxy claims are still rejected.
+    $weak = $kernel->handle('GET', '/api/users', '', 'test.dev',
+        [], null, null, [], null, ['uid' => 1, 'role' => 'user']);
+    expect($weak->status)->toBe(401);
+});

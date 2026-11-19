@@ -150,8 +150,14 @@ test('kernel returns the frontend shell for page routes', function () {
         ->and($response->body)->toContain('api-url');
 });
 
-test('kernel returns the dashboard shell for /dashboard', function () {
+test('kernel returns the dashboard shell for /dashboard when the site opts in', function () {
     seedSiteDefinition();
+    // Nodes only serve the dashboard app when the site definition
+    // declares site.dashboard — administration lives on Trellis-Control.
+    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
+    $def['site']['dashboard'] = ['route' => '/dashboard'];
+    file_put_contents("{$dir}/test.dev.json", json_encode($def));
     $kernel = testKernel();
 
     $response = $kernel->handle('GET', '/dashboard', '', 'test.dev');
@@ -161,6 +167,16 @@ test('kernel returns the dashboard shell for /dashboard', function () {
         ->and($response->body)->toContain('/wasm/frontend/trellis.css')
         ->and($response->body)->toContain('phosphor-icons')
         ->and($response->body)->not->toContain('/wasm/dashboard/styles.css');
+});
+
+test('kernel serves the frontend shell for /dashboard when the site does not opt in', function () {
+    seedSiteDefinition();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/dashboard/administration', '', 'test.dev');
+
+    expect($response->body)->toContain('/wasm/frontend/main.mjs')
+        ->and($response->body)->not->toContain('/wasm/dashboard/main.mjs');
 });
 
 test('shell inlines site.customCss and site.fonts from the site definition', function () {
@@ -190,6 +206,7 @@ test('dashboard shell omits site.customCss and site.fonts', function () {
     seedSiteDefinition();
     $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
     $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
+    $def['site']['dashboard'] = ['route' => '/dashboard'];
     $def['site']['customCss'] = '.hero-section { letter-spacing: -0.02em; }';
     $def['site']['fonts'] = ['Inter:400;700'];
     file_put_contents("{$dir}/test.dev.json", json_encode($def));

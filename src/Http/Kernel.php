@@ -434,7 +434,7 @@ final class Kernel
         // Dashboard API: /api/{profile,users,assets/user}
         if (preg_match('#^/api/(profile|users|assets/user)(/.*)?$#', $path, $m)) {
             return $this->dashboardResponse(
-                $method, $m[1], $m[2] ?? '', $rawBody, $query, $authorization, $files
+                $method, $m[1], $m[2] ?? '', $rawBody, $query, $authorization, $files, $proxyActor
             );
         }
 
@@ -1285,12 +1285,13 @@ final class Kernel
         array $query,
         ?string $authorization,
         array $files,
+        ?array $proxyActor = null,
     ): Response {
         if ($this->dashboard === null || $this->auth === null) {
             return Response::json(['error' => 'Not found'], 404);
         }
 
-        $actor = $this->auth->actor($authorization);
+        $actor = $this->resolveActor($authorization, $proxyActor);
         if ($actor === null) {
             return Response::json(['error' => 'Unauthenticated'], 401);
         }

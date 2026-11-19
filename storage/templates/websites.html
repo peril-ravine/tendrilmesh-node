@@ -1,0 +1,97 @@
+<div class="ws-wrap" style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;">
+  <div class="ws-tabs" style="display:flex;gap:4px;padding:12px 16px 0;flex-wrap:wrap;">
+    <button type="button" class="tab-button active" data-tab="sites">Websites</button>
+    <button type="button" class="tab-button" data-tab="plans">Plans</button>
+  </div>
+  <div class="ws-body" style="flex:1;overflow-y:auto;padding:12px 16px;">
+
+    <div data-tab-pane="sites">
+      <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
+        <input data-set="wq" data-refresh placeholder="Search domain or title…" style="flex:1;min-width:160px;max-width:260px;padding:5px 9px;font-size:0.8rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+        <select data-set="wstatus" data-refresh style="padding:5px 8px;font-size:0.8rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <option value="">All statuses</option>
+          <option value="active">Active</option>
+          <option value="inactive">Inactive</option>
+          <option value="pending">Pending</option>
+        </select>
+        <span style="font-size:0.78rem;opacity:0.65;">{{sites.total}} site(s)</span>
+      </div>
+
+      <details class="ws-new" style="margin-bottom:14px;border:1px solid var(--border,rgba(128,128,128,0.25));border-radius:10px;padding:10px 14px;">
+        <summary style="cursor:pointer;font-weight:600;font-size:0.88rem;">+ New website</summary>
+        <form data-form style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:12px;">
+          <input name="domain" required placeholder="domain.com" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <input name="title" required placeholder="Site title" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <select name="template" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+            {{#each templates.templates}}<option value="{{type}}">{{label}}</option>{{/each}}
+          </select>
+          <select name="user_schema" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+            <option value="single">Single user</option>
+            <option value="team">Team</option>
+            <option value="company">Company</option>
+          </select>
+          <select name="plan_id" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+            <option value="">No plan</option>
+            {{#each plans.plans}}<option value="{{id}}">{{name}} — {{price_cents}}¢</option>{{/each}}
+          </select>
+          <input name="description" placeholder="Description (optional)" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <div style="grid-column:1/-1;"><button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/websites" data-collect data-confirm="Create this website?">Create website</button></div>
+        </form>
+      </details>
+
+      {{#each sites.data}}
+        <div class="ws-site" style="border:1px solid var(--border,rgba(128,128,128,0.2));border-radius:10px;padding:12px 14px;margin-bottom:10px;">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:0.92rem;">{{title}}</strong>
+                <span style="font-size:0.75rem;font-family:monospace;opacity:0.7;">{{domain}}</span>
+                <span style="font-size:0.72rem;border-radius:999px;padding:1px 9px;{{#ifeq status active}}background:rgba(80,160,80,0.15);{{else}}background:rgba(160,120,40,0.15);{{/ifeq}}">{{status}}</span>
+              </div>
+              <div style="margin-top:4px;font-size:0.78rem;opacity:0.7;">
+                {{user_schema}} schema{{#if plan.name}} · plan: {{plan.name}}{{/if}}{{#if owner.name}} · owner: {{owner.name}}{{/if}} · {{config_path}}
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
+              <button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/websites/{{id}}/export" data-confirm="Queue a site export?">Export</button>
+              {{#ifeq status active}}
+                <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"inactive"}' data-post="/admin/websites/{{id}}" data-confirm="Deactivate this website?">Deactivate</button>
+              {{else}}
+                <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"active"}' data-post="/admin/websites/{{id}}">Activate</button>
+              {{/ifeq}}
+            </div>
+          </div>
+        </div>
+      {{else}}<p style="opacity:0.6;">No websites match.</p>{{/each}}
+    </div>
+
+    <div data-tab-pane="plans" style="display:none;">
+      <details class="ws-newplan" style="margin-bottom:14px;border:1px solid var(--border,rgba(128,128,128,0.25));border-radius:10px;padding:10px 14px;">
+        <summary style="cursor:pointer;font-weight:600;font-size:0.88rem;">+ New plan</summary>
+        <form data-form style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-top:12px;">
+          <input name="slug" required placeholder="slug" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <input name="name" required placeholder="Plan name" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <input name="price_cents" required type="number" min="0" placeholder="Price (cents)" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <input name="limits[websites]" required type="number" min="0" placeholder="Max websites" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <input name="limits[pages]" required type="number" min="0" placeholder="Max pages" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <input name="limits[storage_mb]" required type="number" min="0" placeholder="Storage MB" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <input name="sort_order" type="number" min="0" placeholder="Sort order" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+          <div style="grid-column:1/-1;"><button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/plans" data-collect data-confirm="Create this plan?">Create plan</button></div>
+        </form>
+      </details>
+
+      {{#each plans.plans}}
+        <div class="ws-plan" style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(128,128,128,0.15);flex-wrap:wrap;">
+          <div style="flex:1;min-width:200px;">
+            <strong style="font-size:0.88rem;">{{name}}</strong>
+            <span style="font-size:0.75rem;font-family:monospace;opacity:0.65;margin-left:6px;">{{slug}}</span>
+          </div>
+          <span style="font-size:0.82rem;">{{price_cents}}¢</span>
+          <span style="font-size:0.72rem;border-radius:999px;padding:1px 9px;{{#ifeq is_active true}}background:rgba(80,160,80,0.15);{{else}}background:rgba(160,120,40,0.15);{{/ifeq}}">{{#ifeq is_active true}}active{{else}}inactive{{/ifeq}}</span>
+          <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"is_active":{{#ifeq is_active true}}false{{else}}true{{/ifeq}}}' data-post="/admin/plans/{{id}}">{{#ifeq is_active true}}Deactivate{{else}}Activate{{/ifeq}}</button>
+        </div>
+      {{else}}<p style="opacity:0.6;">No plans defined — the public wizard has nothing to sell.</p>{{/each}}
+    </div>
+
+  </div>
+</div>
