@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Auth;
 
+use Illuminate\Support\Facades\Mail;
 use Trellis\Node\Content\ContentStore;
 
 /**
@@ -53,14 +54,17 @@ final class AuthService
 
     /**
      * Magic-link guest access: issue a single-use login token for an
-     * email, creating a passwordless account on first sight. There is
-     * no mailer on nodes, so the token is returned in the response —
-     * clients POST it to /api/auth/magic-login to complete sign-in.
+     * email, creating a passwordless account on first sight, and email
+     * the sign-in URL when a real mail transport is configured.
+     *
+     * When mail cannot be delivered (no Laravel app, log/array mailer,
+     * or SMTP failure) the response carries `dev_url` so development
+     * and tests can complete the flow without a mailbox.
      *
      * @param  array<string, mixed>  $input
      * @return array{status: int, body: array<string, mixed>}
      */
-    public function magicLink(array $input): array
+    public function magicLink(array $input, ?string $host = null): array
     {
         $email = strtolower(trim((string) ($input['email'] ?? '')));
         if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -83,11 +87,63 @@ final class AuthService
         }
 
         $token = $this->store->issueTokenForUser((int) $user['id'], 'magic-link', 'magic_link', 900);
+        $url = $this->magicUrl($token, $host);
+        $delivered = $this->sendMagicLinkEmail($email, $url, $host);
 
-        return [
-            'status' => 200,
-            'body' => ['sent' => true, 'token' => $token, 'expires_in' => 900],
-        ];
+        $body = ['sent' => true, 'expires_in' => 900, 'delivered' => $delivered];
+        if (! $delivered) {
+            $body['dev_url'] = $url;
+        }
+
+        return ['status' => 200, 'body' => $body];
+    }
+
+    /**
+     * Build the redeem URL the emailed link points at. The frontend
+     * reads `magic_token` on boot and exchanges it via magic-login.
+     */
+    private function magicUrl(string $token, ?string $host): string
+    {
+        $host = $host !== null && $host !== '' ? $host : 'localhost';
+        $scheme = preg_match('/^(localhost|127\.|::1|0\.0\.0\.0)/', $host) === 1
+            ? 'http' : 'https';
+
+        return "{$scheme}://{$host}/?magic_token=".rawurlencode($token);
+    }
+
+    /**
+     * Deliver the sign-in email through Laravel's mailer when the node
+     * runs inside the Laravel app with a real transport. The 'log' and
+     * 'array' mailers count as undelivered so dev gets dev_url instead
+     * of a message nobody can read. Any failure is swallowed — the
+     * caller falls back to dev_url.
+     */
+    private function sendMagicLinkEmail(string $to, string $url, ?string $host): bool
+    {
+        try {
+            if (! class_exists(Mail::class)
+                || ! function_exists('config')) {
+                return false;
+            }
+            $mailer = (string) config('mail.default', '');
+            if (in_array($mailer, ['log', 'array', 'null', ''], true)) {
+                return false;
+            }
+
+            $site = (string) (config('app.name') ?: $host ?: 'Trellis');
+            $subject = "Your sign-in link for {$site}";
+            $body = "Sign in to {$site}:\n\n{$url}\n\n"
+                ."This link works once and expires in 15 minutes.\n"
+                ."If you didn't request it, you can ignore this email.";
+
+            Mail::raw($body, function ($message) use ($to, $subject) {
+                $message->to($to)->subject($subject);
+            });
+
+            return true;
+        } catch (\Throwable) {
+            return false;
+        }
     }
 
     /**

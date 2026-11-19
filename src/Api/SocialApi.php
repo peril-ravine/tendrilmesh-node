@@ -710,6 +710,10 @@ final class SocialApi
         foreach ($reports as &$r) {
             $r['post_deleted'] = ($r['post_id'] ?? null) === null;
             $r['reviewed'] = ($r['reviewed_at'] ?? null) !== null;
+            $r['date_label'] = $this->reportDateLabel((string) ($r['created_at'] ?? ''));
+            $body = trim((string) ($r['post_body'] ?? ''));
+            $r['post_excerpt'] = $body === '' ? ''
+                : (mb_strlen($body) > 180 ? mb_substr($body, 0, 177).'…' : $body);
             if (! $r['reviewed']) {
                 $open++;
             }
@@ -720,6 +724,27 @@ final class SocialApi
             'reports' => $reports,
             'open_count' => $open,
         ]);
+    }
+
+    /** Human-friendly report timestamp for admin surfaces. */
+    private function reportDateLabel(string $iso): string
+    {
+        $ts = strtotime($iso);
+        if ($ts === false) {
+            return $iso;
+        }
+        $diff = time() - $ts;
+        if ($diff < 3600) {
+            return max(1, (int) floor($diff / 60)).'m ago';
+        }
+        if ($diff < 86400) {
+            return (int) floor($diff / 3600).'h ago';
+        }
+        if ($diff < 604800) {
+            return (int) floor($diff / 86400).'d ago';
+        }
+
+        return date('M j, Y', $ts);
     }
 
     /** POST /api/social/admin/reports/{id}/resolve|reopen */

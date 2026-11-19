@@ -796,7 +796,7 @@ final class Kernel
         // User auth API: /api/auth/{register,login,refresh,logout,me,profile}
         if (str_starts_with($path, '/api/auth/')) {
             return $this->authResponse(
-                $method, substr($path, strlen('/api/auth/')), $rawBody, $authorization
+                $method, substr($path, strlen('/api/auth/')), $rawBody, $authorization, $host
             );
         }
 
@@ -1211,6 +1211,7 @@ final class Kernel
         string $action,
         string $rawBody,
         ?string $authorization,
+        ?string $host = null,
     ): Response {
         if ($this->authService === null || $this->auth === null
             || $this->contentStore === null) {
@@ -1223,7 +1224,7 @@ final class Kernel
         $result = match (true) {
             $method === 'POST' && $action === 'register' => $this->authService->register($input),
             $method === 'POST' && $action === 'login' => $this->authService->login($input),
-            $method === 'POST' && $action === 'magic-link' => $this->authService->magicLink($input),
+            $method === 'POST' && $action === 'magic-link' => $this->authService->magicLink($input, $host),
             $method === 'POST' && $action === 'magic-login' => $this->authService->magicLogin($input),
             $method === 'POST' && $action === 'refresh' => $this->authService->refresh(
                 $this->bearerToken($authorization) ?? ''

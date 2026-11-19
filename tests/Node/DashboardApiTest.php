@@ -284,13 +284,19 @@ test('magic-link creates guest account and redeems single-use token', function (
         '{"email":"guest@test.dev"}', 'test.dev');
     $body = json_decode($req->body, true);
     expect($req->status)->toBe(200)
-        ->and($body['token'])->toStartWith('tr_')
-        ->and($body['expires_in'])->toBe(900);
+        ->and($body['sent'])->toBeTrue()
+        ->and($body['expires_in'])->toBe(900)
+        // No mail transport under test → dev_url carries the redeem link
+        ->and($body['delivered'])->toBeFalse();
     expect($store->findUserByEmail('guest@test.dev'))->not->toBeNull();
+
+    parse_str((string) parse_url($body['dev_url'], PHP_URL_QUERY), $qs);
+    $magicToken = $qs['magic_token'] ?? '';
+    expect($magicToken)->toStartWith('tr_');
 
     // Redeem for a full session
     $login = $kernel->handle('POST', '/api/auth/magic-login',
-        json_encode(['token' => $body['token']]), 'test.dev');
+        json_encode(['token' => $magicToken]), 'test.dev');
     $session = json_decode($login->body, true);
     expect($login->status)->toBe(200)
         ->and($session['token'])->toStartWith('tr_')
@@ -298,7 +304,7 @@ test('magic-link creates guest account and redeems single-use token', function (
 
     // Single-use: second redemption fails
     $again = $kernel->handle('POST', '/api/auth/magic-login',
-        json_encode(['token' => $body['token']]), 'test.dev');
+        json_encode(['token' => $magicToken]), 'test.dev');
     expect($again->status)->toBe(401);
 
     // Session token works for /api/auth/me

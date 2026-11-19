@@ -621,7 +621,9 @@ test('admin reports queue: list, resolve, reopen; non-admins forbidden', functio
         ->and($queue['reports'][0]['author_name'])->toBe('Mia')
         ->and($queue['reports'][0]['reporter_name'])->toBe('Ned')
         ->and($queue['reports'][0]['post_deleted'])->toBeFalse()
-        ->and($queue['reports'][0]['reviewed'])->toBeFalse();
+        ->and($queue['reports'][0]['reviewed'])->toBeFalse()
+        ->and($queue['reports'][0]['post_excerpt'])->toBe('Reported content')
+        ->and($queue['reports'][0]['date_label'])->not->toBeEmpty();
 
     // Resolve drops it from the open queue; ?all=1 still shows it.
     $rid = $queue['reports'][0]['id'];
