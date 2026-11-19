@@ -1,0 +1,14 @@
+<div class="driver-ledger">
+<h4 style="margin:0 0 8px;">Driver Shifts</h4>
+{{#each shifts.shifts}}
+<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.15);font-size:0.82rem;">
+  <span><strong>{{label}}</strong> · {{role}}</span><span>{{starts_at}} → {{ends_at}}{{#if note}} · {{note}}{{/if}}</span>
+</div>
+{{else}}<p style="opacity:0.6;font-size:0.82rem;">No shifts scheduled.</p>{{/each}}
+<h4 style="margin:16px 0 8px;">Ledger Entries</h4>
+{{#each entries.entries}}
+<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.15);font-size:0.82rem;">
+  <span>{{memo}} <em>({{ref_type}})</em></span><span>{{posted_at}}</span>
+</div>
+{{else}}<p style="opacity:0.6;font-size:0.82rem;">No entries posted.</p>{{/each}}
+</div>

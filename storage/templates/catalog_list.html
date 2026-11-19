@@ -1,0 +1,27 @@
+<div class="catalog-list">
+{{#each items}}
+<div style="padding:10px 0;border-bottom:1px solid rgba(128,128,128,0.18);">
+  <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
+    <strong style="font-size:0.9rem;">{{name}}</strong>
+    <span style="font-size:0.85rem;opacity:0.85;">{{price_cents}} &#162; {{currency}}</span>
+  </div>
+  <div style="font-size:0.75rem;opacity:0.65;margin:2px 0;">
+    {{sku}}{{#if stock}} &middot; stock {{stock}}{{/if}}{{#if compare_at_cents}} &middot; was {{compare_at_cents}} &#162;{{/if}}{{#if active}} &middot; live{{else}} &middot; hidden{{/if}}
+  </div>
+  <div style="font-size:0.78rem;opacity:0.8;">{{description}}</div>
+</div>
+{{else}}<p style="opacity:0.7;font-size:0.85rem;">No catalog items yet.</p>{{/each}}
+
+<h3 style="margin:22px 0 8px;font-size:0.85rem;">Add / update product</h3>
+<form data-form style="display:grid;gap:8px;max-width:520px;">
+  <label>SKU <input name="sku" required placeholder="OP1-FIELD" /></label>
+  <label>Name <input name="name" required /></label>
+  <label>Description <input name="description" /></label>
+  <div style="display:flex;gap:8px;">
+    <label style="flex:1;">Price (&#162;) <input name="price_cents" type="number" min="0" value="0" /></label>
+    <label style="flex:1;">Stock <input name="stock" type="number" min="0" /></label>
+  </div>
+  <label><input type="checkbox" name="active" checked /> Active</label>
+  <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/store/catalog">Save product</button>
+</form>
+</div>

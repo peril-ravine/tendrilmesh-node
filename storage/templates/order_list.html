@@ -1,0 +1,24 @@
+<div class="order-list">
+{{#each orders}}
+<div data-form style="padding:10px 0;border-bottom:1px solid rgba(128,128,128,0.18);">
+  <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
+    <strong style="font-size:0.9rem;">{{order_number}}</strong>
+    <span style="font-size:0.85rem;opacity:0.85;">{{total_cents}} &#162; {{currency}}</span>
+  </div>
+  <div style="font-size:0.75rem;opacity:0.65;margin:2px 0 6px;">
+    {{status}} &middot; {{created_at}}{{#if po_number}} &middot; PO {{po_number}}{{/if}}
+  </div>
+  <div style="display:flex;gap:6px;align-items:center;">
+    <select name="status" style="padding:4px 8px;font-size:0.8rem;">
+      <option value="pending"{{#ifeq status pending}} selected{{/ifeq}}>pending</option>
+      <option value="paid"{{#ifeq status paid}} selected{{/ifeq}}>paid</option>
+      <option value="fulfilled"{{#ifeq status fulfilled}} selected{{/ifeq}}>fulfilled</option>
+      <option value="refunded"{{#ifeq status refunded}} selected{{/ifeq}}>refunded</option>
+      <option value="cancelled"{{#ifeq status cancelled}} selected{{/ifeq}}>cancelled</option>
+    </select>
+    <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+      data-method="PUT" data-post="/admin/store/orders/{{id}}/status">Save</button>
+  </div>
+</div>
+{{else}}<p style="opacity:0.7;font-size:0.85rem;">No orders yet.</p>{{/each}}
+</div>

@@ -1,0 +1,9 @@
+<div class="recall-list">
+<h4 style="margin:0 0 8px;">Patient Workflow Instances</h4>
+{{#each instances}}
+<div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid rgba(128,128,128,0.15);font-size:0.82rem;">
+  <span><strong>{{subject_type}} #{{subject_id}}</strong> · {{current_stage}}</span>
+  <span>{{status}} · {{updated_at}}</span>
+</div>
+{{else}}<p style="opacity:0.6;font-size:0.82rem;">No instances.</p>{{/each}}
+</div>

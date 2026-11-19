@@ -1,0 +1,9 @@
+<div class="housekeeping">
+<h4 style="margin:0 0 8px;">Cabin Turnover</h4>
+{{#each features}}
+<div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid rgba(128,128,128,0.15);font-size:0.82rem;">
+  <span><strong>{{properties.name}}</strong> · {{properties.bed_config}}</span>
+  <span>{{#ifeq properties.housekeeping_state dirty}}<span style="color:#e05555;">{{properties.housekeeping_state}}</span>{{/ifeq}}{{#ifeq properties.housekeeping_state cleaning}}<span style="color:#e0a030;">{{properties.housekeeping_state}}</span>{{/ifeq}}{{#ifeq properties.housekeeping_state inspected}}<span style="color:#4a9eff;">{{properties.housekeeping_state}}</span>{{/ifeq}}{{#ifeq properties.housekeeping_state ready}}<span style="color:#4af626;">{{properties.housekeeping_state}}</span>{{/ifeq}}{{#ifeq properties.housekeeping_state}}<span>{{properties.housekeeping_state}}</span>{{/ifeq}}</span>
+</div>
+{{else}}<p style="opacity:0.6;font-size:0.82rem;">No cabins.</p>{{/each}}
+</div>

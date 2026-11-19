@@ -1,0 +1,75 @@
+<svg viewBox="0 0 100 64" style="width:100%;height:auto;display:block;background:#0d1117;border-radius:8px;">
+<text x="2" y="1.8" fill="#7dd3fc" font-size="2.6" font-family="sans-serif" font-weight="bold">COLD STORAGE</text>
+<text x="2" y="27.5" fill="#86efac" font-size="2.6" font-family="sans-serif" font-weight="bold">STORAGE UNITS</text>
+<text x="2" y="45.5" fill="#fbbf24" font-size="2.6" font-family="sans-serif" font-weight="bold">RV YARD</text>
+<rect x="48" y="15" width="24" height="10" rx="1.5" fill="#1e293b" stroke="#475569" stroke-width="0.4"/>
+<text x="50" y="20.5" fill="#94a3b8" font-size="2.4" font-family="sans-serif">Office / Lobby</text>
+{#each features}
+{#ifeq properties.name FZ-2 Walk-in Bay}<g>
+<rect x="2" y="3" width="44" height="22" rx="1.5" stroke="#94a3b8" stroke-width="0.4"
+  fill="{{#ifeq properties.status available}}#14532d{{/ifeq}}{{#ifeq properties.status occupied}}#3f3f46{{/ifeq}}{{#ifeq properties.status}}#7c2d12{{/ifeq}}"/>
+<text x="3.0" y="6.5" fill="#e2e8f0" font-size="2.6" font-family="sans-serif">{{properties.name}} · {{properties.size}}</text>
+<text x="3.0" y="9.5" fill="#cbd5e1" font-size="2.2" font-family="sans-serif">{{properties.price_cents}}¢/mo</text>
+{{#ifeq properties.status available}}<g data-post="/store/cart/items" data-body='{"sku":"cold-bay","qty":1}' style="cursor:pointer;">
+<rect x="3.0" y="21.0" width="42" height="3.4" rx="0.8" fill="#16a34a"/>
+<text x="24.0" y="23.4" fill="#fff" font-size="2.2" text-anchor="middle" font-family="sans-serif">ADD TO CART</text></g>{{/ifeq}}
+{{#ifeq properties.status occupied}}<text x="24.0" y="17.0" fill="#a1a1aa" font-size="2.6" text-anchor="middle" font-family="sans-serif">OCCUPIED</text>{{/ifeq}}
+</g>{{/ifeq}}{#ifeq properties.name FZ-1 Meat Locker}<g>
+<rect x="48" y="3" width="24" height="10" rx="1.5" stroke="#94a3b8" stroke-width="0.4"
+  fill="{{#ifeq properties.status available}}#14532d{{/ifeq}}{{#ifeq properties.status occupied}}#3f3f46{{/ifeq}}{{#ifeq properties.status}}#7c2d12{{/ifeq}}"/>
+<text x="49.0" y="6.5" fill="#e2e8f0" font-size="2.6" font-family="sans-serif">{{properties.name}} · {{properties.size}}</text>
+<text x="49.0" y="9.5" fill="#cbd5e1" font-size="2.2" font-family="sans-serif">{{properties.price_cents}}¢/mo</text>
+{{#ifeq properties.status available}}<g data-post="/store/cart/items" data-body='{"sku":"cold-quarter","qty":1}' style="cursor:pointer;">
+<rect x="49.0" y="9.0" width="22" height="3.4" rx="0.8" fill="#16a34a"/>
+<text x="60.0" y="11.4" fill="#fff" font-size="2.2" text-anchor="middle" font-family="sans-serif">ADD TO CART</text></g>{{/ifeq}}
+{{#ifeq properties.status occupied}}<text x="60.0" y="11.0" fill="#a1a1aa" font-size="2.6" text-anchor="middle" font-family="sans-serif">OCCUPIED</text>{{/ifeq}}
+</g>{{/ifeq}}{#ifeq properties.name U-101 5x5}<g>
+<rect x="2" y="29" width="18" height="14" rx="1.5" stroke="#94a3b8" stroke-width="0.4"
+  fill="{{#ifeq properties.status available}}#14532d{{/ifeq}}{{#ifeq properties.status occupied}}#3f3f46{{/ifeq}}{{#ifeq properties.status}}#7c2d12{{/ifeq}}"/>
+<text x="3.0" y="32.5" fill="#e2e8f0" font-size="2.6" font-family="sans-serif">{{properties.name}} · {{properties.size}}</text>
+<text x="3.0" y="35.5" fill="#cbd5e1" font-size="2.2" font-family="sans-serif">{{properties.price_cents}}¢/mo</text>
+{{#ifeq properties.status available}}<g data-post="/store/cart/items" data-body='{"sku":"unit-5x5","qty":1}' style="cursor:pointer;">
+<rect x="3.0" y="39.0" width="16" height="3.4" rx="0.8" fill="#16a34a"/>
+<text x="11.0" y="41.4" fill="#fff" font-size="2.2" text-anchor="middle" font-family="sans-serif">ADD TO CART</text></g>{{/ifeq}}
+{{#ifeq properties.status occupied}}<text x="11.0" y="39.0" fill="#a1a1aa" font-size="2.6" text-anchor="middle" font-family="sans-serif">OCCUPIED</text>{{/ifeq}}
+</g>{{/ifeq}}{#ifeq properties.name U-102 10x10}<g>
+<rect x="22" y="29" width="18" height="14" rx="1.5" stroke="#94a3b8" stroke-width="0.4"
+  fill="{{#ifeq properties.status available}}#14532d{{/ifeq}}{{#ifeq properties.status occupied}}#3f3f46{{/ifeq}}{{#ifeq properties.status}}#7c2d12{{/ifeq}}"/>
+<text x="23.0" y="32.5" fill="#e2e8f0" font-size="2.6" font-family="sans-serif">{{properties.name}} · {{properties.size}}</text>
+<text x="23.0" y="35.5" fill="#cbd5e1" font-size="2.2" font-family="sans-serif">{{properties.price_cents}}¢/mo</text>
+{{#ifeq properties.status available}}<g data-post="/store/cart/items" data-body='{"sku":"unit-10x10","qty":1}' style="cursor:pointer;">
+<rect x="23.0" y="39.0" width="16" height="3.4" rx="0.8" fill="#16a34a"/>
+<text x="31.0" y="41.4" fill="#fff" font-size="2.2" text-anchor="middle" font-family="sans-serif">ADD TO CART</text></g>{{/ifeq}}
+{{#ifeq properties.status occupied}}<text x="31.0" y="39.0" fill="#a1a1aa" font-size="2.6" text-anchor="middle" font-family="sans-serif">OCCUPIED</text>{{/ifeq}}
+</g>{{/ifeq}}{#ifeq properties.name U-103 10x20}<g>
+<rect x="42" y="29" width="26" height="14" rx="1.5" stroke="#94a3b8" stroke-width="0.4"
+  fill="{{#ifeq properties.status available}}#14532d{{/ifeq}}{{#ifeq properties.status occupied}}#3f3f46{{/ifeq}}{{#ifeq properties.status}}#7c2d12{{/ifeq}}"/>
+<text x="43.0" y="32.5" fill="#e2e8f0" font-size="2.6" font-family="sans-serif">{{properties.name}} · {{properties.size}}</text>
+<text x="43.0" y="35.5" fill="#cbd5e1" font-size="2.2" font-family="sans-serif">{{properties.price_cents}}¢/mo</text>
+{{#ifeq properties.status available}}<g data-post="/store/cart/items" data-body='{"sku":"unit-10x20","qty":1}' style="cursor:pointer;">
+<rect x="43.0" y="39.0" width="24" height="3.4" rx="0.8" fill="#16a34a"/>
+<text x="55.0" y="41.4" fill="#fff" font-size="2.2" text-anchor="middle" font-family="sans-serif">ADD TO CART</text></g>{{/ifeq}}
+{{#ifeq properties.status occupied}}<text x="55.0" y="39.0" fill="#a1a1aa" font-size="2.6" text-anchor="middle" font-family="sans-serif">OCCUPIED</text>{{/ifeq}}
+</g>{{/ifeq}}{#ifeq properties.name RV-1 Spot A}<g>
+<rect x="2" y="47" width="46" height="15" rx="1.5" stroke="#94a3b8" stroke-width="0.4"
+  fill="{{#ifeq properties.status available}}#14532d{{/ifeq}}{{#ifeq properties.status occupied}}#3f3f46{{/ifeq}}{{#ifeq properties.status}}#7c2d12{{/ifeq}}"/>
+<text x="3.0" y="50.5" fill="#e2e8f0" font-size="2.6" font-family="sans-serif">{{properties.name}} · {{properties.size}}</text>
+<text x="3.0" y="53.5" fill="#cbd5e1" font-size="2.2" font-family="sans-serif">{{properties.price_cents}}¢/mo</text>
+{{#ifeq properties.status available}}<g data-post="/store/cart/items" data-body='{"sku":"rv-spot","qty":1}' style="cursor:pointer;">
+<rect x="3.0" y="58.0" width="44" height="3.4" rx="0.8" fill="#16a34a"/>
+<text x="25.0" y="60.4" fill="#fff" font-size="2.2" text-anchor="middle" font-family="sans-serif">ADD TO CART</text></g>{{/ifeq}}
+{{#ifeq properties.status occupied}}<text x="25.0" y="57.5" fill="#a1a1aa" font-size="2.6" text-anchor="middle" font-family="sans-serif">OCCUPIED</text>{{/ifeq}}
+</g>{{/ifeq}}{#ifeq properties.name RV-2 Spot B}<g>
+<rect x="50" y="47" width="46" height="15" rx="1.5" stroke="#94a3b8" stroke-width="0.4"
+  fill="{{#ifeq properties.status available}}#14532d{{/ifeq}}{{#ifeq properties.status occupied}}#3f3f46{{/ifeq}}{{#ifeq properties.status}}#7c2d12{{/ifeq}}"/>
+<text x="51.0" y="50.5" fill="#e2e8f0" font-size="2.6" font-family="sans-serif">{{properties.name}} · {{properties.size}}</text>
+<text x="51.0" y="53.5" fill="#cbd5e1" font-size="2.2" font-family="sans-serif">{{properties.price_cents}}¢/mo</text>
+{{#ifeq properties.status available}}<g data-post="/store/cart/items" data-body='{"sku":"rv-spot","qty":1}' style="cursor:pointer;">
+<rect x="51.0" y="58.0" width="44" height="3.4" rx="0.8" fill="#16a34a"/>
+<text x="73.0" y="60.4" fill="#fff" font-size="2.2" text-anchor="middle" font-family="sans-serif">ADD TO CART</text></g>{{/ifeq}}
+{{#ifeq properties.status occupied}}<text x="73.0" y="57.5" fill="#a1a1aa" font-size="2.6" text-anchor="middle" font-family="sans-serif">OCCUPIED</text>{{/ifeq}}
+</g>{{/ifeq}}
+{else}<text x="4" y="10" fill="#94a3b8" font-size="3" font-family="sans-serif">No units published yet.</text>{/each}
+<text x="2" y="62.5" fill="#64748b" font-size="2.2" font-family="sans-serif">Green = available · Gray = occupied · Amber = cold/RV · Click ADD TO CART on an available unit</text>
+</svg>
+<p style="font-size:0.85rem;margin:10px 0 0;">Units are monthly rentals — added to your cart, then checkout at <a href="/cart">/cart</a>. Sign-in required to rent.</p>
