@@ -40,9 +40,7 @@ final class ControlClient
                     'display_name' => $this->config->displayName,
                     'port' => $this->config->port,
                     'geographic_region' => $this->config->region,
-                    'metadata' => $this->config->remoteAdmin
-                        ? ['remote_admin' => true]
-                        : null,
+                    'metadata' => $this->helloMetadata(),
                 ],
                 'timeout' => 10,
             ]);
@@ -55,6 +53,26 @@ final class ControlClient
 
             return ['ok' => false, 'peers' => [], 'error' => $e->getMessage()];
         }
+    }
+
+    /**
+     * Capability flags advertised in the P2P hello — remote_admin opts
+     * the node into Control's remote administration, village marks it
+     * as a village server for village-scoped admin surfaces.
+     *
+     * @return array<string, bool>|null
+     */
+    private function helloMetadata(): ?array
+    {
+        $metadata = [];
+        if ($this->config->remoteAdmin) {
+            $metadata['remote_admin'] = true;
+        }
+        if ($this->config->village) {
+            $metadata['village'] = true;
+        }
+
+        return $metadata === [] ? null : $metadata;
     }
 
     /**

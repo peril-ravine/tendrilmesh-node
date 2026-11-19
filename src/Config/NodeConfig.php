@@ -31,6 +31,10 @@ final class NodeConfig
         // Opt-in to remote administration from Trellis-Control — set by
         // any site definition carrying "remote_admin": true.
         public readonly bool $remoteAdmin = false,
+        // The village server — set by any site definition carrying
+        // "village": true; advertised in hello metadata so Control can
+        // scope village-only surfaces (e.g. social report review).
+        public readonly bool $village = false,
         // Shared HMAC secret for signed proxy identity headers — used to
         // re-assert the caller's identity when forwarding admin calls
         // to the village hub.
@@ -48,6 +52,7 @@ final class NodeConfig
 
         $storagePath = (string) $env('TRELLIS_STORAGE_PATH', dirname(__DIR__, 2).'/storage');
         $remoteAdmin = self::remoteAdminEnabled($storagePath);
+        $village = self::villageEnabled($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TRELLIS_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -66,6 +71,7 @@ final class NodeConfig
             publicPath: (string) $env('TRELLIS_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
             villageHubUrl: ($hub = $env('TRELLIS_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
             remoteAdmin: $remoteAdmin,
+            village: $village,
             proxySecret: ($proxy = $env('TRELLIS_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
         );
     }
@@ -82,6 +88,24 @@ final class NodeConfig
         foreach (glob($dir.'/*.json') ?: [] as $file) {
             $json = (string) @file_get_contents($file);
             if (preg_match('/"remote_?[aA]dmin"\s*:\s*true/', $json) === 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Village-server opt-in: any site definition in
+     * storage/site-definitions carrying `"village": true` advertises the
+     * capability to Control in the P2P hello metadata.
+     */
+    private static function villageEnabled(string $storagePath): bool
+    {
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $json = (string) @file_get_contents($file);
+            if (preg_match('/"village"\s*:\s*true/', $json) === 1) {
                 return true;
             }
         }
