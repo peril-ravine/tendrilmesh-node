@@ -1183,8 +1183,18 @@ final class Kernel
             // stale shell pins browsers to an old bundle URL.
             $shellHeaders = ['Cache-Control' => 'no-cache, must-revalidate'];
 
-            if (str_starts_with($path, '/dashboard')) {
+            // The admin dashboard is opt-in per site: nodes that define
+            // site.dashboard get the dashboard app; everyone else falls
+            // through to the public frontend (which renders its own
+            // not-found for /dashboard). Domicile is the member
+            // self-service app — always available.
+            $hasDashboard = is_array($config['site']['dashboard'] ?? null)
+                && $config['site']['dashboard'] !== [];
+            if ($hasDashboard && str_starts_with($path, '/dashboard')) {
                 return Response::html(SiteShell::dashboard($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);
+            }
+            if (str_starts_with($path, '/domicile')) {
+                return Response::html(SiteShell::domicile($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);
             }
 
             return Response::html(SiteShell::frontend($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);

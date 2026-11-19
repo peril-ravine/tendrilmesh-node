@@ -30,6 +30,17 @@ final class SiteShell
     }
 
     /**
+     * Member self-service area (account/village/social) — distinct from
+     * the admin dashboard, which nodes opt into via site.dashboard.
+     *
+     * @param  array<string, mixed>  $siteConfig
+     */
+    public static function domicile(array $siteConfig, string $schemeHost, string $storagePath): string
+    {
+        return self::render('domicile', $siteConfig, $schemeHost, 'Trellis Domicile', $storagePath);
+    }
+
+    /**
      * @param  array<string, mixed>  $siteConfig
      */
     private static function render(string $app, array $siteConfig, string $schemeHost, string $fallbackTitle, string $storagePath): string
