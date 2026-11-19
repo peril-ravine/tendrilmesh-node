@@ -83,7 +83,7 @@ a {
 
 /* Body Section */
 .body-section {
-  padding: 4rem 2rem;
+  padding: 4rem 0;
   max-width: 1200px;
   margin: 0 auto;
 }
@@ -349,7 +349,7 @@ a {
   }
   
   .body-section {
-    padding: 2rem 1rem;
+    padding: 2rem 0;
   }
   
   .footer-container {
