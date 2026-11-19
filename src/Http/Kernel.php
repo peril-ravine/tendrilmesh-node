@@ -1460,7 +1460,14 @@ final class Kernel
             || ! str_starts_with($path, '/api/')
             || str_starts_with($path, '/api/auth/')
             || str_starts_with($path, '/api/p2p/')
-            || str_starts_with($path, '/api/analytics/')) {
+            || str_starts_with($path, '/api/analytics/')
+            // Village avatar telemetry — presence/explored/gaps/prefs posts
+            // fire every few seconds per visitor; they are avatar state,
+            // not content, and already have the village-updated channel.
+            || str_starts_with($path, '/api/village/presence')
+            || str_starts_with($path, '/api/village/explored')
+            || str_starts_with($path, '/api/village/gaps')
+            || str_starts_with($path, '/api/village/prefs')) {
             return;
         }
 

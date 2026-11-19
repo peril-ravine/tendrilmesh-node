@@ -2994,3 +2994,70 @@ test('proxy admins do not auto-seat as mayor on peer (non-hub) nodes', function 
     $me = json_decode($resp->body, true);
     expect($me['member'] ?? null)->toBeNull();
 });
+
+test('presence say bubbles stick, rate-limit, and expire', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $user = villageRegister($kernel, 'Talker', 'talk@example.com');
+
+    // First say lands on the presence entry.
+    $post = villageCall($kernel, 'POST', '/api/village/presence',
+        '{"x":1,"z":2,"say":"hello village"}', $user['token']);
+    $entry = villageBody($post)['presence'];
+    expect($entry['say'])->toBe('hello village')
+        ->and($entry['say_ts'])->toBeInt();
+
+    // A later post without 'say' carries the bubble forward.
+    villageCall($kernel, 'POST', '/api/village/presence',
+        '{"x":1.5,"z":2}', $user['token']);
+    $get = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, null));
+    $mine = collect($get['presence'])->firstWhere('user_id', $user['user']['id']);
+    expect($mine['say'])->toBe('hello village');
+
+    // Inside the cooldown a new say is dropped but the old bubble stays.
+    $blocked = villageCall($kernel, 'POST', '/api/village/presence',
+        '{"x":1.5,"z":2,"say":"spam spam spam"}', $user['token']);
+    expect(villageBody($blocked)['presence']['say'])->toBe('hello village');
+
+    // Age the bubble past its TTL — the next plain post clears it.
+    $raw = json_decode($store->kvGet('village_presence'), true);
+    $slug = array_key_first($raw);
+    foreach ($raw[$slug] as $k => $e) {
+        if (($e['user_id'] ?? null) === $user['user']['id']) {
+            $raw[$slug][$k]['say_ts'] = time() - 20;
+        }
+    }
+    $store->kvSet('village_presence', json_encode($raw));
+    villageCall($kernel, 'POST', '/api/village/presence',
+        '{"x":2,"z":2}', $user['token']);
+    $get2 = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, null));
+    $mine2 = collect($get2['presence'])->firstWhere('user_id', $user['user']['id']);
+    expect($mine2['say'])->toBeNull();
+});
+
+test('presence partial posts carry coordinates and interior state', function () {
+    [$kernel] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $user = villageRegister($kernel, 'Homebody', 'home@example.com');
+
+    villageCall($kernel, 'POST', '/api/village/presence',
+        '{"x":3,"z":4,"ry":1.5,"space":"cottage-7","lot":"7"}', $user['token']);
+
+    // Say-only post: coords, space and lot must carry over untouched.
+    $post = villageCall($kernel, 'POST', '/api/village/presence',
+        '{"say":"still inside"}', $user['token']);
+    $entry = villageBody($post)['presence'];
+    expect($entry['x'])->toEqual(3.0)
+        ->and($entry['z'])->toEqual(4.0)
+        ->and($entry['ry'])->toEqual(1.5)
+        ->and($entry['space'])->toBe('cottage-7')
+        ->and($entry['lot'])->toBe('7')
+        ->and($entry['say'])->toBe('still inside');
+
+    // Explicit nulls clear the interior marker (stepping back outside).
+    $out = villageCall($kernel, 'POST', '/api/village/presence',
+        '{"x":3,"z":4,"space":null,"lot":null}', $user['token']);
+    $entry2 = villageBody($out)['presence'];
+    expect($entry2['space'])->toBeNull()
+        ->and($entry2['lot'])->toBeNull();
+});

@@ -60,6 +60,12 @@ final class VillageApi
     /** Presence entries older than this are pruned. */
     private const PRESENCE_TTL_SECONDS = 45;
 
+    private const SAY_TTL_SECONDS = 12;
+
+    private const SAY_MIN_INTERVAL_SECONDS = 2;
+
+    private const SAY_MAX_LENGTH = 140;
+
     private const VOUCH_STATUSES = ['pending', 'fulfilled', 'failed', 'breached', 'betrayed'];
 
     public function __construct(
@@ -2057,16 +2063,47 @@ final class VillageApi
         }
 
         $prefs = $this->readPrefs($key);
+        $presence = $this->readPresence($slug);
+        $previous = $presence[$key] ?? null;
+        $now = time();
+
+        // Speech bubbles ride presence: sticky for SAY_TTL_SECONDS so
+        // the 5s presence cadence doesn't flicker them, rate-limited
+        // per avatar, carried forward when a post omits 'say'.
+        $say = null;
+        $sayTs = null;
+        $rawSay = $input['say'] ?? null;
+        if (is_string($rawSay) && trim($rawSay) !== '') {
+            $lastSay = (int) (is_array($previous) ? ($previous['say_ts'] ?? 0) : 0);
+            if ($now - $lastSay >= self::SAY_MIN_INTERVAL_SECONDS) {
+                $say = mb_substr(trim($rawSay), 0, self::SAY_MAX_LENGTH);
+                $sayTs = $now;
+            } else {
+                $say = is_array($previous) ? ($previous['say'] ?? null) : null;
+                $sayTs = $lastSay > 0 ? $lastSay : null;
+            }
+        } elseif (is_array($previous)
+            && $now - (int) ($previous['say_ts'] ?? 0) < self::SAY_TTL_SECONDS) {
+            $say = $previous['say'] ?? null;
+            $sayTs = (int) $previous['say_ts'];
+        }
+
+        // Coordinates carry over when omitted — interiors (tavern chat,
+        // heartbeats) post say/status without teleporting the avatar.
+        $prev = static fn (string $k, float $d = 0.0): float => array_key_exists($k, $input)
+                ? (float) $input[$k]
+                : (float) (is_array($previous) ? ($previous[$k] ?? $d) : $d);
+
         $entry = [
             'key' => $key,
             'name' => $name,
             'user_id' => $actor['user_id'] ?? null,
             'appearance' => $prefs['appearance'] ?? null,
             'behaviour' => $prefs['behaviour'] ?? null,
-            'x' => (float) ($input['x'] ?? 0),
-            'y' => (float) ($input['y'] ?? 0),
-            'z' => (float) ($input['z'] ?? 0),
-            'ry' => (float) ($input['ry'] ?? 0),
+            'x' => $prev('x'),
+            'y' => $prev('y'),
+            'z' => $prev('z'),
+            'ry' => $prev('ry'),
             'theme' => is_string($input['theme'] ?? null) ? $input['theme'] : null,
             // Interior location — set on the final post before an
             // avatar steps inside a building (lot = house address).
@@ -2074,15 +2111,32 @@ final class VillageApi
                 ? mb_substr($input['space'], 0, 60) : null,
             'lot' => is_string($input['lot'] ?? null)
                 ? mb_substr($input['lot'], 0, 40) : null,
-            'ts' => time(),
+            'say' => $say,
+            'say_ts' => $sayTs,
+            'ts' => $now,
         ];
 
-        if ($this->atlasWaterAt((float) ($input['x'] ?? 0),
-            (float) ($input['z'] ?? 0), $slug)) {
+        // Partial updates (interior chat, heartbeats) omit display
+        // fields — carry them forward so a say-only post can't rename
+        // the avatar or teleport it out of its building. Clients clear
+        // a field by sending an explicit null.
+        if (is_array($previous)) {
+            if (trim((string) ($input['name'] ?? '')) === ''
+                && isset($previous['name'])) {
+                $entry['name'] = $previous['name'];
+            }
+            foreach (['space', 'lot', 'theme'] as $k) {
+                if (! array_key_exists($k, $input)) {
+                    $entry[$k] = $previous[$k] ?? null;
+                }
+            }
+        }
+
+        if ($this->atlasWaterAt((float) $entry['x'],
+            (float) $entry['z'], $slug)) {
             return $this->error('Avatars cannot be on water', 422);
         }
 
-        $presence = $this->readPresence($slug);
         $presence[$key] = $entry;
         $this->writePresence($slug, $presence);
 

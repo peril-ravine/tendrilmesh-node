@@ -1634,6 +1634,46 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
 .village-fp-page-link:hover {
   color: #fff;
 }
+/* Chat line — speech input along the bottom edge, hidden until T/Enter. */
+.village-fp-chat {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 7;
+  display: none;
+  gap: 6px;
+  align-items: center;
+  width: min(420px, 86%);
+}
+.village-fp-chat.open {
+  display: flex;
+}
+.village-fp-chat input {
+  flex: 1;
+  padding: 7px 11px;
+  font-size: 0.85em;
+  color: #f2ead8;
+  background: rgba(12, 16, 14, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  outline: none;
+}
+.village-fp-chat input::placeholder {
+  color: rgba(240, 230, 200, 0.45);
+}
+.village-fp-chat input:focus {
+  border-color: rgba(255, 215, 106, 0.55);
+}
+.village-chat-send {
+  padding: 7px 14px;
+  font-size: 0.82em;
+  color: #1a1408;
+  background: #ffd76a;
+  border: none;
+  border-radius: 999px;
+  cursor: pointer;
+}
 /* Satchel — character sheet, RPG inventory-panel look. */
 .village-fp-satchel {
   top: auto;
@@ -1660,6 +1700,14 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
   color: #e8dcc0;
   padding: 3px 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+.village-fp-satchel-link {
+  display: block;
+  color: #e8dcc0;
+  text-decoration: none;
+}
+.village-fp-satchel-link:hover {
+  color: #ffd76a;
 }
 .village-fp-satchel-vitals {
   margin-top: 8px;
