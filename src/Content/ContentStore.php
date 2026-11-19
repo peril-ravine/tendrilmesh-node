@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 27;
+    private const SCHEMA_VERSION = 28;
 
     public function __construct(
         string $dbPath,
@@ -438,6 +438,19 @@ final class ContentStore
                 email TEXT NOT NULL UNIQUE,
                 name TEXT,
                 source TEXT NOT NULL DEFAULT 'site',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS analytics_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                session_id TEXT,
+                page_slug TEXT,
+                referrer TEXT,
+                metadata TEXT,
+                ip TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
@@ -4188,6 +4201,56 @@ final class ContentStore
         $stmt = $this->db->query('SELECT * FROM newsletter_subscribers ORDER BY id DESC LIMIT '.max(1, min(1000, $limit)));
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Record a client analytics event (pageview/click/session). High-volume
+     * ingest — prunes rows older than 90 days on each write.
+     *
+     * @param  array<string, mixed>  $event
+     */
+    public function recordAnalyticsEvent(array $event, ?string $ip = null): void
+    {
+        $stmt = $this->db->prepare(
+            'INSERT INTO analytics_events (event_type, session_id, page_slug, referrer, metadata, ip)
+             VALUES (:event_type, :session_id, :page_slug, :referrer, :metadata, :ip)'
+        );
+        $stmt->execute([
+            'event_type' => (string) ($event['event_type'] ?? ''),
+            'session_id' => $event['session_id'] ?? null,
+            'page_slug' => $event['page_slug'] ?? null,
+            'referrer' => $event['referrer'] ?? null,
+            'metadata' => isset($event['metadata']) ? json_encode($event['metadata']) : null,
+            'ip' => $ip,
+        ]);
+
+        // Prune ~1% of writes — avoids a full scan on every high-volume insert.
+        if (random_int(1, 100) === 1) {
+            $this->db->exec("DELETE FROM analytics_events WHERE created_at < datetime('now', '-90 days')");
+        }
+    }
+
+    /**
+     * Event counts by type over the window — complements the request-log
+     * pageview summary with client-side session/click signals.
+     *
+     * @return array<string, int>
+     */
+    public function analyticsEventCounts(int $days = 7): array
+    {
+        $days = max(1, min($days, 365));
+        $stmt = $this->db->prepare(
+            "SELECT event_type, COUNT(*) AS n FROM analytics_events
+             WHERE created_at >= datetime('now', :since) GROUP BY event_type"
+        );
+        $stmt->execute(['since' => "-{$days} days"]);
+
+        $counts = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $counts[(string) $row['event_type']] = (int) $row['n'];
+        }
+
+        return $counts;
     }
 
     // ------------------------------------------------------------------

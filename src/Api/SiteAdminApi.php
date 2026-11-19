@@ -540,6 +540,30 @@ final class SiteAdminApi
         return $this->ok(['ok' => true, 'subscribed' => $added]);
     }
 
+    /**
+     * Public analytics ingest — mirrors Control's /analytics/event.
+     * Whitelisted event types only; fire-and-forget from the client.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function analyticsEvent(array $input, ?string $ip): array
+    {
+        $type = (string) ($input['event_type'] ?? '');
+        if (! in_array($type, ['pageview', 'click', 'session_start', 'session_end'], true)) {
+            return $this->error('Unknown event_type', 422);
+        }
+
+        $this->store->recordAnalyticsEvent([
+            'event_type' => $type,
+            'session_id' => isset($input['session_id']) ? substr((string) $input['session_id'], 0, 64) : null,
+            'page_slug' => isset($input['page_slug']) ? substr((string) $input['page_slug'], 0, 500) : null,
+            'referrer' => isset($input['referrer']) ? substr((string) $input['referrer'], 0, 500) : null,
+            'metadata' => is_array($input['metadata'] ?? null) ? $input['metadata'] : null,
+        ], $ip);
+
+        return $this->ok(['ok' => true]);
+    }
+
     /** @param array<string, mixed> $input */
     private function setMessageStatus(int $id, array $input): array
     {

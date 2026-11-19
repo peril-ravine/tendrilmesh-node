@@ -126,9 +126,9 @@ final class AuthService
             return $this->error('The provided credentials are incorrect.', 401);
         }
 
-        // Revoke previous tokens, like Sanctum's token rotation on login
-        $this->store->revokeUserTokens((int) $row['id']);
-
+        // Multiple sessions are allowed — login issues a fresh pair
+        // without revoking existing tokens (matches the Control fix;
+        // refresh-token rotation still invalidates the used token).
         $user = $this->store->findUser((int) $row['id']);
 
         return $this->tokenResponse($user);

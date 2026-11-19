@@ -460,6 +460,12 @@ final class Kernel
 
                 return Response::json($result['body'], $result['status']);
             }
+            if ($method === 'POST' && $path === '/api/analytics/event') {
+                $input = json_decode($rawBody, true);
+                $result = $this->siteAdmin->analyticsEvent(is_array($input) ? $input : [], $ip);
+
+                return Response::json($result['body'], $result['status']);
+            }
         }
 
         // Public community endpoints: fan registration + comments

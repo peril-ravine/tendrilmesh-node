@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Realtime\ReverbBroadcaster;
 
 /**
  * /api/social/* — the public social face of the village.
@@ -31,6 +33,8 @@ final class SocialApi
 
     public function __construct(
         private readonly ContentStore $store,
+        private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     /**
@@ -302,6 +306,8 @@ final class SocialApi
         }
         $this->store->createSocialFollow($userId, $otherId);
 
+        $this->broadcastUpdate('follow.changed', ['user_id' => $otherId]);
+
         return $this->ok(['status' => 'requested'], 201);
     }
 
@@ -470,6 +476,8 @@ final class SocialApi
             ];
         }
 
+        $this->broadcastUpdate('post.created', ['post_id' => $post['id'] ?? null]);
+
         return $this->ok(['post' => $post], 201);
     }
 
@@ -581,6 +589,7 @@ final class SocialApi
                     return $this->error('Not a member', 422);
                 }
                 $this->store->removeVillageMembership((int) $membership['id']);
+                $this->broadcastUpdate('community.left', ['community_id' => $vid]);
 
                 return $this->ok(['member' => false]);
             }
@@ -591,6 +600,7 @@ final class SocialApi
             // Topic communities have no petition/vouch ladder — joining is
             // direct, at denizen rank (full member for social purposes).
             $this->store->setMembershipRole((int) $membership['id'], 'denizen');
+            $this->broadcastUpdate('community.joined', ['community_id' => $vid]);
 
             return $this->ok(['member' => true, 'role' => 'denizen'], 201);
         }
@@ -808,6 +818,7 @@ final class SocialApi
             return $this->error('Not allowed', 403);
         }
         $this->store->deleteSocialPost($postId);
+        $this->broadcastUpdate('post.deleted', ['post_id' => $postId]);
 
         return $this->ok(['deleted' => true]);
     }
@@ -831,6 +842,7 @@ final class SocialApi
             return $this->error('body must be 1–2000 characters', 422);
         }
         $this->store->updateSocialPost($postId, $body);
+        $this->broadcastUpdate('post.updated', ['post_id' => $postId]);
 
         return $this->ok(['post' => $this->store->socialPostById($postId)]);
     }
@@ -895,6 +907,22 @@ final class SocialApi
         $slug = preg_replace('/[^a-z0-9]+/', '-', $slug) ?? '';
 
         return trim($slug, '-');
+    }
+
+    /**
+     * Ping the social-updates channel so open clients refresh feeds,
+     * member lists, and chat badges without waiting for their poll.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function broadcastUpdate(string $kind, array $data = []): void
+    {
+        if ($this->realtime === null) {
+            return;
+        }
+        $domain = (string) ($this->config?->defaultSite ?? 'social');
+        $this->realtime->broadcast('social.updated',
+            ["social-updates.{$domain}"], $data + ['kind' => $kind]);
     }
 
     private function ok(mixed $body, int $status = 200): array

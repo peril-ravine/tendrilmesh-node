@@ -42,7 +42,11 @@ final class ObservabilityApi
         }
 
         if ($method === 'GET' && $path === '/api/admin/analytics/summary') {
-            return ['status' => 200, 'body' => $this->store->analyticsSummary((int) ($query['days'] ?? 7))];
+            $days = (int) ($query['days'] ?? 7);
+            $summary = $this->store->analyticsSummary($days);
+            $summary['client_events'] = $this->store->analyticsEventCounts($days);
+
+            return ['status' => 200, 'body' => $summary];
         }
 
         if ($method === 'GET' && $path === '/api/admin/analytics/pages') {

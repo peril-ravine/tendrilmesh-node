@@ -40,6 +40,7 @@ final class SiteShell
         $title = self::e((string) ($seo['ogTitle'] ?? $site['title'] ?? $fallbackTitle));
         $description = self::e((string) ($seo['ogDescription'] ?? $site['description'] ?? ''));
         $host = self::e((string) (parse_url($schemeHost, PHP_URL_HOST) ?: $schemeHost));
+        $siteDomain = self::e((string) ($site['domain'] ?? $host));
         $apiUrl = self::e($schemeHost.'/api');
 
         $ogTitle = self::e((string) ($seo['ogTitle'] ?? $title));
@@ -119,6 +120,7 @@ final class SiteShell
             <meta name="api-url" content="{$apiUrl}">
             <meta name="ws-url" content="{$wsUrl}">
             <meta name="domain" content="{$host}">
+            <meta name="site-domain" content="{$siteDomain}">
             {$fontLinks}
             {$stylesheets}
             {$customCss}

@@ -290,14 +290,15 @@ test('auth register login me refresh logout flow', function () {
     $me = json_decode($kernel->handle('GET', '/api/auth/me', '', 'test.dev', [], null, $access)->body, true);
     expect($me['email'])->toBe('ada@test.dev')->and($me['role'])->toBe('admin');
 
-    // Login again (rotates tokens — the register-issued pair is revoked)
+    // Login again — multiple sessions are allowed (matches Control);
+    // the register-issued pair stays valid alongside the new one.
     $login = json_decode($kernel->handle('POST', '/api/auth/login',
         '{"email":"ada@test.dev","password":"password123"}', 'test.dev')->body, true);
     expect($login['user']['name'])->toBe('Ada');
 
-    // The register-issued refresh token is dead after re-login
+    // The register-issued refresh token still works — a separate session.
     $staleRefresh = $kernel->handle('POST', '/api/auth/refresh', '', 'test.dev', [], null, $refresh);
-    expect($staleRefresh->status)->toBe(401);
+    expect($staleRefresh->status)->toBe(200);
 
     // Refresh rotates the login-issued pair
     $loginRefresh = 'Bearer '.$login['refresh_token'];

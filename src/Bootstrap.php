@@ -187,7 +187,7 @@ final class Bootstrap
         $this->commerce = new CommerceApi($this->content);
         $this->booking = new BookingApi($this->content, $this->sites);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control);
-        $this->social = new SocialApi($this->content);
+        $this->social = new SocialApi($this->content, $realtime, $this->config);
         $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);
         $this->webhooks = new WebhooksApi($this->content);
         $this->workflows = new WorkflowsApi($this->content, $realtime, $this->webhooks);

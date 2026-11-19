@@ -413,3 +413,31 @@ test('section list supports types filter, preview and flat html writes', functio
     expect($b1['content']['html'])->toBe('<p>Replaced</p>')
         ->and($b1['config']['x'])->toBe(1);
 });
+
+test('analytics events ingest publicly and surface in admin summary', function () {
+    [$kernel] = adminKernel();
+    $admin = siteAdminToken($kernel);
+
+    // Unknown event type rejected
+    $bad = call($kernel, 'POST', '/api/analytics/event',
+        '{"event_type":"bogus"}', 'admin.dev', null);
+    expect($bad->status)->toBe(422);
+
+    // Valid pageview + session events
+    $pv = call($kernel, 'POST', '/api/analytics/event',
+        '{"event_type":"pageview","session_id":"s1","page_slug":"/about","referrer":"https://x.dev"}',
+        'admin.dev', null);
+    expect($pv->status)->toBe(200);
+    expect(call($kernel, 'POST', '/api/analytics/event',
+        '{"event_type":"session_start","session_id":"s1"}', 'admin.dev', null)->status)->toBe(200);
+    expect(call($kernel, 'POST', '/api/analytics/event',
+        '{"event_type":"click","session_id":"s1","page_slug":"/about","metadata":{"sel":".btn"}}',
+        'admin.dev', null)->status)->toBe(200);
+
+    // Admin summary includes client event counts
+    $summary = json_decode(call($kernel, 'GET', '/api/admin/analytics/summary', null, 'admin.dev', $admin,
+        ['days' => 7])->body, true);
+    expect($summary['client_events']['pageview'])->toBe(1)
+        ->and($summary['client_events']['session_start'])->toBe(1)
+        ->and($summary['client_events']['click'])->toBe(1);
+});
