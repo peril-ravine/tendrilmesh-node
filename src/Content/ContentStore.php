@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 28;
+    private const SCHEMA_VERSION = 29;
 
     public function __construct(
         string $dbPath,
@@ -1677,6 +1677,9 @@ final class ContentStore
                 owner_id INTEGER,
                 featured_image TEXT,
                 status TEXT NOT NULL DEFAULT 'published',
+                publish_at TEXT,
+                presentation TEXT NOT NULL DEFAULT 'page',
+                theme TEXT,
                 position INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -1689,6 +1692,10 @@ final class ContentStore
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 series_id INTEGER NOT NULL,
                 title TEXT NOT NULL,
+                description TEXT,
+                publish_at TEXT,
+                theme TEXT,
+                layout TEXT,
                 position INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -1709,6 +1716,32 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_items_series ON series_items (series_id, position)');
+
+        // Series staged release + presentation (added after initial
+        // rollout — idempotent ALTERs for existing databases).
+        foreach ([
+            'series' => [
+                'publish_at' => 'TEXT',
+                'presentation' => "TEXT NOT NULL DEFAULT 'page'",
+                'theme' => 'TEXT',
+            ],
+            'series_sections' => [
+                'description' => 'TEXT',
+                'publish_at' => 'TEXT',
+                'theme' => 'TEXT',
+                'layout' => 'TEXT',
+            ],
+        ] as $table => $cols) {
+            $existing = array_column(
+                $this->db->query("PRAGMA table_info({$table})")->fetchAll(PDO::FETCH_ASSOC),
+                'name'
+            );
+            foreach ($cols as $col => $type) {
+                if (! in_array($col, $existing, true)) {
+                    $this->db->exec("ALTER TABLE {$table} ADD COLUMN {$col} {$type}");
+                }
+            }
+        }
 
         // Venues: first-class lookup domain ported from PerilRavine.
         // Events remain content_items; their payload may carry
@@ -5476,6 +5509,9 @@ final class ContentStore
         $params = [];
         if ($publishedOnly) {
             $where[] = "status = 'published'";
+            // Staged release — publish_at NULL rides immediately;
+            // future stamps stay hidden until their moment.
+            $where[] = "(publish_at IS NULL OR publish_at <= datetime('now'))";
         } elseif (! empty($query['status'])) {
             $where[] = 'status = :status';
             $params['status'] = $query['status'];
@@ -5533,8 +5569,8 @@ final class ContentStore
         }
 
         $this->db->prepare(
-            'INSERT INTO series (slug, title, kind, description, owner_id, featured_image, status, position)
-             VALUES (:slug, :title, :kind, :description, :owner_id, :featured_image, :status, :position)'
+            'INSERT INTO series (slug, title, kind, description, owner_id, featured_image, status, publish_at, presentation, theme, position)
+             VALUES (:slug, :title, :kind, :description, :owner_id, :featured_image, :status, :publish_at, :presentation, :theme, :position)'
         )->execute([
             'slug' => $slug,
             'title' => $title,
@@ -5543,6 +5579,9 @@ final class ContentStore
             'owner_id' => $input['owner_id'] ?? null,
             'featured_image' => $input['featured_image'] ?? null,
             'status' => (string) ($input['status'] ?? 'published'),
+            'publish_at' => $input['publish_at'] ?? null,
+            'presentation' => (string) ($input['presentation'] ?? 'page'),
+            'theme' => $input['theme'] ?? null,
             'position' => (int) ($input['position'] ?? 0),
         ]);
 
@@ -5554,7 +5593,7 @@ final class ContentStore
     {
         $fields = [];
         $params = ['id' => $id];
-        foreach (['title', 'kind', 'description', 'owner_id', 'featured_image', 'status', 'position', 'slug'] as $col) {
+        foreach (['title', 'kind', 'description', 'owner_id', 'featured_image', 'status', 'publish_at', 'presentation', 'theme', 'position', 'slug'] as $col) {
             if (array_key_exists($col, $input)) {
                 $fields[] = "{$col} = :{$col}";
                 $params[$col] = $input[$col];
@@ -5594,10 +5633,15 @@ final class ContentStore
     {
         $title = trim((string) ($input['title'] ?? ''));
         $this->db->prepare(
-            'INSERT INTO series_sections (series_id, title, position) VALUES (:series_id, :title, :position)'
+            'INSERT INTO series_sections (series_id, title, description, publish_at, theme, layout, position)
+             VALUES (:series_id, :title, :description, :publish_at, :theme, :layout, :position)'
         )->execute([
             'series_id' => $seriesId,
             'title' => $title,
+            'description' => $input['description'] ?? null,
+            'publish_at' => $input['publish_at'] ?? null,
+            'theme' => $input['theme'] ?? null,
+            'layout' => $input['layout'] ?? null,
             'position' => (int) ($input['position'] ?? 0),
         ]);
         $id = (int) $this->db->lastInsertId();
@@ -5612,7 +5656,7 @@ final class ContentStore
     {
         $fields = [];
         $params = ['id' => $id];
-        foreach (['title', 'position'] as $col) {
+        foreach (['title', 'description', 'publish_at', 'theme', 'layout', 'position'] as $col) {
             if (array_key_exists($col, $input)) {
                 $fields[] = "{$col} = :{$col}";
                 $params[$col] = $input[$col];
@@ -5648,6 +5692,7 @@ final class ContentStore
             "SELECT s.id, s.slug, s.title, s.kind, si.position AS item_position
              FROM series_items si JOIN series s ON s.id = si.series_id
              WHERE si.collection = :collection AND si.slug = :slug AND s.status = 'published'
+               AND (s.publish_at IS NULL OR s.publish_at <= datetime('now'))
              ORDER BY s.position ASC, s.title ASC"
         );
         $stmt->execute(['collection' => $collection, 'slug' => $slug]);
@@ -5662,6 +5707,15 @@ final class ContentStore
         $stmt->execute(['id' => $seriesId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function seriesItem(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM series_items WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
     }
 
     /**

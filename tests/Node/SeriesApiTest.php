@@ -99,3 +99,61 @@ test('series visibility and admin gates', function () {
     $fanToken = 'Bearer '.json_decode($fanLogin->body, true)['token'];
     expect(seriesCall($kernel, 'GET', '/api/admin/series', null, $fanToken)->status)->toBe(403);
 });
+
+test('series staged release hides future sections and items', function () {
+    [$kernel, $store] = seriesKernel();
+    $token = seriesAdmin($kernel);
+
+    $store->upsert('gallery', ['title' => 'Now', 'slug' => 'now-1', 'status' => 'published']);
+    $store->upsert('gallery', ['title' => 'Later', 'slug' => 'later-1', 'status' => 'published']);
+
+    // Series itself scheduled for the future → fully hidden
+    $future = seriesCall($kernel, 'POST', '/api/admin/series',
+        '{"title":"Future Series","publish_at":"2999-01-01"}', $token);
+    expect(json_decode($future->body, true)['series']['publish_at'])->toBe('2999-01-01 00:00:00');
+    $futureSlug = json_decode($future->body, true)['series']['slug'];
+    expect(seriesCall($kernel, 'GET', "/api/series/{$futureSlug}", null, null)->status)->toBe(404);
+    expect(json_decode(seriesCall($kernel, 'GET', '/api/series', null, null)->body, true)['total'])->toBe(0);
+
+    // Live series with one released section + one future section
+    $create = seriesCall($kernel, 'POST', '/api/admin/series',
+        '{"title":"Staged","kind":"general"}', $token);
+    $sid = json_decode($create->body, true)['series']['id'];
+    $slug = json_decode($create->body, true)['series']['slug'];
+
+    $open = seriesCall($kernel, 'POST', "/api/admin/series/{$sid}/sections",
+        '{"title":"Open Era"}', $token);
+    $openId = json_decode($open->body, true)['section']['id'];
+    $locked = seriesCall($kernel, 'POST', "/api/admin/series/{$sid}/sections",
+        '{"title":"Locked Era","publish_at":"2999-06-01","description":"Teaser","theme":"noir","layout":"grid"}', $token);
+    $lockedBody = json_decode($locked->body, true)['section'];
+    expect($lockedBody['publish_at'])->toBe('2999-06-01 00:00:00')
+        ->and($lockedBody['description'])->toBe('Teaser')
+        ->and($lockedBody['theme'])->toBe('noir');
+    $lockedId = $lockedBody['id'];
+
+    // Unsectioned item + item in each section
+    seriesCall($kernel, 'POST', "/api/admin/series/{$sid}/items",
+        '{"collection":"gallery","slug":"now-1"}', $token);
+    seriesCall($kernel, 'POST', "/api/admin/series/{$sid}/items",
+        json_encode(['collection' => 'gallery', 'slug' => 'later-1', 'section_id' => $lockedId]), $token);
+
+    $detail = seriesCall($kernel, 'GET', "/api/series/{$slug}", null, null);
+    $body = json_decode($detail->body, true);
+    expect($body['sections'])->toHaveCount(1)
+        ->and($body['sections'][0]['id'])->toBe($openId)
+        ->and($body['items'])->toHaveCount(1)
+        ->and($body['items'][0]['slug'])->toBe('now-1');
+
+    // Section publish_at in the past → visible
+    seriesCall($kernel, 'PUT', "/api/admin/series-sections/{$lockedId}",
+        '{"publish_at":"2000-01-01"}', $token);
+    $detail2 = seriesCall($kernel, 'GET', "/api/series/{$slug}", null, null);
+    $body2 = json_decode($detail2->body, true);
+    expect($body2['sections'])->toHaveCount(2)
+        ->and($body2['items'])->toHaveCount(2);
+
+    // Admin list still shows the future series (publishedOnly=false)
+    $adminList = seriesCall($kernel, 'GET', '/api/admin/series', null, $token);
+    expect(json_decode($adminList->body, true)['total'])->toBe(2);
+});
