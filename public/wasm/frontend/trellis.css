@@ -1537,6 +1537,24 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
   pointer-events: none;
   white-space: nowrap;
 }
+
+/* Place chip — building name + lot address inside interiors. */
+.village-fp-place {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(0,0,0,0.55);
+  color: #f5eeda;
+  font-size: 0.82em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(200, 168, 106, 0.35);
+  pointer-events: none;
+  white-space: nowrap;
+}
 .village-fp-gaps {
   position: absolute;
   top: 10px;
