@@ -5,22 +5,22 @@
    the light theme. Phosphor-styled surfaces (log viewers, cockpit card
    shells, dropdown drawers) keep their own hardcoded dark colors. */
 :root {
-  --primary: #0066cc;
-  --secondary: #3d4450;
-  --background: #f4f5f7;
-  --surface: #ffffff;
-  --surface-alt: #eceef1;
-  --text: #1f2430;
-  --text-light: #5b6472;
-  --text-muted: #6b7280;
-  --border: #d8dce2;
-  --accent: #1e8e4e;
-  --accent-soft: rgba(30, 142, 78, 0.12);
-  --success: #28a745;
-  --warning: #b07d00;
-  --danger: #dc3545;
-  --danger-text: #c0392b;
-  --warn-text: #9a6a00;
+  --primary: #4a5d75;
+  --secondary: #4a463f;
+  --background: #e4e1da;
+  --surface: #f4f2ed;
+  --surface-alt: #d8d4cb;
+  --text: #2b2924;
+  --text-light: #5f5b51;
+  --text-muted: #77746a;
+  --border: #c9c4b8;
+  --accent: #3f7d4e;
+  --accent-soft: rgba(63, 125, 78, 0.14);
+  --success: #3f8f5f;
+  --warning: #9a7200;
+  --danger: #b3452f;
+  --danger-text: #a03a26;
+  --warn-text: #7d5c00;
   /* Aliases — trellis.css + widget templates reference --bg/--bg-secondary;
      bind them to the chrome vars so they follow the theme. */
   --bg: var(--background);
