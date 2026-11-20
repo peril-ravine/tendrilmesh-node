@@ -235,9 +235,12 @@ final class ControlClient
     /**
      * Fetch a peer node's village presence list (its home village).
      *
-     * @return array<int, array<string, mixed>>
+     * Returns null when the peer could not be reached, so callers can
+     * distinguish "offline" from "online but empty".
+     *
+     * @return array<int, array<string, mixed>>|null
      */
-    public function fetchRemoteVillagePresence(string $baseUrl): array
+    public function fetchRemoteVillagePresence(string $baseUrl): ?array
     {
         try {
             // federated=0 — peers return only their LOCAL presence, so
@@ -254,7 +257,7 @@ final class ControlClient
                 'error' => $e->getMessage(),
             ]);
 
-            return [];
+            return null;
         }
     }
 

@@ -2254,8 +2254,22 @@ final class VillageApi
             if (rtrim($address, '/') === $self || ($peerPort !== 0 && $peerPort === $selfPort)) {
                 continue;
             }
+            // Circuit breaker: a peer that just timed out is skipped for
+            // a minute so one dead node can't stall every presence/atlas
+            // request for the full per-peer timeout on each cold cache.
+            $downKey = 'village_peer_down:'.sha1($address);
+            $downRaw = $this->store->kvGet($downKey);
+            if (is_string($downRaw) && time() - (int) $downRaw < 60) {
+                continue;
+            }
             $origin = (string) ($peer['name'] ?? $peer['domain'] ?? $peer['display_name'] ?? parse_url($address, PHP_URL_HOST) ?? 'peer');
-            foreach ($this->control->fetchRemoteVillagePresence($address) as $e) {
+            $remote = $this->control->fetchRemoteVillagePresence($address);
+            if ($remote === null) {
+                $this->store->kvSet($downKey, (string) time());
+
+                continue;
+            }
+            foreach ($remote as $e) {
                 if (! is_array($e)) {
                     continue;
                 }
