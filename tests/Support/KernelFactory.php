@@ -25,6 +25,7 @@ use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ProjectsApi;
 use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
@@ -136,6 +137,7 @@ final class KernelFactory
             new ManifestsApi($store),
             new QuotesApi($store),
             new TelemetryApi($store, $webhooks),
+            new ProjectsApi($store),
         );
 
         return [$kernel, $store, $sites, $config];

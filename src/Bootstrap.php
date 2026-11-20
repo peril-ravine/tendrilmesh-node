@@ -26,6 +26,7 @@ use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ProjectsApi;
 use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
@@ -94,6 +95,8 @@ final class Bootstrap
     public CommunityApi $community;
 
     public SeriesApi $series;
+
+    public ProjectsApi $projects;
 
     public EventsApi $events;
 
@@ -179,6 +182,7 @@ final class Bootstrap
         $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config);
         $this->community = new CommunityApi($this->content);
         $this->series = new SeriesApi($this->content);
+        $this->projects = new ProjectsApi($this->content);
         $this->events = new EventsApi($this->content);
         $this->music = new MusicApi($this->content);
         $this->timeline = new TimelineApi($this->content);
@@ -252,6 +256,7 @@ final class Bootstrap
             $this->manifests,
             $this->quotes,
             $this->telemetry,
+            $this->projects,
         );
     }
 }

@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 29;
+    private const SCHEMA_VERSION = 30;
 
     public function __construct(
         string $dbPath,
@@ -1746,6 +1746,20 @@ final class ContentStore
         // Venues: first-class lookup domain ported from PerilRavine.
         // Events remain content_items; their payload may carry
         // `venue_slug` which the events API resolves to a venue row.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS project_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_slug TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                collection TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(project_slug, outcome, collection, slug)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_project_links_project ON project_links (project_slug, outcome, position)');
+
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS venues (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4874,6 +4888,122 @@ final class ContentStore
         );
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function songProjectsForProject(string $projectSlug): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM song_projects WHERE project_slug = :slug ORDER BY sort_order ASC, id ASC'
+        );
+        $stmt->execute(['slug' => $projectSlug]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    // ------------------------------------------------------------------
+    // Project workspace: outcome links + project-scoped content items
+    // ------------------------------------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function projectLinks(string $projectSlug, ?string $outcome = null): array
+    {
+        if ($outcome !== null && $outcome !== '') {
+            $stmt = $this->db->prepare(
+                'SELECT * FROM project_links WHERE project_slug = :slug AND outcome = :outcome ORDER BY position ASC, id ASC'
+            );
+            $stmt->execute(['slug' => $projectSlug, 'outcome' => $outcome]);
+        } else {
+            $stmt = $this->db->prepare(
+                'SELECT * FROM project_links WHERE project_slug = :slug ORDER BY outcome ASC, position ASC, id ASC'
+            );
+            $stmt->execute(['slug' => $projectSlug]);
+        }
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<string, mixed>|null */
+    public function projectLink(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM project_links WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Link a content item to a project outcome. Re-linking the same
+     * (project, outcome, collection, slug) updates its position.
+     *
+     * @return int link id
+     */
+    public function linkProjectItem(string $projectSlug, string $outcome, string $collection, string $slug, int $position = 0): int
+    {
+        $this->db->prepare(
+            'INSERT INTO project_links (project_slug, outcome, collection, slug, position)
+             VALUES (:project, :outcome, :collection, :slug, :position)
+             ON CONFLICT(project_slug, outcome, collection, slug)
+             DO UPDATE SET position = excluded.position'
+        )->execute([
+            'project' => $projectSlug,
+            'outcome' => $outcome,
+            'collection' => $collection,
+            'slug' => $slug,
+            'position' => $position,
+        ]);
+
+        $stmt = $this->db->prepare(
+            'SELECT id FROM project_links WHERE project_slug = :p AND outcome = :o AND collection = :c AND slug = :s'
+        );
+        $stmt->execute(['p' => $projectSlug, 'o' => $outcome, 'c' => $collection, 's' => $slug]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    public function unlinkProjectLink(int $id): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM project_links WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function updateProjectLink(int $id, array $input): bool
+    {
+        $fields = [];
+        $params = ['id' => $id];
+        foreach (['outcome', 'position'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[] = "{$col} = :{$col}";
+                $params[$col] = $input[$col];
+            }
+        }
+        if ($fields === []) {
+            return true;
+        }
+        $stmt = $this->db->prepare('UPDATE project_links SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt->execute($params);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Content items tagged with `project_slug` in their payload —
+     * the project blog/gallery association mechanism.
+     *
+     * @return array<int, stdClass>
+     */
+    public function itemsForProject(string $collection, string $projectSlug, bool $publishedOnly = false): array
+    {
+        $rows = $publishedOnly ? $this->published($collection) : $this->all($collection);
+
+        return array_values(array_filter(
+            $rows,
+            fn (stdClass $item) => (string) ($item->project_slug ?? '') === $projectSlug
+        ));
     }
 
     // ------------------------------------------------------------------

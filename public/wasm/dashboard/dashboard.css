@@ -25,6 +25,9 @@
      bind them to the chrome vars so they follow the theme. */
   --bg: var(--background);
   --bg-secondary: var(--surface-alt);
+  /* Muted grey header band — sits quieter than surfaces so accent
+     buttons don't clash with it. */
+  --header-bg: #cfccc4;
 }
 
 /* Original dark palette — opt-in via the theme toggle. */
@@ -42,6 +45,7 @@
   --warning: #ffc107;
   --danger-text: var(--danger-text);
   --warn-text: var(--warn-text);
+  --header-bg: #23272e;
 }
 
 * {
@@ -61,7 +65,7 @@ body {
    the public chrome as admin chrome so it matches the neutral dashboard
    palette instead of the public site's light/dark mix. */
 .header-section {
-  background: var(--surface);
+  background: var(--header-bg, var(--surface));
   border-bottom-color: var(--border);
 }
 
@@ -388,7 +392,7 @@ body {
 
 /* Dashboard Header */
 .dashboard-header {
-  background: var(--surface);
+  background: var(--header-bg, var(--surface));
   padding: 1.5rem 2rem;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
   display: flex;
@@ -2611,4 +2615,89 @@ body.layout-mobile .cockpit-dropdown-drawer {
   background: var(--accent-soft, rgba(74, 246, 38, 0.2));
   color: var(--accent, #4AF626);
   border-color: var(--accent, rgba(74, 246, 38, 0.6));
+}
+
+/* ---- OPA workspace records, tabs, pickers (series + projects admin) ---- */
+.opa-header-actions { display: flex; gap: 8px; align-items: center; }
+.opa-muted { color: var(--text-muted, #9aa0a6); font-size: 0.85rem; }
+
+.opa-tabs {
+  display: flex; gap: 4px; flex-wrap: wrap;
+  border-bottom: 1px solid var(--border, #2a2d33);
+  margin-bottom: 16px;
+}
+.opa-tab {
+  padding: 8px 14px; border: 0; background: none; cursor: pointer;
+  color: var(--text-light, #9aa3ad); font-size: 0.85rem; font-weight: 600;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.opa-tab:hover { color: var(--text, #e8eaed); }
+.opa-tab--active { color: var(--primary, #4a5d75); border-bottom-color: var(--primary, #4a5d75); }
+[data-dashboard-theme="dark"] .opa-tab--active { color: var(--accent, #39ff14); border-bottom-color: var(--accent, #39ff14); }
+
+.opa-card-head {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 10px; margin-bottom: 12px; flex-wrap: wrap;
+}
+.opa-card-title { font-size: 0.95rem; margin: 0; }
+
+.opa-record-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.opa-record {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 12px; padding: 10px 12px;
+  border: 1px solid var(--border, #2a2d33); border-radius: 8px;
+  background: var(--surface-alt, #1b1f24);
+}
+.opa-record--compact { padding: 8px 10px; }
+.opa-record-body { min-width: 0; flex: 1; }
+.opa-record-title { font-size: 0.88rem; font-weight: 600; color: var(--text, #e8eaed); }
+.opa-record-meta { font-size: 0.75rem; color: var(--text-muted, #9aa0a6); margin-top: 2px; }
+.opa-record-desc { font-size: 0.78rem; color: var(--text-light, #9aa3ad); margin-top: 4px; }
+.opa-record-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
+
+.opa-item-add { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+.opa-input-sm { padding: 6px 10px; font-size: 0.82rem; max-width: 260px; }
+
+.opa-section-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+
+.opa-gallery-grid {
+  display: grid; gap: 12px; margin-top: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+}
+.opa-gallery-item {
+  border: 1px solid var(--border, #2a2d33); border-radius: 8px;
+  overflow: hidden; display: flex; flex-direction: column;
+}
+.opa-gallery-thumb {
+  width: 100%; aspect-ratio: 4/3; object-fit: cover; display: block;
+  background: var(--bg-secondary, #1b1f24);
+}
+.opa-gallery-thumb--empty {
+  display: flex; align-items: center; justify-content: center; font-size: 1.6rem;
+}
+.opa-gallery-caption {
+  padding: 6px 8px; font-size: 0.75rem; color: var(--text, #e8eaed);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.opa-gallery-item .opa-btn { margin: 0 8px 8px; }
+
+.opa-outcome-grid {
+  display: grid; gap: 10px; margin-top: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+.opa-outcome-card {
+  display: flex; align-items: center; gap: 8px;
+  padding: 12px; border: 1px solid var(--border, #2a2d33); border-radius: 8px;
+  cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease;
+}
+.opa-outcome-card:hover { border-color: var(--primary, #4a5d75); }
+.opa-outcome-card--on {
+  border-color: var(--accent, #3f7d4e);
+  background: var(--accent-soft, rgba(63,125,78,0.14));
+}
+.opa-outcome-label { font-size: 0.85rem; font-weight: 600; }
+
+.opa-proj-image {
+  max-width: 320px; border-radius: 8px; margin-top: 10px; display: block;
+  border: 1px solid var(--border, #2a2d33);
 }

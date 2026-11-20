@@ -23,6 +23,7 @@ use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\ProjectsApi;
 use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
@@ -103,6 +104,7 @@ final class Kernel
         private readonly ?ManifestsApi $manifests = null,
         private readonly ?QuotesApi $quotes = null,
         private readonly ?TelemetryApi $telemetry = null,
+        private readonly ?ProjectsApi $projects = null,
     ) {}
 
     /**
@@ -1038,6 +1040,24 @@ final class Kernel
             }
         }
 
+        // Projects workspace admin API:
+        // /api/admin/projects/{slug}/{workspace,items,links} + /api/admin/project-links/{id}
+        if ($this->projects !== null
+            && (str_starts_with($path, '/api/admin/projects')
+                || str_starts_with($path, '/api/admin/project-links'))) {
+            $actor = $this->resolveActor($authorization, $proxyActor);
+            if ($actor === null) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $result = $this->projects->admin(
+                $method, $path, $query, is_array($input) ? $input : [], $actor
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
         // Venues admin API: /api/admin/venues
         if ($this->events !== null && str_starts_with($path, '/api/admin/venues')) {
             $actor = $this->resolveActor($authorization, $proxyActor);
@@ -1354,6 +1374,49 @@ final class Kernel
             : null;
     }
 
+    /**
+     * Project privacy propagation: content items tagged `project_slug`
+     * are hidden publicly when their project is private
+     * (`is_public: false`) or when the item itself opts out
+     * (`is_public: false`). Admin `?all=1` reads bypass this.
+     *
+     * @param  array<int, \stdClass>  $items
+     * @return array<int, \stdClass>
+     */
+    private function filterProjectPrivate(array $items): array
+    {
+        return array_values(array_filter($items, fn ($item) => $this->itemPubliclyVisible($item)));
+    }
+
+    /** @var array<string, bool> project privacy lookup cache */
+    private array $projectPrivacyCache = [];
+
+    private function itemPubliclyVisible(\stdClass $item): bool
+    {
+        $projectSlug = (string) ($item->project_slug ?? '');
+        if ($projectSlug === '') {
+            return true;
+        }
+        if (array_key_exists('is_public', get_object_vars($item))
+            && ! filter_var($item->is_public, FILTER_VALIDATE_BOOLEAN)) {
+            return false;
+        }
+
+        return $this->projectIsPublic($projectSlug);
+    }
+
+    private function projectIsPublic(string $slug): bool
+    {
+        if (! array_key_exists($slug, $this->projectPrivacyCache)) {
+            $project = $this->contentStore?->find('projects', $slug);
+            $this->projectPrivacyCache[$slug] = $project === null
+                ? true // orphaned link — don't hide content for a missing project
+                : filter_var($project->is_public ?? true, FILTER_VALIDATE_BOOLEAN);
+        }
+
+        return $this->projectPrivacyCache[$slug];
+    }
+
     private function contentResponse(
         string $method,
         string $collection,
@@ -1373,7 +1436,7 @@ final class Kernel
             if ($slug !== null) {
                 $item = $store->find($collection, $slug);
 
-                return $item === null
+                return $item === null || ! $this->itemPubliclyVisible($item)
                     ? Response::json(['error' => 'Not found'], 404)
                     : Response::json($item);
             }
@@ -1390,7 +1453,9 @@ final class Kernel
                 }
             }
 
-            return Response::json(['items' => $store->published($collection)]);
+            $items = $store->published($collection);
+
+            return Response::json(['items' => $this->filterProjectPrivate($items)]);
         }
 
         // Writes require auth
