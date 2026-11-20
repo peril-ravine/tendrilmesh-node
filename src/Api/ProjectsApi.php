@@ -130,9 +130,9 @@ final class ProjectsApi
             return $link;
         }, $this->store->songProjectsForProject($slug));
 
-        // Outcome links resolved to content payloads.
+        // Outcome links resolved to content/series payloads.
         $links = array_map(function (array $link) {
-            $item = $this->store->find((string) $link['collection'], (string) $link['slug']);
+            $item = $this->resolveLinkItem((string) $link['collection'], (string) $link['slug']);
             $link['item'] = $item === null ? null : json_decode(json_encode($item), true);
 
             return $link;
@@ -234,8 +234,8 @@ final class ProjectsApi
         if ($outcome === '' || $collection === '' || $slug === '') {
             return $this->error('outcome, collection and slug are required', 422);
         }
-        if ($this->store->find($collection, $slug) === null) {
-            return $this->error("Content item {$collection}/{$slug} not found", 404);
+        if ($this->resolveLinkItem($collection, $slug) === null) {
+            return $this->error("Linked item {$collection}/{$slug} not found", 404);
         }
         $id = $this->store->linkProjectItem(
             $projectSlug, $outcome, $collection, $slug,
@@ -263,6 +263,19 @@ final class ProjectsApi
         }
 
         return $this->ok(['ok' => true]);
+    }
+
+    /**
+     * Resolve a project_links target. 'series' is a pseudo-collection —
+     * series live in their own table, not content_items.
+     */
+    private function resolveLinkItem(string $collection, string $slug): mixed
+    {
+        if ($collection === 'series') {
+            return $this->store->findSeriesBySlug($slug);
+        }
+
+        return $this->store->find($collection, $slug);
     }
 
     private function boolish(mixed $value): bool

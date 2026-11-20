@@ -133,6 +133,27 @@ test('private project hides linked content publicly', function () {
     expect(count(json_decode($all->body, true)['items']))->toBe(4);
 });
 
+test('series can be linked as a project outcome', function () {
+    [$kernel, $store] = projectsKernel();
+    $token = projectsAdmin($kernel);
+    $store->upsert('projects', ['title' => 'Docu', 'slug' => 'docu-proj']);
+    $store->createSeries(['title' => 'Pond Progress', 'slug' => 'pond-progress']);
+
+    $link = projectsCall($kernel, 'POST', '/api/admin/projects/docu-proj/links',
+        '{"outcome":"series","collection":"series","slug":"pond-progress"}', $token);
+    expect($link->status)->toBe(201);
+
+    $ws = projectsCall($kernel, 'GET', '/api/admin/projects/docu-proj/workspace', null, $token);
+    $body = json_decode($ws->body, true);
+    expect($body['links'])->toHaveCount(1)
+        ->and($body['links'][0]['collection'])->toBe('series')
+        ->and($body['links'][0]['item']['title'])->toBe('Pond Progress');
+
+    $bad = projectsCall($kernel, 'POST', '/api/admin/projects/docu-proj/links',
+        '{"outcome":"series","collection":"series","slug":"missing"}', $token);
+    expect($bad->status)->toBe(404);
+});
+
 test('project admin gates', function () {
     [$kernel, $store] = projectsKernel();
     projectsAdmin($kernel); // first registrant becomes admin
