@@ -209,7 +209,7 @@ final class CommunityApi
                 $method === 'GET' && $path === '/api/admin/fans' => $this->ok($this->withDateLabels($this->store->fansPage($query), 'join_date', 'joined_label')),
                 $method === 'PUT' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1 => $this->updateFan((int) $m[1], $input),
                 $method === 'DELETE' && preg_match('#^/api/admin/fans/(\d+)$#', $path, $m) === 1 => $this->deleteFan((int) $m[1]),
-                $method === 'GET' && $path === '/api/admin/comments' => $this->ok($this->withDateLabels($this->store->commentsPage($query), 'created_at', 'date_label')),
+                $method === 'GET' && $path === '/api/admin/comments' => $this->ok($this->commentsAdminPage($query)),
                 $method === 'PUT' && preg_match('#^/api/admin/comments/(\d+)/status$#', $path, $m) === 1 => $this->setCommentStatus((int) $m[1], $input),
                 $method === 'DELETE' && preg_match('#^/api/admin/comments/(\d+)$#', $path, $m) === 1 => $this->deleteComment((int) $m[1]),
                 $method === 'GET' && $path === '/api/admin/fan-groups' => $this->ok($this->store->fanGroupsPage($query)),
@@ -236,6 +236,17 @@ final class CommunityApi
      * @param  array{data: array<int, array<string, mixed>>, total: int}  $page
      * @return array{data: array<int, array<string, mixed>>, total: int}
      */
+    /** Admin comment page + per-status totals for moderation badges. */
+    private function commentsAdminPage(array $query): array
+    {
+        $page = $this->withDateLabels(
+            $this->store->commentsPage($query), 'created_at', 'date_label'
+        );
+        $page['counts'] = $this->store->commentStatusCounts();
+
+        return $page;
+    }
+
     private function withDateLabels(array $page, string $source, string $label): array
     {
         foreach ($page['data'] as &$row) {

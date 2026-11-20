@@ -69,13 +69,22 @@ test('comments require moderation before appearing publicly', function () {
     // Admin sees it pending, approves it
     $pending = communityCall($kernel, 'GET', '/api/admin/comments', null, $admin,
         ['status' => 'pending']);
-    $comments = json_decode($pending->body, true)['data'];
+    $pendingBody = json_decode($pending->body, true);
+    $comments = $pendingBody['data'];
     expect(count($comments))->toBe(1);
     expect($comments[0]['date_label'])->toBe(substr((string) $comments[0]['created_at'], 0, 10));
+    // Per-status totals ride along for moderation badges
+    expect($pendingBody['counts']['pending'])->toBe(1)
+        ->and($pendingBody['counts']['approved'])->toBe(0);
     $id = $comments[0]['id'];
 
     expect(communityCall($kernel, 'PUT', "/api/admin/comments/{$id}/status",
         '{"status":"approved"}', $admin)->status)->toBe(200);
+
+    $after = json_decode(communityCall($kernel, 'GET', '/api/admin/comments',
+        null, $admin, ['status' => 'approved'])->body, true);
+    expect($after['counts']['approved'])->toBe(1)
+        ->and($after['counts']['pending'])->toBe(0);
 
     $public = communityCall($kernel, 'GET', '/api/comments', null, null,
         ['collection' => 'blog', 'slug' => 'hello-world']);

@@ -5620,6 +5620,21 @@ final class ContentStore
         return $stmt->rowCount() > 0;
     }
 
+    /** Per-status comment totals for moderation-tab badges. */
+    public function commentStatusCounts(): array
+    {
+        $rows = $this->db
+            ->query('SELECT status, COUNT(*) AS c FROM comments GROUP BY status')
+            ->fetchAll(PDO::FETCH_KEY_PAIR);
+
+        $counts = [];
+        foreach (['pending', 'approved', 'rejected', 'spam'] as $st) {
+            $counts[$st] = (int) ($rows[$st] ?? 0);
+        }
+
+        return $counts;
+    }
+
     public function deleteComment(int $id): bool
     {
         $stmt = $this->db->prepare('DELETE FROM comments WHERE id = :id');
