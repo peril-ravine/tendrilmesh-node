@@ -27,7 +27,7 @@
   --bg-secondary: var(--surface-alt);
   /* Muted grey header band — sits quieter than surfaces so accent
      buttons don't clash with it. */
-  --header-bg: #cfccc4;
+  --header-bg: #a8a49b;
 }
 
 /* Original dark palette — opt-in via the theme toggle. */
@@ -45,7 +45,7 @@
   --warning: #ffc107;
   --danger-text: var(--danger-text);
   --warn-text: var(--warn-text);
-  --header-bg: #23272e;
+  --header-bg: #1b1e24;
 }
 
 * {
