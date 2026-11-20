@@ -136,7 +136,9 @@ final class VillageApi
             preg_match('#^trade/(\d+)/(accept|deny)$#', $rest, $m) === 1 => $this->resolveTrade($method, (int) $m[1], $m[2], $query, $input, $actor),
             $rest === 'roads' => $this->roads($method, $query, $input, $actor),
             $rest === 'nodes' => $this->nodes($method, $query),
-            $rest === 'nodes/harvest' => $this->nodeHarvest($method, $input),
+            $rest === 'nodes/harvest' => $this->nodeHarvest($method, $input, $actor),
+            $rest === 'satchel' => $this->satchel($method, $query, $input, $actor),
+            preg_match('#^satchel/items/(\d+)/drop$#', $rest, $m) === 1 => $this->satchelDrop($method, (int) $m[1], $query, $input, $actor),
             $rest === 'reset' => $this->resetWorld($method, $input, $actor),
             $rest === 'reseed' => $this->reseedWorld($method, $input, $actor, $proxyClaims),
             $rest === 'layout-reset' => $this->layoutReset($method, $input, $actor),
@@ -2074,6 +2076,17 @@ final class VillageApi
         $key = $actor !== null && $actor['user_id'] !== null
             ? 'u'.$actor['user_id']
             : 'guest-'.substr(md5((string) ($input['guest_id'] ?? 'anon')), 0, 12);
+
+        // A guest's satchel follows them into their account — items
+        // belong to the player, not the browser session.
+        $guestId = (string) ($input['guest_id'] ?? '');
+        if ($actor !== null && ($actor['user_id'] ?? null) !== null && $guestId !== '') {
+            $guestKey = 'guest-'.substr(md5($guestId), 0, 12);
+            if ($guestKey !== $key) {
+                $this->store->mergeInventoryOwner(
+                    (int) $village['id'], $guestKey, $key, (int) $actor['user_id']);
+            }
+        }
 
         // Avatar display name: an explicit name posted with presence wins
         // (players pick theme-flavoured names); otherwise fall back to the
@@ -5757,7 +5770,7 @@ final class VillageApi
      * @param  array<string, mixed>  $input
      * @return array{status: int, body: mixed}
      */
-    private function nodeHarvest(string $method, array $input): array
+    private function nodeHarvest(string $method, array $input, ?array $actor): array
     {
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -5788,6 +5801,7 @@ final class VillageApi
             if (is_array($byKind)) {
                 $this->creditVillageHarvest(
                     $input['village'] ?? null, $byKind);
+                $this->grantHarvestItems($input, $byKind, $actor);
             }
 
             return $this->ok($data !== [] ? $data : ['by_kind' => []]);
@@ -5796,6 +5810,7 @@ final class VillageApi
         $res = $this->applyNodeDebits($clean);
         $this->creditVillageHarvest(
             $input['village'] ?? null, $res['by_kind'] ?? []);
+        $this->grantHarvestItems($input, $res['by_kind'] ?? [], $actor);
 
         return $this->ok($res);
     }
@@ -5832,6 +5847,123 @@ final class VillageApi
         }
         if ($changed) {
             $this->store->kvSet('village_vitals_'.$slug, json_encode($state));
+        }
+    }
+
+    /** Satchel item display names for harvest kinds. */
+    private const ITEM_NAMES = [
+        'lumber' => 'Lumber', 'stone' => 'Stone', 'ore' => 'Iron ore',
+        'fiber' => 'Fiber', 'grain' => 'Grain',
+    ];
+
+    /**
+     * The satchel owner key mirrors presence identity: accounts carry
+     * 'u<id>', anonymous visitors 'guest-<hash of guest_id>'. Items
+     * follow the player across sessions on the same browser, and a
+     * guest's satchel merges into their account on sign-in.
+     */
+    private function ownerKey(?array $actor, array $input): string
+    {
+        if ($actor !== null && ($actor['user_id'] ?? null) !== null) {
+            return 'u'.$actor['user_id'];
+        }
+
+        return 'guest-'.substr(md5((string) ($input['guest_id'] ?? 'anon')), 0, 12);
+    }
+
+    /**
+     * GET /satchel — the caller's carried items. POST /satchel — pack
+     * a personal item (kind 'note' by default; name required).
+     * POST /satchel/items/{id}/drop — set something down.
+     */
+    private function satchel(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+        $key = $this->ownerKey($actor, $input + $query);
+
+        if ($method === 'GET') {
+            return $this->ok([
+                'village' => $village['slug'],
+                'owner' => $key,
+                'items' => $this->store->inventoryForOwner($villageId, $key),
+            ]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $name = trim((string) ($input['name'] ?? ''));
+        if ($name === '' || mb_strlen($name) > 120) {
+            return $this->error('name required (max 120 chars)', 422);
+        }
+        $kind = trim((string) ($input['kind'] ?? 'note')) ?: 'note';
+        if (! preg_match('/^[a-z0-9_-]{1,24}$/', $kind)) {
+            return $this->error('kind must be a short slug', 422);
+        }
+        $qty = max(0.01, min(999.0, (float) ($input['qty'] ?? 1)));
+        $this->store->grantInventoryItem($villageId, $key,
+            $actor['user_id'] ?? null, $kind, $name, $qty);
+
+        return $this->ok([
+            'village' => $village['slug'],
+            'items' => $this->store->inventoryForOwner($villageId, $key),
+        ], 201);
+    }
+
+    /** POST /satchel/items/{id}/drop — discard one carried stack. */
+    private function satchelDrop(string $method, int $id, array $query, array $input, ?array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $key = $this->ownerKey($actor, $input + $query);
+        if (! $this->store->dropInventoryItem($id, (int) $village['id'], $key)) {
+            return $this->error('Item not found', 404);
+        }
+
+        return $this->ok([
+            'village' => $village['slug'],
+            'items' => $this->store->inventoryForOwner((int) $village['id'], $key),
+        ]);
+    }
+
+    /**
+     * Credit the forager's satchel for a successful node harvest —
+     * villagers carry what they gather. Runs alongside the village
+     * stockpile credit; anonymous foragers keep goods under their
+     * guest key.
+     *
+     * @param  array<string, mixed>  $input
+     * @param  array<string, float>  $byKind
+     * @param  array<string, mixed>|null  $actor
+     */
+    private function grantHarvestItems(array $input, array $byKind, ?array $actor): void
+    {
+        $slug = $input['village'] ?? null;
+        if (! is_string($slug) || $slug === '' || $byKind === []) {
+            return;
+        }
+        $village = $this->store->villageBySlug($slug);
+        if ($village === null) {
+            return;
+        }
+        $key = $this->ownerKey($actor, $input);
+        foreach ($byKind as $kind => $amount) {
+            $amount = (float) $amount;
+            if ($amount <= 0 || ! isset(self::NODE_REGEN[$kind])) {
+                continue;
+            }
+            $this->store->grantInventoryItem((int) $village['id'], $key,
+                $actor['user_id'] ?? null, $kind,
+                self::ITEM_NAMES[$kind] ?? ucfirst($kind), $amount);
         }
     }
 

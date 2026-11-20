@@ -1968,6 +1968,27 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_members_user ON village_guild_members (user_id, status)');
 
+        // Per-player satchel: items a visitor carries in-world
+        // (foraged goods, packed notes). owner_key mirrors the
+        // presence identity — 'u<id>' for accounts, 'guest-<hash>'
+        // for anonymous visitors.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_inventory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                owner_key TEXT NOT NULL,
+                user_id INTEGER,
+                kind TEXT NOT NULL DEFAULT 'misc',
+                name TEXT NOT NULL,
+                qty REAL NOT NULL DEFAULT 1,
+                meta TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(village_id, owner_key, kind, name)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_inventory_owner ON village_inventory (village_id, owner_key)');
+
         // Social graph: friend requests between users (pending →
         // accepted). Either-direction accepted edges count as friends
         // for the 3-degree feed.
@@ -3584,6 +3605,7 @@ final class ContentStore
     public function resetVillageWorld(): array
     {
         $tables = [
+            'village_inventory',
             'village_guild_members',
             'village_guilds',
             'village_resources',
@@ -6288,6 +6310,89 @@ final class ContentStore
     {
         $this->db->prepare('DELETE FROM village_memberships WHERE id = :id')
             ->execute(['id' => $membershipId]);
+    }
+
+    /**
+     * Add [qty] of an item to an owner's satchel, stacking onto an
+     * existing row with the same kind+name.
+     */
+    public function grantInventoryItem(int $villageId, string $ownerKey, ?int $userId,
+        string $kind, string $name, float $qty = 1.0, ?string $meta = null): void
+    {
+        $this->db->prepare(
+            'INSERT INTO village_inventory (village_id, owner_key, user_id, kind, name, qty, meta)
+             VALUES (:v, :owner, :uid, :kind, :name, :qty, :meta)
+             ON CONFLICT(village_id, owner_key, kind, name)
+             DO UPDATE SET qty = qty + excluded.qty,
+                 user_id = COALESCE(excluded.user_id, village_inventory.user_id),
+                 updated_at = datetime(\'now\')'
+        )->execute([
+            'v' => $villageId,
+            'owner' => $ownerKey,
+            'uid' => $userId,
+            'kind' => $kind,
+            'name' => $name,
+            'qty' => $qty,
+            'meta' => $meta,
+        ]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function inventoryForOwner(int $villageId, string $ownerKey): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM village_inventory WHERE village_id = :v AND owner_key = :o
+             ORDER BY kind, name'
+        );
+        $stmt->execute(['v' => $villageId, 'o' => $ownerKey]);
+
+        return array_map(function (array $row): array {
+            $row['id'] = (int) $row['id'];
+            $row['qty'] = (float) $row['qty'];
+            $row['meta'] = $row['meta'] !== null ? json_decode((string) $row['meta'], true) : null;
+
+            return $row;
+        }, $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** Drop one stack — only the owning key may remove it. */
+    public function dropInventoryItem(int $id, int $villageId, string $ownerKey): bool
+    {
+        $stmt = $this->db->prepare(
+            'DELETE FROM village_inventory WHERE id = :id AND village_id = :v AND owner_key = :o'
+        );
+        $stmt->execute(['id' => $id, 'v' => $villageId, 'o' => $ownerKey]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Merge a guest's satchel into an account's on sign-in — items
+     * follow the player, not the browser. Returns rows merged.
+     */
+    public function mergeInventoryOwner(int $villageId, string $fromKey, string $toKey, ?int $userId): int
+    {
+        if ($fromKey === $toKey) {
+            return 0;
+        }
+        $rows = $this->db->prepare(
+            'SELECT * FROM village_inventory WHERE village_id = :v AND owner_key = :o'
+        );
+        $rows->execute(['v' => $villageId, 'o' => $fromKey]);
+        $found = $rows->fetchAll(PDO::FETCH_ASSOC);
+        if ($found === []) {
+            return 0;
+        }
+        foreach ($found as $row) {
+            $this->grantInventoryItem($villageId, $toKey, $userId,
+                (string) $row['kind'], (string) $row['name'],
+                (float) $row['qty'], $row['meta'] !== null ? (string) $row['meta'] : null);
+        }
+        $this->db->prepare(
+            'DELETE FROM village_inventory WHERE village_id = :v AND owner_key = :o'
+        )->execute(['v' => $villageId, 'o' => $fromKey]);
+
+        return count($found);
     }
 
     /**

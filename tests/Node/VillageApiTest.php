@@ -3215,3 +3215,62 @@ test('presence partial posts carry coordinates and interior state', function () 
     expect($entry2['space'])->toBeNull()
         ->and($entry2['lot'])->toBeNull();
 });
+
+test('satchel carries foraged goods and packed notes per player', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $slug = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null))['village']['slug'];
+
+    $nodes = villageBody(villageCall($kernel, 'GET', '/api/village/nodes', null, null));
+    $pick = collect($nodes['nodes'])->first(
+        fn ($n) => ($n['eligible'] ?? false) && ($n['stock'] ?? 0) > 5);
+    expect($pick)->not->toBeNull();
+
+    $names = ['lumber' => 'Lumber', 'stone' => 'Stone', 'ore' => 'Iron ore',
+        'fiber' => 'Fiber', 'grain' => 'Grain'];
+    $guest = 'satchel-guest-1';
+
+    // An anonymous forager's harvest lands in their own satchel.
+    villageCall($kernel, 'POST', '/api/village/nodes/harvest',
+        json_encode(['debits' => [['cell' => $pick['cell'], 'kind' => $pick['kind'], 'amount' => 5.0]],
+            'village' => $slug, 'guest_id' => $guest]), null);
+
+    $satchel = fn () => villageBody(villageCall($kernel, 'GET', '/api/village/satchel',
+        null, null, ['village' => $slug, 'guest_id' => $guest]));
+    $item = collect($satchel()['items'])->firstWhere('kind', $pick['kind']);
+    expect($item)->not->toBeNull()
+        ->and((float) $item['qty'])->toBe(5.0)
+        ->and($item['name'])->toBe($names[$pick['kind']]);
+
+    // Pack a personal note — stacks as its own kind.
+    $note = villageCall($kernel, 'POST', '/api/village/satchel',
+        json_encode(['name' => 'Meet at the dock', 'kind' => 'note']), null,
+        ['village' => $slug, 'guest_id' => $guest]);
+    expect($note->status)->toBe(201);
+    expect(collect(villageBody($note)['items'])->where('kind', 'note'))->toHaveCount(1);
+
+    // A different guest sees an empty pack — items are per-player.
+    $other = villageBody(villageCall($kernel, 'GET', '/api/village/satchel',
+        null, null, ['village' => $slug, 'guest_id' => 'satchel-guest-2']));
+    expect($other['items'])->toBeEmpty();
+
+    // Dropping removes only the caller's stack.
+    $noteId = collect(villageBody($note)['items'])->firstWhere('kind', 'note')['id'];
+    $drop = villageCall($kernel, 'POST', "/api/village/satchel/items/{$noteId}/drop",
+        null, null, ['village' => $slug, 'guest_id' => $guest]);
+    expect($drop->status)->toBe(200);
+    expect(collect(villageBody($drop)['items'])->where('kind', 'note'))->toBeEmpty();
+
+    // On sign-in the guest's remaining goods merge into the account.
+    $user = villageRegister($kernel, 'Forager', 'forager@example.com');
+    villageCall($kernel, 'POST', '/api/village/presence',
+        json_encode(['guest_id' => $guest, 'x' => 5, 'z' => 5]), $user['token'],
+        ['village' => $slug]);
+
+    $mine = villageBody(villageCall($kernel, 'GET', '/api/village/satchel',
+        null, $user['token'], ['village' => $slug]));
+    expect(collect($mine['items'])->where('kind', $pick['kind']))->toHaveCount(1);
+    $guestAfter = villageBody(villageCall($kernel, 'GET', '/api/village/satchel',
+        null, null, ['village' => $slug, 'guest_id' => $guest]));
+    expect($guestAfter['items'])->toBeEmpty();
+});
