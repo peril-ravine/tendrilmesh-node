@@ -334,8 +334,8 @@ final class VillageApi
                 'theme' => (string) ($g['theme'] ?? 'meadow'),
                 'geo' => is_array($g['geo'] ?? null) ? $g['geo'] : ['x' => 0, 'y' => 0],
                 'member_count' => (int) ($g['member_count'] ?? 0),
-                'population' => (int) ($g['population']
-                    ?? $g['member_count'] ?? 0),
+                'population' => max((int) ($g['population'] ?? 0),
+                    (int) ($g['member_count'] ?? 0)),
                 'market' => (int) ($g['market'] ?? 0),
                 'guild_count' => (int) ($g['guild_count'] ?? 0),
                 'out' => $pop,
@@ -369,7 +369,7 @@ final class VillageApi
                 'members' => array_sum(array_map(
                     static fn (array $v) => (int) $v['member_count'], $villages)),
                 'people_now' => array_sum(array_map(
-                    static fn (array $v) => (int) ($v['population'] ?? 0), $villages)),
+                    static fn (array $v) => (int) ($v['out'] ?? 0), $villages)),
             ],
         ];
         $this->store->kvSet($cacheKey,
@@ -3128,9 +3128,12 @@ final class VillageApi
                     'source' => (string) ($input['source'] ?? 'node'),
                     'theme' => mb_substr((string) ($input['theme'] ?? ''), 0, 40),
                     'member_count' => max(0, (int) ($input['member_count'] ?? 0)),
+                    'population' => max(0, (int) ($input['population'] ?? 0)),
+                    'market' => max(0, (int) ($input['market'] ?? 0)),
+                    'guild_count' => max(0, (int) ($input['guild_count'] ?? 0)),
                     'address' => mb_substr((string) ($input['address'] ?? ''), 0, 300),
                     'vitals' => $this->sanitizeVitals($input['vitals'] ?? null),
-                    'hosted' => (bool) ($input['hosted'] ?? true)]
+                    'hosted' => (bool) ($input['hosted'] ?? true)], 4
             );
 
             return $this->ok(['forwarded' => true]);
@@ -3158,6 +3161,9 @@ final class VillageApi
             'y' => $gy,
             'theme' => mb_substr((string) ($input['theme'] ?? ''), 0, 40),
             'member_count' => max(0, (int) ($input['member_count'] ?? 0)),
+            'population' => max(0, (int) ($input['population'] ?? 0)),
+            'market' => max(0, (int) ($input['market'] ?? 0)),
+            'guild_count' => max(0, (int) ($input['guild_count'] ?? 0)),
             'address' => mb_substr((string) ($input['address'] ?? ''), 0, 300),
             'vitals' => $this->sanitizeVitals($input['vitals'] ?? null),
             'hosted' => (bool) ($input['hosted'] ?? true),
@@ -3194,7 +3200,8 @@ final class VillageApi
         $resp = $this->control->postRemoteJson(
             rtrim($hub, '/').'/api/village/geo',
             ['slug' => $slug, 'name' => $name,
-                'geo' => ['x' => $gx, 'y' => $gy], 'source' => 'atlas'] + $meta
+                'geo' => ['x' => $gx, 'y' => $gy], 'source' => 'atlas'] + $meta,
+            4
         );
         // The hub may answer with a reseed assignment — adopt it as
         // this village's new atlas cell. A changed world_seed is the
@@ -3314,7 +3321,8 @@ final class VillageApi
                 'theme' => (string) ($rep['theme'] ?? 'meadow'),
                 'geo' => ['x' => (int) ($rep['x'] ?? 0), 'y' => (int) ($rep['y'] ?? 0)],
                 'member_count' => (int) ($rep['member_count'] ?? 0),
-                'population' => (int) ($rep['population'] ?? 0),
+                'population' => max((int) ($rep['population'] ?? 0),
+                    (int) ($rep['member_count'] ?? 0)),
                 'market' => (int) ($rep['market'] ?? 0),
                 'guild_count' => (int) ($rep['guild_count'] ?? 0),
                 'address' => (string) ($rep['address'] ?? ''),

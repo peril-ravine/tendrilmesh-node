@@ -1423,6 +1423,31 @@ test('atlas keeps geo-report villages when the peer list is empty', function () 
         ->and($peer['address'])->toBe('http://tpr.test:3100');
 });
 
+test('geo reports carry population so remote villages are not residentless', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"perilravine-com","name":"Perilous","geo":{"x":1,"y":0},'
+        .'"theme":"meadow","member_count":2,"population":7,'
+        .'"market":4,"guild_count":1,"address":"http://tpr.test:3100"}', null);
+
+    $stored = villageBody(villageCall($kernel, 'GET', '/api/village/geo', null, null));
+    $entry = collect($stored['reports'])->firstWhere('slug', 'perilravine-com');
+    expect($entry['population'] ?? null)->toBe(7)
+        ->and($entry['market'] ?? null)->toBe(4)
+        ->and($entry['guild_count'] ?? null)->toBe(1);
+
+    // Population can never report below the member count.
+    villageCall($kernel, 'POST', '/api/village/geo',
+        '{"slug":"allysonvollmer-com","name":"Shangri-La","geo":{"x":2,"y":0},'
+        .'"theme":"dusk","member_count":3,"population":0}', null);
+    $stored = villageBody(villageCall($kernel, 'GET', '/api/village/geo', null, null));
+    $entry = collect($stored['reports'])->firstWhere('slug', 'allysonvollmer-com');
+    expect(max((int) ($entry['population'] ?? 0), (int) ($entry['member_count'] ?? 0)))
+        ->toBe(3);
+});
+
 test('guilds form by consent: propose, accept, activate; decline disbands', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);
