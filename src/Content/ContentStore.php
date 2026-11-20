@@ -6389,13 +6389,17 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function vouchesForVillage(int $villageId, ?string $status = null): array
     {
-        $sql = 'SELECT * FROM vouches WHERE village_id = :v';
+        $sql = 'SELECT v.*, vu.name AS voucher_name, vv.name AS vouched_name
+                FROM vouches v
+                LEFT JOIN users vu ON vu.id = v.voucher_user_id
+                LEFT JOIN users vv ON vv.id = v.vouched_user_id
+                WHERE v.village_id = :v';
         $params = ['v' => $villageId];
         if ($status !== null) {
-            $sql .= ' AND status = :status';
+            $sql .= ' AND v.status = :status';
             $params['status'] = $status;
         }
-        $sql .= ' ORDER BY id DESC';
+        $sql .= ' ORDER BY v.id DESC';
 
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);

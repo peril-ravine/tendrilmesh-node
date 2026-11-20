@@ -248,6 +248,14 @@ test('vouch flow: denizen stakes rep, stranger becomes sojourner', function () {
     $targetMembership = $store->villageMembership($vId, (int) $target['user']['id']);
     expect($targetMembership['role'])->toBe('sojourner');
 
+    // The vouch list carries both parties' names for display.
+    $list = villageCall($kernel, 'GET', '/api/village/vouches', null, $voucher['token'],
+        ['village' => 'thevillage-test']);
+    expect($list->status)->toBe(200);
+    $listed = collect(villageBody($list)['vouches'])->firstWhere('id', $v['id']);
+    expect($listed['voucher_name'])->toBe('Denizen')
+        ->and($listed['vouched_name'])->toBe('Stranger');
+
     // Sojourner can now post
     $post = villageCall($kernel, 'POST', '/api/village/posts',
         '{"title":"First post","body":"Hello!"}', $target['token']);
