@@ -467,7 +467,8 @@ test('gap reports dedupe, store, and read back for admins', function () {
 });
 
 test('node admin auto-becomes mayor on join', function () {
-    [$kernel, $store] = villageKernel();
+    // Non-hub node: the node owner is mayor of their own village.
+    [$kernel, $store] = villageKernel(null, 'http://hub.test:3400');
     villageCall($kernel, 'GET', '/api/village/info', null, null);
 
     // Register then promote to admin via store.
@@ -479,7 +480,7 @@ test('node admin auto-becomes mayor on join', function () {
 });
 
 test('node admin auto-seats as mayor on first village/me', function () {
-    [$kernel, $store] = villageKernel();
+    [$kernel, $store] = villageKernel(null, 'http://hub.test:3400');
     villageCall($kernel, 'GET', '/api/village/info', null, null);
 
     $admin = villageRegister($kernel, 'Owner', 'owner-me@example.com');
@@ -1376,7 +1377,7 @@ test('village news feed records happenings for members only', function () {
     $news = villageBody(villageCall($kernel, 'GET', '/api/village/news', null, $member['token']));
     expect($news['news'])->not->toBeEmpty()
         ->and($news['news'][0]['kind'])->toBe('member')
-        ->and($news['news'][0]['text'])->toContain('mayor');
+        ->and($news['news'][0]['text'])->toContain('elder');
 });
 
 test('atlas keeps geo-report villages when the peer list is empty', function () {
@@ -1970,7 +1971,7 @@ test('village commons listings can be claimed, released, and removed', function 
 
     // A plain member cannot remove; leadership can.
     villageCall($kernel, 'POST', '/api/village/role/'.$claimer['user']['id'],
-        '{"role":"mayor","village":"'.$slug.'"}', $author['token']);
+        '{"role":"elder","village":"'.$slug.'"}', $author['token']);
     $remove = villageBody(villageCall($kernel, 'POST',
         "/api/village/resources/{$id}/remove", '{}', $claimer['token'],
         ['village' => $slug]));
@@ -2494,7 +2495,8 @@ test('villages in want raise aid requests that shipments answer', function () {
 });
 
 test('hosting toggle dissolves and refounds the village', function () {
-    [$kernel, $store] = villageKernel();
+    // Non-hub node: the admin who flips the switch founds as mayor.
+    [$kernel, $store] = villageKernel(null, 'http://hub.test:3400');
     villageCall($kernel, 'GET', '/api/village/info', null, null);
 
     $admin = villageRegister($kernel, 'Host', 'host@example.com');
@@ -3011,6 +3013,107 @@ test('control superadmin proxy becomes exclusive mayor on the hub village', func
     expect($members->where('role', 'mayor'))->toHaveCount(1)
         ->and($members->firstWhere('role', 'elder')['user_id'] ?? null)
         ->toBe((int) $old['user']['id']);
+});
+
+test('hub node admins join as elders — the mayor seat belongs to Control', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    // Incumbent: the Control superadmin proxy holds the seat.
+    $kernel->handle('POST', '/api/village/join', '{}',
+        'thevillage.test', [], null, null, [], null,
+        ['email' => 'boss@control.test', 'name' => 'Boss', 'role' => 'superAdmin']);
+
+    // A local node admin joins — elder, and the mayor is untouched.
+    $admin = villageRegister($kernel, 'Local', 'local@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+    $join = villageBody(villageCall($kernel, 'POST', '/api/village/join', '{}', $admin['token']));
+    expect($join['member']['role'])->toBe('elder');
+
+    $me = villageBody(villageCall($kernel, 'GET', '/api/village/me', null, $admin['token']));
+    expect($me['member']['role'])->toBe('elder');
+
+    $mayors = collect($store->villageMembers($vId))->where('role', 'mayor');
+    expect($mayors)->toHaveCount(1);
+});
+
+test('hub node admins cannot grant or reclaim leadership seats', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+
+    $admin = villageRegister($kernel, 'Local', 'local2@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+    $target = villageRegister($kernel, 'Target', 'target@example.com');
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    $store->joinVillage($vId, (int) $target['user']['id']);
+
+    foreach (['mayor', 'reeve'] as $seat) {
+        $resp = villageCall($kernel, 'POST',
+            '/api/village/role/'.$target['user']['id'],
+            '{"role":"'.$seat.'","village":"thevillage-test"}', $admin['token']);
+        expect($resp->status)->toBe(403);
+    }
+    // Elders and below remain grantable.
+    $ok = villageCall($kernel, 'POST',
+        '/api/village/role/'.$target['user']['id'],
+        '{"role":"elder","village":"thevillage-test"}', $admin['token']);
+    expect($ok->status)->toBe(200);
+});
+
+test('hub proxy mayor grant demotes the incumbent — one mayor only', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    // A stray local mayor exists (legacy data).
+    $stray = villageRegister($kernel, 'Stray', 'stray@example.com');
+    $store->setUserRole((int) $stray['user']['id'], 'admin');
+    $m = $store->joinVillage($vId, (int) $stray['user']['id']);
+    $store->setMembershipRole((int) $m['id'], 'mayor');
+
+    // Control proxy grants the seat to its own shadow user.
+    $proxy = $kernel->handle('POST', '/api/village/join', '{}',
+        'thevillage.test', [], null, null, [], null,
+        ['email' => 'boss@control.test', 'name' => 'Boss', 'role' => 'superAdmin']);
+    expect($proxy->status)->toBe(201);
+    $proxyUser = $store->findUserByEmail('boss@control.test');
+
+    $resp = $kernel->handle('POST',
+        '/api/village/role/'.$proxyUser['id'],
+        '{"role":"mayor","village":"thevillage-test"}',
+        'thevillage.test', [], null, null, [], null,
+        ['email' => 'boss@control.test', 'name' => 'Boss', 'role' => 'superAdmin']);
+    expect($resp->status)->toBe(200);
+
+    $roles = collect($store->villageMembers($vId))->keyBy('user_id');
+    expect($roles[$proxyUser['id']]['role'] ?? null)->toBe('mayor')
+        ->and($roles[$stray['user']['id']]['role'] ?? null)->toBe('elder')
+        ->and(collect($store->villageMembers($vId))->where('role', 'mayor'))->toHaveCount(1);
+});
+
+test('mayor grants stay exclusive on non-hub villages too', function () {
+    [$kernel, $store] = villageKernel(null, 'http://hub.test:3400');
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+
+    $admin = villageRegister($kernel, 'Owner', 'owner2@example.com');
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+    $a = $store->joinVillage($vId, (int) $admin['user']['id']);
+    $store->setMembershipRole((int) $a['id'], 'mayor');
+
+    $other = villageRegister($kernel, 'Heir', 'heir@example.com');
+    $store->joinVillage($vId, (int) $other['user']['id']);
+
+    // The owner grants mayor to the heir — the incumbent is demoted.
+    villageCall($kernel, 'POST',
+        '/api/village/role/'.$other['user']['id'],
+        '{"role":"mayor","village":"thevillage-test"}', $admin['token']);
+
+    $members = collect($store->villageMembers($vId));
+    expect($members->where('role', 'mayor'))->toHaveCount(1)
+        ->and($members->firstWhere('role', 'mayor')['user_id'])
+        ->toBe((int) $other['user']['id']);
 });
 
 test('proxy admins do not auto-seat as mayor on peer (non-hub) nodes', function () {

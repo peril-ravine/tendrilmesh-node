@@ -423,14 +423,17 @@ final class VillageApi
         $hubProxy = $kind === 'proxy' && $this->isHub();
         if ($membership === null && $this->isAdmin($actor)
             && ($kind === 'access' || $hubProxy)) {
-            $membership = $this->adminMembership($village, $actor, $hubProxy);
+            $role = $this->adminVillageRole($actor);
+            $membership = $this->adminMembership($village, $actor,
+                $role === 'mayor' && $this->isHub(), $role);
             $this->broadcastVillageUpdate('membership', [
                 'village' => $village['slug'],
                 'user_id' => $actor['user_id'],
                 'role' => $membership['role'],
             ]);
             $this->recordNews((string) $village['slug'], 'member',
-                ($actor['name'] ?? 'The mayor').' became mayor of the village.');
+                ($actor['name'] ?? 'The mayor')
+                .' became '.($membership['role'] ?? 'a member').' of the village.');
         }
 
         return $this->ok([
@@ -464,12 +467,19 @@ final class VillageApi
 
         $membership = $this->store->villageMembership((int) $village['id'], (int) $actor['user_id']);
         if ($membership !== null) {
-            // Already a villager — idempotent join. The node admin's seat
-            // is mayor; upgrade legacy elder memberships on re-join.
+            // Already a villager — idempotent join. Admins re-claim
+            // their auto role on re-join (mayor on their own village,
+            // elder on the hub where the seat belongs to Control).
+            $role = $this->adminVillageRole($actor);
             if ($this->isAdmin($actor)
-                && ($membership['role'] ?? '') !== 'mayor') {
-                $this->store->setMembershipRole((int) $membership['id'], 'mayor');
-                $membership['role'] = 'mayor';
+                && ($membership['role'] ?? '') !== $role) {
+                $membership = $this->adminMembership($village, $actor,
+                    $role === 'mayor' && $this->isHub(), $role);
+                $this->broadcastVillageUpdate('membership', [
+                    'village' => $village['slug'],
+                    'user_id' => $actor['user_id'],
+                    'role' => $membership['role'],
+                ]);
             }
 
             return $this->ok(['member' => $membership]);
@@ -477,10 +487,12 @@ final class VillageApi
 
         // The node owner (admin) is always the Mayor of their own village.
         // On the hub, a Control superadmin proxy joins as the exclusive
-        // mayor — the seat belongs to Control, not to node accounts.
+        // mayor — the seat belongs to Control, not to node accounts;
+        // local node admins there join as elders instead.
         if ($this->isAdmin($actor)) {
-            $hubProxy = ($actor['kind'] ?? '') === 'proxy' && $this->isHub();
-            $membership = $this->adminMembership($village, $actor, $hubProxy);
+            $role = $this->adminVillageRole($actor);
+            $membership = $this->adminMembership($village, $actor,
+                $role === 'mayor' && $this->isHub(), $role);
             $this->broadcastVillageUpdate('membership', [
                 'village' => $village['slug'],
                 'user_id' => $actor['user_id'],
@@ -488,9 +500,9 @@ final class VillageApi
             ]);
             $this->recordNews((string) $village['slug'], 'member',
                 ($actor['name'] ?? 'The mayor')
-                .(($membership['role'] ?? '') === 'mayor'
+                .($role === 'mayor'
                     ? ' became mayor of the village.'
-                    : ' joined the village.'));
+                    : ' joined the village as '.$role.'.'));
 
             return $this->ok(['member' => $membership], 201);
         }
@@ -1977,8 +1989,14 @@ final class VillageApi
         }
 
         // Elders+ may grant up to elder; mayor and reeve require a node
-        // admin (the mayor's seat belongs to the node owner).
+        // admin (the mayor's seat belongs to the node owner — on the
+        // hub the leadership seats belong to the Control superadmin
+        // proxy instead, so local admins can't outrank it).
         $grantRank = self::ROLE_RANK[$role];
+        if ($grantRank >= self::ROLE_RANK['mayor'] && $this->isHub()
+            && ($actor['kind'] ?? '') !== 'proxy') {
+            return $this->error('On the hub village the mayor and reeve seats belong to Control.', 403);
+        }
         if ($grantRank >= self::ROLE_RANK['mayor'] && ! $this->isAdmin($actor)) {
             return $this->error('Only a node admin may grant the mayor or reeve role.', 403);
         }
@@ -1993,6 +2011,15 @@ final class VillageApi
             }
         }
 
+        if ($role === 'mayor') {
+            // Exactly one mayor — the grant supersedes any incumbent.
+            foreach ($this->store->villageMembers((int) $village['id']) as $m) {
+                if (($m['role'] ?? '') === 'mayor'
+                    && (int) $m['user_id'] !== $userId) {
+                    $this->store->setMembershipRole((int) $m['id'], 'elder');
+                }
+            }
+        }
         $target = $this->store->joinVillage((int) $village['id'], $userId);
         $oldRole = (string) ($target['role'] ?? '');
         $this->store->setMembershipRole((int) $target['id'], $role);
@@ -2345,10 +2372,22 @@ final class VillageApi
      * @param  array<string, mixed>  $actor
      * @return array<string, mixed>
      */
-    private function adminMembership(array $village, array $actor, bool $exclusive = false): array
+    /**
+     * Village role a node admin auto-claims. On the hub the mayor seat
+     * belongs to the Control superadmin proxy — local node admins join
+     * as elders instead. Everywhere else the node owner is mayor.
+     */
+    private function adminVillageRole(array $actor): string
+    {
+        return $this->isHub() && ($actor['kind'] ?? '') !== 'proxy'
+            ? 'elder'
+            : 'mayor';
+    }
+
+    private function adminMembership(array $village, array $actor, bool $exclusive = false, string $role = 'mayor'): array
     {
         $vid = (int) $village['id'];
-        if ($exclusive) {
+        if ($exclusive && $role === 'mayor') {
             // Exactly one mayor — the Control superadmin's seat on the
             // hub supersedes any incumbent (same rule as host toggle).
             foreach ($this->store->villageMembers($vid) as $m) {
@@ -2360,9 +2399,9 @@ final class VillageApi
         }
         $membership = $this->store->villageMembership($vid, (int) $actor['user_id'])
             ?? $this->store->joinVillage($vid, (int) $actor['user_id']);
-        if (($membership['role'] ?? '') !== 'mayor') {
-            $this->store->setMembershipRole((int) $membership['id'], 'mayor');
-            $membership['role'] = 'mayor';
+        if (($membership['role'] ?? '') !== $role) {
+            $this->store->setMembershipRole((int) $membership['id'], $role);
+            $membership['role'] = $role;
         }
 
         return $membership;
@@ -3634,19 +3673,12 @@ final class VillageApi
         $this->store->kvSet('village_cfg_'.$slug, json_encode($cfg));
 
         if ($hosted) {
-            // Founding mayor — the admin who chose to host the village
-            // leads it. Exactly one mayor: demote any incumbent first.
-            foreach ($this->store->villageMembers($vid) as $m) {
-                if (($m['role'] ?? '') === 'mayor'
-                    && (int) $m['user_id'] !== (int) $actor['user_id']) {
-                    $this->store->setMembershipRole((int) $m['id'], 'elder');
-                }
-            }
-            $membership = $this->store->villageMembership($vid, (int) $actor['user_id'])
-                ?? $this->store->joinVillage($vid, (int) $actor['user_id']);
-            if (($membership['role'] ?? '') !== 'mayor') {
-                $this->store->setMembershipRole((int) $membership['id'], 'mayor');
-            }
+            // Founding seat — the admin who chose to host the village
+            // leads it (mayor on their own village, elder on the hub
+            // where the seat belongs to Control). Exactly one mayor:
+            // demote any incumbent first.
+            $membership = $this->adminMembership($village, $actor, true,
+                $this->adminVillageRole($actor));
             // Land: claim a mostly-random free atlas cell if the village
             // doesn't already hold one — 6-tile spacing, dry land only.
             if (! isset($cfg['geo_x']) || ! isset($cfg['geo_y'])) {
