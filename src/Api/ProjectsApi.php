@@ -150,6 +150,140 @@ final class ProjectsApi
     }
 
     // ------------------------------------------------------------------
+    // Public project page
+    // ------------------------------------------------------------------
+
+    /**
+     * Public project detail — the project's artifact surface. Private
+     * projects 404; public projects expose published content only:
+     * staged series links stay hidden until release, drafts and
+     * item-private content are filtered out.
+     */
+    public function show(string $slug): array
+    {
+        $project = $this->store->find('projects', $slug);
+        if ($project === null
+            || ! filter_var($project->is_public ?? true, FILTER_VALIDATE_BOOLEAN)) {
+            return $this->error('Project not found', 404);
+        }
+        $payload = json_decode(json_encode($project), true);
+        if (! is_array($payload)) {
+            $payload = [];
+        }
+
+        $settings = [
+            'has_blog' => $this->boolish($payload['has_blog'] ?? false),
+            'is_public' => $this->boolish($payload['is_public'] ?? true),
+            'outcomes' => is_array($payload['outcomes'] ?? null)
+                ? array_values(array_map('strval', $payload['outcomes']))
+                : [],
+        ];
+
+        $visible = fn (\stdClass $item): bool => filter_var(
+            $item->is_public ?? true, FILTER_VALIDATE_BOOLEAN
+        );
+
+        $blog = array_values(array_map(
+            fn ($item) => json_decode(json_encode($item), true),
+            array_filter($this->store->itemsForProject('blog', $slug, publishedOnly: true), $visible)
+        ));
+        $gallery = array_values(array_map(
+            fn ($item) => json_decode(json_encode($item), true),
+            array_filter($this->store->itemsForProject('gallery', $slug, publishedOnly: true), $visible)
+        ));
+
+        $milestones = $this->store->milestonesForProject($slug);
+
+        $songs = array_values(array_map(function (array $link) {
+            $song = $this->store->find('songs', (string) $link['song_slug']);
+            if ($song !== null
+                && ! filter_var($song->is_public ?? true, FILTER_VALIDATE_BOOLEAN)) {
+                $song = null;
+            }
+            $link['song'] = $song === null ? null : json_decode(json_encode($song), true);
+
+            return $link;
+        }, $this->store->songProjectsForProject($slug)));
+        $songs = array_values(array_filter($songs, fn (array $l) => $l['song'] !== null));
+
+        // Outcome links — only publicly visible targets survive.
+        $links = [];
+        foreach ($this->store->projectLinks($slug) as $link) {
+            $item = $this->publicLinkItem((string) $link['collection'], (string) $link['slug']);
+            if ($item === null) {
+                continue;
+            }
+            $link['item'] = $item;
+            $links[] = $link;
+        }
+
+        return $this->ok([
+            'project' => $payload,
+            'settings' => $settings,
+            'blog' => $blog,
+            'gallery' => $gallery,
+            'milestones' => $milestones,
+            'songs' => $songs,
+            'links' => $links,
+        ]);
+    }
+
+    /**
+     * Resolve a link target for the public surface — null when the
+     * target is a draft, item-private, or an unreleased series.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function publicLinkItem(string $collection, string $slug): ?array
+    {
+        if ($collection === 'series') {
+            $series = $this->store->findSeriesBySlug($slug);
+            if ($series === null
+                || ($series['status'] ?? '') !== 'published'
+                || ! $this->isReleased($series['publish_at'] ?? null)) {
+                return null;
+            }
+
+            return [
+                'id' => (int) $series['id'],
+                'slug' => $series['slug'],
+                'title' => $series['title'],
+                'kind' => $series['kind'],
+                'description' => $series['description'],
+                'featured_image' => $series['featured_image'],
+                'presentation' => $series['presentation'] ?? 'page',
+                'theme' => $series['theme'] ?? null,
+            ];
+        }
+
+        $item = $this->store->find($collection, $slug);
+        if ($item === null) {
+            return null;
+        }
+        $arr = json_decode(json_encode($item), true);
+        if (! is_array($arr)) {
+            return null;
+        }
+        $status = (string) ($arr['status'] ?? 'published');
+        if ($status !== 'published'
+            || ! filter_var($arr['is_public'] ?? true, FILTER_VALIDATE_BOOLEAN)) {
+            return null;
+        }
+
+        return $arr;
+    }
+
+    /** Mirrors SeriesApi's staged-release rule. */
+    private function isReleased(?string $publishAt): bool
+    {
+        if ($publishAt === null || trim($publishAt) === '') {
+            return true;
+        }
+
+        return $publishAt <= gmdate('Y-m-d H:i:s');
+    }
+
+    // ------------------------------------------------------------------
     // Project-scoped content items (blog posts, gallery media, ...)
     // ------------------------------------------------------------------
 

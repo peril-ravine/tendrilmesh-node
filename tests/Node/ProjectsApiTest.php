@@ -154,6 +154,43 @@ test('series can be linked as a project outcome', function () {
     expect($bad->status)->toBe(404);
 });
 
+test('public project endpoint exposes artifact and hides private content', function () {
+    [$kernel, $store] = projectsKernel();
+    $token = projectsAdmin($kernel);
+
+    $store->upsert('projects', ['title' => 'Trillium', 'slug' => 'trillium', 'is_public' => true]);
+    $store->upsert('projects', ['title' => 'Secret', 'slug' => 'secret', 'is_public' => false]);
+    $store->createSeries(['title' => 'Rebuild', 'slug' => 'rebuild-series']);
+    $store->createSeries(['title' => 'Future', 'slug' => 'future-series',
+        'status' => 'published', 'publish_at' => '2999-01-01 00:00:00']);
+    $store->upsert('blog', ['title' => 'Week 1', 'slug' => 'week-1', 'project_slug' => 'trillium']);
+    $store->upsert('blog', ['title' => 'Draft', 'slug' => 'draft-post', 'project_slug' => 'trillium', 'status' => 'draft']);
+    $store->upsert('gallery', ['title' => 'Shelf', 'slug' => 'shelf-pic', 'project_slug' => 'trillium']);
+    $store->createMilestone(['project_slug' => 'trillium', 'title' => 'Frames in']);
+
+    projectsCall($kernel, 'POST', '/api/admin/projects/trillium/links',
+        '{"outcome":"series","collection":"series","slug":"rebuild-series"}', $token);
+    projectsCall($kernel, 'POST', '/api/admin/projects/trillium/links',
+        '{"outcome":"series","collection":"series","slug":"future-series"}', $token);
+    projectsCall($kernel, 'POST', '/api/admin/projects/trillium/links',
+        '{"outcome":"stories","collection":"blog","slug":"draft-post"}', $token);
+
+    $pub = projectsCall($kernel, 'GET', '/api/projects/trillium', null, null);
+    expect($pub->status)->toBe(200);
+    $body = json_decode($pub->body, true);
+    expect($body['project']['title'])->toBe('Trillium')
+        ->and($body['blog'])->toHaveCount(1)
+        ->and($body['gallery'])->toHaveCount(1)
+        ->and($body['milestones'])->toHaveCount(1)
+        // unreleased series + draft post links are filtered out
+        ->and($body['links'])->toHaveCount(1)
+        ->and($body['links'][0]['item']['title'])->toBe('Rebuild');
+
+    // Private project 404s publicly
+    expect(projectsCall($kernel, 'GET', '/api/projects/secret', null, null)->status)->toBe(404);
+    expect(projectsCall($kernel, 'GET', '/api/projects/missing', null, null)->status)->toBe(404);
+});
+
 test('project admin gates', function () {
     [$kernel, $store] = projectsKernel();
     projectsAdmin($kernel); // first registrant becomes admin

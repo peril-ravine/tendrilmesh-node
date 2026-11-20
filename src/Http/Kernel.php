@@ -516,6 +516,16 @@ final class Kernel
             }
         }
 
+        // Public project detail: the project's artifact surface
+        // (series, outcomes, blog, gallery, milestones — privacy-aware)
+        if ($this->projects !== null
+            && $method === 'GET'
+            && preg_match('#^/api/projects/([a-z0-9][a-z0-9-]*)$#', $path, $m) === 1) {
+            $result = $this->projects->show($m[1]);
+
+            return Response::json($result['body'], $result['status']);
+        }
+
         // Public events & venues endpoints
         if ($this->events !== null) {
             if ($method === 'GET' && $path === '/api/venues') {
