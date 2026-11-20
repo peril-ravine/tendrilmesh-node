@@ -1717,6 +1717,72 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
   color: #cbbfa4;
   line-height: 1.6;
 }
+
+/* Satchel pack — carried items + note packing. */
+.village-fp-pack {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(200, 168, 106, 0.3);
+}
+.village-fp-pack-head {
+  font-size: 0.72em;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: #c8a86a;
+  margin-bottom: 4px;
+}
+.village-fp-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.village-fp-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.village-fp-item-drop {
+  background: none;
+  border: none;
+  color: #8a7f63;
+  cursor: pointer;
+  font-size: 0.95em;
+  padding: 0 2px;
+}
+.village-fp-item-drop:hover {
+  color: #e07a5a;
+}
+.village-fp-note-row {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+.village-fp-note-input {
+  flex: 1;
+  min-width: 0;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(200, 168, 106, 0.35);
+  border-radius: 4px;
+  color: #f5eeda;
+  font-size: 0.8em;
+  padding: 4px 6px;
+}
+.village-fp-note-input::placeholder {
+  color: #8a7f63;
+}
+.village-fp-pack-btn {
+  background: rgba(200, 168, 106, 0.18);
+  border: 1px solid rgba(200, 168, 106, 0.4);
+  border-radius: 4px;
+  color: #e8dcc0;
+  cursor: pointer;
+  font-size: 0.78em;
+  padding: 4px 8px;
+}
+.village-fp-pack-btn:hover {
+  background: rgba(200, 168, 106, 0.32);
+}
 .village-fp-known {
   position: absolute;
   right: 10px;
