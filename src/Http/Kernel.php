@@ -1336,7 +1336,11 @@ final class Kernel
             $resource === 'profile' && $method === 'POST' && $rest === '/avatar/set' => $d->avatarSet($actor, $input),
             $resource === 'profile' && $method === 'DELETE' && $rest === '/avatar' => $d->avatarDelete($actor),
             $resource === 'assets/user' && $method === 'GET' && $rest === '' => $d->userAssets($actor, isset($query['asset_type']) ? (string) $query['asset_type'] : null),
-            $resource === 'assets/user' && $method === 'POST' && $rest === '' => $d->userAssetUpload($actor, $files['file'] ?? $files['avatar'] ?? []),
+            $resource === 'assets/user' && $method === 'POST' && $rest === '' => $d->userAssetUpload(
+                $actor,
+                $files['file'] ?? $files['avatar'] ?? [],
+                isset($query['asset_type']) ? (string) $query['asset_type'] : null
+            ),
             $resource === 'assets/user' && $method === 'DELETE'
                 && preg_match('#^/(\d+)$#', $rest, $am) === 1 => $d->deleteUserAsset($actor, (int) $am[1]),
             $resource === 'users' && $method === 'GET' && $rest === '' => $d->usersPage($actor, $query),

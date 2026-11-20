@@ -28,6 +28,33 @@ final class DashboardApi
         'image/gif' => 'gif',
     ];
 
+    /**
+     * General media uploads — mime => [extension, asset_type]. The
+     * declared `asset_type` query param may override the derived type
+     * (used to file e.g. an mp4 under a chosen library filter).
+     */
+    private const MEDIA_MIMES = [
+        'image/jpeg' => ['jpg', 'image'],
+        'image/png' => ['png', 'image'],
+        'image/webp' => ['webp', 'image'],
+        'image/gif' => ['gif', 'image'],
+        'image/svg+xml' => ['svg', 'image'],
+        'video/mp4' => ['mp4', 'video'],
+        'video/webm' => ['webm', 'video'],
+        'video/quicktime' => ['mov', 'video'],
+        'audio/mpeg' => ['mp3', 'audio'],
+        'audio/mp3' => ['mp3', 'audio'],
+        'audio/wav' => ['wav', 'audio'],
+        'audio/x-wav' => ['wav', 'audio'],
+        'audio/ogg' => ['ogg', 'audio'],
+        'audio/mp4' => ['m4a', 'audio'],
+        'audio/x-m4a' => ['m4a', 'audio'],
+        'audio/flac' => ['flac', 'audio'],
+        'application/pdf' => ['pdf', 'file'],
+    ];
+
+    private const ASSET_TYPES = ['image', 'video', 'audio', 'file'];
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
@@ -125,7 +152,7 @@ final class DashboardApi
      * @param  array<string, mixed>  $file  One entry of $_FILES
      * @return array{status: int, body: array<string, mixed>}
      */
-    public function userAssetUpload(array $actor, array $file): array
+    public function userAssetUpload(array $actor, array $file, ?string $assetType = null): array
     {
         $userId = $actor['user_id'] ?? null;
         if ($userId === null) {
@@ -136,10 +163,12 @@ final class DashboardApi
         }
 
         $mime = (string) ($file['type'] ?? '');
-        $ext = self::AVATAR_MIMES[$mime] ?? null;
-        if ($ext === null || ! is_uploaded_file((string) $file['tmp_name'])) {
-            return $this->error('File must be a JPG, PNG, WebP or GIF image.');
+        $meta = self::MEDIA_MIMES[$mime] ?? null;
+        if ($meta === null || ! is_uploaded_file((string) $file['tmp_name'])) {
+            return $this->error('Unsupported file type — images, video, audio and PDF only.');
         }
+        [$ext, $derivedType] = $meta;
+        $type = in_array($assetType, self::ASSET_TYPES, true) ? $assetType : $derivedType;
 
         $dir = rtrim($this->config->storagePath, '/').'/wasm/user-assets';
         is_dir($dir) or mkdir($dir, 0755, true);
@@ -149,7 +178,7 @@ final class DashboardApi
         move_uploaded_file((string) $file['tmp_name'], "{$dir}/{$filename}");
 
         $name = (string) ($file['name'] ?? 'upload');
-        $assetId = $this->store->addUserAsset((int) $userId, $name, $relPath, 'image');
+        $assetId = $this->store->addUserAsset((int) $userId, $name, $relPath, $type);
 
         return $this->ok([
             'id' => $assetId,

@@ -2090,6 +2090,24 @@ body.layout-mobile .cockpit-dropdown-drawer {
   width: 100%; height: 84px; border-radius: 5px;
   background: var(--background, #f4f5f7);
 }
+.opa-picker-tile-file {
+  width: 100%; height: 84px; border-radius: 5px;
+  display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 4px; padding: 6px;
+  background: var(--background, #f4f5f7);
+}
+.opa-picker-tile-type {
+  font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em;
+  color: var(--accent, #39ff14);
+}
+.opa-picker-tile-name {
+  font-size: 0.7rem; color: var(--color-muted, #9ca3af);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.opa-media-attached {
+  align-self: center; font-size: 0.8rem; color: var(--color-muted, #9ca3af);
+  max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* Rich editor */
 .opa-rich-editor { border: 1px solid var(--border, #2a2d33); border-radius: 8px; overflow: hidden; background: var(--background, #f4f5f7); }
