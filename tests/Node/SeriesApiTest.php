@@ -157,3 +157,54 @@ test('series staged release hides future sections and items', function () {
     $adminList = seriesCall($kernel, 'GET', '/api/admin/series', null, $token);
     expect(json_decode($adminList->body, true)['total'])->toBe(2);
 });
+
+test('series admin detail and item reassignment', function () {
+    [$kernel, $store] = seriesKernel();
+    $token = seriesAdmin($kernel);
+
+    $store->upsert('gallery', ['title' => 'A', 'slug' => 'a-1', 'status' => 'published']);
+    $store->upsert('gallery', ['title' => 'B', 'slug' => 'b-1', 'status' => 'published']);
+
+    $create = seriesCall($kernel, 'POST', '/api/admin/series',
+        '{"title":"Manage Me","presentation":"slideshow","theme":"noir"}', $token);
+    $body = json_decode($create->body, true);
+    $sid = $body['series']['id'];
+    expect($body['series']['presentation'])->toBe('slideshow')
+        ->and($body['series']['theme'])->toBe('noir');
+
+    $sec = seriesCall($kernel, 'POST', "/api/admin/series/{$sid}/sections",
+        '{"title":"Era One","publish_at":"2999-01-01","layout":"strip"}', $token);
+    $secId = json_decode($sec->body, true)['section']['id'];
+
+    $item = seriesCall($kernel, 'POST', "/api/admin/series/{$sid}/items",
+        '{"collection":"gallery","slug":"a-1"}', $token);
+    $itemId = json_decode($item->body, true)['item']['id'];
+
+    // Admin detail exposes unreleased sections + resolved payloads
+    $detail = seriesCall($kernel, 'GET', "/api/admin/series/{$sid}/detail", null, $token);
+    $d = json_decode($detail->body, true);
+    expect($d['sections'])->toHaveCount(1)
+        ->and($d['sections'][0]['publish_at'])->toBe('2999-01-01 00:00:00')
+        ->and($d['items'])->toHaveCount(1)
+        ->and($d['items'][0]['item']['title'])->toBe('A');
+
+    // Reassign to the (unreleased) section — allowed for admins
+    $re = seriesCall($kernel, 'PUT', "/api/admin/series-items/{$itemId}",
+        json_encode(['section_id' => $secId]), $token);
+    expect($re->status)->toBe(200);
+
+    // section_id from another series rejected
+    $other = seriesCall($kernel, 'POST', '/api/admin/series', '{"title":"Other"}', $token);
+    $otherId = json_decode($other->body, true)['series']['id'];
+    $otherSec = seriesCall($kernel, 'POST', "/api/admin/series/{$otherId}/sections",
+        '{"title":"X"}', $token);
+    $otherSecId = json_decode($otherSec->body, true)['section']['id'];
+    $bad = seriesCall($kernel, 'PUT', "/api/admin/series-items/{$itemId}",
+        json_encode(['section_id' => $otherSecId]), $token);
+    expect($bad->status)->toBe(422);
+
+    // Unsection via null
+    $un = seriesCall($kernel, 'PUT', "/api/admin/series-items/{$itemId}",
+        '{"section_id":null}', $token);
+    expect($un->status)->toBe(200);
+});
