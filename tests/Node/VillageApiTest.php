@@ -413,6 +413,24 @@ test('admin configures village name and theme; info exposes theme', function () 
         ->and($info['village']['name'])->toBe('Fairy Hollow');
 });
 
+test('coord-less interior presence posts land on the village cell', function () {
+    [$kernel, $store] = villageKernel();
+    // The standalone tavern view posts {space:'tavern'} with no coords.
+    // With an atlas cell assigned, the fallback must be the village's
+    // own cell centre — (0,0) is a river cell and would 422 forever.
+    $store->kvSet('village_cfg_thevillage-test', json_encode([
+        'hosted' => true, 'geo_x' => 7, 'geo_y' => 11,
+    ]));
+
+    $post = villageCall($kernel, 'POST', '/api/village/presence',
+        '{"space":"tavern","guest_id":"tavern-guy"}', null);
+    expect($post->status)->toBe(200);
+
+    $get = villageBody(villageCall($kernel, 'GET', '/api/village/presence', null, null));
+    $mine = collect($get['presence'])->firstWhere('space', 'tavern');
+    expect($mine['x'])->toBe(7 * 44 + 22)->and($mine['z'])->toBe(11 * 44 + 22);
+});
+
 test('avatar prefs persist and merge into presence', function () {
     [$kernel] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);

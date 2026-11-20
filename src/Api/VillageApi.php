@@ -2090,6 +2090,13 @@ final class VillageApi
 
         // Coordinates carry over when omitted — interiors (tavern chat,
         // heartbeats) post say/status without teleporting the avatar.
+        // A coord-less FIRST post (e.g. the standalone tavern view)
+        // would default to (0,0) — a river cell — and 422 forever, so
+        // fall back to the village's own cell centre instead: land by
+        // definition and roughly where the avatar's door is anyway.
+        $vcfg = $this->villageConfig($slug);
+        $defX = isset($vcfg['geo_x']) ? ((int) $vcfg['geo_x']) * 44 + 22 : 0.0;
+        $defZ = isset($vcfg['geo_y']) ? ((int) $vcfg['geo_y']) * 44 + 22 : 0.0;
         $prev = static fn (string $k, float $d = 0.0): float => array_key_exists($k, $input)
                 ? (float) $input[$k]
                 : (float) (is_array($previous) ? ($previous[$k] ?? $d) : $d);
@@ -2100,9 +2107,9 @@ final class VillageApi
             'user_id' => $actor['user_id'] ?? null,
             'appearance' => $prefs['appearance'] ?? null,
             'behaviour' => $prefs['behaviour'] ?? null,
-            'x' => $prev('x'),
+            'x' => $prev('x', $defX),
             'y' => $prev('y'),
-            'z' => $prev('z'),
+            'z' => $prev('z', $defZ),
             'ry' => $prev('ry'),
             'theme' => is_string($input['theme'] ?? null) ? $input['theme'] : null,
             // Interior location — set on the final post before an
