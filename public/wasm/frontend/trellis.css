@@ -54,6 +54,15 @@ a {
   max-width: 800px;
 }
 
+/* contentPosition: 'bottom' — park the text/CTA block near the baseline
+   of a full-bleed hero image. */
+.hero-content-bottom {
+  align-items: flex-end;
+}
+.hero-content-bottom .hero-text {
+  margin-bottom: 10vh;
+}
+
 .hero-text h1 {
   font-size: 3rem;
   margin-bottom: 1rem;
