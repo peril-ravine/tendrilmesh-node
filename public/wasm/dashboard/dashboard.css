@@ -2719,3 +2719,85 @@ body.layout-mobile .cockpit-dropdown-drawer {
   max-width: 320px; border-radius: 8px; margin-top: 10px; display: block;
   border: 1px solid var(--border, #2a2d33);
 }
+
+/* ---- Events calendar ---- */
+.opa-cal-toolbar { align-items: center; }
+.opa-cal-month {
+  display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px;
+}
+.opa-cal-dow {
+  font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.04em; color: var(--text-muted, #9aa0a6);
+  padding: 4px 6px; text-align: center;
+}
+.opa-cal-day {
+  position: relative; min-height: 88px; padding: 4px 6px 6px;
+  border: 1px solid var(--border, #2a2d33); border-radius: 8px;
+  background: var(--surface, #14161a); cursor: pointer;
+  display: flex; flex-direction: column; gap: 3px;
+}
+.opa-cal-day:hover { border-color: var(--accent, #39ff14); }
+.opa-cal-outside { opacity: 0.45; }
+.opa-cal-today { border-color: var(--accent, #39ff14); }
+.opa-cal-daynum {
+  font-size: 0.78rem; font-weight: 700; color: var(--text, #e5e7eb);
+  align-self: flex-start;
+}
+.opa-cal-today .opa-cal-daynum { color: var(--accent, #39ff14); }
+.opa-cal-add {
+  position: absolute; top: 4px; right: 4px; width: 18px; height: 18px;
+  border-radius: 50%; border: 1px solid var(--border, #2a2d33);
+  background: transparent; color: var(--text-muted, #9aa0a6);
+  font-size: 0.8rem; line-height: 1; cursor: pointer; opacity: 0;
+  display: flex; align-items: center; justify-content: center;
+}
+.opa-cal-day:hover .opa-cal-add { opacity: 1; }
+.opa-cal-add:hover { border-color: var(--accent, #39ff14); color: var(--accent, #39ff14); }
+.opa-cal-events { display: flex; flex-direction: column; gap: 2px; overflow: hidden; }
+.opa-cal-chip {
+  display: block; width: 100%; text-align: left; font-size: 0.72rem;
+  padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border, #2a2d33);
+  background: var(--background, #0a0a0c); color: var(--text, #e5e7eb);
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.opa-cal-chip:hover { border-color: var(--accent, #39ff14); color: var(--accent, #39ff14); }
+.opa-cal-more { font-size: 0.7rem; color: var(--text-muted, #9aa0a6); padding: 0 4px; }
+.opa-cal-week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; }
+.opa-cal-weekcol {
+  border: 1px solid var(--border, #2a2d33); border-radius: 8px;
+  background: var(--surface, #14161a); min-height: 220px;
+  display: flex; flex-direction: column;
+}
+.opa-cal-today.opa-cal-weekcol { border-color: var(--accent, #39ff14); }
+.opa-cal-weekhead {
+  font-size: 0.75rem; font-weight: 700; text-align: center;
+  padding: 8px 4px; border-bottom: 1px solid var(--border, #2a2d33);
+  color: var(--text, #e5e7eb);
+}
+.opa-cal-weekevents { display: flex; flex-direction: column; gap: 4px; padding: 6px; flex: 1; }
+.opa-cal-empty { font-size: 0.75rem; color: var(--text-muted, #9aa0a6); text-align: center; padding: 8px 0; }
+.opa-cal-dayview { display: flex; flex-direction: column; gap: 6px; max-width: 640px; }
+.opa-cal-eventrow {
+  display: flex; align-items: center; gap: 12px;
+  border: 1px solid var(--border, #2a2d33); border-radius: 8px;
+  background: var(--surface, #14161a); padding: 10px 14px; cursor: pointer;
+}
+.opa-cal-eventrow:hover { border-color: var(--accent, #39ff14); }
+.opa-cal-eventtime {
+  font-size: 0.8rem; font-weight: 700; color: var(--accent, #39ff14);
+  min-width: 44px; font-variant-numeric: tabular-nums;
+}
+.opa-cal-eventtitle { font-size: 0.9rem; color: var(--text, #e5e7eb); flex: 1; }
+.opa-cal-eventvenue { font-size: 0.78rem; color: var(--text-muted, #9aa0a6); }
+.opa-cal-eventactions { margin-left: auto; }
+.opa-cal-monthhead {
+  font-size: 0.85rem; font-weight: 700; color: var(--text-muted, #9aa0a6);
+  text-transform: uppercase; letter-spacing: 0.05em; margin: 18px 0 8px;
+}
+.opa-cal-daygroup { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.opa-cal-daylabel { font-size: 0.8rem; font-weight: 600; color: var(--text, #e5e7eb); }
+@media (max-width: 900px) {
+  .opa-cal-month { grid-template-columns: repeat(7, minmax(90px, 1fr)); overflow-x: auto; }
+  .opa-cal-week { grid-template-columns: 1fr; }
+  .opa-cal-weekcol { min-height: 0; }
+}
