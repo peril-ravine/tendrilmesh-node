@@ -108,6 +108,18 @@ a {
   color: var(--text-light);
 }
 
+/* Service Menu — same page frame as body sections so its content lines
+   up with the rest of the page. */
+.service-menu {
+  padding: 4rem 1rem;
+}
+
+.service-menu .services-title {
+  font-size: 2rem;
+  margin-bottom: 1.5rem;
+  color: var(--text);
+}
+
 /* Header Section */
 .header-section {
   background: var(--color-surface, #ffffff);
@@ -417,7 +429,8 @@ a {
     font-size: 1.2rem;
   }
   
-  .body-section {
+  .body-section,
+  .service-menu {
     padding: 2rem 1rem;
   }
   
