@@ -2995,8 +2995,9 @@ body.layout-mobile .cockpit-dropdown-drawer {
 .opa-avail-day { flex: 1; min-width: 96px; }
 .opa-avail-dayhead {
   height: 26px; font-size: 0.72rem; font-weight: 600; text-align: center;
-  color: var(--text, #e8eaed); padding-top: 2px;
+  color: var(--text, #e8eaed); padding-top: 2px; cursor: pointer;
 }
+.opa-avail-dayhead:hover { color: var(--accent, #7ab8ff); }
 .opa-avail-day.is-today .opa-avail-dayhead { color: var(--accent, #7ab8ff); }
 .opa-avail-col {
   position: relative; height: var(--av-colh, 768px);
