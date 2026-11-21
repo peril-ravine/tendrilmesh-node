@@ -2848,3 +2848,32 @@ body.layout-mobile .cockpit-dropdown-drawer {
 @media (max-width: 900px) {
   .opa-cal-month { grid-template-columns: repeat(7, minmax(90px, 1fr)); overflow-x: auto; }
 }
+
+/* ---- Village OPA panels ---- */
+.opa-village-card { margin-bottom: 14px; }
+.opa-section-title {
+  font-size: 0.8rem; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.05em; color: var(--text-muted, #9aa0a6);
+  margin: 0 0 10px;
+}
+.opa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.opa-subhead {
+  font-size: 0.78rem; font-weight: 700; color: var(--text, #e5e7eb);
+  margin: 12px 0 6px;
+}
+.opa-vlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.opa-vlist li { font-size: 0.85rem; color: var(--text, #e5e7eb); }
+.opa-attention-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap;
+}
+.opa-row-actions { display: inline-flex; gap: 6px; margin-left: auto; }
+.opa-vitals { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.opa-vital { display: grid; grid-template-columns: 72px 1fr 40px; align-items: center; gap: 8px; }
+.opa-vital-label { font-size: 0.78rem; color: var(--text-muted, #9aa0a6); text-transform: capitalize; }
+.opa-vital-bar {
+  height: 8px; border-radius: 4px; background: var(--border, #2a2d33);
+  overflow: hidden;
+}
+.opa-vital-fill { display: block; height: 100%; border-radius: 4px; }
+.opa-vital-num { font-size: 0.75rem; color: var(--text-muted, #9aa0a6); text-align: right; font-variant-numeric: tabular-nums; }
