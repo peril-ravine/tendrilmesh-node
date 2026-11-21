@@ -3049,6 +3049,20 @@ body.layout-mobile .cockpit-dropdown-drawer {
 .opa-avail-svc .opa-avail-swatch, .opa-avail-row .opa-avail-swatch {
   flex: none; align-self: center;
 }
+.opa-avail-colorrow {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.opa-color-input {
+  width: 44px; height: 30px; padding: 2px; border: 1px solid rgba(128,128,128,0.35);
+  border-radius: 6px; background: none; cursor: pointer; flex: none;
+}
+.opa-color-input:disabled { opacity: 0.35; cursor: default; }
+.opa-avail-swatch-btn {
+  width: 20px; height: 20px; border-radius: 5px; padding: 0; flex: none;
+  border: 1px solid rgba(128,128,128,0.4); cursor: pointer;
+}
+.opa-avail-swatch-btn:hover { transform: scale(1.15); }
+.opa-avail-nocolor { margin-left: auto; font-size: 0.78rem; opacity: 0.8; }
 .opa-avail-hint { margin-left: auto; opacity: 0.75; }
 .opa-avail-details { margin-bottom: 10px; }
 .opa-avail-details summary { cursor: pointer; font-weight: 600; font-size: 0.85rem; }
