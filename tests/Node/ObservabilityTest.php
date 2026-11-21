@@ -145,6 +145,32 @@ test('analytics endpoints return traffic aggregates', function () {
     expect($referrers['referrers'])->toBeArray();
 });
 
+test('analytics exclude dashboard hits from top pages and referrers', function () {
+    [$kernel, $store] = observabilityKernel();
+    $token = adminToken($kernel);
+
+    // Heavy admin traffic: dashboard loads + in-app navigation.
+    for ($i = 0; $i < 5; $i++) {
+        $store->logRequest('GET', '/dashboard', 200, 5, '127.0.0.1', 'http://test.dev/dashboard');
+    }
+    // Real visitor traffic.
+    $store->logRequest('GET', '/', 200, 5, '127.0.0.2', 'https://google.com/');
+    $store->logRequest('GET', '/about', 200, 5, '127.0.0.2', 'https://google.com/');
+
+    $pages = json_decode($kernel->handle('GET', '/api/admin/analytics/pages', '', 'test.dev',
+        ['days' => '7'], null, $token)->body, true);
+    $slugs = array_column($pages['pages'], 'page_slug');
+    expect($slugs)->not->toContain('/dashboard')
+        ->and($slugs)->toContain('/')
+        ->and($slugs)->toContain('/about');
+
+    $referrers = json_decode($kernel->handle('GET', '/api/admin/analytics/referrers', '', 'test.dev',
+        ['days' => '7'], null, $token)->body, true);
+    $refs = array_column($referrers['referrers'], 'referrer');
+    expect($refs)->not->toContain('http://test.dev/dashboard')
+        ->and($refs)->toContain('https://google.com/');
+});
+
 test('node monitor endpoints report self and gossip peers', function () {
     [$kernel, $store] = observabilityKernel();
     $token = adminToken($kernel);

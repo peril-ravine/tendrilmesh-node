@@ -3208,6 +3208,7 @@ final class ContentStore
                 FROM request_log
                 WHERE method = 'GET' AND status < 400
                   AND path NOT LIKE '/api/%' AND path NOT LIKE '/wasm/%'
+                  AND path != '/dashboard' AND path NOT LIKE '/dashboard/%'
                   AND ts >= datetime('now', :since)
                 GROUP BY path ORDER BY views DESC";
         if ($limit > 0) {
@@ -3233,14 +3234,38 @@ final class ContentStore
              FROM request_log
              WHERE referrer IS NOT NULL AND referrer != ''
                AND ts >= datetime('now', :since)
-             GROUP BY referrer ORDER BY count DESC LIMIT 20"
+             GROUP BY referrer ORDER BY count DESC"
         );
         $stmt->execute(['since' => "-{$days} days"]);
 
-        return array_map(
-            fn (array $r): array => ['referrer' => $r['referrer'], 'count' => (int) $r['count']],
-            $stmt->fetchAll(PDO::FETCH_ASSOC)
-        );
+        // Admin surfaces aren't visitor traffic — drop referrers whose
+        // path is the dashboard before applying the display limit.
+        $rows = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            if (self::isDashboardReferrer((string) $r['referrer'])) {
+                continue;
+            }
+            $rows[] = ['referrer' => $r['referrer'], 'count' => (int) $r['count']];
+            if (count($rows) >= 20) {
+                break;
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Is this referrer URL (or path) the site's own dashboard? Matches
+     * `/dashboard` and anything under it; unparseable values are kept.
+     */
+    private static function isDashboardReferrer(string $referrer): bool
+    {
+        $path = parse_url($referrer, PHP_URL_PATH);
+        if (! is_string($path)) {
+            return false;
+        }
+
+        return $path === '/dashboard' || str_starts_with($path, '/dashboard/');
     }
 
     /** Unix timestamp of the oldest logged request, or null when empty. */
