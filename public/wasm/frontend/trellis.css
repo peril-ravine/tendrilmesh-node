@@ -1473,6 +1473,19 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
 .village-fp-page .village-fp-canvas {
   border-radius: 0;
 }
+/* Inline first-person (no fullscreen flag): the scene spans the full
+   section width instead of being squeezed into the 3fr grid column,
+   and gets a cinematic frame rather than the square top-down ratio. */
+.village-fp-inline .village-body {
+  display: block;
+}
+.village-fp-inline .village-ground {
+  aspect-ratio: auto;
+  height: clamp(420px, 62vh, 860px);
+}
+.village-fp-inline .village-fp-canvas {
+  border-radius: 12px;
+}
 .village-fp {
   position: relative;
   border-radius: 12px;
