@@ -225,7 +225,7 @@ final class BookingApi
         if ($startsAt === '' || $endsAt === '') {
             // Default length from the service when the client only picked a start.
             if ($endsAt === '' && $service !== null && strtotime($startsAt) !== false) {
-                $endsAt = gmdate('Y-m-d H:i:s', strtotime($startsAt) + ((int) $service['duration_min'] * 60));
+                $endsAt = gmdate('Y-m-d H:i:s', strtotime($startsAt) + (ContentStore::serviceSlotMinutes($service) * 60));
             } else {
                 return $this->error('starts_at and ends_at are required.');
             }
@@ -1113,7 +1113,9 @@ final class BookingApi
             $service = $appt['service_id'] !== null
                 ? $this->store->findBookingService((int) $appt['service_id'])
                 : null;
-            $duration = $service !== null ? (int) $service['duration_min'] : 60;
+            $duration = $service !== null
+                ? ContentStore::serviceSlotMinutes($service)
+                : 60;
             $patch['ends_at'] = gmdate('Y-m-d H:i:s', strtotime($patch['starts_at']) + $duration * 60);
         }
 
@@ -1827,12 +1829,20 @@ final class BookingApi
 
         $today = new \DateTimeImmutable('now', $tz);
         $todayStr = $today->format('Y-m-d');
-        // Sunday-first week containing today (w: 0=Sun..6=Sat).
-        $weekStart = $today->modify('-'.((int) $today->format('w')).' days');
+        // Sunday-first week containing today (w: 0=Sun..6=Sat), shifted by
+        // an optional whole-week offset for editor navigation.
+        $weekOffset = (int) ($query['week_offset'] ?? 0);
+        $weekStart = $today->modify('-'.((int) $today->format('w')).' days')
+            ->modify(($weekOffset >= 0 ? '+' : '').$weekOffset.' weeks');
 
         $blocks = array_map($this->publicBlock(...), $this->store->bookingBlocks($providerId));
         $services = array_map(
-            fn (array $sv) => ['id' => (int) $sv['id'], 'label' => (string) ($sv['name'] ?? '')],
+            fn (array $sv) => [
+                'id' => (int) $sv['id'],
+                'label' => (string) ($sv['name'] ?? ''),
+                'slot_min' => ContentStore::serviceSlotMinutes($sv),
+                'color' => $sv['color'] ?? null,
+            ],
             $this->store->bookingServices($providerId)
         );
 
@@ -1981,8 +1991,12 @@ final class BookingApi
             'name' => $s['name'],
             'description' => $s['description'],
             'duration_min' => (int) $s['duration_min'],
+            'reset_min' => (int) ($s['reset_min'] ?? 0),
+            'notes_min' => (int) ($s['notes_min'] ?? 0),
+            'slot_min' => ContentStore::serviceSlotMinutes($s),
             'price_cents' => $s['price_cents'] !== null ? (int) $s['price_cents'] : null,
             'color' => $s['color'],
+            'active' => (int) ($s['active'] ?? 1) === 1,
         ];
     }
 

@@ -591,6 +591,8 @@ final class ContentStore
                 name TEXT NOT NULL,
                 description TEXT,
                 duration_min INTEGER NOT NULL DEFAULT 60,
+                reset_min INTEGER NOT NULL DEFAULT 0,
+                notes_min INTEGER NOT NULL DEFAULT 0,
                 price_cents INTEGER,
                 color TEXT,
                 active INTEGER NOT NULL DEFAULT 1,
@@ -884,6 +886,10 @@ final class ContentStore
             'booking_intake_forms' => ['retention_until' => 'TEXT', 'policy_version' => 'TEXT'],
             'booking_documents' => ['retention_until' => 'TEXT'],
             'booking_blocks' => ['service_ids' => 'TEXT'],
+            'booking_services' => [
+                'reset_min' => 'INTEGER NOT NULL DEFAULT 0',
+                'notes_min' => 'INTEGER NOT NULL DEFAULT 0',
+            ],
         ] as $table => $cols) {
             $existing = array_column(
                 $this->db->query("PRAGMA table_info({$table})")->fetchAll(PDO::FETCH_ASSOC),
@@ -7986,13 +7992,15 @@ final class ContentStore
     public function createBookingService(array $input): array
     {
         $this->db->prepare(
-            'INSERT INTO booking_services (provider_id, name, description, duration_min, price_cents, color, active)
-             VALUES (:provider_id, :name, :description, :duration_min, :price_cents, :color, :active)'
+            'INSERT INTO booking_services (provider_id, name, description, duration_min, reset_min, notes_min, price_cents, color, active)
+             VALUES (:provider_id, :name, :description, :duration_min, :reset_min, :notes_min, :price_cents, :color, :active)'
         )->execute([
             'provider_id' => (int) $input['provider_id'],
             'name' => trim((string) ($input['name'] ?? '')),
             'description' => $input['description'] ?? null,
             'duration_min' => max(5, (int) ($input['duration_min'] ?? 60)),
+            'reset_min' => max(0, (int) ($input['reset_min'] ?? 0)),
+            'notes_min' => max(0, (int) ($input['notes_min'] ?? 0)),
             'price_cents' => isset($input['price_cents']) ? (int) $input['price_cents'] : null,
             'color' => $input['color'] ?? null,
             'active' => ! isset($input['active']) || ! empty($input['active']) ? 1 : 0,
@@ -8001,12 +8009,25 @@ final class ContentStore
         return $this->findBookingService((int) $this->db->lastInsertId());
     }
 
+    /**
+     * Total appointment slot length for a service: treatment time plus
+     * room reset and notes time. This is what a booking actually occupies.
+     *
+     * @param  array<string, mixed>  $service
+     */
+    public static function serviceSlotMinutes(array $service): int
+    {
+        return max(5, (int) ($service['duration_min'] ?? 60))
+            + max(0, (int) ($service['reset_min'] ?? 0))
+            + max(0, (int) ($service['notes_min'] ?? 0));
+    }
+
     /** @param array<string, mixed> $input */
     public function updateBookingService(int $id, array $input): bool
     {
         $fields = [];
         $params = ['id' => $id];
-        foreach (['provider_id', 'name', 'description', 'duration_min', 'price_cents', 'color', 'active'] as $col) {
+        foreach (['provider_id', 'name', 'description', 'duration_min', 'reset_min', 'notes_min', 'price_cents', 'color', 'active'] as $col) {
             if (array_key_exists($col, $input)) {
                 $fields[] = "{$col} = :{$col}";
                 $params[$col] = $col === 'active' ? (! empty($input[$col]) ? 1 : 0) : $input[$col];
