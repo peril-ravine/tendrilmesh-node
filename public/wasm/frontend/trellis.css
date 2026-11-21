@@ -90,15 +90,9 @@ a {
   background: color-mix(in srgb, var(--primary) 82%, #000);
 }
 
-/* Body Section */
+/* Body Section — full width, no centering margins. */
 .body-section {
   padding: 4rem 0;
-  max-width: 1200px;
-  margin: 0 auto;
-}
-
-.body-section.layout-full-width {
-  max-width: 100%;
 }
 
 .body-section h2 {
