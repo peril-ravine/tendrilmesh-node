@@ -1003,28 +1003,51 @@ body {
 }
 
 /* Widget Styles */
+/* Widget chrome follows the dashboard theme — the phosphor viewports
+   (2D/3D/cockpit) re-pin the dark console look locally below, and OPA
+   widget cards inherit these neutral colors. */
 .trellis-widget-card {
   display: flex;
   flex-direction: column;
-  box-shadow: 0 10px 30px rgba(0,0,0,0.5);
-  border: 2px solid #4AF626;
-  border-radius: 4px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+  border: 1px solid var(--border, #c9c4b8);
+  border-radius: 8px;
   overflow: auto;
+  background: var(--surface, #f4f2ed);
 }
 
 .trellis-widget-header {
   padding: 8px 12px;
-  border-bottom: 1px solid rgba(74, 246, 38, 0.2);
+  border-bottom: 1px solid var(--border, #c9c4b8);
   font-family: monospace;
   font-size: 16px;
   font-weight: bold;
-  color: #ffffff;
+  color: var(--text, #2b2924);
 }
 
 .trellis-widget-content {
   flex: 1;
   overflow-y: auto;
   padding: 12px;
+  background-color: var(--surface, #f4f2ed);
+}
+
+/* Phosphor console identity inside the widget-stage viewports. */
+.div2d-viewport .trellis-widget-card,
+.div3d-viewport-stage .trellis-widget-card,
+.cockpit-viewport .trellis-widget-card {
+  border: 2px solid #4AF626;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+}
+.div2d-viewport .trellis-widget-header,
+.div3d-viewport-stage .trellis-widget-header,
+.cockpit-viewport .trellis-widget-header {
+  color: #ffffff;
+  border-bottom: 1px solid rgba(74, 246, 38, 0.2);
+}
+.div2d-viewport .trellis-widget-content,
+.div3d-viewport-stage .trellis-widget-content,
+.cockpit-viewport .trellis-widget-content {
   background-color: #6a6868c0;
 }
 

@@ -859,6 +859,7 @@ class CompiledApp {
       _5159: x0 => x0.firstChild,
       _5160: x0 => x0.lastChild,
       _5162: x0 => x0.nextSibling,
+      _5165: x0 => x0.textContent,
       _5166: (x0,x1) => { x0.textContent = x1 },
       _5170: () => globalThis.document,
       _5227: x0 => x0.documentElement,
