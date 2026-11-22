@@ -86,19 +86,27 @@ final class DiagnosticsApi
     }
 
     /**
-     * @param  callable(): string  $probe
+     * @param  callable(): (string|array{status: string, detail: string})  $probe
      * @return array{name: string, status: string, detail: string}
      */
     private function check(string $name, callable $probe): array
     {
         try {
-            return ['name' => $name, 'status' => 'pass', 'detail' => $probe()];
+            $result = $probe();
+            if (is_array($result)) {
+                return ['name' => $name, 'status' => $result['status'], 'detail' => $result['detail']];
+            }
+
+            return ['name' => $name, 'status' => 'pass', 'detail' => (string) $result];
         } catch (\Throwable $e) {
             return ['name' => $name, 'status' => 'fail', 'detail' => $e->getMessage()];
         }
     }
 
-    private function contentSummary(): string
+    /**
+     * @return string|array{status: string, detail: string}
+     */
+    private function contentSummary(): string|array
     {
         $counts = [];
         $total = 0;
@@ -108,8 +116,13 @@ final class DiagnosticsApi
             $total += $count;
         }
 
+        // Empty collections are normal for site-def-driven sites — warn
+        // rather than fail so the signal survives without crying wolf.
         if ($total === 0) {
-            throw new \RuntimeException('content store is empty — run a site import');
+            return [
+                'status' => 'warn',
+                'detail' => 'no content collections populated — '.implode(' ', $counts),
+            ];
         }
 
         return implode(' ', $counts);
@@ -130,10 +143,13 @@ final class DiagnosticsApi
 
     private function wasmSummary(string $app): string
     {
-        $base = rtrim($this->config->storagePath, '/')."/wasm/{$app}";
+        // Resolve through AssetServer so the check sees the same files the
+        // site actually serves: storage/wasm overrides first, then the
+        // bundled trellis-node/public/wasm fallback. localPath expects the
+        // /wasm prefix already stripped (same as Kernel's asset route).
         $missing = [];
         foreach (['main.wasm', 'main.mjs'] as $file) {
-            if (! is_file("{$base}/{$file}")) {
+            if ($this->assets->localPath("/{$app}/{$file}") === null) {
                 $missing[] = $file;
             }
         }
