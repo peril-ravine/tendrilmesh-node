@@ -210,6 +210,8 @@ final class Kernel
 
             $this->village?->tick();
 
+            $this->booking?->sendDueReminders();
+
             $purgeLast = (int) ($this->contentStore->kvGet('health_purge_last') ?? '0');
             if (time() - $purgeLast >= self::HEALTH_PURGE_SECONDS) {
                 $this->contentStore->kvSet('health_purge_last', (string) time());

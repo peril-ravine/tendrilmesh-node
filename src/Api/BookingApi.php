@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Trellis\Node\Api;
 
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Mail\Mailer;
 use Trellis\Node\Site\SiteConfigStore;
 
 /**
@@ -58,6 +59,7 @@ final class BookingApi
         private readonly ContentStore $store,
         private readonly ?SiteConfigStore $sites = null,
         private readonly ?string $urlSigningKey = null,
+        private readonly ?Mailer $mailer = null,
     ) {}
 
     /**
@@ -324,6 +326,12 @@ final class BookingApi
 
         $out = $this->clientAppointment($appt);
         $out['manage_token'] = $appt['manage_token'];
+        $paymentUrl = $this->paymentUrlFor($appt);
+        if ($paymentUrl !== null) {
+            $out['payment_url'] = $paymentUrl;
+        }
+
+        $this->sendBookingConfirmation($appt, $guest, $clientUserId);
 
         return $this->ok(['appointment' => $out], 201);
     }
@@ -434,6 +442,10 @@ final class BookingApi
             $submit ? 'intake.submit' : 'intake.save', 'intake',
             $row !== null ? (int) $row['id'] : null,
             ['client_user_id' => $clientUserId]);
+
+        if ($submit) {
+            $this->sendIntakeReceipt($clientUserId);
+        }
 
         return $this->ok(['intake' => $this->publicIntake($row)]);
     }
@@ -2242,6 +2254,218 @@ final class BookingApi
             'color' => $s['color'],
             'active' => (int) ($s['active'] ?? 1) === 1,
         ];
+    }
+
+    // ------------------------------------------------------------------
+    // Transactional email (booking confirmations, intake receipts,
+    // reminders). Transport is env-driven via Trellis\Node\Mail\Mailer —
+    // log driver in dev, SMTP (any provider / host relay) in production.
+    // ------------------------------------------------------------------
+
+    /**
+     * Booking confirmation to the client (guest email or account email).
+     * Skipped silently when no mailer is configured or the recipient
+     * opted out of email.
+     */
+    private function sendBookingConfirmation(array $appt, ?array $guest, ?int $clientUserId): void
+    {
+        $recipient = $this->recipientFor($appt, $guest, $clientUserId);
+        if ($recipient === null) {
+            return;
+        }
+        [$email, $name] = $recipient;
+
+        $provider = $this->store->findBookingProvider((int) $appt['provider_id']);
+        $service = $appt['service_id'] !== null ? $this->store->findBookingService((int) $appt['service_id']) : null;
+        $when = $this->whenLabel($appt['starts_at'] ?? null, $this->providerTz((int) ($appt['provider_id'] ?? 0)));
+        $manageToken = (string) ($appt['manage_token'] ?? '');
+        $siteUrl = $this->siteBaseUrl();
+
+        $rows = '';
+        if (($provider['name'] ?? null) !== null) {
+            $rows .= '<tr><td style="padding:4px 12px 4px 0;color:#666;">Provider</td><td>'.htmlspecialchars((string) $provider['name']).'</td></tr>';
+        }
+        if (($service['name'] ?? null) !== null) {
+            $rows .= '<tr><td style="padding:4px 12px 4px 0;color:#666;">Service</td><td>'.htmlspecialchars((string) $service['name']).'</td></tr>';
+        }
+        $rows .= '<tr><td style="padding:4px 12px 4px 0;color:#666;">When</td><td>'.$when.'</td></tr>';
+        if (($appt['price_cents'] ?? null) !== null) {
+            $rows .= '<tr><td style="padding:4px 12px 4px 0;color:#666;">Price</td><td>$'.number_format(((int) $appt['price_cents']) / 100, 2).'</td></tr>';
+        }
+
+        $manageBlock = '';
+        if ($manageToken !== '') {
+            $manageBlock = '<p style="margin:16px 0;">Your booking reference: <code>'.htmlspecialchars($manageToken).'</code><br>'
+                .'View or manage this appointment from your <a href="'.$siteUrl.'/account">account page</a>.</p>';
+        }
+        $paymentBlock = '';
+        $paymentUrl = $this->paymentUrlFor($appt);
+        if ($paymentUrl !== null) {
+            $paymentBlock = '<p style="margin:16px 0;"><a href="'.htmlspecialchars($paymentUrl).'" style="display:inline-block;padding:10px 18px;background:#1a1a2e;color:#fff;text-decoration:none;border-radius:6px;">Pay for this appointment</a></p>';
+        }
+
+        $subject = 'Appointment confirmed — '.$when;
+        $html = '<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;">'
+            .'<h2 style="margin-bottom:4px;">Appointment confirmed</h2>'
+            .'<p style="color:#444;">Hi '.htmlspecialchars($name).', your appointment is booked.</p>'
+            .'<table style="border-collapse:collapse;margin:12px 0;">'.$rows.'</table>'
+            .$manageBlock.$paymentBlock
+            .'<p style="color:#888;font-size:13px;">If you need to change or cancel, use your account page or reply to this email.</p>'
+            .'</div>';
+
+        $this->mailer()?->send($email, $name, $subject, $html);
+    }
+
+    /** Intake form submitted — receipt to the client's account email. */
+    private function sendIntakeReceipt(int $clientUserId): void
+    {
+        $user = $this->store->findUser($clientUserId);
+        if ($user === null || ! $this->emailAllowed($user)) {
+            return;
+        }
+        $email = (string) ($user['email'] ?? '');
+        $name = (string) ($user['name'] ?? '');
+        if ($email === '') {
+            return;
+        }
+
+        $html = '<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;">'
+            .'<h2 style="margin-bottom:4px;">Intake form received</h2>'
+            .'<p style="color:#444;">Hi '.htmlspecialchars($name).', we received your intake form. '
+            .'Your practitioner will review it before your appointment.</p>'
+            .'<p style="color:#888;font-size:13px;">You can update it any time before your visit from your account page.</p>'
+            .'</div>';
+
+        $this->mailer()?->send($email, $name, 'Intake form received', $html);
+    }
+
+    /**
+     * Send reminders for appointments starting within the next
+     * `reminder_hours` (site.booking config, default 24). Called from the
+     * Kernel housekeeping tick and `php artisan booking:reminders`.
+     *
+     * @return int number of reminders sent
+     */
+    public function sendDueReminders(): int
+    {
+        if ($this->mailer() === null) {
+            return 0;
+        }
+        $bookingCfg = $this->siteBookingConfig();
+        $hours = max(1, min(168, (int) ($bookingCfg['reminder_hours'] ?? 24)));
+        $sent = 0;
+        $now = time();
+        $horizon = gmdate('Y-m-d H:i:s', $now + $hours * 3600);
+
+        foreach ($this->store->bookingAppointmentsDueForReminder($horizon) as $appt) {
+            $recipient = $this->recipientFor($appt, null, $appt['client_user_id'] !== null ? (int) $appt['client_user_id'] : null);
+            if ($recipient === null) {
+                $this->store->markBookingReminderSent((int) $appt['id']);
+
+                continue;
+            }
+            [$email, $name] = $recipient;
+            $provider = $this->store->findBookingProvider((int) $appt['provider_id']);
+            $when = $this->whenLabel($appt['starts_at'] ?? null, $this->providerTz((int) ($appt['provider_id'] ?? 0)));
+
+            $html = '<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;">'
+                .'<h2 style="margin-bottom:4px;">Appointment reminder</h2>'
+                .'<p style="color:#444;">Hi '.htmlspecialchars($name).', this is a reminder about your upcoming appointment.</p>'
+                .'<table style="border-collapse:collapse;margin:12px 0;">'
+                .'<tr><td style="padding:4px 12px 4px 0;color:#666;">When</td><td>'.$when.'</td></tr>'
+                .(($provider['name'] ?? null) !== null
+                    ? '<tr><td style="padding:4px 12px 4px 0;color:#666;">Provider</td><td>'.htmlspecialchars((string) $provider['name']).'</td></tr>'
+                    : '')
+                .'</table>'
+                .'<p style="color:#888;font-size:13px;">Need to reschedule? Use your <a href="'.$this->siteBaseUrl().'/account">account page</a>.</p>'
+                .'</div>';
+
+            if ($this->mailer()?->send($email, $name, 'Appointment reminder — '.$when, $html) === true) {
+                $sent++;
+            }
+            $this->store->markBookingReminderSent((int) $appt['id']);
+        }
+
+        return $sent;
+    }
+
+    /**
+     * Resolve [email, name] for an appointment's client — guest fields
+     * for guests, the user record for members — honouring the user's
+     * email preference. Returns null when there is nobody to email.
+     *
+     * @param  array<string, mixed>  $appt
+     * @param  array{name?: string, email?: string}|null  $guest
+     * @return array{0: string, 1: string}|null
+     */
+    private function recipientFor(array $appt, ?array $guest, ?int $clientUserId): ?array
+    {
+        if ($clientUserId !== null) {
+            $user = $this->store->findUser($clientUserId);
+            if ($user === null || ! $this->emailAllowed($user)) {
+                return null;
+            }
+            $email = (string) ($user['email'] ?? '');
+
+            return $email !== '' ? [$email, (string) ($user['name'] ?? '')] : null;
+        }
+
+        $email = trim((string) ($appt['guest_email'] ?? $guest['email'] ?? ''));
+        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+
+        return [$email, (string) ($appt['guest_name'] ?? $guest['name'] ?? '')];
+    }
+
+    /** Registered users can opt out of email in notification prefs. */
+    private function emailAllowed(array $user): bool
+    {
+        $prefs = $user['preferences'] ?? null;
+        if (is_string($prefs)) {
+            $prefs = json_decode($prefs, true);
+        }
+        if (! is_array($prefs)) {
+            return true;
+        }
+
+        return ($prefs['email_enabled'] ?? true) !== false
+            && ($prefs['email_enabled'] ?? 1) !== 0;
+    }
+
+    private function mailer(): ?Mailer
+    {
+        return $this->mailer;
+    }
+
+    /**
+     * External payment link for an appointment, when the site configures
+     * one: site.booking.payment_url supports {manage_token},
+     * {appointment_id} and {starts_at} placeholders. This is the payment
+     * adapter seam — provider choice (Stripe/Square/…) lands here later.
+     *
+     * @param  array<string, mixed>  $appt
+     */
+    private function paymentUrlFor(array $appt): ?string
+    {
+        $url = $this->siteBookingConfig()['payment_url'] ?? null;
+        if (! is_string($url) || trim($url) === '') {
+            return null;
+        }
+        $url = strtr(trim($url), [
+            '{manage_token}' => (string) ($appt['manage_token'] ?? ''),
+            '{appointment_id}' => (string) (int) ($appt['id'] ?? 0),
+            '{starts_at}' => (string) ($appt['starts_at'] ?? ''),
+        ]);
+
+        return filter_var($url, FILTER_VALIDATE_URL) !== false ? $url : null;
+    }
+
+    private function siteBaseUrl(): string
+    {
+        return $this->requestHost !== null && $this->requestHost !== ''
+            ? 'https://'.$this->requestHost
+            : 'http://localhost';
     }
 
     /** @param array<string, mixed> $a */

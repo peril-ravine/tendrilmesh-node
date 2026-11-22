@@ -51,6 +51,7 @@ use Trellis\Node\Content\ContentMerger;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
+use Trellis\Node\Mail\Mailer;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Reporting\ControlClient;
 use Trellis\Node\Security\FieldEncryptor;
@@ -109,6 +110,8 @@ final class Bootstrap
     public CommerceApi $commerce;
 
     public BookingApi $booking;
+
+    public Mailer $mailer;
 
     public VillageApi $village;
 
@@ -189,7 +192,8 @@ final class Bootstrap
         $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
         $this->messaging = new MessagingApi($this->content, $realtime, $this->config);
         $this->commerce = new CommerceApi($this->content);
-        $this->booking = new BookingApi($this->content, $this->sites, $this->config->signingKey);
+        $this->mailer = Mailer::fromEnv($this->config->storagePath);
+        $this->booking = new BookingApi($this->content, $this->sites, $this->config->signingKey, $this->mailer);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control, $this->sites);
         $this->social = new SocialApi($this->content, $realtime, $this->config);
         $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);

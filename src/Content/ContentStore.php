@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 35;
+    private const SCHEMA_VERSION = 36;
 
     public function __construct(
         string $dbPath,
@@ -915,7 +915,7 @@ final class ContentStore
             'treatment_note_revisions' => ['retention_until' => 'TEXT'],
             'booking_intake_forms' => ['retention_until' => 'TEXT', 'policy_version' => 'TEXT'],
             'booking_documents' => ['retention_until' => 'TEXT'],
-            'booking_appointments' => ['policy_version' => 'TEXT', 'policy_acknowledged_at' => 'TEXT', 'idempotency_key' => 'TEXT'],
+            'booking_appointments' => ['policy_version' => 'TEXT', 'policy_acknowledged_at' => 'TEXT', 'idempotency_key' => 'TEXT', 'reminder_sent_at' => 'TEXT'],
             'booking_blocks' => ['service_ids' => 'TEXT'],
             'booking_services' => [
                 'reset_min' => 'INTEGER NOT NULL DEFAULT 0',
@@ -8764,6 +8764,33 @@ final class ContentStore
         }
 
         return $this->findBookingAppointment($id);
+    }
+
+    /**
+     * Appointments starting before $horizon (UTC 'Y-m-d H:i:s') that
+     * haven't had a reminder sent yet and aren't cancelled/completed.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function bookingAppointmentsDueForReminder(string $horizonUtc): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT * FROM booking_appointments
+             WHERE starts_at <= :horizon
+               AND starts_at > :now
+               AND status IN ('booked','confirmed')
+               AND reminder_sent_at IS NULL
+             ORDER BY starts_at ASC"
+        );
+        $stmt->execute(['horizon' => $horizonUtc, 'now' => gmdate('Y-m-d H:i:s')]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    public function markBookingReminderSent(int $id): void
+    {
+        $this->db->prepare('UPDATE booking_appointments SET reminder_sent_at = :ts WHERE id = :id')
+            ->execute(['ts' => gmdate('Y-m-d H:i:s'), 'id' => $id]);
     }
 
     /** @return array<string, mixed>|null */

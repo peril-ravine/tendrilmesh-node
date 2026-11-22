@@ -91,3 +91,9 @@ Artisan::command('content:import {file : Path to a {"collection","items":[...]} 
     );
     $this->info("Imported {$count} item(s) into the content store.");
 })->purpose('Seed content items from a JSON file into the node content store');
+
+Artisan::command('booking:reminders', function () {
+    $bootstrap = new Bootstrap;
+    $sent = $bootstrap->booking->sendDueReminders();
+    $this->info("Sent {$sent} appointment reminder(s).");
+})->purpose('Email reminders for appointments starting within the reminder window');
