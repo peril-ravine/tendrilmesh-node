@@ -61,6 +61,14 @@ body {
   line-height: 1.6;
 }
 
+#app {
+  min-height: 100vh;
+  background-image: url('trellistech.png');
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
 /* Header/footer site sections rendered inside dashboard pages — restyle
    the public chrome as admin chrome so it matches the neutral dashboard
    palette instead of the public site's light/dark mix. */
@@ -2055,6 +2063,8 @@ body.layout-mobile .cockpit-dropdown-drawer {
 .opa-form { display: flex; flex-direction: column; gap: 12px; }
 .opa-field { display: flex; flex-direction: column; gap: 5px; }
 .opa-field--inline { flex-direction: row; align-items: center; gap: 8px; }
+.opa-advanced summary { cursor: pointer; font-size: 0.78rem; color: var(--text-muted, #9aa0a6); }
+.opa-advanced[open] summary { margin-bottom: 6px; }
 .opa-field-label { font-size: 0.78rem; font-weight: 600; color: var(--text-muted, #9aa0a6); }
 .opa-input {
   width: 100%; padding: 9px 12px; border-radius: 7px; font-size: 0.85rem;
