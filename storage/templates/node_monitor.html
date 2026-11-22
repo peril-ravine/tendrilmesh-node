@@ -11,6 +11,13 @@
     This host: {{nodes.self.host}} · uptime {{nodes.self.uptime_label}}
   </div>
   {{/if}}
+  <div style="margin-bottom:8px;">
+    <select data-set="seen" data-refresh style="padding:4px 8px;font-size:0.78rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+      <option value="all">All nodes</option>
+      <option value="online">Online only</option>
+      <option value="offline">Offline only</option>
+    </select>
+  </div>
   {{#each nodes.nodes}}
   <div class="content-item" style="margin-bottom:6px;">
     <div class="content-item-title">{{display_name}}</div>
@@ -73,7 +80,7 @@
   <h4 style="margin-top:16px;">Trust edges ({{topology.edges.length}})</h4>
   {{#each topology.edges}}
   <div class="content-item" style="margin-bottom:6px;">
-    <div class="content-item-meta">#{{from}} → #{{to}} · {{#if weight}}{{weight}}{{else}}untrusted{{/if}}</div>
+    <div class="content-item-meta">{{from_label}} → {{to_label}} · trust {{weight}}</div>
   </div>
   {{else}}
   <div class="content-item-meta">No active trust relationships.</div>
