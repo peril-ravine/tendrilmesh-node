@@ -2,7 +2,7 @@
   <button type="button" class="tab-button active" data-tab="nodes">Nodes</button>
   <button type="button" class="tab-button" data-tab="summary">Summary</button>
   <button type="button" class="tab-button" data-tab="topology">Topology</button>
-  <button type="button" class="tab-button" data-tab="histogram">Histogram</button>
+  <button type="button" class="tab-button" data-tab="histogram">Member reputation</button>
 </div>
 
 <div data-tab-pane="nodes">
@@ -59,7 +59,7 @@
       <div class="content-item-meta">Total trust</div>
     </div>
   </div>
-  <h4>Reputation distribution</h4>
+  <h4>Member reputation tiers</h4>
   <table class="data-table">
     {{#each summary.reputation_distribution_rows}}
     <tr><td>{{tier}}</td><td>{{count}}</td></tr>
@@ -88,6 +88,7 @@
 </div>
 
 <div data-tab-pane="histogram" style="display:none;">
+  <p class="content-item-meta" style="margin-bottom:8px;">Network member reputation scores (users, not nodes).</p>
   {{#each histogram.histogram_rows}}
   <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
     <span style="width:64px;font-size:0.8rem;">{{bucket}}</span>
