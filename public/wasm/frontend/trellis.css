@@ -3802,3 +3802,15 @@ a.node-card:hover {
 .detail-pager-count {
   font-size: 0.8rem; color: var(--color-muted, #9ca3af);
 }
+
+/* Footer: centralized brand social links + booking CTA (Site → Brand) */
+.footer-social-links {
+  display: flex; gap: 14px; flex-wrap: wrap; align-items: center;
+  list-style: none; padding: 0; margin: 0;
+}
+.footer-social-links a {
+  font-size: 0.8rem; color: var(--color-muted, #9ca3af);
+  text-decoration: none;
+}
+.footer-social-links a:hover { color: var(--accent, #39ff14); }
+.footer-cta { display: inline-block; margin-top: 10px; text-decoration: none; }
