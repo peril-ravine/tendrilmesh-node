@@ -2964,11 +2964,13 @@ body.layout-mobile .cockpit-dropdown-drawer {
 /* Settings: social grid */
 .opa-social-grid { display: flex; flex-direction: column; gap: 8px; }
 .opa-social-row {
-  display: grid; grid-template-columns: 140px 1fr 1fr; gap: 8px;
-  align-items: center;
+  display: grid; grid-template-columns: minmax(140px, auto) 1fr auto; gap: 12px;
+  align-items: center; padding: 8px 10px;
+  border: 1px solid var(--border, #2a2d33); border-radius: 8px;
 }
 .opa-social-name { font-size: 0.85rem; color: var(--text, #e8eaed); }
 .opa-social-icon { margin-right: 4px; }
+.opa-social-summary { font-size: 0.78rem; color: var(--text-muted, #9aa0a6); }
 @media (max-width: 640px) {
   .opa-social-row { grid-template-columns: 1fr; }
 }
