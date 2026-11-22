@@ -2295,8 +2295,14 @@ final class BookingApi
 
         $manageBlock = '';
         if ($manageToken !== '') {
-            $manageBlock = '<p style="margin:16px 0;">Your booking reference: <code>'.htmlspecialchars($manageToken).'</code><br>'
-                .'View or manage this appointment from your <a href="'.$siteUrl.'/account">account page</a>.</p>';
+            // Guests manage via the token link; members use their account.
+            $manageHref = $clientUserId === null
+                ? $siteUrl.'/book/manage/'.$manageToken
+                : $siteUrl.'/account';
+            $manageBlock = '<p style="margin:16px 0;">'
+                .'<a href="'.htmlspecialchars($manageHref).'" style="display:inline-block;padding:10px 18px;background:#1a1a2e;color:#fff;text-decoration:none;border-radius:6px;">'
+                .($clientUserId === null ? 'View or manage this appointment' : 'Manage in your account').'</a><br>'
+                .'<span style="color:#888;font-size:12px;">Booking reference: <code>'.htmlspecialchars($manageToken).'</code></span></p>';
         }
         $paymentBlock = '';
         $paymentUrl = $this->paymentUrlFor($appt);
@@ -2493,6 +2499,7 @@ final class BookingApi
     {
         $client = $this->store->findUser((int) $a['client_user_id']);
         $service = $a['service_id'] !== null ? $this->store->findBookingService((int) $a['service_id']) : null;
+        $provider = $this->store->findBookingProvider((int) $a['provider_id']);
 
         $guestName = $a['guest_name'] ?? null;
         $guestEmail = $a['guest_email'] ?? null;
@@ -2502,6 +2509,7 @@ final class BookingApi
             'is_guest' => $a['client_user_id'] === null,
             'client_name' => $client['name'] ?? ($guestName !== null && $guestName !== '' ? $guestName : 'Guest'),
             'client_email' => $client['email'] ?? ($guestEmail !== null && $guestEmail !== '' ? $guestEmail : null),
+            'provider_name' => $provider['name'] ?? null,
             'service_name' => $service['name'] ?? null,
             'manage_token' => $a['manage_token'],
             'notes' => $a['notes'],

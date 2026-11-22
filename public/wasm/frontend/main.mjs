@@ -866,6 +866,7 @@ class CompiledApp {
       _2876: (x0,x1) => { x0.href = x1 },
       _2882: x0 => x0.hostname,
       _2886: x0 => x0.pathname,
+      _2888: x0 => x0.search,
       _2890: x0 => x0.hash,
       _3042: x0 => x0.data,
       _3089: (x0,x1) => { x0.onmessage = x1 },
