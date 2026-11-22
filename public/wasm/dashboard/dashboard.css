@@ -1878,6 +1878,7 @@ body.layout-mobile .cockpit-dropdown-drawer {
 .opa-nav {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
   flex-wrap: wrap;
   flex: 1 1 100%;
