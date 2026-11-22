@@ -14,6 +14,8 @@
 
   <div class="nc-tabs" style="display:flex;gap:4px;padding:8px 16px 0;flex-wrap:wrap;">
     <button type="button" class="tab-button active" data-tab="overview">Overview</button>
+    <button type="button" class="tab-button" data-tab="traffic">Traffic</button>
+    <button type="button" class="tab-button" data-tab="village">Village</button>
     <button type="button" class="tab-button" data-tab="users">Users</button>
     <button type="button" class="tab-button" data-tab="messages">Messages</button>
     <button type="button" class="tab-button" data-tab="comments">Comments</button>
@@ -49,6 +51,75 @@
           <span>{{page_slug}}</span><span style="opacity:0.7;">{{views}}</span>
         </div>
       {{else}}<p style="opacity:0.6;">No analytics yet.</p>{{/each}}
+    </div>
+
+    <div data-tab-pane="traffic" style="display:none;">
+      {{#if summary.traffic}}
+      <h5 class="nc-sub" style="margin:0 0 8px;font-size:0.8rem;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7;">Traffic (24h)</h5>
+      <div class="village-stats" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <span class="village-chip">requests: {{summary.traffic.requests}}</span>
+        <span class="village-chip">visitors: {{summary.traffic.visitors}}</span>
+        <span class="village-chip">bandwidth: {{summary.traffic.bandwidth}}</span>
+        <span class="village-chip">errors: {{summary.traffic.errors}}</span>
+      </div>
+      {{#each summary.traffic.pages}}
+      <div class="village-hint" style="margin-top:4px;">• {{label}} — {{count}}</div>
+      {{/each}}
+      {{else}}
+      <p style="opacity:0.6;">Traffic stats unavailable for this node.</p>
+      {{/if}}
+    </div>
+
+    <div data-tab-pane="village" style="display:none;">
+      {{#if summary.village}}
+      <h5 class="nc-sub" style="margin:0 0 8px;font-size:0.8rem;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7;">Village — {{summary.village.name}}</h5>
+      <div class="village-stats" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <span class="village-chip">hosted: {{#if summary.village.hosted}}yes{{else}}no{{/if}}</span>
+        <span class="village-chip">members: {{summary.village.member_count}}</span>
+        {{#if summary.village.geo_label}}<span class="village-chip">geo: {{summary.village.geo_label}}</span>{{/if}}
+      </div>
+      {{#each summary.village.vitals}}
+      <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;">
+        <span style="width:52px;" class="village-hint">{{key}}</span>
+        <div style="flex:1;background:#3a3f44;border-radius:3px;height:8px;overflow:hidden;">
+          <div style="height:8px;border-radius:3px;width:{{pct}}%;background:{{color}};"></div>
+        </div>
+      </div>
+      {{/each}}
+
+      {{#if summary.village.members}}
+      <h5 class="nc-sub" style="margin:14px 0 8px;font-size:0.8rem;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7;">Village members ({{summary.village.members.length}})</h5>
+      {{#each summary.village.members}}
+      <div style="display:flex;gap:8px;align-items:center;padding:2px 0;">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{label}}</span>
+        <select class="form-select" style="width:auto;" data-method="POST" data-change-field="role" data-change-post="/admin/remote/nodes/{{node}}/proxy/village/role/{{user_id}}">
+          {{#each role_options}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{value}}</option>{{/each}}
+        </select>
+      </div>
+      {{/each}}
+      {{/if}}
+
+      {{#if summary.village.petitions}}
+      <h5 class="nc-sub" style="margin:14px 0 8px;font-size:0.8rem;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7;">Pending petitions ({{summary.village.petitions.length}})</h5>
+      {{#each summary.village.petitions}}
+      <div style="display:flex;gap:6px;align-items:center;padding:2px 0;">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{label}}</span>
+        <button type="button" class="village-btn" data-post="/admin/remote/nodes/{{node}}/proxy/village/petitions/{{id}}/approve">✓</button>
+        <button type="button" class="village-btn" data-post="/admin/remote/nodes/{{node}}/proxy/village/petitions/{{id}}/deny">✗</button>
+      </div>
+      {{/each}}
+      {{/if}}
+
+      <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">
+        {{#ifeq summary.village.hosted true}}{{else}}<button type="button" class="village-btn" data-post="/admin/remote/nodes/{{node}}/proxy/village/host" data-body='{"hosted":true}'>Host village</button>{{/ifeq}}
+        {{#ifeq summary.village.hosted true}}<button type="button" class="village-btn" data-post="/admin/remote/nodes/{{node}}/proxy/village/host" data-body='{"hosted":false}'>Unhost village</button>{{/ifeq}}
+        <button type="button" class="village-btn" data-prompt="Invite village member by email:" data-prompt-field="email" data-post="/admin/remote/nodes/{{node}}/proxy/village/invite">Invite</button>
+        <button type="button" class="village-btn" data-confirm="Reset the village geomap?" data-post="/admin/remote/nodes/{{node}}/proxy/village/reset" data-body='{"confirm":"reset-geomap"}'>Reset geomap</button>
+        <button type="button" class="village-btn" data-confirm="Reseed the village world?" data-post="/admin/remote/nodes/{{node}}/proxy/village/reseed" data-body='{"confirm":"reseed-world"}'>Reseed world</button>
+      </div>
+      {{else}}
+      <p style="opacity:0.6;">No village data on this node.</p>
+      {{/if}}
     </div>
 
     <div data-tab-pane="users" style="display:none;">
