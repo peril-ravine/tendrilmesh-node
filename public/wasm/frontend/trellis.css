@@ -2739,6 +2739,19 @@ a.node-card:hover {
 }
 .portal-row-main { min-width: 0; }
 .portal-row-title { font-weight: 600; }
+.portal-badge-today {
+  display: inline-block;
+  margin-left: 0.5rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+  background: var(--primary, #4a7c59);
+  color: #fff;
+}
 .portal-row-meta {
   font-size: 0.85rem;
   color: var(--muted, #666);
