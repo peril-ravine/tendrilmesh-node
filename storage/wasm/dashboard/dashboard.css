@@ -1937,8 +1937,9 @@ body.layout-mobile .cockpit-dropdown-drawer {
 .opa-stage {
   display: flex; flex-direction: column;
   min-height: calc(100vh - 140px);
-  /* Translucent panel — the dashboard backdrop shows through at 85%. */
-  background: rgba(228, 232, 242, 0.85);
+  /* Translucent panel — follows the dashboard theme (--surface flips
+     light/dark) while the logo backdrop shows through at 85%. */
+  background: color-mix(in srgb, var(--surface, #f4f2ed) 85%, transparent);
 }
 .opa-viewport { flex: 1; padding: 18px 22px; overflow-y: auto; }
 .opa-view-host { max-width: 1200px; margin: 0 auto; }
