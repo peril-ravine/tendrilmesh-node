@@ -238,3 +238,41 @@ test('content-addressed attestation: verify detects tampering', function () {
         '', 'test.dev', [], null, $token)->body, true);
     expect($v2['verified'])->toBeFalse();
 });
+
+test('commons participation flag gates the api', function () {
+    [$kernel, $store] = commonsKernel();
+
+    // Admin + member actors.
+    $adminReg = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'Root', 'email' => 'root@test.dev', 'password' => 'password123']), 'test.dev');
+    $admin = json_decode($adminReg->body, true);
+    $store->setUserRole((int) $admin['user']['id'], 'admin');
+    $adminToken = 'Bearer '.$admin['token'];
+    [, $memberToken] = commonsUser($kernel, $store, 'Member', 'member2@test.dev');
+
+    // Default: participating.
+    $en = json_decode($kernel->handle('GET', '/api/digital-commons/enabled', '', 'test.dev')->body, true);
+    expect($en['enabled'])->toBeTrue();
+
+    // Members can't toggle participation.
+    $deny = $kernel->handle('POST', '/api/digital-commons/enabled',
+        json_encode(['enabled' => false]), 'test.dev', [], null, $memberToken);
+    expect($deny->status)->toBe(403);
+
+    // Admin opts out → flag reports false and every other route 404s.
+    $off = $kernel->handle('POST', '/api/digital-commons/enabled',
+        json_encode(['enabled' => false]), 'test.dev', [], null, $adminToken);
+    expect(json_decode($off->body, true)['enabled'])->toBeFalse();
+    $en2 = json_decode($kernel->handle('GET', '/api/digital-commons/enabled', '', 'test.dev')->body, true);
+    expect($en2['enabled'])->toBeFalse();
+    expect($kernel->handle('GET', '/api/digital-commons/resources', '', 'test.dev', [], null, $adminToken)->status)
+        ->toBe(404)
+        ->and($kernel->handle('GET', '/api/digital-commons/trending', '', 'test.dev')->status)
+        ->toBe(404);
+
+    // Opt back in → routes serve again.
+    $kernel->handle('POST', '/api/digital-commons/enabled',
+        json_encode(['enabled' => true]), 'test.dev', [], null, $adminToken);
+    expect($kernel->handle('GET', '/api/digital-commons/resources', '', 'test.dev', [], null, $adminToken)->status)
+        ->toBe(200);
+});

@@ -45,6 +45,26 @@ final class DigitalCommonsApi
 
         $rest = substr($path, strlen('/api/digital-commons/'));
 
+        // Participation flag — readable by anyone (the dashboard's
+        // dependency probes need it for every role), writable by admins
+        // only via Settings → Commons. A node that doesn't participate
+        // 404s every other commons route, and clients hide the widget
+        // and any commons-backed OPA tab.
+        if ($rest === 'enabled') {
+            if ($method === 'GET') {
+                return ['status' => 200, 'body' => ['enabled' => $this->enabled()]];
+            }
+            if ($method === 'POST') {
+                return $this->setEnabled($input, $actor);
+            }
+
+            return ['status' => 405, 'body' => ['error' => 'Method not allowed']];
+        }
+
+        if (! $this->enabled()) {
+            return ['status' => 404, 'body' => ['error' => 'Digital commons is not enabled on this node.']];
+        }
+
         // Public-ish listings still require an actor with sufficient reputation.
         $denied = $this->accessCheck($actor);
         if ($denied !== null) {
@@ -494,6 +514,39 @@ final class DigitalCommonsApi
             'share_url' => '/api/digital-commons/resources/'.$id,
             'shared_at' => date('c'),
         ]];
+    }
+
+    // ------------------------------------------------------------------
+    // Participation flag
+    // ------------------------------------------------------------------
+
+    /**
+     * Whether this node participates in the digital commons. Absent flag
+     * means enabled — existing nodes keep their commons until an admin
+     * explicitly opts out.
+     */
+    private function enabled(): bool
+    {
+        $v = $this->store->kvGet('dc_enabled');
+
+        return $v === null || $v === '1' || $v === 'true';
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
+     * @return array{status: int, body: mixed}
+     */
+    private function setEnabled(array $input, ?array $actor): array
+    {
+        if ($actor === null || ! $this->isPrivileged($actor)) {
+            return ['status' => 403, 'body' => ['error' => 'Admin access required']];
+        }
+
+        $enabled = (bool) ($input['enabled'] ?? false);
+        $this->store->kvSet('dc_enabled', $enabled ? '1' : '0');
+
+        return ['status' => 200, 'body' => ['enabled' => $enabled]];
     }
 
     // ------------------------------------------------------------------
