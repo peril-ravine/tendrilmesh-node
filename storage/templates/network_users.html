@@ -1,0 +1,69 @@
+<div>
+  <div style="display:flex;gap:8px;align-items:center;padding:4px 0 10px;flex-wrap:wrap;">
+    <input type="text" data-set="q" data-refresh placeholder="Search name or email…"
+      style="flex:1;min-width:160px;padding:6px 10px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.85rem;">
+    <select data-set="node_id" data-refresh
+      style="padding:6px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.85rem;">
+      <option value="">All nodes</option>
+      {{#each nodes.nodes}}<option value="{{id}}">{{display_name}}</option>{{/each}}
+    </select>
+    <select data-set="developer" data-refresh
+      style="padding:6px 8px;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;font-size:0.85rem;">
+      <option value="">All users</option>
+      <option value="1">Developers</option>
+      <option value="0">Non-developers</option>
+    </select>
+    <button type="button" class="trellis-btn trellis-btn-sm"
+      data-method="POST" data-post="/admin/network/users/sync"
+      data-confirm="Sync the user directory from all reachable nodes?">⟳ Sync now</button>
+  </div>
+
+  <table class="data-table" style="width:100%;border-collapse:collapse;font-size:0.85rem;">
+    <thead>
+      <tr style="text-align:left;opacity:0.7;">
+        <th style="padding:4px 6px;">Node</th><th style="padding:4px 6px;">Name</th>
+        <th style="padding:4px 6px;">Email</th><th style="padding:4px 6px;">Role</th>
+        <th style="padding:4px 6px;">Developer</th><th style="padding:4px 6px;">Last active</th>
+        <th style="padding:4px 6px;">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{#each users.data}}
+      <tr style="border-top:1px solid rgba(128,128,128,0.12);">
+        <td style="padding:6px;">{{node.display_name}}</td>
+        <td style="padding:6px;">{{name}}</td>
+        <td style="padding:6px;">{{email}}</td>
+        <td style="padding:6px;">
+          <select data-change-post="/admin/network/users/{{id}}/role" data-change-field="role"
+            style="padding:3px 6px;font-size:0.8rem;">
+            <option value="user" {{#ifeq role user}}selected{{/ifeq}}>user</option>
+            <option value="admin" {{#ifeq role admin}}selected{{/ifeq}}>admin</option>
+          </select>
+        </td>
+        <td style="padding:6px;">
+          <select data-change-post="/admin/network/users/{{id}}/developer" data-change-field="is_developer"
+            style="padding:3px 6px;font-size:0.8rem;">
+            {{#if is_developer}}
+            <option value="1" selected>Developer</option><option value="0">User</option>
+            {{else}}
+            <option value="0" selected>User</option><option value="1">Developer</option>
+            {{/if}}
+          </select>
+        </td>
+        <td style="padding:6px;font-size:0.8rem;opacity:0.8;">{{last_activity}}</td>
+        <td style="padding:6px;">
+          <button type="button" class="trellis-btn trellis-btn-sm"
+            data-method="POST"
+            data-prompt="New password for {{email}} on {{node.display_name}} (min 8 chars):"
+            data-prompt-field="password"
+            data-post="/admin/network/users/{{id}}/reset-password"
+            data-confirm="Reset {{email}}'s password? They will be signed out everywhere.">Reset</button>
+        </td>
+      </tr>
+      {{else}}<tr><td colspan="7" style="padding:12px;opacity:0.7;">No network users yet — run “Sync now” or wait for the hourly sync.</td></tr>{{/each}}
+    </tbody>
+  </table>
+  <div style="margin-top:8px;font-size:0.75rem;opacity:0.6;">
+    Directory mirrors remote_admin nodes — credentials stay on each node; role and password actions are proxied to the user's home node.
+  </div>
+</div>

@@ -305,6 +305,22 @@ final class Kernel
             return;
         }
         $this->contentStore->kvSet('p2p_last_control_seen', (string) time());
+
+        // Nodes that joined the mesh before the contract credential
+        // existed pick it up here: re-hello with the stored reputation
+        // token until Control issues a credential, then fall back to
+        // the lightweight seen ping.
+        $token = $this->contentStore->kvGet('p2p_reputation_token');
+        if ($token !== null && $this->contentStore->kvGet('control_credential') === null) {
+            $lastHello = (int) ($this->contentStore->kvGet('p2p_last_control_hello') ?? '0');
+            if (time() - $lastHello >= 600) {
+                $this->contentStore->kvSet('p2p_last_control_hello', (string) time());
+                $this->control->hello($token);
+
+                return;
+            }
+        }
+
         $this->control->markSeen();
     }
 
@@ -1422,7 +1438,7 @@ final class Kernel
         string $rest,
         array $input,
     ): array {
-        if (preg_match('#^/(\d+)(?:/(role|permissions|badges))?$#', $rest, $m) !== 1) {
+        if (preg_match('#^/(\d+)(?:/(role|permissions|badges|password))?$#', $rest, $m) !== 1) {
             return ['status' => 404, 'body' => ['error' => 'Not found']];
         }
         $id = (int) $m[1];
@@ -1432,6 +1448,7 @@ final class Kernel
             $method === 'GET' && $sub === 'permissions' => $d->userPermissions($actor, $id),
             $method === 'PUT' && $sub === 'role' => $d->setUserRole($actor, $id, $input),
             $method === 'PUT' && $sub === 'permissions' => $d->setUserPermissions($actor, $id, $input),
+            $method === 'PUT' && $sub === 'password' => $d->setUserPassword($actor, $id, $input),
             $method === 'GET' && $sub === 'badges' => $d->userBadges($actor, $id),
             $method === 'PUT' && $sub === 'badges' => $d->userBadges($actor, $id, $input),
             $method === 'DELETE' && $sub === 'badges' => $d->revokeUserBadge($actor, $id, $input),

@@ -110,6 +110,35 @@ test('admin can list create update role and delete users', function () {
         ->and($store->findUser($boId))->toBeNull();
 });
 
+test('admin can reset a user password and revoke their tokens', function () {
+    [$kernel, $store] = dashboardKernel();
+    $admin = registerUser($kernel, 'root@test.dev'); // first user = admin
+    $target = registerUser($kernel, 'target@test.dev');
+    $targetToken = 'Bearer '.$target['token'];
+    $targetId = $target['user']['id'];
+
+    // Target's token works before the reset.
+    expect($kernel->handle('GET', '/api/profile', '', 'test.dev', [], null, $targetToken)->status)->toBe(200);
+
+    $reset = $kernel->handle('PUT', "/api/users/{$targetId}/password",
+        '{"password":"newpassword456"}', 'test.dev', [], null, 'Bearer '.$admin['token']);
+    expect($reset->status)->toBe(200);
+
+    // Old token is dead; the new password logs in, the old one doesn't.
+    expect($kernel->handle('GET', '/api/profile', '', 'test.dev', [], null, $targetToken)->status)->toBe(401);
+    $login = fn (string $pw) => json_decode($kernel->handle('POST', '/api/auth/login',
+        json_encode(['email' => 'target@test.dev', 'password' => $pw]), 'test.dev')->body, true);
+    expect($login('newpassword456')['token'] ?? null)->not->toBeNull()
+        ->and($login('password123')['error'] ?? null)->not->toBeNull();
+
+    // Short passwords and non-admins are rejected.
+    expect($kernel->handle('PUT', "/api/users/{$targetId}/password",
+        '{"password":"short"}', 'test.dev', [], null, 'Bearer '.$admin['token'])->status)->toBe(400);
+    $other = registerUser($kernel, 'other@test.dev');
+    expect($kernel->handle('PUT', "/api/users/{$targetId}/password",
+        '{"password":"newpassword456"}', 'test.dev', [], null, 'Bearer '.$other['token'])->status)->toBe(403);
+});
+
 test('user cannot delete own account', function () {
     [$kernel] = dashboardKernel();
     $admin = registerUser($kernel, 'solo@test.dev');

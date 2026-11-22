@@ -356,6 +356,26 @@ final class DashboardApi
         return $this->ok($this->store->findUser($id));
     }
 
+    /** @param array<string, mixed> $input @return array{status: int, body: array<string, mixed>} */
+    public function setUserPassword(array $actor, int $id, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        if ($this->store->findUser($id) === null) {
+            return $this->error('User not found.', 404);
+        }
+        $password = (string) ($input['password'] ?? '');
+        if (strlen($password) < 8) {
+            return $this->error('Password must be at least 8 characters.');
+        }
+        $this->store->updateUser($id, ['password_hash' => password_hash($password, PASSWORD_DEFAULT)]);
+        // Force re-login everywhere — old sessions/tokens die with the reset.
+        $this->store->revokeUserTokens($id);
+
+        return $this->ok(['ok' => true]);
+    }
+
     /** @return array{status: int, body: array<string, mixed>} */
     public function setUserRole(array $actor, int $id, array $input): array
     {

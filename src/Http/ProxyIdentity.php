@@ -37,10 +37,15 @@ final class ProxyIdentity
      * @param  array<string, mixed>  $server
      * @return array<string, mixed>|null
      */
-    public static function fromServer(array $server): ?array
+    public static function fromServer(array $server, ?string $nodeCredential = null): ?array
     {
-        $secret = (string) ($server['TRELLIS_VILLAGE_PROXY_SECRET']
-            ?? getenv('TRELLIS_VILLAGE_PROXY_SECRET') ?: '');
+        // A contracted node verifies proxy assertions with its own
+        // Control-issued credential — the shared env secret is only a
+        // fallback for nodes that have not completed a credentialed
+        // hello yet.
+        $secret = $nodeCredential
+            ?? (string) ($server['TRELLIS_VILLAGE_PROXY_SECRET']
+                ?? getenv('TRELLIS_VILLAGE_PROXY_SECRET') ?: '');
 
         return self::verify(
             isset($server['HTTP_X_VILLAGE_ACTOR']) ? (string) $server['HTTP_X_VILLAGE_ACTOR'] : null,

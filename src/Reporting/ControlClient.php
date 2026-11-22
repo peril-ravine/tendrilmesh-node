@@ -8,6 +8,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
 use Psr\Log\LoggerInterface;
 use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Content\ContentStore;
 
 /**
  * Talks to the Trellis control server: node registration (hello), peer
@@ -16,11 +17,38 @@ use Trellis\Node\Config\NodeConfig;
  */
 final class ControlClient
 {
+    private ?ContentStore $store = null;
+
     public function __construct(
         private readonly NodeConfig $config,
         private readonly Client $http,
         private readonly LoggerInterface $logger,
     ) {}
+
+    /**
+     * Attach the content store so the node credential issued by Control
+     * at hello can be persisted in node_kv across requests.
+     */
+    public function setStore(ContentStore $store): void
+    {
+        $this->store = $store;
+    }
+
+    private function credential(): ?string
+    {
+        $credential = $this->store?->kvGet('control_credential');
+
+        return is_string($credential) && $credential !== '' ? $credential : null;
+    }
+
+    private function credentialSig(string $message): ?string
+    {
+        $credential = $this->credential();
+
+        return $credential === null
+            ? null
+            : hash_hmac('sha256', $message, $credential);
+    }
 
     /**
      * Announce this node to the control server via POST /api/p2p/hello.
@@ -29,23 +57,32 @@ final class ControlClient
      */
     public function hello(string $reputationToken): array
     {
+        $nonce = bin2hex(random_bytes(16));
+
         try {
             $response = $this->http->post("{$this->config->controlUrl}/api/p2p/hello", [
                 'json' => [
                     'public_key' => $this->config->publicKey,
                     'address' => $this->config->address,
                     'signed_timestamp' => time(),
-                    'nonce' => bin2hex(random_bytes(16)),
+                    'nonce' => $nonce,
                     'reputation_token' => $reputationToken,
                     'display_name' => $this->config->displayName,
                     'port' => $this->config->port,
                     'geographic_region' => $this->config->region,
                     'metadata' => $this->helloMetadata(),
+                    'credential_sig' => $this->credentialSig('hello:'.$nonce),
                 ],
                 'timeout' => 10,
             ]);
 
             $body = json_decode((string) $response->getBody(), true) ?: [];
+
+            // First hello (or post-rotation) returns the contract
+            // credential in plaintext exactly once — persist it.
+            if (isset($body['node_credential']) && is_string($body['node_credential'])) {
+                $this->store?->kvSet('control_credential', $body['node_credential']);
+            }
 
             return ['ok' => true, 'peers' => $body['peers'] ?? [], 'error' => null];
         } catch (GuzzleException $e) {
@@ -86,7 +123,10 @@ final class ControlClient
     {
         try {
             $this->http->post("{$this->config->controlUrl}/api/p2p/seen", [
-                'json' => ['address' => $this->config->address],
+                'json' => [
+                    'address' => $this->config->address,
+                    'credential_sig' => $this->credentialSig('seen:'.$this->config->address),
+                ],
                 'timeout' => 5,
             ]);
 

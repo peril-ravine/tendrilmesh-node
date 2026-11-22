@@ -175,6 +175,7 @@ final class Bootstrap
             $encryptor,
             (int) (getenv('TRELLIS_RECORD_RETENTION_YEARS') ?: 10)
         );
+        $this->control->setStore($this->content);
         $this->auth = new ApiAuth($this->content, $this->config->adminToken);
         $this->authService = new AuthService($this->content);
         $this->dashboard = new DashboardApi($this->content, $this->config);
