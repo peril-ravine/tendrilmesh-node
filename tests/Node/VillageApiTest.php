@@ -2525,16 +2525,21 @@ test('hosting toggle dissolves and refounds the village', function () {
         ->and($store->villageMembership($vId, (int) $admin['user']['id']))->toBeNull()
         ->and($store->villageMembership($vId, (int) $villager['user']['id']))->toBeNull();
 
-    // Unhosted: no residents are simulated.
+    // Unhosted: no residents are simulated, and /village/info reports
+    // hosted=false so dashboards can hide village surfaces.
     $vit = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',
         null, null, ['buildings' => 'tavern']));
     expect($vit['npcs'] ?? null)->toBe(0);
+    $infoOff = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    expect($infoOff['hosted'])->toBeFalse();
 
     // Re-host: the admin who flips the switch becomes mayor — the
     // only mayor — and the village lives again.
     $on = villageBody(villageCall($kernel, 'POST', '/api/village/host',
         '{"hosted":true}', $admin['token']));
     expect($on['hosted'])->toBeTrue();
+    $infoOn = villageBody(villageCall($kernel, 'GET', '/api/village/info', null, null));
+    expect($infoOn['hosted'])->toBeTrue();
     $m = $store->villageMembership($vId, (int) $admin['user']['id']);
     expect($m['role'] ?? null)->toBe('mayor');
     $vit2 = villageBody(villageCall($kernel, 'GET', '/api/village/vitals',

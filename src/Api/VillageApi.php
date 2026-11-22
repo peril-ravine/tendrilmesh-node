@@ -243,6 +243,10 @@ final class VillageApi
             'village' => $village,
             'theme' => $cfg['theme'] ?? 'meadow',
             'geo' => ['x' => (int) ($cfg['geo_x'] ?? 0), 'y' => (int) ($cfg['geo_y'] ?? 0)],
+            // Public-safe: the atlas already exposes hosted state, and
+            // dashboards/widgets use it to hide village surfaces while
+            // the settlement is dormant.
+            'hosted' => $this->villageHosted((string) $village['slug']),
             'member_count' => count($members),
             'population' => $this->residentPopulation(
                 (string) $village['slug'], count($members)),
