@@ -8,6 +8,7 @@ use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Reporting\ControlClient;
+use Trellis\Node\Site\SiteConfigStore;
 use Trellis\Node\World\WorldMap;
 
 /**
@@ -68,11 +69,14 @@ final class VillageApi
 
     private const VOUCH_STATUSES = ['pending', 'fulfilled', 'failed', 'breached', 'betrayed'];
 
+    private ?string $requestHost = null;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?ControlClient $control = null,
+        private readonly ?SiteConfigStore $sites = null,
     ) {}
 
     /**
@@ -86,7 +90,9 @@ final class VillageApi
         array $input,
         ?array $actor,
         ?array $proxyClaims = null,
+        ?string $host = null,
     ): ?array {
+        $this->requestHost = $host;
         $actor ??= $this->actorFromProxyClaims($proxyClaims);
         $rest = substr($path, strlen('/api/village/'));
         $this->maybeDecayReputations();
@@ -959,6 +965,12 @@ final class VillageApi
     /** @return array{listings: array<int, array<string, mixed>>} */
     private function marketListings(): array
     {
+        // Brand opt-out closes the market everywhere it surfaces —
+        // listings, overview/info counts, and stale-id mutations all
+        // see an empty market.
+        if (! $this->marketEnabled()) {
+            return ['listings' => []];
+        }
         $raw = $this->store->kvGet('market_listings');
         $data = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
         $listings = is_array($data['listings'] ?? null) ? $data['listings'] : [];
@@ -973,10 +985,37 @@ final class VillageApi
             json_encode(['listings' => array_values($listings)]));
     }
 
+    /**
+     * Whether this node's brand opts in to selling in the Village Market
+     * (`site.brand.market.enabled` in the site definition). Absent site
+     * config context (tests, CLI) keeps the market open; a real request
+     * without the flag treats it as disabled — selling is opt-in.
+     */
+    private function marketEnabled(): bool
+    {
+        if ($this->sites === null || $this->requestHost === null) {
+            return true;
+        }
+        try {
+            $config = $this->sites->forDomain($this->requestHost);
+        } catch (\Throwable) {
+            return true;
+        }
+
+        return ($config['site']['brand']['market']['enabled'] ?? null) === true;
+    }
+
     /** @return array{status: int, body: mixed} */
     private function market(string $method, array $query, array $input,
         ?array $actor): array
     {
+        if (! $this->marketEnabled()) {
+            if ($method === 'GET') {
+                return $this->ok(['listings' => [], 'enabled' => false]);
+            }
+
+            return $this->error('The Market is not enabled on this node.', 403);
+        }
         if ($method === 'GET') {
             $data = $this->marketListings();
             // ?community=<slug> scopes the listing to one village or
@@ -1016,6 +1055,7 @@ final class VillageApi
                 && ($actor['user_id'] ?? null) !== null
                 && $this->store->villageMembership(
                     (int) $mv['id'], (int) $actor['user_id']) !== null;
+            $data['enabled'] = true;
 
             return $this->ok($data);
         }

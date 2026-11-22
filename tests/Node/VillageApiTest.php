@@ -35,7 +35,13 @@ function villageKernel(?ControlClient $control = null, ?string $hubUrl = null): 
     $storage = sys_get_temp_dir().'/trellis-node-village-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/thevillage.test.json", json_encode([
-        'site' => ['title' => 'The Village', 'domain' => 'thevillage.test'],
+        'site' => [
+            'title' => 'The Village',
+            'domain' => 'thevillage.test',
+            // The village's brand opts in to selling — the market gate
+            // reads site.brand.market.enabled from this definition.
+            'brand' => ['market' => ['enabled' => true]],
+        ],
         'pages' => [['slug' => 'home', 'route' => '/', 'title' => 'Home', 'sections' => []]],
     ]));
 
@@ -79,7 +85,7 @@ function villageKernel(?ControlClient $control = null, ?string $hubUrl = null): 
         new DigitalCommonsApi($store, $config),
         new CommunityApi($store),
         null, null, null, null, null, null, null, null, null,
-        new VillageApi($store, $config, null, $control),
+        new VillageApi($store, $config, null, $control, $sites),
     );
 
     return [$kernel, $store];
@@ -1637,6 +1643,32 @@ test('the market lists node businesses and opens the market building', function 
     expect($del->status)->toBe(200)
         ->and(villageBody(villageCall($kernel, 'GET', '/api/village/market',
             null, null))['listings'])->toHaveCount(1);
+});
+
+test('the market closes when the brand opts out', function () {
+    [$kernel, $store] = villageKernel();
+
+    // Opt out BEFORE any request — SiteConfigStore caches the definition
+    // per domain on first read, and /village/info counts market listings.
+    $storage = sys_get_temp_dir().'/trellis-node-village-test-'.getmypid();
+    $path = "{$storage}/site-definitions/thevillage.test.json";
+    $def = json_decode((string) file_get_contents($path), true);
+    $def['site']['brand']['market']['enabled'] = false;
+    file_put_contents($path, json_encode($def));
+
+    $market = villageBody(villageCall($kernel, 'GET', '/api/village/market',
+        null, null));
+    expect($market['enabled'])->toBeFalse()
+        ->and($market['listings'])->toBe([]);
+
+    $user = villageRegister($kernel, 'Vendor', 'optout@example.com');
+    // Admin — passes the villager gate so the market opt-out is what
+    // produces the 403.
+    $store->setUserRole((int) $user['user']['id'], 'admin');
+    $post = villageCall($kernel, 'POST', '/api/village/market',
+        json_encode(['title' => 'Should not list']), $user['token']);
+    expect($post->status)->toBe(403)
+        ->and(villageBody($post)['error'] ?? '')->toContain('not enabled');
 });
 
 test('the market federates peer node listings without recursion', function () {

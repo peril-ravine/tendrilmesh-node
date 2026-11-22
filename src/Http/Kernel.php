@@ -782,7 +782,7 @@ final class Kernel
             $result = $this->village->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->auth?->actor($authorization),
-                $proxyActor
+                $proxyActor, $host
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
