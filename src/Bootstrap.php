@@ -179,7 +179,7 @@ final class Bootstrap
         $this->diagnostics = new DiagnosticsApi($this->content, $this->config, $this->assets, $this->sites);
         $this->siteAdmin = new SiteAdminApi($this->sites, $this->content);
         $this->reputation = new ReputationApi($this->content, $this->config);
-        $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config);
+        $this->digitalCommons = new DigitalCommonsApi($this->content, $this->config, $this->sites);
         $this->community = new CommunityApi($this->content);
         $this->series = new SeriesApi($this->content);
         $this->projects = new ProjectsApi($this->content);

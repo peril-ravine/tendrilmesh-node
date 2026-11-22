@@ -607,7 +607,7 @@ final class Kernel
             $result = $this->digitalCommons->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->resolveActor($authorization, $proxyActor),
-                $files
+                $files, $host
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);

@@ -105,7 +105,7 @@ final class KernelFactory
             new ObservabilityApi($store, $config),
             new SiteAdminApi($sites, $store),
             new ReputationApi($store, $config),
-            new DigitalCommonsApi($store, $config),
+            new DigitalCommonsApi($store, $config, $sites),
             new CommunityApi($store),
             new SeriesApi($store),
             new EventsApi($store),

@@ -6,6 +6,7 @@ namespace Trellis\Node\Api;
 
 use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Site\SiteConfigStore;
 
 /**
  * Digital commons API backing the digital_commons dashboard widget.
@@ -21,9 +22,15 @@ final class DigitalCommonsApi
 
     private const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
+    private ?string $requestHost = null;
+
+    /** @var array<string, bool> hosts already scanned for declared groups */
+    private array $declaredGroupsChecked = [];
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
+        private readonly ?SiteConfigStore $sites = null,
     ) {}
 
     /**
@@ -38,10 +45,12 @@ final class DigitalCommonsApi
         array $input,
         ?array $actor,
         array $files = [],
+        ?string $host = null,
     ): ?array {
         if (! str_starts_with($path, '/api/digital-commons/')) {
             return null;
         }
+        $this->requestHost = $host;
 
         $rest = substr($path, strlen('/api/digital-commons/'));
 
@@ -80,6 +89,7 @@ final class DigitalCommonsApi
             $rest === 'categories' && $method === 'GET' => $this->categories(),
             $rest === 'groups' && $method === 'GET' => $this->groups(),
             $rest === 'groups' && $method === 'POST' => $this->createGroup($input, $actor),
+            str_starts_with($rest, 'groups/') => $this->groupAction($method, $rest, $query, $input, $actor),
             str_starts_with($rest, 'proposals/') => $this->proposalAction($method, $rest, $actor),
             default => $this->resourceAction($method, $rest, $input, $actor, $files, $query),
         };
@@ -175,6 +185,7 @@ final class DigitalCommonsApi
             isset($query['category']) ? (string) $query['category'] : null,
             (int) ($query['per_page'] ?? 20),
             (int) ($query['page'] ?? 1),
+            isset($query['group']) ? (string) $query['group'] : null,
         )];
     }
 
@@ -192,6 +203,10 @@ final class DigitalCommonsApi
             if (($input[$key] ?? null) === '') {
                 $input[$key] = null;
             }
+        }
+        $groupError = $this->resolveGroupSlug($input);
+        if ($groupError !== null) {
+            return ['status' => 422, 'body' => ['error' => $groupError]];
         }
         $dsError = $this->validateDataset($input);
         if ($dsError !== null) {
@@ -246,7 +261,9 @@ final class DigitalCommonsApi
     /** @return array{status: int, body: mixed} */
     private function groups(): array
     {
-        return ['status' => 200, 'body' => ['groups' => []]];
+        $this->ensureDeclaredGroups();
+
+        return ['status' => 200, 'body' => ['groups' => $this->store->dcGroups()]];
     }
 
     /** @param array<string, mixed> $input @return array{status: int, body: mixed} */
@@ -255,8 +272,122 @@ final class DigitalCommonsApi
         if (($input['name'] ?? '') === '') {
             return ['status' => 422, 'body' => ['error' => 'name is required']];
         }
+        $id = $this->store->createDcGroup($input, $actor['user_id'] ?? null);
+        if ($id === null) {
+            return ['status' => 422, 'body' => ['error' => 'A group with that name or slug already exists']];
+        }
+        $slug = (string) ($input['slug'] ?? '');
+        $group = $this->store->findDcGroup($slug !== '' ? $slug : $this->slugifyGroupName((string) $input['name']));
 
-        return ['status' => 501, 'body' => ['error' => 'Groups are not supported by this node yet']];
+        return ['status' => 201, 'body' => $group];
+    }
+
+    /**
+     * Group detail + membership actions:
+     * GET /groups/{slug} — group with its published resources.
+     * POST /groups/{slug}/join|leave — toggle membership.
+     *
+     * @param  array<string, mixed>  $query
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: mixed}
+     */
+    private function groupAction(string $method, string $rest, array $query, array $input, ?array $actor): array
+    {
+        if (! preg_match('#^groups/([a-z0-9][a-z0-9-]*)(?:/(join|leave))?$#', $rest, $m)) {
+            return ['status' => 404, 'body' => ['error' => 'Not found']];
+        }
+        $slug = $m[1];
+        $action = $m[2] ?? '';
+        $this->ensureDeclaredGroups();
+        $group = $this->store->findDcGroup($slug);
+        if ($group === null) {
+            return ['status' => 404, 'body' => ['error' => 'Group not found']];
+        }
+
+        if ($action === '' && $method === 'GET') {
+            $group['resources'] = $this->store->dcResourcesPage(null, null, 50, 1, $slug)['data'];
+            $group['viewer_is_member'] = $actor !== null
+                && in_array((int) $actor['user_id'], $this->store->dcGroupMemberIds($slug), true);
+
+            return ['status' => 200, 'body' => $group];
+        }
+        if (($action === 'join' || $action === 'leave') && $method === 'POST') {
+            if ($actor === null || $actor['user_id'] === null) {
+                return ['status' => 401, 'body' => ['error' => 'Authentication required']];
+            }
+            if ($action === 'join') {
+                $this->store->dcGroupJoin($slug, (int) $actor['user_id']);
+            } else {
+                $this->store->dcGroupLeave($slug, (int) $actor['user_id']);
+            }
+            $fresh = $this->store->findDcGroup($slug);
+            $fresh['viewer_is_member'] = $action === 'join';
+
+            return ['status' => 200, 'body' => $fresh];
+        }
+
+        return ['status' => 404, 'body' => ['error' => 'Not found']];
+    }
+
+    /**
+     * Provision groups declared in the request site's definition
+     * (site.commons.groups) — the site-definition-driven way a node
+     * publishes standing collections like a health-professionals
+     * group. Runs once per host per process.
+     */
+    private function ensureDeclaredGroups(): void
+    {
+        $host = $this->requestHost;
+        if ($this->sites === null || $host === null || isset($this->declaredGroupsChecked[$host])) {
+            return;
+        }
+        $this->declaredGroupsChecked[$host] = true;
+        try {
+            $site = $this->sites->forDomain($host);
+        } catch (\Throwable) {
+            return;
+        }
+        $groups = $site['site']['commons']['groups'] ?? null;
+        if (! is_array($groups)) {
+            return;
+        }
+        foreach ($groups as $group) {
+            if (is_array($group)) {
+                $this->store->ensureDcGroup($group);
+            }
+        }
+    }
+
+    /**
+     * Map a friendly `group` input field onto `group_slug`, validating
+     * the slug names a real group. Returns an error string or null.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function resolveGroupSlug(array &$input): ?string
+    {
+        if (! array_key_exists('group', $input)) {
+            return null;
+        }
+        $slug = trim((string) $input['group']);
+        unset($input['group']);
+        if ($slug === '') {
+            $input['group_slug'] = null;
+
+            return null;
+        }
+        $this->ensureDeclaredGroups();
+        if ($this->store->findDcGroup($slug) === null) {
+            return "unknown group '{$slug}'";
+        }
+        $input['group_slug'] = $slug;
+
+        return null;
+    }
+
+    private function slugifyGroupName(string $name): string
+    {
+        return strtolower(trim((string) preg_replace('/[^a-zA-Z0-9]+/', '-', $name), '-'));
     }
 
     // ------------------------------------------------------------------
@@ -337,6 +468,10 @@ final class DigitalCommonsApi
             return ['status' => 403, 'body' => ['error' => 'Forbidden']];
         }
 
+        $groupError = $this->resolveGroupSlug($input);
+        if ($groupError !== null) {
+            return ['status' => 422, 'body' => ['error' => $groupError]];
+        }
         $merged = array_merge($resource, $input);
         $dsError = $this->validateDataset($merged);
         if ($dsError !== null) {

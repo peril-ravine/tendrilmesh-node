@@ -276,3 +276,70 @@ test('commons participation flag gates the api', function () {
     expect($kernel->handle('GET', '/api/digital-commons/resources', '', 'test.dev', [], null, $adminToken)->status)
         ->toBe(200);
 });
+
+test('commons groups: create, join, file resources, site-declared groups', function () {
+    [$kernel, $store, , $config] = KernelFactory::make('digitalcommons');
+    [, $token] = commonsUser($kernel, $store, 'Member', 'groups@test.dev');
+
+    // Site-declared group is provisioned on first listing.
+    $declFile = $config->storagePath.'/site-definitions/digitalcommons.test.json';
+    $decl = json_decode((string) file_get_contents($declFile), true);
+    $decl['site']['commons'] = ['groups' => [
+        ['name' => 'Health Professionals', 'slug' => 'health-professionals',
+            'description' => 'Practitioners sharing resources.'],
+    ]];
+    file_put_contents($declFile, json_encode($decl));
+
+    $list = $kernel->handle('GET', '/api/digital-commons/groups', '', 'digitalcommons.test', [], null, $token);
+    $groups = json_decode($list->body, true)['groups'];
+    expect($groups)->toHaveCount(1)
+        ->and($groups[0]['slug'])->toBe('health-professionals')
+        ->and($groups[0]['member_count'])->toBe(0);
+
+    // Idempotent — second listing does not duplicate.
+    $again = json_decode($kernel->handle('GET', '/api/digital-commons/groups', '', 'digitalcommons.test', [], null, $token)->body, true);
+    expect($again['groups'])->toHaveCount(1);
+
+    // API-created group.
+    $created = $kernel->handle('POST', '/api/digital-commons/groups',
+        json_encode(['name' => 'Study Circle']), 'digitalcommons.test', [], null, $token);
+    expect($created->status)->toBe(201);
+    $dup = $kernel->handle('POST', '/api/digital-commons/groups',
+        json_encode(['name' => 'Study Circle']), 'digitalcommons.test', [], null, $token);
+    expect($dup->status)->toBe(422);
+
+    // Group detail + membership toggle.
+    $detail = json_decode($kernel->handle('GET', '/api/digital-commons/groups/study-circle', '', 'digitalcommons.test', [], null, $token)->body, true);
+    expect($detail['name'])->toBe('Study Circle')
+        ->and($detail['viewer_is_member'])->toBeFalse();
+
+    $join = json_decode($kernel->handle('POST', '/api/digital-commons/groups/study-circle/join', '{}', 'digitalcommons.test', [], null, $token)->body, true);
+    expect($join['viewer_is_member'])->toBeTrue()
+        ->and($join['member_count'])->toBe(1);
+    $leave = json_decode($kernel->handle('POST', '/api/digital-commons/groups/study-circle/leave', '{}', 'digitalcommons.test', [], null, $token)->body, true);
+    expect($leave['viewer_is_member'])->toBeFalse()
+        ->and($leave['member_count'])->toBe(0);
+
+    // File a resource into the declared group; filters and detail agree.
+    $bad = $kernel->handle('POST', '/api/digital-commons/resources',
+        json_encode(['name' => 'X', 'type' => 'document', 'group' => 'nope']), 'digitalcommons.test', [], null, $token);
+    expect($bad->status)->toBe(422);
+
+    $res = $kernel->handle('POST', '/api/digital-commons/resources',
+        json_encode(['name' => 'Intake checklist', 'type' => 'document',
+            'group' => 'health-professionals']), 'digitalcommons.test', [], null, $token);
+    expect($res->status)->toBe(201)
+        ->and(json_decode($res->body, true)['group_slug'])->toBe('health-professionals');
+
+    $filtered = json_decode($kernel->handle('GET', '/api/digital-commons/resources', '', 'digitalcommons.test',
+        ['group' => 'health-professionals'], null, $token)->body, true);
+    expect($filtered['total'])->toBe(1)
+        ->and($filtered['data'][0]['name'])->toBe('Intake checklist');
+
+    $hp = json_decode($kernel->handle('GET', '/api/digital-commons/groups/health-professionals', '', 'digitalcommons.test', [], null, $token)->body, true);
+    expect($hp['resource_count'])->toBe(1)
+        ->and($hp['resources'])->toHaveCount(1);
+
+    // Unknown group detail 404s.
+    expect($kernel->handle('GET', '/api/digital-commons/groups/missing', '', 'digitalcommons.test', [], null, $token)->status)->toBe(404);
+});

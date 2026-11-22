@@ -82,7 +82,7 @@ function villageKernel(?ControlClient $control = null, ?string $hubUrl = null): 
         new ObservabilityApi($store, $config),
         new SiteAdminApi($sites, $store),
         new ReputationApi($store, $config),
-        new DigitalCommonsApi($store, $config),
+        new DigitalCommonsApi($store, $config, $sites),
         new CommunityApi($store),
         null, null, null, null, null, null, null, null, null,
         new VillageApi($store, $config, null, $control, $sites),
@@ -3310,4 +3310,74 @@ test('satchel carries foraged goods and packed notes per player', function () {
     $guestAfter = villageBody(villageCall($kernel, 'GET', '/api/village/satchel',
         null, null, ['village' => $slug, 'guest_id' => $guest]));
     expect($guestAfter['items'])->toBeEmpty();
+});
+
+test('referral board: role-gated posting, status flow, author controls', function () {
+    [$kernel, $store] = villageKernel();
+    $user = villageRegister($kernel, 'Referrer', 'ref@example.com');
+    $other = villageRegister($kernel, 'Bystander', 'bystander@example.com');
+    $elder = villageRegister($kernel, 'Elder', 'elder-ref@example.com');
+
+    villageCall($kernel, 'GET', '/api/village/info', null, null); // provision
+    $vId = (int) $store->villageBySlug('thevillage-test')['id'];
+    // Memberships at store level — role grants need an admin actor.
+    foreach ([$user, $other, $elder] as $u) {
+        $m = $store->joinVillage($vId, (int) $u['user']['id']);
+        $store->setMembershipRole((int) $m['id'], 'sojourner');
+    }
+    $em = $store->villageMembership($vId, (int) $elder['user']['id']);
+    $store->setMembershipRole((int) $em['id'], 'elder');
+
+    // Stranger-rank gate: a fresh registrant cannot post.
+    $stranger = villageRegister($kernel, 'Stranger', 'stranger-ref@example.com');
+    $sm = $store->joinVillage($vId, (int) $stranger['user']['id']);
+    $store->setMembershipRole((int) $sm['id'], 'stranger');
+    $denied = villageCall($kernel, 'POST', '/api/village/referrals',
+        '{"kind":"seeking","title":"Need a physio"}', $stranger['token']);
+    expect($denied->status)->toBe(403);
+
+    // Invalid kind rejected; valid card created.
+    expect(villageCall($kernel, 'POST', '/api/village/referrals',
+        '{"kind":"bogus","title":"X"}', $user['token'])->status)->toBe(422);
+    $created = villageCall($kernel, 'POST', '/api/village/referrals',
+        json_encode(['kind' => 'seeking', 'title' => 'Seeking craniosacral therapist',
+            'body' => 'Preferably in Terrace', 'contact' => 'ref@example.com']),
+        $user['token']);
+    expect($created->status)->toBe(201);
+    $rid = (int) villageBody($created)['referral']['id'];
+
+    // Public read returns the card with author name.
+    $list = villageBody(villageCall($kernel, 'GET', '/api/village/referrals', null, null));
+    expect($list['referrals'])->toHaveCount(1)
+        ->and($list['referrals'][0]['author_name'])->toBe('Referrer')
+        ->and($list['referrals'][0]['kind'])->toBe('seeking');
+
+    // Non-author sojourner cannot change status; author can mark filled.
+    expect(villageCall($kernel, 'PATCH', "/api/village/referrals/{$rid}",
+        '{"status":"filled"}', $other['token'])->status)->toBe(403);
+    $filled = villageCall($kernel, 'PATCH', "/api/village/referrals/{$rid}",
+        '{"status":"filled"}', $user['token']);
+    expect($filled->status)->toBe(200)
+        ->and(villageBody($filled)['referral']['status'])->toBe('filled');
+
+    // Status filter works.
+    $openOnly = villageBody(villageCall($kernel, 'GET', '/api/village/referrals', null, null, ['status' => 'open']));
+    expect($openOnly['referrals'])->toBeEmpty();
+
+    // Elder (steward+) can reopen someone else's card.
+    $reopened = villageCall($kernel, 'PATCH', "/api/village/referrals/{$rid}",
+        '{"status":"open"}', $elder['token']);
+    expect($reopened->status)->toBe(200);
+
+    // Non-author cannot edit content; author can.
+    expect(villageCall($kernel, 'PATCH', "/api/village/referrals/{$rid}",
+        '{"title":"Hijacked"}', $other['token'])->status)->toBe(403);
+    $edited = villageCall($kernel, 'PATCH', "/api/village/referrals/{$rid}",
+        '{"title":"Seeking craniosacral therapist (Terrace)"}', $user['token']);
+    expect(villageBody($edited)['referral']['title'])->toContain('Terrace');
+
+    // Delete is author-only.
+    expect(villageCall($kernel, 'DELETE', "/api/village/referrals/{$rid}", null, $other['token'])->status)->toBe(403);
+    expect(villageCall($kernel, 'DELETE', "/api/village/referrals/{$rid}", null, $user['token'])->status)->toBe(200);
+    expect(villageBody(villageCall($kernel, 'GET', '/api/village/referrals', null, null))['referrals'])->toBeEmpty();
 });

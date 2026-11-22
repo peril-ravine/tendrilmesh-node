@@ -2384,6 +2384,144 @@ a.node-card:hover {
   min-height: 380px;
 }
 
+/* --- Public landing: Village referral board --- */
+.referral-board {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 24px 24px 48px;
+}
+.referral-board-header {
+  text-align: center;
+  margin-bottom: 20px;
+}
+.referral-board-title {
+  margin: 0 0 8px;
+  font-size: 1.8rem;
+}
+.referral-board-subtitle {
+  margin: 0;
+  opacity: 0.75;
+  max-width: 640px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.referral-board-note {
+  text-align: center;
+  font-style: italic;
+  opacity: 0.7;
+}
+.referral-board-empty {
+  opacity: 0.6;
+  font-size: 0.9rem;
+}
+.referral-board-group {
+  margin-bottom: 28px;
+}
+.referral-board-group-title {
+  font-size: 1.1rem;
+  margin: 0 0 12px;
+  opacity: 0.85;
+}
+.referral-board-seeking .referral-card {
+  border-left: 3px solid var(--color-accent, #a68a7b);
+}
+.referral-board-offering .referral-card {
+  border-left: 3px solid var(--color-primary, #4e564e);
+}
+.referral-card {
+  background: var(--color-surface, rgba(0,0,0,0.04));
+  border: 1px solid var(--color-border, rgba(0,0,0,0.12));
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.referral-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.referral-card-title {
+  font-size: 1rem;
+}
+.referral-card-status {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  opacity: 0.7;
+}
+.referral-card-body {
+  margin: 8px 0 0;
+  font-size: 0.92rem;
+  opacity: 0.85;
+  white-space: pre-wrap;
+}
+.referral-card-contact {
+  margin: 6px 0 0;
+  font-size: 0.85rem;
+  opacity: 0.75;
+}
+.referral-card-meta {
+  margin: 8px 0 0;
+  font-size: 0.78rem;
+  opacity: 0.6;
+}
+.referral-card-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.referral-card-action {
+  font-size: 0.78rem;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border, rgba(0,0,0,0.15));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.referral-card-action:hover {
+  border-color: var(--color-accent, #a68a7b);
+}
+.referral-board-resolved {
+  margin-top: 8px;
+}
+.referral-board-resolved summary {
+  cursor: pointer;
+  opacity: 0.7;
+  font-size: 0.9rem;
+}
+.referral-board-composer {
+  margin-top: 24px;
+  border: 1px solid var(--color-border, rgba(0,0,0,0.12));
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+.referral-board-composer summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.referral-board-input {
+  display: block;
+  width: 100%;
+  font: inherit;
+  padding: 0.55rem 0.7rem;
+  margin-top: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(0,0,0,0.15);
+  background: transparent;
+  color: inherit;
+  box-sizing: border-box;
+}
+.referral-board-body {
+  min-height: 70px;
+  resize: vertical;
+}
+.referral-board-error {
+  color: #b3261e;
+  font-size: 0.85rem;
+  margin-top: 8px;
+}
+
 /* --- Public landing: Village stats --- */
 .village-stats {
   max-width: 1200px;

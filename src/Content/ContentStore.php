@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 32;
+    private const SCHEMA_VERSION = 34;
 
     public function __construct(
         string $dbPath,
@@ -418,6 +418,36 @@ final class ContentStore
                 UNIQUE (resource_id, user_id)
             )
         SQL);
+
+        // Commons groups: named collections resources can be filed
+        // under. Groups may be declared per-site in the site
+        // definition (site.commons.groups) or created via the API.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS dc_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                description TEXT,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS dc_group_members (
+                group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (group_id, user_id)
+            )
+        SQL);
+        $dcCols = array_column(
+            $this->db->query('PRAGMA table_info(dc_resources)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('group_slug', $dcCols, true)) {
+            $this->db->exec('ALTER TABLE dc_resources ADD COLUMN group_slug TEXT');
+        }
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_dc_resources_group ON dc_resources (group_slug, status)');
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS messages (
@@ -1916,6 +1946,24 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_posts_village ON village_posts (village_id, status, id)');
+        // Referral board — villagers post "seeking" or "offering" cards
+        // (e.g. a client looking for a specialist, a practitioner
+        // offering to take referrals). status: open | filled | closed.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                village_id INTEGER NOT NULL,
+                author_user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'seeking',
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                contact TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_referrals_village ON village_referrals (village_id, status, id)');
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3907,11 +3955,11 @@ final class ContentStore
     // ------------------------------------------------------------------
 
     /** @return array{data: array<int, array<string, mixed>>, total: int, per_page: int, current_page: int, last_page: int} */
-    public function dcResourcesPage(?string $type = null, ?string $category = null, int $perPage = 20, int $page = 1): array
+    public function dcResourcesPage(?string $type = null, ?string $category = null, int $perPage = 20, int $page = 1, ?string $group = null): array
     {
         $perPage = max(1, min(100, $perPage));
         $page = max(1, $page);
-        $filter = $this->dcResourceFilter($type, $category);
+        $filter = $this->dcResourceFilter($type, $category, $group);
         $where = $filter['where'];
         $params = $filter['params'];
 
@@ -4009,6 +4057,136 @@ final class ContentStore
         return array_map(static fn (array $row): string => (string) $row['category'], $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
+    // ------------------------------------------------------------------
+    // Commons groups
+    // ------------------------------------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function dcGroups(): array
+    {
+        $stmt = $this->db->query(
+            'SELECT g.*, '.
+            '(SELECT COUNT(*) FROM dc_group_members m WHERE m.group_id = g.id) AS member_count, '.
+            "(SELECT COUNT(*) FROM dc_resources r WHERE r.group_slug = g.slug AND r.status = 'published') AS resource_count ".
+            'FROM dc_groups g ORDER BY g.name'
+        );
+
+        return array_map([$this, 'decodeDcGroup'], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findDcGroup(string $slug): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT g.*, '.
+            '(SELECT COUNT(*) FROM dc_group_members m WHERE m.group_id = g.id) AS member_count, '.
+            "(SELECT COUNT(*) FROM dc_resources r WHERE r.group_slug = g.slug AND r.status = 'published') AS resource_count ".
+            'FROM dc_groups g WHERE g.slug = :slug'
+        );
+        $stmt->execute(['slug' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeDcGroup($row);
+    }
+
+    /**
+     * Create a group; returns the new id or null when the slug is taken.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function createDcGroup(array $input, ?int $userId): ?int
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        if ($name === '') {
+            return null;
+        }
+        $slug = trim((string) ($input['slug'] ?? ''));
+        if ($slug === '') {
+            $slug = strtolower(trim((string) preg_replace('/[^a-zA-Z0-9]+/', '-', $name), '-'));
+        }
+        if ($slug === '' || $this->findDcGroup($slug) !== null) {
+            return null;
+        }
+        $this->db->prepare(
+            'INSERT INTO dc_groups (slug, name, description, created_by) VALUES (:slug, :name, :description, :by)'
+        )->execute([
+            'slug' => $slug,
+            'name' => $name,
+            'description' => ($input['description'] ?? '') !== '' ? (string) $input['description'] : null,
+            'by' => $userId,
+        ]);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    /** Idempotent group creation for site-definition-declared groups. */
+    public function ensureDcGroup(array $input, ?int $userId = null): ?string
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        if ($name === '') {
+            return null;
+        }
+        $slug = trim((string) ($input['slug'] ?? ''));
+        if ($slug === '') {
+            $slug = strtolower(trim((string) preg_replace('/[^a-zA-Z0-9]+/', '-', $name), '-'));
+        }
+        if ($this->findDcGroup($slug) !== null) {
+            return $slug;
+        }
+        $this->createDcGroup(['slug' => $slug, 'name' => $name, 'description' => $input['description'] ?? null], $userId);
+
+        return $slug;
+    }
+
+    public function dcGroupJoin(string $slug, int $userId): bool
+    {
+        $group = $this->findDcGroup($slug);
+        if ($group === null) {
+            return false;
+        }
+        $this->db->prepare(
+            'INSERT OR IGNORE INTO dc_group_members (group_id, user_id) VALUES (:gid, :uid)'
+        )->execute(['gid' => (int) $group['id'], 'uid' => $userId]);
+
+        return true;
+    }
+
+    public function dcGroupLeave(string $slug, int $userId): bool
+    {
+        $group = $this->findDcGroup($slug);
+        if ($group === null) {
+            return false;
+        }
+        $this->db->prepare(
+            'DELETE FROM dc_group_members WHERE group_id = :gid AND user_id = :uid'
+        )->execute(['gid' => (int) $group['id'], 'uid' => $userId]);
+
+        return true;
+    }
+
+    /** @return array<int, int> user ids belonging to the group */
+    public function dcGroupMemberIds(string $slug): array
+    {
+        $group = $this->findDcGroup($slug);
+        if ($group === null) {
+            return [];
+        }
+        $stmt = $this->db->prepare('SELECT user_id FROM dc_group_members WHERE group_id = :gid');
+        $stmt->execute(['gid' => (int) $group['id']]);
+
+        return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /** @param array<string, mixed> $row @return array<string, mixed> */
+    private function decodeDcGroup(array $row): array
+    {
+        $row['id'] = (int) $row['id'];
+        $row['member_count'] = (int) $row['member_count'];
+        $row['resource_count'] = (int) $row['resource_count'];
+
+        return $row;
+    }
+
     /** @return array<string, mixed>|null */
     public function findDcResource(int $id): ?array
     {
@@ -4078,13 +4256,14 @@ final class ContentStore
     public function createDcResource(array $input, ?int $ownerId): int
     {
         $this->db->prepare(
-            'INSERT INTO dc_resources (owner_id, name, type, category, description, license, permission_level, tags, payload)
-             VALUES (:owner, :name, :type, :category, :description, :license, :perm, :tags, :payload)'
+            'INSERT INTO dc_resources (owner_id, name, type, category, description, license, permission_level, tags, payload, group_slug)
+             VALUES (:owner, :name, :type, :category, :description, :license, :perm, :tags, :payload, :group_slug)'
         )->execute([
             'owner' => $ownerId,
             'name' => (string) ($input['name'] ?? 'Untitled'),
             'type' => (string) ($input['type'] ?? 'file'),
             'category' => $input['category'] ?? null,
+            'group_slug' => ($input['group_slug'] ?? '') !== '' ? (string) $input['group_slug'] : null,
             'description' => $input['description'] ?? null,
             'license' => $input['license'] ?? null,
             'perm' => (string) ($input['permission_level'] ?? 'public'),
@@ -4101,7 +4280,7 @@ final class ContentStore
     /** @param array<string, mixed> $updates */
     public function updateDcResource(int $id, array $updates): bool
     {
-        $allowed = ['name', 'type', 'category', 'description', 'license', 'permission_level', 'status'];
+        $allowed = ['name', 'type', 'category', 'description', 'license', 'permission_level', 'status', 'group_slug'];
         $sets = [];
         $params = ['id' => $id];
         foreach ($allowed as $col) {
@@ -4171,7 +4350,7 @@ final class ContentStore
     }
 
     /** @return array{where: string, params: array<string, mixed>} */
-    private function dcResourceFilter(?string $type, ?string $category): array
+    private function dcResourceFilter(?string $type, ?string $category, ?string $group = null): array
     {
         $where = " WHERE status = 'published'";
         $params = [];
@@ -4182,6 +4361,10 @@ final class ContentStore
         if ($category !== null && $category !== '') {
             $where .= ' AND category = :category';
             $params['category'] = $category;
+        }
+        if ($group !== null && $group !== '') {
+            $where .= ' AND group_slug = :group';
+            $params['group'] = $group;
         }
 
         return ['where' => $where, 'params' => $params];
@@ -6907,6 +7090,86 @@ final class ContentStore
         $stmt->execute(['id' => $id]);
 
         return $this->formatPost($stmt->fetch(PDO::FETCH_ASSOC));
+    }
+
+    // ------------------------------------------------------------------
+    // Village referral board
+    // ------------------------------------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function villageReferrals(int $villageId, ?string $status = null): array
+    {
+        $sql = 'SELECT r.*, u.name AS author_name FROM village_referrals r
+                JOIN users u ON u.id = r.author_user_id
+                WHERE r.village_id = :v';
+        $params = ['v' => $villageId];
+        if ($status !== null) {
+            $sql .= ' AND r.status = :status';
+            $params['status'] = $status;
+        }
+        $sql .= ' ORDER BY r.id DESC';
+
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(
+            fn (array $row) => $this->formatPost($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findVillageReferral(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM village_referrals WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->formatPost($row);
+    }
+
+    /** @return array<string, mixed> */
+    public function createVillageReferral(int $villageId, int $authorUserId, string $kind, string $title, string $body = '', ?string $contact = null): array
+    {
+        $this->db->prepare(
+            'INSERT INTO village_referrals (village_id, author_user_id, kind, title, body, contact)
+             VALUES (:v, :u, :kind, :title, :body, :contact)'
+        )->execute([
+            'v' => $villageId,
+            'u' => $authorUserId,
+            'kind' => $kind,
+            'title' => $title,
+            'body' => $body,
+            'contact' => $contact,
+        ]);
+
+        return $this->findVillageReferral((int) $this->db->lastInsertId());
+    }
+
+    /** @param array<string, mixed> $patch */
+    public function updateVillageReferral(int $id, array $patch): void
+    {
+        $allowed = ['kind', 'title', 'body', 'contact', 'status'];
+        $sets = [];
+        $params = ['id' => $id];
+        foreach ($allowed as $col) {
+            if (array_key_exists($col, $patch)) {
+                $sets[] = "{$col} = :{$col}";
+                $params[$col] = $patch[$col];
+            }
+        }
+        if ($sets === []) {
+            return;
+        }
+        $sets[] = "updated_at = datetime('now')";
+        $this->db->prepare(
+            'UPDATE village_referrals SET '.implode(', ', $sets).' WHERE id = :id'
+        )->execute($params);
+    }
+
+    public function deleteVillageReferral(int $id): void
+    {
+        $this->db->prepare('DELETE FROM village_referrals WHERE id = :id')->execute(['id' => $id]);
     }
 
     /** @return array<int, array<string, mixed>> */

@@ -107,6 +107,8 @@ final class VillageApi
             $rest === 'petitions' => $this->petitions($method, $query, $actor),
             preg_match('#^petitions/(\d+)/(approve|deny)$#', $rest, $m) === 1 => $this->resolvePetition($method, (int) $m[1], $m[2], $actor),
             $rest === 'posts' => $this->posts($method, $query, $input, $actor),
+            $rest === 'referrals' => $this->referrals($method, $query, $input, $actor),
+            preg_match('#^referrals/(\d+)$#', $rest, $m) === 1 => $this->referralAction($method, (int) $m[1], $query, $input, $actor),
             $rest === 'events' => $this->events($method, $query, $input, $actor),
             $rest === 'news' => $this->news($method, $query, $actor),
             $rest === 'resources' => $this->resources($method, $query, $input, $actor),
@@ -686,6 +688,137 @@ final class VillageApi
         $this->broadcastVillageUpdate('post', ['village' => $village['slug'], 'post' => $post]);
 
         return $this->ok(['post' => $post], 201);
+    }
+
+    /**
+     * Referral board — villagers post "seeking" (looking for a
+     * specialist/service) or "offering" (can take referrals) cards.
+     * Public read; posting needs sojourner+ like the bulletin board.
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function referrals(string $method, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $villageId = (int) $village['id'];
+
+        if ($method === 'GET') {
+            $status = isset($query['status']) && $query['status'] !== ''
+                ? (string) $query['status'] : null;
+            if ($status !== null && ! in_array($status, ['open', 'filled', 'closed'], true)) {
+                return $this->error('status must be one of: open, filled, closed.', 422);
+            }
+
+            return $this->ok([
+                'village' => $village['slug'],
+                'referrals' => $this->store->villageReferrals($villageId, $status),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $gate = $this->requireRole($actor, $villageId, 'sojourner', 'Only sojourners and denizens may post to the referral board.');
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        $kind = (string) ($input['kind'] ?? 'seeking');
+        if (! in_array($kind, ['seeking', 'offering'], true)) {
+            return $this->error('kind must be one of: seeking, offering.', 422);
+        }
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '' || mb_strlen($title) > 200) {
+            return $this->error('title is required (max 200 characters).', 422);
+        }
+        $body = trim((string) ($input['body'] ?? ''));
+        $contact = trim((string) ($input['contact'] ?? ''));
+
+        $referral = $this->store->createVillageReferral(
+            $villageId, (int) $actor['user_id'], $kind, $title, $body,
+            $contact !== '' ? $contact : null
+        );
+        $this->awardRep($villageId, (int) $actor['user_id'], self::REP_POST);
+        $this->broadcastVillageUpdate('referral', ['village' => $village['slug'], 'referral' => $referral]);
+
+        return $this->ok(['referral' => $referral], 201);
+    }
+
+    /**
+     * PATCH / DELETE /api/village/referrals/{id} — author edits or
+     * removes their own card; status changes (filled/closed/reopen)
+     * are also allowed for stewards and up.
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function referralAction(string $method, int $id, array $query, array $input, ?array $actor): array
+    {
+        $village = $this->village($query);
+        if ($village === null) {
+            return $this->error('Village not found', 404);
+        }
+        $referral = $this->store->findVillageReferral($id);
+        if ($referral === null || (int) $referral['village_id'] !== (int) $village['id']) {
+            return $this->error('Referral not found', 404);
+        }
+        $isAuthor = $actor !== null && (int) ($actor['user_id'] ?? 0) === (int) $referral['author_user_id'];
+
+        if ($method === 'DELETE') {
+            if (! $isAuthor) {
+                return $this->error('Only the author may delete a referral.', 403);
+            }
+            $this->store->deleteVillageReferral($id);
+            $this->broadcastVillageUpdate('referral', ['village' => $village['slug'], 'deleted' => $id]);
+
+            return $this->ok(['deleted' => $id]);
+        }
+
+        if ($method !== 'PATCH') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $status = $input['status'] ?? null;
+        if ($status !== null) {
+            if (! in_array($status, ['open', 'filled', 'closed'], true)) {
+                return $this->error('status must be one of: open, filled, closed.', 422);
+            }
+            // Status transitions are community business — author or steward+.
+            if (! $isAuthor) {
+                $gate = $this->requireRole($actor, (int) $village['id'], 'steward', 'Only the author or a steward may change a referral\'s status.');
+                if ($gate !== null) {
+                    return $gate;
+                }
+            }
+            $this->store->updateVillageReferral($id, ['status' => $status]);
+            $this->broadcastVillageUpdate('referral', ['village' => $village['slug'], 'referral' => $this->store->findVillageReferral($id)]);
+
+            return $this->ok(['referral' => $this->store->findVillageReferral($id)]);
+        }
+
+        // Content edits — author only.
+        if (! $isAuthor) {
+            return $this->error('Only the author may edit a referral.', 403);
+        }
+        $patch = [];
+        foreach (['kind', 'title', 'body', 'contact'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $patch[$col] = is_string($input[$col]) ? trim((string) $input[$col]) : $input[$col];
+            }
+        }
+        if (isset($patch['kind']) && ! in_array($patch['kind'], ['seeking', 'offering'], true)) {
+            return $this->error('kind must be one of: seeking, offering.', 422);
+        }
+        if (isset($patch['title']) && ($patch['title'] === '' || mb_strlen((string) $patch['title']) > 200)) {
+            return $this->error('title is required (max 200 characters).', 422);
+        }
+        $this->store->updateVillageReferral($id, $patch);
+        $this->broadcastVillageUpdate('referral', ['village' => $village['slug'], 'referral' => $this->store->findVillageReferral($id)]);
+
+        return $this->ok(['referral' => $this->store->findVillageReferral($id)]);
     }
 
     /** @return array{status: int, body: mixed} */
