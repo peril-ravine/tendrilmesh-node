@@ -49,6 +49,7 @@ use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 use Trellis\Node\Reporting\ControlClient;
+use Trellis\Node\Security\RateLimiter;
 use Trellis\Node\Site\SiteConfigStore;
 
 /**
@@ -124,6 +125,19 @@ final class Kernel
         ?array $proxyActor = null,
     ): Response {
         $start = microtime(true);
+
+        // Rate limit sensitive write/auth endpoints before dispatch.
+        if ($this->contentStore !== null && str_starts_with($path, '/api/')) {
+            $limited = (new RateLimiter($this->contentStore))
+                ->check($method, $path, $ip);
+            if ($limited !== null) {
+                return Response::json([
+                    'error' => 'Rate limit exceeded — try again later.',
+                    'retry_after' => $limited['retry_after'],
+                ], 429);
+            }
+        }
+
         $response = $this->dispatch(
             $method, $path, $rawBody, $host, $query, $referer, $authorization, $files, $ip, $proxyActor
         );
@@ -165,9 +179,54 @@ final class Kernel
         // driven opportunistically by incoming API traffic.
         if (str_starts_with($path, '/api/')) {
             $this->maybeGossipHeartbeat();
+            $this->maybeHousekeeping();
         }
 
         return $response;
+    }
+
+    private const HOUSEKEEPING_SECONDS = 300;
+
+    private const HEALTH_PURGE_SECONDS = 3600;
+
+    /**
+     * Periodic maintenance that must not depend on a specific endpoint
+     * being hit: village reputation/event ticks and the health-record
+     * retention purge. Runs at most every HOUSEKEEPING_SECONDS on API
+     * traffic; sub-tasks self-gate on their own (longer) intervals.
+     * Timestamp lives in node_kv because php -S rebuilds per request.
+     */
+    private function maybeHousekeeping(): void
+    {
+        if ($this->contentStore === null) {
+            return;
+        }
+        try {
+            $last = (int) ($this->contentStore->kvGet('housekeeping_last') ?? '0');
+            if (time() - $last < self::HOUSEKEEPING_SECONDS) {
+                return;
+            }
+            $this->contentStore->kvSet('housekeeping_last', (string) time());
+
+            $this->village?->tick();
+
+            $purgeLast = (int) ($this->contentStore->kvGet('health_purge_last') ?? '0');
+            if (time() - $purgeLast >= self::HEALTH_PURGE_SECONDS) {
+                $this->contentStore->kvSet('health_purge_last', (string) time());
+                $this->contentStore->purgeExpiredHealthRecords(false);
+            }
+        } catch (\Throwable) {
+            // Housekeeping is best-effort — never break request handling.
+        }
+    }
+
+    /**
+     * Force a gossip heartbeat regardless of the opportunistic interval —
+     * used by the `gossip:tick` artisan command.
+     */
+    public function tickGossip(): void
+    {
+        $this->maybeGossipHeartbeat(force: true);
     }
 
     private const GOSSIP_HEARTBEAT_SECONDS = 240;
@@ -179,14 +238,14 @@ final class Kernel
      * one is older than GOSSIP_HEARTBEAT_SECONDS. Timestamp lives in
      * node_kv because php -S rebuilds the app per request.
      */
-    private function maybeGossipHeartbeat(): void
+    private function maybeGossipHeartbeat(bool $force = false): void
     {
         if ($this->contentStore === null) {
             return;
         }
         try {
             $last = (int) ($this->contentStore->kvGet('p2p_last_heartbeat') ?? '0');
-            if (time() - $last < self::GOSSIP_HEARTBEAT_SECONDS) {
+            if (! $force && time() - $last < self::GOSSIP_HEARTBEAT_SECONDS) {
                 return;
             }
             $this->ensureControlTrust();

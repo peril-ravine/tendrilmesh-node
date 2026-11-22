@@ -236,6 +236,24 @@ final class BookingApi
      */
     private function createAppointment(array $input, ?int $clientUserId, ?array $guest): array
     {
+        // Idempotent replay: a client-supplied key returns the original
+        // appointment instead of double-booking on retry/refresh.
+        $idemKey = trim((string) ($input['idempotency_key'] ?? ''));
+        if ($idemKey !== '') {
+            $existing = $this->store->findBookingAppointmentByIdempotency(
+                $clientUserId,
+                isset($guest['email']) ? (string) $guest['email'] : null,
+                $idemKey
+            );
+            if ($existing !== null) {
+                $out = $this->clientAppointment($existing);
+                $out['manage_token'] = $existing['manage_token'];
+                $out['idempotent_replay'] = true;
+
+                return $this->ok(['appointment' => $out]);
+            }
+        }
+
         $providerId = (int) ($input['provider_id'] ?? 0);
         $provider = $this->store->findBookingProvider($providerId);
         if ($provider === null || (int) $provider['active'] !== 1) {
@@ -296,6 +314,7 @@ final class BookingApi
                 'intake_required' => $clientUserId !== null && ! $intakeDone,
                 'policy_version' => $policyVersion,
                 'policy_acknowledged_at' => $acknowledged ? gmdate('Y-m-d H:i:s') : null,
+                'idempotency_key' => $idemKey !== '' ? $idemKey : null,
             ]);
         } catch (\RuntimeException $e) {
             return $this->error($e->getMessage(), 409);
@@ -1629,14 +1648,15 @@ final class BookingApi
                 }
             }
         }
+        $tz = $this->providerTz($providerId);
         foreach ($byClient as &$c) {
             $intake = $this->store->bookingIntakeForClient((int) $c['client_user_id']);
             $c['intake_status'] = $intake['status'] ?? 'none';
             $c['intake_submitted_at'] = $intake['submitted_at'] ?? null;
             // Human dates for templates — the WASM side has no date
-            // formatter, so labels ship precomputed.
-            $c['last_visit_label'] = $this->visitLabel($c['last_visit']);
-            $c['next_visit_label'] = $this->visitLabel($c['next_visit']);
+            // formatter, so labels ship precomputed (provider-local).
+            $c['last_visit_label'] = $this->visitLabel($c['last_visit'], $tz);
+            $c['next_visit_label'] = $this->visitLabel($c['next_visit'], $tz);
         }
         unset($c);
         usort($byClient, static fn ($a, $b) => strcmp($a['name'], $b['name']));
@@ -1644,15 +1664,34 @@ final class BookingApi
         return $this->ok(['clients' => array_values($byClient)]);
     }
 
-    /** "Mar 4, 2026" from an ISO timestamp, or '—' when unset. */
-    private function visitLabel(mixed $iso): string
+    /** Provider-local timezone for display labels; UTC fallback. */
+    private function providerTz(?int $providerId): \DateTimeZone
+    {
+        $name = 'UTC';
+        if ($providerId !== null && $providerId > 0) {
+            $p = $this->store->findBookingProvider($providerId);
+            $name = (string) ($p['timezone'] ?? '') ?: 'UTC';
+        }
+        try {
+            return new \DateTimeZone($name);
+        } catch (\Throwable) {
+            return new \DateTimeZone('UTC');
+        }
+    }
+
+    /** "Mar 4, 2026" from an ISO timestamp in $tz, or '—' when unset. */
+    private function visitLabel(mixed $iso, ?\DateTimeZone $tz = null): string
     {
         if (! is_string($iso) || $iso === '') {
             return '—';
         }
         $ts = strtotime($iso);
+        if ($ts === false) {
+            return '—';
+        }
+        $dt = (new \DateTimeImmutable('@'.$ts))->setTimezone($tz ?? new \DateTimeZone('UTC'));
 
-        return $ts === false ? '—' : date('M j, Y', $ts);
+        return $dt->format('M j, Y');
     }
 
     // ------------------------------------------------------------------
@@ -1859,7 +1898,10 @@ final class BookingApi
             'updated_at' => $note['updated_at'],
             'retention_until' => $note['retention_until'] ?? null,
             // Display-ready date for templates — WASM has no formatter.
-            'created_label' => $this->visitLabel($note['created_at'] ?? null),
+            'created_label' => $this->visitLabel(
+                $note['created_at'] ?? null,
+                $this->providerTz((int) ($note['provider_id'] ?? 0))
+            ),
         ];
     }
 
@@ -2242,7 +2284,10 @@ final class BookingApi
             'created_at' => $a['created_at'],
             // Display-ready fields for server-driven templates — the
             // WASM side has no date formatter.
-            'when_label' => $this->whenLabel($a['starts_at'] ?? null),
+            'when_label' => $this->whenLabel(
+                $a['starts_at'] ?? null,
+                $this->providerTz((int) ($a['provider_id'] ?? 0))
+            ),
             'intake_label' => match ($a['intake_status'] ?? 'none') {
                 'submitted', 'waived' => 'intake ✓',
                 'required' => 'intake pending',
@@ -2251,8 +2296,8 @@ final class BookingApi
         ];
     }
 
-    /** "Mar 4 · 2:30pm" from an ISO timestamp, or the raw value. */
-    private function whenLabel(mixed $iso): string
+    /** "Mar 4 · 2:30pm" from an ISO timestamp in $tz, or the raw value. */
+    private function whenLabel(mixed $iso, ?\DateTimeZone $tz = null): string
     {
         if (! is_string($iso) || $iso === '') {
             return '—';
@@ -2261,8 +2306,9 @@ final class BookingApi
         if ($ts === false) {
             return $iso;
         }
+        $dt = (new \DateTimeImmutable('@'.$ts))->setTimezone($tz ?? new \DateTimeZone('UTC'));
 
-        return date('M j', $ts).' · '.date('g:ia', $ts);
+        return $dt->format('M j').' · '.$dt->format('g:ia');
     }
 
     private function publicIntake(?array $row): ?array

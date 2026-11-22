@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 34;
+    private const SCHEMA_VERSION = 35;
 
     public function __construct(
         string $dbPath,
@@ -915,7 +915,7 @@ final class ContentStore
             'treatment_note_revisions' => ['retention_until' => 'TEXT'],
             'booking_intake_forms' => ['retention_until' => 'TEXT', 'policy_version' => 'TEXT'],
             'booking_documents' => ['retention_until' => 'TEXT'],
-            'booking_appointments' => ['policy_version' => 'TEXT', 'policy_acknowledged_at' => 'TEXT'],
+            'booking_appointments' => ['policy_version' => 'TEXT', 'policy_acknowledged_at' => 'TEXT', 'idempotency_key' => 'TEXT'],
             'booking_blocks' => ['service_ids' => 'TEXT'],
             'booking_services' => [
                 'reset_min' => 'INTEGER NOT NULL DEFAULT 0',
@@ -2254,6 +2254,19 @@ final class ContentStore
         ]);
 
         return $slug;
+    }
+
+    /**
+     * Consistent online backup of the content database via SQLite's
+     * VACUUM INTO — safe while the node is serving requests.
+     */
+    public function backupTo(string $destPath): void
+    {
+        $dir = dirname($destPath);
+        if (! is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+        $this->db->exec('VACUUM INTO '."'".str_replace("'", "''", $destPath)."'");
     }
 
     /**
@@ -8721,8 +8734,8 @@ final class ContentStore
 
             $this->db->prepare(
                 'INSERT INTO booking_appointments
-                 (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes, guest_name, guest_email, policy_version, policy_acknowledged_at)
-                 VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes, :guest_name, :guest_email, :policy_version, :policy_acknowledged_at)'
+                 (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes, guest_name, guest_email, policy_version, policy_acknowledged_at, idempotency_key)
+                 VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes, :guest_name, :guest_email, :policy_version, :policy_acknowledged_at, :idempotency_key)'
             )->execute([
                 'provider_id' => (int) $input['provider_id'],
                 'client_user_id' => isset($input['client_user_id']) ? (int) $input['client_user_id'] : null,
@@ -8738,6 +8751,8 @@ final class ContentStore
                 'guest_email' => $input['guest_email'] ?? null,
                 'policy_version' => $input['policy_version'] ?? null,
                 'policy_acknowledged_at' => $input['policy_acknowledged_at'] ?? null,
+                'idempotency_key' => ($input['idempotency_key'] ?? '') !== ''
+                    ? substr((string) $input['idempotency_key'], 0, 80) : null,
             ]);
             $id = (int) $this->db->lastInsertId();
             $this->db->commit();
@@ -8756,6 +8771,35 @@ final class ContentStore
     {
         $stmt = $this->db->prepare('SELECT * FROM booking_appointments WHERE id = :id');
         $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Find an appointment created with the same client-supplied
+     * idempotency key — scoped to the booking principal (user id for
+     * members, guest email for guests) so keys can't collide across
+     * clients.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function findBookingAppointmentByIdempotency(?int $clientUserId, ?string $guestEmail, string $key): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM booking_appointments
+             WHERE idempotency_key = :key
+               AND ((:uid IS NOT NULL AND client_user_id = :uid2)
+                 OR (:email IS NOT NULL AND guest_email = :email2))
+             ORDER BY id DESC LIMIT 1'
+        );
+        $stmt->execute([
+            'key' => $key,
+            'uid' => $clientUserId,
+            'uid2' => $clientUserId,
+            'email' => $guestEmail,
+            'email2' => $guestEmail,
+        ]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         return $row === false ? null : $row;

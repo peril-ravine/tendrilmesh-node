@@ -178,6 +178,17 @@ final class VillageApi
         $this->store->decayVillageReputations();
     }
 
+    /**
+     * Opportunistic village maintenance — reputation decay and pending
+     * event flush. Both sub-ticks self-gate, so this is safe to call on
+     * every housekeeping pass (and from artisan `village:decay`).
+     */
+    public function tick(): void
+    {
+        $this->maybeDecayReputations();
+        $this->maybeFlushVillageEvents();
+    }
+
     /** Resolve ?village=slug or default to this node's home village. */
     private function village(array $query): ?array
     {

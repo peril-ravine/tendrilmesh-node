@@ -40,3 +40,54 @@ Artisan::command('health:purge {--dry-run : Report expired records without delet
         $this->line(sprintf('  %-10s %d', $kind, $count));
     }
 })->purpose('Purge health records past their retention date (notes, revisions, intake, documents)');
+
+Artisan::command('village:decay', function () {
+    $bootstrap = new Bootstrap;
+    $bootstrap->village->tick();
+    $this->info('Village tick complete (reputation decay + event flush, self-gated).');
+})->purpose('Run village maintenance now: reputation decay and pending event flush');
+
+Artisan::command('gossip:tick', function () {
+    $bootstrap = new Bootstrap;
+    $bootstrap->kernel->tickGossip();
+    $this->info('Gossip heartbeat sent to known peers.');
+})->purpose('Force a peer_discovery gossip heartbeat now');
+
+Artisan::command('content:backup {--dir= : Backup directory (default storage/backups)} {--keep=14 : Backups to retain}', function () {
+    $bootstrap = new Bootstrap;
+    $dir = $this->option('dir') ?: $bootstrap->config->storagePath.'/backups';
+    $keep = max(1, (int) $this->option('keep'));
+    $dest = rtrim($dir, '/').'/content-'.date('Ymd-His').'.sqlite';
+    $bootstrap->content->backupTo($dest);
+    $size = filesize($dest);
+    $this->info('Backup written: '.$dest.' ('.round($size / 1048576, 1).' MB)');
+
+    $files = glob(rtrim($dir, '/').'/content-*.sqlite') ?: [];
+    usort($files, static fn ($a, $b) => strcmp($a, $b));
+    $removed = 0;
+    while (count($files) > $keep) {
+        $old = array_shift($files);
+        if (is_file($old) && unlink($old)) {
+            $removed++;
+        }
+    }
+    if ($removed > 0) {
+        $this->comment("Pruned {$removed} backup(s) older than the newest {$keep}.");
+    }
+})->purpose('Back up the node content database (VACUUM INTO, safe while serving)');
+
+Artisan::command('content:import {file : Path to a {"collection","items":[...]} JSON seed file} {--collection= : Collection name when the file is a bare item list}', function () {
+    $path = (string) $this->argument('file');
+    if (! is_file($path)) {
+        $this->error("File not found: {$path}");
+
+        return 1;
+    }
+    $bootstrap = new Bootstrap;
+    $collection = $this->option('collection');
+    $count = $bootstrap->content->importFile(
+        $path,
+        is_string($collection) && $collection !== '' ? $collection : null
+    );
+    $this->info("Imported {$count} item(s) into the content store.");
+})->purpose('Seed content items from a JSON file into the node content store');
