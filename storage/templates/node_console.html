@@ -1,7 +1,7 @@
 <div class="nc-wrap" style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;">
   <div class="nc-head" style="display:flex;align-items:center;gap:10px;padding:12px 16px 10px;border-bottom:1px solid var(--border,rgba(128,128,128,0.2));flex-wrap:wrap;">
     <strong style="font-size:0.95rem;">Node Console</strong>
-    <select data-set="node" data-refresh style="flex:1;min-width:180px;max-width:320px;padding:4px 8px;font-size:0.8rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+    <select data-set="node" data-cycle data-refresh style="flex:1;min-width:180px;max-width:320px;padding:4px 8px;font-size:0.8rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;" title="Pick a node — ArrowUp/ArrowDown cycles">
       <option value="">Select a node…</option>
       {{#each nodes.nodes}}
         <option value="{{id}}">{{display_name}} — {{address}}</option>
