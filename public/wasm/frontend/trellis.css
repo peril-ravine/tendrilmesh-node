@@ -2524,6 +2524,13 @@ a.node-card:hover {
   color: inherit;
   resize: vertical;
 }
+.booking-picker-ack {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+}
+.booking-picker-ack input { margin-top: 0.15rem; }
 .booking-picker-confirm { margin-top: 0.5rem; }
 .booking-picker-error {
   color: #b3261e;

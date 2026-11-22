@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 31;
+    private const SCHEMA_VERSION = 32;
 
     public function __construct(
         string $dbPath,
@@ -885,6 +885,7 @@ final class ContentStore
             'treatment_note_revisions' => ['retention_until' => 'TEXT'],
             'booking_intake_forms' => ['retention_until' => 'TEXT', 'policy_version' => 'TEXT'],
             'booking_documents' => ['retention_until' => 'TEXT'],
+            'booking_appointments' => ['policy_version' => 'TEXT', 'policy_acknowledged_at' => 'TEXT'],
             'booking_blocks' => ['service_ids' => 'TEXT'],
             'booking_services' => [
                 'reset_min' => 'INTEGER NOT NULL DEFAULT 0',
@@ -8457,8 +8458,8 @@ final class ContentStore
 
             $this->db->prepare(
                 'INSERT INTO booking_appointments
-                 (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes, guest_name, guest_email)
-                 VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes, :guest_name, :guest_email)'
+                 (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes, guest_name, guest_email, policy_version, policy_acknowledged_at)
+                 VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes, :guest_name, :guest_email, :policy_version, :policy_acknowledged_at)'
             )->execute([
                 'provider_id' => (int) $input['provider_id'],
                 'client_user_id' => isset($input['client_user_id']) ? (int) $input['client_user_id'] : null,
@@ -8472,6 +8473,8 @@ final class ContentStore
                 'notes' => $input['notes'] ?? null,
                 'guest_name' => $input['guest_name'] ?? null,
                 'guest_email' => $input['guest_email'] ?? null,
+                'policy_version' => $input['policy_version'] ?? null,
+                'policy_acknowledged_at' => $input['policy_acknowledged_at'] ?? null,
             ]);
             $id = (int) $this->db->lastInsertId();
             $this->db->commit();

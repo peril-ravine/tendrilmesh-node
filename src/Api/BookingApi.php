@@ -57,6 +57,7 @@ final class BookingApi
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?SiteConfigStore $sites = null,
+        private readonly ?string $urlSigningKey = null,
     ) {}
 
     /**
@@ -71,7 +72,18 @@ final class BookingApi
 
         // ---- Public -------------------------------------------------
         if ($method === 'GET' && $path === '/api/booking/providers') {
-            return $this->ok(array_map($this->publicProvider(...), $this->store->bookingProviders(activeOnly: true)));
+            $providers = array_map($this->publicProvider(...), $this->store->bookingProviders(activeOnly: true));
+            // Policy acknowledgement requirement is site-level config —
+            // surfaced per-provider so the booking UI can gate confirm.
+            $ackRequired = $this->policyAckRequired();
+            $policiesUrl = $this->policiesPageUrl() ?? '/policies';
+            foreach ($providers as &$p) {
+                $p['policy_ack_required'] = $ackRequired;
+                $p['policies_url'] = $policiesUrl;
+            }
+            unset($p);
+
+            return $this->ok($providers);
         }
         if ($method === 'GET' && $path === '/api/booking/services') {
             $providerId = isset($query['provider_id']) ? (int) $query['provider_id'] : null;
@@ -95,6 +107,18 @@ final class BookingApi
             }
 
             return $this->ok($result);
+        }
+
+        // Signed document download — time-limited HMAC link, no bearer
+        // token required (the signature is the capability).
+        if (preg_match('#^/api/booking/documents/(\d+)/download$#', $path, $m) === 1
+            && $method === 'GET'
+            && isset($query['expires'], $query['signature'])) {
+            return $this->downloadDocumentSigned(
+                (int) $m[1],
+                (int) $query['expires'],
+                (string) $query['signature']
+            );
         }
 
         // ---- Guest booking + manage-token flows (unauthenticated) ----
@@ -140,6 +164,10 @@ final class BookingApi
             return $this->cancelAppointment((int) $m[1], $actor);
         }
         if ($method === 'GET' && $path === '/api/booking/intake/mine') {
+            $this->audit(['user_id' => $userId, 'role' => 'client'], 'intake.client_view', 'intake', null, [
+                'client_user_id' => $userId,
+            ]);
+
             return $this->ok(['intake' => $this->publicIntake($this->store->bookingIntakeForClient($userId))]);
         }
         if ($method === 'PUT' && $path === '/api/booking/intake/mine') {
@@ -153,6 +181,9 @@ final class BookingApi
         }
         if (preg_match('#^/api/booking/documents/(\d+)/download$#', $path, $m) === 1 && $method === 'GET') {
             return $this->downloadDocument((int) $m[1], $actor);
+        }
+        if (preg_match('#^/api/booking/documents/(\d+)/link$#', $path, $m) === 1 && $method === 'POST') {
+            return $this->documentLink((int) $m[1], $actor);
         }
         if ($method === 'GET' && $path === '/api/booking/notes/mine') {
             return $this->myNotes($userId);
@@ -235,6 +266,17 @@ final class BookingApi
             return $this->error('That time is outside the provider\'s available hours.', 409);
         }
 
+        // Policy acknowledgement — sites can require clients to accept
+        // the current policies before booking (site.booking
+        // .require_policy_ack). The accepted version + timestamp are
+        // recorded on the appointment for the health-record trail.
+        $ackRaw = $input['policy_acknowledged'] ?? false;
+        $acknowledged = $ackRaw === true || $ackRaw === 1 || $ackRaw === 'true' || $ackRaw === '1';
+        if ($this->policyAckRequired() && ! $acknowledged) {
+            return $this->error('Please read and acknowledge the practice policies before booking.', 422);
+        }
+        $policyVersion = $acknowledged ? $this->currentPolicyVersion() : null;
+
         $intake = $clientUserId !== null
             ? $this->store->bookingIntakeForClient($clientUserId)
             : null;
@@ -252,6 +294,8 @@ final class BookingApi
                 'guest_name' => $guest['name'] ?? null,
                 'guest_email' => $guest['email'] ?? null,
                 'intake_required' => $clientUserId !== null && ! $intakeDone,
+                'policy_version' => $policyVersion,
+                'policy_acknowledged_at' => $acknowledged ? gmdate('Y-m-d H:i:s') : null,
             ]);
         } catch (\RuntimeException $e) {
             return $this->error($e->getMessage(), 409);
@@ -366,6 +410,11 @@ final class BookingApi
                 }
             }
         }
+
+        $this->audit(['user_id' => $clientUserId, 'role' => 'client'],
+            $submit ? 'intake.submit' : 'intake.save', 'intake',
+            $row !== null ? (int) $row['id'] : null,
+            ['client_user_id' => $clientUserId]);
 
         return $this->ok(['intake' => $this->publicIntake($row)]);
     }
@@ -496,6 +545,9 @@ final class BookingApi
         }
         if (preg_match('#^/documents/(\d+)$#', $path, $m) === 1 && $method === 'DELETE') {
             return $this->deleteDocument((int) $m[1], $actor);
+        }
+        if (preg_match('#^/documents/(\d+)/link$#', $path, $m) === 1 && $method === 'POST') {
+            return $this->adminDocumentLink((int) $m[1], $actor);
         }
 
         // treatment notes
@@ -1236,6 +1288,9 @@ final class BookingApi
             }
         }
         usort($docs, static fn ($a, $b) => strcmp((string) $b['created_at'], (string) $a['created_at']));
+        $this->audit(['user_id' => $userId, 'role' => 'client'], 'document.client_list', 'document', null, [
+            'count' => count($docs),
+        ]);
 
         return $this->ok(['documents' => $docs]);
     }
@@ -1253,6 +1308,109 @@ final class BookingApi
         if (! $allowed) {
             return $this->error('Forbidden.', 403);
         }
+
+        return $this->serveDocument($doc, $actor, 'bearer');
+    }
+
+    /**
+     * POST /api/booking/documents/{id}/link — mint a short-lived signed
+     * download URL for a client who can already download the document.
+     *
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function documentLink(int $id, array $actor): array
+    {
+        $doc = $this->store->findBookingDocument($id);
+        if ($doc === null) {
+            return $this->error('Document not found.', 404);
+        }
+        $userId = (int) ($actor['user_id'] ?? 0);
+        $allowed = $this->canManageDocument($doc, $actor)
+            || ($userId > 0 && $this->clientCanAccessDocument($doc, $userId));
+        if (! $allowed) {
+            return $this->error('Forbidden.', 403);
+        }
+
+        return $this->mintDocumentLink($doc, $actor);
+    }
+
+    /**
+     * POST /api/booking/admin/documents/{id}/link — practitioner-side
+     * signed link for sharing (e.g. emailing a download to a client).
+     *
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function adminDocumentLink(int $id, array $actor): array
+    {
+        $doc = $this->store->findBookingDocument($id);
+        if ($doc === null) {
+            return $this->error('Document not found.', 404);
+        }
+        if (! $this->canManageDocument($doc, $actor)) {
+            return $this->error('Forbidden.', 403);
+        }
+
+        return $this->mintDocumentLink($doc, $actor);
+    }
+
+    /** @param array<string, mixed> $doc */
+    private function mintDocumentLink(array $doc, array $actor): array
+    {
+        if ($this->urlSigningKey === null || $this->urlSigningKey === '') {
+            return $this->error('Signed links are not configured.', 503);
+        }
+        // 15-minute links — long enough to click through, short enough
+        // that a forwarded URL stops working quickly.
+        $expires = time() + 900;
+        $id = (int) $doc['id'];
+        $signature = hash_hmac('sha256', "{$id}|{$expires}", (string) $this->urlSigningKey);
+        $this->audit($actor, 'document.link', 'document', $id, [
+            'client_user_id' => (int) $doc['client_user_id'],
+            'provider_id' => (int) $doc['provider_id'],
+            'expires' => $expires,
+        ]);
+
+        return $this->ok([
+            'url' => "/api/booking/documents/{$id}/download?expires={$expires}&signature={$signature}",
+            'expires_at' => gmdate('Y-m-d H:i:s', $expires),
+        ]);
+    }
+
+    /**
+     * GET /api/booking/documents/{id}/download?expires=&signature= —
+     * public signed-URL download. The HMAC signature is the capability;
+     * expiry is enforced server-side.
+     */
+    private function downloadDocumentSigned(int $id, int $expires, string $signature): array
+    {
+        if ($this->urlSigningKey === null || $this->urlSigningKey === '') {
+            return $this->error('Signed links are not configured.', 503);
+        }
+        if ($expires < time()) {
+            return $this->error('This download link has expired.', 403);
+        }
+        $expected = hash_hmac('sha256', "{$id}|{$expires}", $this->urlSigningKey);
+        if (! hash_equals($expected, $signature)) {
+            return $this->error('Invalid download link.', 403);
+        }
+        $doc = $this->store->findBookingDocument($id);
+        if ($doc === null) {
+            return $this->error('Document not found.', 404);
+        }
+
+        return $this->serveDocument($doc, ['role' => 'signed-url'], 'signed_url');
+    }
+
+    /**
+     * Shared file-serving tail for bearer and signed downloads — audits
+     * every successful fetch.
+     *
+     * @param  array<string, mixed>  $doc
+     * @param  array{name?: string, user_id?: int|null, role?: string, kind?: string}  $actor
+     */
+    private function serveDocument(array $doc, array $actor, string $via): array
+    {
+        $id = (int) $doc['id'];
         $path = $this->store->documentsDir().'/'.$doc['storage_path'];
         if (! is_file($path)) {
             return $this->error('Document file is missing.', 404);
@@ -1261,6 +1419,7 @@ final class BookingApi
         $this->audit($actor, 'document.download', 'document', $id, [
             'client_user_id' => (int) $doc['client_user_id'],
             'provider_id' => (int) $doc['provider_id'],
+            'via' => $via,
         ]);
 
         return [
@@ -1284,10 +1443,15 @@ final class BookingApi
         if (isset($query['client_user_id']) && $query['client_user_id'] !== '') {
             $filters['client_user_id'] = (int) $query['client_user_id'];
         }
+        $docs = $this->store->bookingDocuments($filters);
+        $this->audit($actor, 'document.list', 'document', null, [
+            'provider_id' => $providerId,
+            'count' => count($docs),
+        ]);
 
         return $this->ok(['documents' => array_map(
             $this->publicDocument(...),
-            $this->store->bookingDocuments($filters)
+            $docs
         )]);
     }
 
@@ -1740,12 +1904,38 @@ final class BookingApi
         ]);
     }
 
-    /**
-     * Content hash of the site's policies page — bumps automatically when
-     * policy sections are edited, so intake submissions record exactly
-     * which version the client accepted.
-     */
-    private function currentPolicyVersion(): ?string
+    /** `site.booking` config block for the request's site, or []. */
+    private function siteBookingConfig(): array
+    {
+        if ($this->sites === null || $this->requestHost === null) {
+            return [];
+        }
+        try {
+            $config = $this->sites->forDomain($this->requestHost);
+            $booking = $config['site']['booking'] ?? [];
+
+            return is_array($booking) ? $booking : [];
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    /** Whether this site requires policy acknowledgement at booking. */
+    private function policyAckRequired(): bool
+    {
+        return ($this->siteBookingConfig()['require_policy_ack'] ?? false) === true;
+    }
+
+    /** Public path of the site's policies page, or null when absent. */
+    private function policiesPageUrl(): ?string
+    {
+        $page = $this->policiesPage();
+
+        return $page !== null ? (string) ($page['route'] ?? '/policies') : null;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function policiesPage(): ?array
     {
         if ($this->sites === null || $this->requestHost === null) {
             return null;
@@ -1755,7 +1945,7 @@ final class BookingApi
             foreach (($config['pages'] ?? []) as $page) {
                 if (($page['slug'] ?? $page['path'] ?? null) === 'policies'
                     || ($page['path'] ?? null) === '/policies') {
-                    return 'polv_'.substr(sha1(json_encode($page)), 0, 12);
+                    return is_array($page) ? $page : null;
                 }
             }
         } catch (\Throwable) {
@@ -1763,6 +1953,18 @@ final class BookingApi
         }
 
         return null;
+    }
+
+    /**
+     * Content hash of the site's policies page — bumps automatically when
+     * policy sections are edited, so intake submissions and booking
+     * acknowledgements record exactly which version was accepted.
+     */
+    private function currentPolicyVersion(): ?string
+    {
+        $page = $this->policiesPage();
+
+        return $page !== null ? 'polv_'.substr(sha1(json_encode($page)), 0, 12) : null;
     }
 
     /**
@@ -2015,6 +2217,8 @@ final class BookingApi
             'status' => $a['status'],
             'price_cents' => $a['price_cents'] !== null ? (int) $a['price_cents'] : null,
             'intake_status' => $a['intake_status'],
+            'policy_version' => $a['policy_version'] ?? null,
+            'policy_acknowledged_at' => $a['policy_acknowledged_at'] ?? null,
         ];
     }
 

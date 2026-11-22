@@ -31,3 +31,12 @@ Artisan::command('village:reseed {--seed= : Optional world seed (random when omi
         $this->error('Reseed failed ('.$status.'): '.($body['error'] ?? 'unknown'));
     }
 })->purpose('Regenerate the world geomap with a fresh seed and reposition every village');
+
+Artisan::command('health:purge {--dry-run : Report expired records without deleting}', function () {
+    $bootstrap = new Bootstrap;
+    $counts = $bootstrap->content->purgeExpiredHealthRecords((bool) $this->option('dry-run'));
+    $this->info(($this->option('dry-run') ? '[dry-run] ' : '').'Health-record purge complete.');
+    foreach ($counts as $kind => $count) {
+        $this->line(sprintf('  %-10s %d', $kind, $count));
+    }
+})->purpose('Purge health records past their retention date (notes, revisions, intake, documents)');
