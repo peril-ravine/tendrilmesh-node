@@ -64,7 +64,7 @@ body {
 #app {
   min-height: 100vh;
   background-image: url('trellistech.png');
-  background-size: cover;
+  background-size: 100% auto;
   background-position: center;
   background-repeat: no-repeat;
 }
