@@ -18,12 +18,15 @@ use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\LedgerApi;
+use Trellis\Node\Api\LibraryApi;
 use Trellis\Node\Api\ManifestsApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\PencraftApi;
 use Trellis\Node\Api\ProjectsApi;
+use Trellis\Node\Api\QrApi;
 use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
@@ -106,6 +109,9 @@ final class Kernel
         private readonly ?QuotesApi $quotes = null,
         private readonly ?TelemetryApi $telemetry = null,
         private readonly ?ProjectsApi $projects = null,
+        private readonly ?LibraryApi $library = null,
+        private readonly ?QrApi $qr = null,
+        private readonly ?PencraftApi $pencraft = null,
     ) {}
 
     /**
@@ -739,6 +745,42 @@ final class Kernel
         if (($r = $this->dispatchSimple($this->media, ['/api/media'],
             $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
             return $r;
+        }
+
+        // Shared asset library: /api/library/* (upload needs $_FILES;
+        // multipart fields arrive via $_POST, JSON bodies via rawBody)
+        if ($this->library !== null && str_starts_with($path, '/api/library')) {
+            $decoded = json_decode($rawBody, true);
+            $input = array_merge($_POST, is_array($decoded) ? $decoded : []);
+            $result = $this->library->handle(
+                $method, $path, $query, $input,
+                $this->resolveActor($authorization, $proxyActor), $files
+            );
+            if ($result !== null) {
+                return Response::json($result['body'], $result['status']);
+            }
+        }
+
+        // Pencraft editorial board: /api/pencraft/*
+        if (($r = $this->dispatchSimple($this->pencraft, ['/api/pencraft'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
+        }
+
+        // Admin QR generation: /api/admin/qr (returns PNG bytes)
+        if ($this->qr !== null && $path === '/api/admin/qr') {
+            $input = json_decode($rawBody, true);
+            $result = $this->qr->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor)
+            );
+            if ($result !== null) {
+                if (isset($result['bytes'])) {
+                    return Response::bytes($result['bytes'], $result['contentType']);
+                }
+
+                return Response::json($result['body'], $result['status']);
+            }
         }
 
         // Federated search source: /api/search

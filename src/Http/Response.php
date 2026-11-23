@@ -29,6 +29,14 @@ final class Response
         return new self($status, 'application/json', json_encode($data, JSON_THROW_ON_ERROR), null, $headOnly);
     }
 
+    /**
+     * Raw binary body (generated images, archives) — not JSON, not a file.
+     */
+    public static function bytes(string $body, string $contentType, bool $headOnly = false): self
+    {
+        return new self(200, $contentType, $body, null, $headOnly);
+    }
+
     public static function file(string $path, string $contentType, bool $headOnly = false): self
     {
         return new self(200, $contentType, null, $path, $headOnly);

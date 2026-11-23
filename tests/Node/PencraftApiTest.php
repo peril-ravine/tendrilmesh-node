@@ -1,0 +1,167 @@
+<?php
+
+declare(strict_types=1);
+
+use Trellis\Node\Http\Kernel;
+use Trellis\Node\Tests\Support\KernelFactory;
+
+function pcKernel(): Kernel
+{
+    [$kernel] = KernelFactory::make('pencraft');
+
+    return $kernel;
+}
+
+function pcUser(Kernel $kernel, string $email, string $name = 'Editor'): string
+{
+    $reg = json_decode($kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => $name, 'email' => $email, 'password' => 'password123']),
+        'pc.test')->body, true);
+
+    return 'Bearer '.$reg['token'];
+}
+
+// The first registered user on a node is auto-admin — call pcAdmin
+// BEFORE pcUser so the admin exists first.
+function pcAdmin(Kernel $kernel, string $email): string
+{
+    return pcUser($kernel, $email, 'Admin');
+}
+
+function pcJson($response): array
+{
+    return json_decode($response->body, true) ?? [];
+}
+
+test('pencraft requires authentication', function () {
+    $kernel = pcKernel();
+
+    expect($kernel->handle('GET', '/api/pencraft/board', '', 'pc.test')->status)->toBe(401)
+        ->and($kernel->handle('POST', '/api/pencraft/docs', '{}', 'pc.test')->status)->toBe(401);
+});
+
+test('document workflow: draft → review → approved → published', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin@pc.test');
+    $author = pcUser($kernel, 'writer@pc.test', 'Writer');
+
+    // Create draft
+    $created = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'First Article', 'kind' => 'article', 'body' => 'Hello world']),
+        'pc.test', [], null, $author));
+    $slug = $created['doc']['slug'];
+    expect($created['doc']['status'])->toBe('draft')
+        ->and($created['doc']['word_count'])->toBe(2);
+
+    // Author submits for review
+    $submitted = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/submit", '{}', 'pc.test', [], null, $author));
+    expect($submitted['doc']['status'])->toBe('in_review');
+
+    // Wrong transition rejected
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/publish", '{}', 'pc.test', [], null, $admin)->status)->toBe(409);
+
+    // Non-admin cannot approve
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve", '{}', 'pc.test', [], null, $author)->status)->toBe(403);
+
+    // Admin approves then publishes
+    $approved = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve", '{}', 'pc.test', [], null, $admin));
+    expect($approved['doc']['status'])->toBe('approved')
+        ->and($approved['doc']['reviewed_by'])->not->toBeEmpty();
+
+    $published = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/publish", '{}', 'pc.test', [], null, $admin));
+    expect($published['doc']['status'])->toBe('published');
+});
+
+test('request-changes returns doc to draft with a revision note', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin2@pc.test');
+    $author = pcUser($kernel, 'w2@pc.test');
+
+    $slug = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Draft Piece']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/submit", '{}', 'pc.test', [], null, $author);
+
+    $back = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/request-changes",
+        json_encode(['note' => 'Tighten the ending']), 'pc.test', [], null, $admin));
+
+    expect($back['doc']['status'])->toBe('draft')
+        ->and($back['doc']['revision_notes'][0]['note'])->toBe('Tighten the ending');
+});
+
+test('edits never change workflow status', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin3@pc.test');
+    $author = pcUser($kernel, 'w3@pc.test');
+
+    $slug = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Editable']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/submit", '{}', 'pc.test', [], null, $author);
+
+    $edited = pcJson($kernel->handle('PUT', "/api/pencraft/docs/{$slug}",
+        json_encode(['title' => 'Renamed', 'status' => 'published']), 'pc.test', [], null, $author));
+
+    expect($edited['doc']['title'])->toBe('Renamed')
+        ->and($edited['doc']['status'])->toBe('in_review');
+});
+
+test('board groups documents by status', function () {
+    $kernel = pcKernel();
+    $author = pcUser($kernel, 'w4@pc.test');
+
+    pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'D1']), 'pc.test', [], null, $author));
+    $slug2 = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'D2']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug2}/submit", '{}', 'pc.test', [], null, $author);
+
+    $board = pcJson($kernel->handle('GET', '/api/pencraft/board', '', 'pc.test', [], null, $author));
+
+    expect($board['draft'])->toHaveCount(1)
+        ->and($board['in_review'])->toHaveCount(1)
+        ->and($board['approved'])->toBeEmpty()
+        ->and($board['published'])->toBeEmpty();
+});
+
+test('issues hold an ordered slug list and resolve documents', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin5@pc.test');
+    $author = pcUser($kernel, 'w5@pc.test');
+
+    $slug = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Issue Piece']), 'pc.test', [], null, $author))['doc']['slug'];
+
+    $issue = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue 1', 'release_date' => '2027-03-01', 'edition' => 'b&w']),
+        'pc.test', [], null, $admin));
+    $issueSlug = $issue['issue']['slug'];
+
+    // Comma-string items (dashboard template path)
+    $updated = pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}",
+        json_encode(['items' => "{$slug}, , other-doc"]), 'pc.test', [], null, $admin));
+    expect($updated['issue']['items'])->toBe([$slug, 'other-doc']);
+
+    $detail = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));
+    expect($detail['issue']['resolved_items'])->toHaveCount(1)
+        ->and($detail['issue']['resolved_items'][0]['slug'])->toBe($slug);
+});
+
+test('delete rules: author draft only, admin anything', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin7@pc.test');
+    $author = pcUser($kernel, 'w6@pc.test');
+    $other = pcUser($kernel, 'w7@pc.test');
+
+    $slug = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Deletable']), 'pc.test', [], null, $author))['doc']['slug'];
+
+    // Other user cannot delete author's draft
+    expect($kernel->handle('DELETE', "/api/pencraft/docs/{$slug}", '', 'pc.test', [], null, $other)->status)->toBe(403);
+
+    // Author can delete own draft
+    expect($kernel->handle('DELETE', "/api/pencraft/docs/{$slug}", '', 'pc.test', [], null, $author)->status)->toBe(200);
+
+    // Admin can delete anyone's
+    $slug2 = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'AdminDelete']), 'pc.test', [], null, $author))['doc']['slug'];
+    expect($kernel->handle('DELETE', "/api/pencraft/docs/{$slug2}", '', 'pc.test', [], null, $admin)->status)->toBe(200);
+});

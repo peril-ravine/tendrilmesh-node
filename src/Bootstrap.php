@@ -21,12 +21,15 @@ use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\LedgerApi;
+use Trellis\Node\Api\LibraryApi;
 use Trellis\Node\Api\ManifestsApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\PencraftApi;
 use Trellis\Node\Api\ProjectsApi;
+use Trellis\Node\Api\QrApi;
 use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
@@ -133,6 +136,12 @@ final class Bootstrap
 
     public MediaApi $media;
 
+    public LibraryApi $library;
+
+    public QrApi $qr;
+
+    public PencraftApi $pencraft;
+
     public TenancyApi $tenancy;
 
     public CredentialsApi $credentials;
@@ -209,6 +218,9 @@ final class Bootstrap
         $this->governance = new GovernanceApi($this->content, $realtime);
         $this->vault = new VaultApi($this->content, $encryptor);
         $this->media = new MediaApi($this->content);
+        $this->library = new LibraryApi($this->content, $this->config->storagePath);
+        $this->qr = new QrApi($this->content);
+        $this->pencraft = new PencraftApi($this->content);
         $this->tenancy = new TenancyApi($this->content, $this->sites);
         $this->credentials = new CredentialsApi($this->content);
         $this->geo = new GeoApi($this->content);
@@ -262,6 +274,9 @@ final class Bootstrap
             $this->quotes,
             $this->telemetry,
             $this->projects,
+            $this->library,
+            $this->qr,
+            $this->pencraft,
         );
     }
 }

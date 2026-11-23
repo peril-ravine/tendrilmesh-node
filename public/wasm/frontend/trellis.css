@@ -3979,3 +3979,56 @@ a.node-card:hover {
 }
 .footer-social-links a:hover { color: var(--accent, #39ff14); }
 .footer-cta { display: inline-block; margin-top: 10px; text-decoration: none; }
+
+/* Countdown section — stark release timer (e.g. print-periodical faces) */
+.countdown-section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 70vh;
+  text-align: center;
+  padding: 4rem 1.5rem;
+}
+.countdown-title {
+  font-size: clamp(1.6rem, 4vw, 2.6rem);
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  margin: 0 0 2.5rem;
+}
+.countdown-grid {
+  display: flex;
+  gap: clamp(1rem, 4vw, 2.5rem);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.countdown-cell {
+  min-width: 5.5rem;
+}
+.countdown-value {
+  font-size: clamp(2.6rem, 9vw, 5.5rem);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.countdown-label {
+  margin-top: 0.4rem;
+  font-size: 0.75rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  opacity: 0.65;
+}
+.countdown-meta {
+  margin-top: 2rem;
+  font-size: 1rem;
+  letter-spacing: 0.06em;
+}
+.countdown-subtitle {
+  margin-top: 1rem;
+  font-size: 0.9rem;
+  opacity: 0.6;
+}
+.countdown-status {
+  opacity: 0.6;
+}

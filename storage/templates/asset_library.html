@@ -1,0 +1,31 @@
+<div>
+  <details style="margin-bottom:12px;">
+    <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ Upload asset</summary>
+    <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
+      <input type="file" name="file" data-file="file" style="width:100%;margin-bottom:6px;">
+      <input type="text" name="title" placeholder="Title" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <input type="text" name="tags" placeholder="Tags (comma separated)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <input type="text" name="description" placeholder="Description (optional)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <button type="button" class="trellis-btn trellis-btn-sm" data-upload="/library/upload">Upload</button>
+    </div>
+  </details>
+
+  {{#each assets.assets}}
+  <div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+    <div style="flex-shrink:0;width:40px;height:40px;border-radius:6px;background:rgba(128,128,128,0.12);display:flex;align-items:center;justify-content:center;font-size:0.65rem;text-transform:uppercase;">
+      {{#ifeq kind image}}img{{else}}{{kind}}{{/ifeq}}
+    </div>
+    <div style="flex:1;min-width:0;">
+      <div style="font-size:0.85rem;font-weight:600;">{{title}}</div>
+      <div style="font-size:0.72rem;opacity:0.65;">
+        {{filename}} · {{kind}}{{#each tags}} · {{this}}{{/each}}
+      </div>
+    </div>
+    <a class="trellis-btn trellis-btn-sm" href="{{path}}" target="_blank" rel="noopener" style="text-decoration:none;">Open</a>
+    <button type="button" class="trellis-btn trellis-btn-sm"
+      data-method="DELETE" data-confirm="Delete this asset? The file stays on disk." data-post="/content/library/{{slug}}">Delete</button>
+  </div>
+  {{else}}
+  <p style="opacity:0.6;">No assets yet — upload the scattered images, articles and documents here.</p>
+  {{/each}}
+</div>

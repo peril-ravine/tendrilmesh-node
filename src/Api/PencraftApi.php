@@ -1,0 +1,388 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Content\ContentStore;
+
+/**
+ * Pencraft — group publishing workflow for editorial boards.
+ *
+ * Documents live in the `pencraft_docs` collection and move through
+ * draft → in_review → approved → published. Issues live in
+ * `pencraft_issues` and hold an ordered list of document slugs —
+ * the "what goes in this edition" assembly step before layout
+ * (e.g. Canva) and print.
+ *
+ * Deliberately generic: any node can run an editorial board; the
+ * BMH newspaper is the first consumer. The public face stays clean —
+ * these endpoints are board-only; nothing here is exposed without
+ * authentication.
+ *
+ * Routes (all require a bearer token):
+ *   GET    /api/pencraft/board[?status&kind]        docs grouped by status
+ *   GET    /api/pencraft/docs[?status&kind&q]
+ *   POST   /api/pencraft/docs                      {title, kind?, body?, assigned_to?}
+ *   GET    /api/pencraft/docs/{slug}
+ *   PUT    /api/pencraft/docs/{slug}               edit fields (not status)
+ *   DELETE /api/pencraft/docs/{slug}               author while draft, admin any
+ *   POST   /api/pencraft/docs/{slug}/submit        draft → in_review (author|admin)
+ *   POST   /api/pencraft/docs/{slug}/approve       in_review → approved (admin)
+ *   POST   /api/pencraft/docs/{slug}/publish       approved → published (admin)
+ *   POST   /api/pencraft/docs/{slug}/request-changes  → draft + revision note (admin)
+ *   GET    /api/pencraft/issues
+ *   POST   /api/pencraft/issues                    {title, release_date?, edition?, notes?}
+ *   GET    /api/pencraft/issues/{slug}             issue + resolved items
+ *   PUT    /api/pencraft/issues/{slug}             {title?, release_date?, edition?, notes?, items?: [slugs], status?}
+ *   DELETE /api/pencraft/issues/{slug}             (admin)
+ */
+final class PencraftApi
+{
+    private const DOC_STATUSES = ['draft', 'in_review', 'approved', 'published'];
+
+    private const KINDS = ['article', 'artwork', 'letter', 'photo', 'column', 'other'];
+
+    private const ISSUE_STATUSES = ['planning', 'assembling', 'locked', 'released'];
+
+    private const DOCS = 'pencraft_docs';
+
+    private const ISSUES = 'pencraft_issues';
+
+    private const TRANSITIONS = [
+        'submit' => ['from' => 'draft', 'to' => 'in_review', 'roles' => ['author', 'admin']],
+        'approve' => ['from' => 'in_review', 'to' => 'approved', 'roles' => ['admin']],
+        'publish' => ['from' => 'approved', 'to' => 'published', 'roles' => ['admin']],
+        'request-changes' => ['from' => 'in_review', 'to' => 'draft', 'roles' => ['admin']],
+    ];
+
+    public function __construct(
+        private readonly ContentStore $store,
+    ) {}
+
+    /** @return array{status: int, body: mixed}|null */
+    public function handle(
+        string $method,
+        string $path,
+        array $query,
+        array $input,
+        ?array $actor,
+    ): ?array {
+        $rest = substr($path, strlen('/api/pencraft'));
+        $rest = $rest === '' ? '/' : $rest;
+
+        if ($actor === null) {
+            return in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true) && $rest !== '/'
+                ? ['status' => 401, 'body' => ['error' => 'Authentication required.']]
+                : null;
+        }
+
+        return match (true) {
+            $rest === '/board' && $method === 'GET' => $this->board($query),
+            $rest === '/docs' && $method === 'GET' => $this->docs($query),
+            $rest === '/docs' && $method === 'POST' => $this->createDoc($input, $actor),
+            $rest === '/issues' && $method === 'GET' => $this->ok(['issues' => $this->store->all(self::ISSUES)]),
+            $rest === '/issues' && $method === 'POST' => $this->createIssue($input),
+            preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->doc($m[1]),
+            preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateDoc($m[1], $input, $actor),
+            preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteDoc($m[1], $actor),
+            preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/(submit|approve|publish|request-changes)$#', $rest, $m) === 1 && $method === 'POST' => $this->transition($m[1], $m[2], $input, $actor),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->issue($m[1]),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateIssue($m[1], $input),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteIssue($m[1], $actor),
+            default => null,
+        };
+    }
+
+    private function ok(array $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    private function err(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+
+    private function isAdmin(array $actor): bool
+    {
+        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /** @return array<int, stdClass> */
+    private function docsFiltered(array $query): array
+    {
+        $status = (string) ($query['status'] ?? '');
+        $kind = (string) ($query['kind'] ?? '');
+        $q = strtolower(trim((string) ($query['q'] ?? '')));
+
+        $docs = $this->store->all(self::DOCS);
+
+        return array_values(array_filter($docs, function ($d) use ($status, $kind, $q) {
+            if ($status !== '' && ($d->status ?? '') !== $status) {
+                return false;
+            }
+            if ($kind !== '' && ($d->kind ?? 'other') !== $kind) {
+                return false;
+            }
+            if ($q !== '') {
+                $hay = strtolower(($d->title ?? '').' '.($d->body ?? ''));
+                if (! str_contains($hay, $q)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }));
+    }
+
+    private function board(array $query): array
+    {
+        $groups = array_fill_keys(self::DOC_STATUSES, []);
+        foreach ($this->docsFiltered($query) as $doc) {
+            $status = (string) ($doc->status ?? 'draft');
+            if (isset($groups[$status])) {
+                $groups[$status][] = $doc;
+            }
+        }
+
+        return $this->ok($groups + ['statuses' => self::DOC_STATUSES, 'kinds' => self::KINDS]);
+    }
+
+    private function docs(array $query): array
+    {
+        return $this->ok(['docs' => $this->docsFiltered($query)]);
+    }
+
+    private function doc(string $slug): array
+    {
+        $doc = $this->store->find(self::DOCS, $slug);
+        if ($doc === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        return $this->ok(['doc' => $doc]);
+    }
+
+    private function createDoc(array $input, array $actor): array
+    {
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->err('title is required.');
+        }
+
+        $kind = (string) ($input['kind'] ?? 'article');
+        if (! in_array($kind, self::KINDS, true)) {
+            $kind = 'other';
+        }
+
+        $body = (string) ($input['body'] ?? '');
+        $item = [
+            'title' => $title,
+            'kind' => $kind,
+            'body' => $body,
+            'word_count' => str_word_count(strip_tags($body)),
+            'status' => 'draft',
+            'assigned_to' => trim((string) ($input['assigned_to'] ?? '')),
+            'revision_notes' => [],
+            'by' => (int) ($actor['user_id'] ?? 0),
+            'by_name' => (string) ($actor['name'] ?? ''),
+        ];
+
+        $slug = $this->store->upsert(self::DOCS, $item);
+        $doc = $this->store->find(self::DOCS, $slug);
+
+        return $this->ok(['doc' => $doc], 201);
+    }
+
+    private function updateDoc(string $slug, array $input, array $actor): array
+    {
+        $doc = $this->store->find(self::DOCS, $slug);
+        if ($doc === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $data = json_decode(json_encode($doc), true);
+        if (! is_array($data)) {
+            return $this->err('Corrupt document.', 500);
+        }
+
+        foreach (['title', 'kind', 'body', 'assigned_to'] as $field) {
+            if (array_key_exists($field, $input)) {
+                $data[$field] = is_string($input[$field]) ? trim($input[$field]) : $input[$field];
+            }
+        }
+        if (isset($input['kind']) && ! in_array($data['kind'], self::KINDS, true)) {
+            $data['kind'] = 'other';
+        }
+        if (array_key_exists('body', $input)) {
+            $data['word_count'] = str_word_count(strip_tags((string) $data['body']));
+        }
+        // Status is workflow-owned — edits never move a document.
+        $data['status'] = $doc->status ?? 'draft';
+
+        $newSlug = $this->store->upsert(self::DOCS, $data, $slug);
+
+        return $this->ok(['doc' => $this->store->find(self::DOCS, $newSlug)]);
+    }
+
+    private function deleteDoc(string $slug, array $actor): array
+    {
+        $doc = $this->store->find(self::DOCS, $slug);
+        if ($doc === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $author = (int) ($doc->by ?? 0);
+        $mine = $author !== 0 && $author === (int) ($actor['user_id'] ?? 0);
+        if (! $this->isAdmin($actor) && ! ($mine && ($doc->status ?? '') === 'draft')) {
+            return $this->err('Only the author (while drafting) or an admin can delete.', 403);
+        }
+
+        $this->store->delete(self::DOCS, $slug);
+
+        return $this->ok(['ok' => true]);
+    }
+
+    private function transition(string $slug, string $action, array $input, array $actor): array
+    {
+        $rule = self::TRANSITIONS[$action] ?? null;
+        if ($rule === null) {
+            return $this->err('Unknown action.', 404);
+        }
+
+        $doc = $this->store->find(self::DOCS, $slug);
+        if ($doc === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $status = (string) ($doc->status ?? 'draft');
+        if ($status !== $rule['from']) {
+            return $this->err("Cannot {$action} from status '{$status}'.", 409);
+        }
+
+        $allowed = false;
+        foreach ($rule['roles'] as $role) {
+            if ($role === 'admin' && $this->isAdmin($actor)) {
+                $allowed = true;
+            }
+            if ($role === 'author' && (int) ($doc->by ?? 0) === (int) ($actor['user_id'] ?? 0)) {
+                $allowed = true;
+            }
+        }
+        if (! $allowed) {
+            return $this->err('Not permitted for your role.', 403);
+        }
+
+        $data = json_decode(json_encode($doc), true);
+        if (! is_array($data)) {
+            return $this->err('Corrupt document.', 500);
+        }
+
+        $data['status'] = $rule['to'];
+        if ($action === 'approve') {
+            $data['reviewed_by'] = (string) ($actor['name'] ?? '');
+            $data['reviewed_at'] = gmdate('c');
+        }
+        if ($action === 'request-changes') {
+            $note = trim((string) ($input['note'] ?? ''));
+            $notes = is_array($data['revision_notes'] ?? null) ? $data['revision_notes'] : [];
+            $notes[] = [
+                'at' => gmdate('c'),
+                'by' => (string) ($actor['name'] ?? ''),
+                'note' => $note !== '' ? $note : 'Changes requested',
+            ];
+            $data['revision_notes'] = $notes;
+        }
+
+        $this->store->upsert(self::DOCS, $data, $slug);
+
+        return $this->ok(['doc' => $this->store->find(self::DOCS, $slug)]);
+    }
+
+    private function createIssue(array $input): array
+    {
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->err('title is required.');
+        }
+
+        $item = [
+            'title' => $title,
+            'release_date' => trim((string) ($input['release_date'] ?? '')),
+            'edition' => trim((string) ($input['edition'] ?? '')),
+            'notes' => trim((string) ($input['notes'] ?? '')),
+            'items' => [],
+            'status' => 'planning',
+        ];
+
+        $slug = $this->store->upsert(self::ISSUES, $item);
+
+        return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)], 201);
+    }
+
+    private function issue(string $slug): array
+    {
+        $issue = $this->store->find(self::ISSUES, $slug);
+        if ($issue === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $data = json_decode(json_encode($issue), true);
+        $resolved = [];
+        foreach ((array) ($data['items'] ?? []) as $docSlug) {
+            $doc = $this->store->find(self::DOCS, (string) $docSlug);
+            if ($doc !== null) {
+                $resolved[] = $doc;
+            }
+        }
+        $data['resolved_items'] = $resolved;
+
+        return $this->ok(['issue' => (object) $data]);
+    }
+
+    private function updateIssue(string $slug, array $input): array
+    {
+        $issue = $this->store->find(self::ISSUES, $slug);
+        if ($issue === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $data = json_decode(json_encode($issue), true);
+        if (! is_array($data)) {
+            return $this->err('Corrupt issue.', 500);
+        }
+
+        foreach (['title', 'release_date', 'edition', 'notes'] as $field) {
+            if (array_key_exists($field, $input)) {
+                $data[$field] = is_string($input[$field]) ? trim($input[$field]) : $input[$field];
+            }
+        }
+        if (isset($input['status']) && in_array($input['status'], self::ISSUE_STATUSES, true)) {
+            $data['status'] = $input['status'];
+        }
+        if (array_key_exists('items', $input)) {
+            // Ordered slug list — accepts an array or a comma-separated
+            // string (the dashboard template edits it as text).
+            $raw = $input['items'];
+            $slugs = is_array($raw) ? $raw : explode(',', (string) $raw);
+            $data['items'] = array_values(array_unique(array_filter(array_map(
+                fn ($s) => trim((string) $s), $slugs
+            ))));
+        }
+
+        $this->store->upsert(self::ISSUES, $data, $slug);
+
+        return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)]);
+    }
+
+    private function deleteIssue(string $slug, array $actor): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->err('Admin only.', 403);
+        }
+        $this->store->delete(self::ISSUES, $slug);
+
+        return $this->ok(['ok' => true]);
+    }
+}

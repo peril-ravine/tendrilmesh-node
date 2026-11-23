@@ -20,12 +20,15 @@ use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
 use Trellis\Node\Api\LedgerApi;
+use Trellis\Node\Api\LibraryApi;
 use Trellis\Node\Api\ManifestsApi;
 use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\PencraftApi;
 use Trellis\Node\Api\ProjectsApi;
+use Trellis\Node\Api\QrApi;
 use Trellis\Node\Api\QuotesApi;
 use Trellis\Node\Api\ReputationApi;
 use Trellis\Node\Api\SchedulingApi;
@@ -138,6 +141,9 @@ final class KernelFactory
             new QuotesApi($store),
             new TelemetryApi($store, $webhooks),
             new ProjectsApi($store),
+            new LibraryApi($store, $storage),
+            new QrApi($store),
+            new PencraftApi($store),
         );
 
         return [$kernel, $store, $sites, $config];

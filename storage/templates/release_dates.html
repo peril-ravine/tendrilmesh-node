@@ -1,0 +1,26 @@
+<div>
+  <details style="margin-bottom:12px;">
+    <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ Add release date</summary>
+    <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
+      <input type="text" name="title" placeholder="Title (e.g. Issue 12, Special edition)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <input type="date" name="date" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <input type="text" name="edition" placeholder="Edition label (optional, e.g. colour)" style="width:100%;margin-bottom:8px;box-sizing:border-box;">
+      <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/content/releases">Add release</button>
+    </div>
+  </details>
+
+  {{#each items.items}}
+  <div data-form style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);flex-wrap:wrap;">
+    <div style="flex:1;min-width:140px;">
+      <div style="font-size:0.85rem;font-weight:600;">{{title}}</div>
+      <div style="font-size:0.72rem;opacity:0.65;">
+        {{date}}{{#if edition}} · {{edition}}{{/if}}{{#if status}} · {{status}}{{/if}}
+      </div>
+    </div>
+    <button type="button" class="trellis-btn trellis-btn-sm"
+      data-method="DELETE" data-confirm="Delete this release date?" data-post="/content/releases/{{slug}}">Delete</button>
+  </div>
+  {{else}}
+  <p style="opacity:0.6;">No release dates yet — the countdown shows “coming soon” until you add the next issue.</p>
+  {{/each}}
+</div>
