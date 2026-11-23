@@ -682,8 +682,11 @@ class CompiledApp {
       _680: (module,f) => finalizeWrapper(f, function(x0) { return module.exports._680(f,arguments.length,x0) }),
       _684: (module,f) => finalizeWrapper(f, function(x0) { return module.exports._684(f,arguments.length,x0) }),
       _685: o => o instanceof Array,
+      _688: (a, l) => a.length = l,
+      _690: (a, i) => a.splice(i, 1),
       _694: (a, b) => a == b ? 0 : (a > b ? 1 : -1),
       _695: a => a.length,
+      _696: (a, l) => a.length = l,
       _697: (a, i) => a[i],
       _698: (a, i, v) => a[i] = v,
       _700: o => {
