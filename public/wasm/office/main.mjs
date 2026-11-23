@@ -356,6 +356,7 @@ class CompiledApp {
       _791: (x0,x1) => { x0.timeout = x1 },
       _796: x0 => x0.status,
       _801: x0 => x0.responseText,
+      _844: (x0,x1) => { x0.title = x1 },
       _875: x0 => x0.style,
       _1128: x0 => x0.content,
       _1259: (x0,x1) => { x0.href = x1 },
