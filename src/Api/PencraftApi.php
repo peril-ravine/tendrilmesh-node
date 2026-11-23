@@ -81,7 +81,7 @@ final class PencraftApi
             $rest === '/board' && $method === 'GET' => $this->board($query),
             $rest === '/docs' && $method === 'GET' => $this->docs($query),
             $rest === '/docs' && $method === 'POST' => $this->createDoc($input, $actor),
-            $rest === '/issues' && $method === 'GET' => $this->ok(['issues' => $this->store->all(self::ISSUES)]),
+            $rest === '/issues' && $method === 'GET' => $this->issues(),
             $rest === '/issues' && $method === 'POST' => $this->createIssue($input),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->doc($m[1]),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateDoc($m[1], $input, $actor),
@@ -89,6 +89,8 @@ final class PencraftApi
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/(submit|approve|publish|request-changes)$#', $rest, $m) === 1 && $method === 'POST' => $this->transition($m[1], $m[2], $input, $actor),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->issue($m[1]),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateIssue($m[1], $input),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items$#', $rest, $m) === 1 && $method === 'POST' => $this->issueItemAdd($m[1], $input),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->issueItemRemove($m[1], $m[2]),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteIssue($m[1], $actor),
             default => null,
         };
@@ -112,14 +114,14 @@ final class PencraftApi
     /** @return array<int, stdClass> */
     private function docsFiltered(array $query): array
     {
-        $status = (string) ($query['status'] ?? '');
+        $statuses = array_filter(array_map('trim', explode(',', (string) ($query['status'] ?? ''))));
         $kind = (string) ($query['kind'] ?? '');
         $q = strtolower(trim((string) ($query['q'] ?? '')));
 
         $docs = $this->store->all(self::DOCS);
 
-        return array_values(array_filter($docs, function ($d) use ($status, $kind, $q) {
-            if ($status !== '' && ($d->status ?? '') !== $status) {
+        return array_values(array_filter($docs, function ($d) use ($statuses, $kind, $q) {
+            if ($statuses !== [] && ! in_array($d->status ?? '', $statuses, true)) {
                 return false;
             }
             if ($kind !== '' && ($d->kind ?? 'other') !== $kind) {
@@ -321,6 +323,56 @@ final class PencraftApi
         return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)], 201);
     }
 
+    private function issues(): array
+    {
+        // Picker candidates: approved/published docs not already slotted
+        // into an issue — computed per issue below.
+        $candidates = $this->docsFiltered(['status' => 'approved,published']);
+
+        $out = [];
+        foreach ($this->store->all(self::ISSUES) as $issue) {
+            $data = json_decode(json_encode($issue), true);
+            if (! is_array($data)) {
+                continue;
+            }
+            $data['resolved'] = $this->resolveItems($data, (string) ($issue->slug ?? ''));
+            $inIssue = array_map('strval', (array) ($data['items'] ?? []));
+            $data['available'] = array_values(array_map(
+                fn ($d) => (object) ['slug' => $d->slug ?? '', 'title' => $d->title ?? '', 'kind' => $d->kind ?? 'other'],
+                array_filter($candidates, fn ($d) => ! in_array((string) ($d->slug ?? ''), $inIssue, true))
+            ));
+            $out[] = (object) $data;
+        }
+
+        return $this->ok(['issues' => $out]);
+    }
+
+    /**
+     * Ordered doc objects for an issue's slug list. Each entry carries
+     * `issue_slug` so nested template loops can still address the
+     * parent issue (the renderer has no ../ scope operator).
+     *
+     * @param  array<string, mixed>  $issueData
+     * @return array<int, object>
+     */
+    private function resolveItems(array $issueData, string $issueSlug): array
+    {
+        $resolved = [];
+        foreach ((array) ($issueData['items'] ?? []) as $docSlug) {
+            $doc = $this->store->find(self::DOCS, (string) $docSlug);
+            if ($doc === null) {
+                continue;
+            }
+            $entry = json_decode(json_encode($doc), true);
+            if (is_array($entry)) {
+                $entry['issue_slug'] = $issueSlug;
+                $resolved[] = (object) $entry;
+            }
+        }
+
+        return $resolved;
+    }
+
     private function issue(string $slug): array
     {
         $issue = $this->store->find(self::ISSUES, $slug);
@@ -329,16 +381,47 @@ final class PencraftApi
         }
 
         $data = json_decode(json_encode($issue), true);
-        $resolved = [];
-        foreach ((array) ($data['items'] ?? []) as $docSlug) {
-            $doc = $this->store->find(self::DOCS, (string) $docSlug);
-            if ($doc !== null) {
-                $resolved[] = $doc;
-            }
-        }
-        $data['resolved_items'] = $resolved;
+        $data['resolved'] = $this->resolveItems($data, $slug);
 
         return $this->ok(['issue' => (object) $data]);
+    }
+
+    private function issueItemAdd(string $slug, array $input): array
+    {
+        $issue = $this->store->find(self::ISSUES, $slug);
+        if ($issue === null) {
+            return $this->err('Not found.', 404);
+        }
+        $docSlug = trim((string) ($input['doc'] ?? ''));
+        if ($docSlug === '' || $this->store->find(self::DOCS, $docSlug) === null) {
+            return $this->err('doc must name an existing pencraft document.', 422);
+        }
+
+        $data = json_decode(json_encode($issue), true);
+        $items = array_values(array_unique(array_merge(
+            (array) ($data['items'] ?? []), [$docSlug]
+        )));
+        $data['items'] = $items;
+        $this->store->upsert(self::ISSUES, $data, $slug);
+
+        return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)]);
+    }
+
+    private function issueItemRemove(string $slug, string $docSlug): array
+    {
+        $issue = $this->store->find(self::ISSUES, $slug);
+        if ($issue === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $data = json_decode(json_encode($issue), true);
+        $data['items'] = array_values(array_filter(
+            (array) ($data['items'] ?? []),
+            fn ($s) => (string) $s !== $docSlug
+        ));
+        $this->store->upsert(self::ISSUES, $data, $slug);
+
+        return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)]);
     }
 
     private function updateIssue(string $slug, array $input): array

@@ -4032,3 +4032,10 @@ a.node-card:hover {
 .countdown-status {
   opacity: 0.6;
 }
+
+/* Sortable template lists ([data-sortable] > [data-sort-item]) */
+.sort-dragging { opacity: 0.4; }
+.sort-before { box-shadow: 0 -2px 0 var(--accent, #888); }
+.sort-after { box-shadow: 0 2px 0 var(--accent, #888); }
+[data-sort-item][draggable] { cursor: grab; }
+[data-sort-item][draggable]:active { cursor: grabbing; }

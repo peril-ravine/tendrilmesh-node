@@ -141,8 +141,8 @@ test('issues hold an ordered slug list and resolve documents', function () {
     expect($updated['issue']['items'])->toBe([$slug, 'other-doc']);
 
     $detail = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));
-    expect($detail['issue']['resolved_items'])->toHaveCount(1)
-        ->and($detail['issue']['resolved_items'][0]['slug'])->toBe($slug);
+    expect($detail['issue']['resolved'])->toHaveCount(1)
+        ->and($detail['issue']['resolved'][0]['slug'])->toBe($slug);
 });
 
 test('delete rules: author draft only, admin anything', function () {
@@ -164,4 +164,65 @@ test('delete rules: author draft only, admin anything', function () {
     $slug2 = pcJson($kernel->handle('POST', '/api/pencraft/docs',
         json_encode(['title' => 'AdminDelete']), 'pc.test', [], null, $author))['doc']['slug'];
     expect($kernel->handle('DELETE', "/api/pencraft/docs/{$slug2}", '', 'pc.test', [], null, $admin)->status)->toBe(200);
+});
+
+test('issue items can be added and removed individually', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin9@pc.test');
+    $author = pcUser($kernel, 'w9@pc.test');
+
+    $docA = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Piece A']), 'pc.test', [], null, $author))['doc']['slug'];
+    $docB = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Piece B']), 'pc.test', [], null, $author))['doc']['slug'];
+
+    $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue X']), 'pc.test', [], null, $admin))['issue']['slug'];
+
+    // Add both docs
+    $kernel->handle('POST', "/api/pencraft/issues/{$issueSlug}/items",
+        json_encode(['doc' => $docA]), 'pc.test', [], null, $admin);
+    $kernel->handle('POST', "/api/pencraft/issues/{$issueSlug}/items",
+        json_encode(['doc' => $docB]), 'pc.test', [], null, $admin);
+
+    // Adding a missing doc 422s; re-adding is idempotent
+    expect($kernel->handle('POST', "/api/pencraft/issues/{$issueSlug}/items",
+        json_encode(['doc' => 'nope']), 'pc.test', [], null, $admin)->status)->toBe(422);
+    $kernel->handle('POST', "/api/pencraft/issues/{$issueSlug}/items",
+        json_encode(['doc' => $docA]), 'pc.test', [], null, $admin);
+
+    $list = pcJson($kernel->handle('GET', '/api/pencraft/issues', '', 'pc.test', [], null, $admin));
+    $issue = $list['issues'][0];
+    expect($issue['items'])->toBe([$docA, $docB])
+        ->and($issue['resolved'])->toHaveCount(2)
+        ->and($issue['resolved'][0]['issue_slug'])->toBe($issueSlug)
+        ->and($issue['available'])->toBeEmpty(); // drafts aren't candidates
+
+    // Remove one
+    $kernel->handle('DELETE', "/api/pencraft/issues/{$issueSlug}/items/{$docA}", '', 'pc.test', [], null, $admin);
+    $after = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));
+    expect($after['issue']['items'])->toBe([$docB]);
+});
+
+test('available picker lists approved+published docs not in the issue', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin10@pc.test');
+    $author = pcUser($kernel, 'w10@pc.test');
+
+    // One draft (not a candidate), one approved (candidate)
+    $draft = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Still Drafting']), 'pc.test', [], null, $author))['doc']['slug'];
+    $approved = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Ready Piece']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$approved}/submit", '{}', 'pc.test', [], null, $author);
+    $kernel->handle('POST', "/api/pencraft/docs/{$approved}/approve", '{}', 'pc.test', [], null, $admin);
+
+    $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue Y']), 'pc.test', [], null, $admin))['issue']['slug'];
+
+    $list = pcJson($kernel->handle('GET', '/api/pencraft/issues', '', 'pc.test', [], null, $admin));
+    $avail = $list['issues'][0]['available'];
+    $slugs = array_map(fn ($d) => $d->slug ?? $d['slug'] ?? '', $avail);
+
+    expect($slugs)->toContain($approved)->not->toContain($draft);
 });

@@ -82,18 +82,39 @@
   </details>
 
   {{#each issues.issues}}
-  <div data-form style="padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);">
+  <div data-form style="padding:10px;border:1px solid rgba(128,128,128,0.2);border-radius:8px;margin-bottom:10px;">
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
       <strong style="font-size:0.85rem;">{{title}}</strong>
       <span style="font-size:0.75rem;opacity:0.65;">
         {{status}}{{#if release_date}} · {{release_date}}{{/if}}{{#if edition}} · {{edition}}{{/if}}
       </span>
     </div>
-    <div style="font-size:0.72rem;opacity:0.6;margin:3px 0;">
-      Contents (approved/published doc slugs, in page order):
+    {{#if notes}}<div style="font-size:0.72rem;opacity:0.6;margin:3px 0;">{{notes}}</div>{{/if}}
+
+    <div style="font-size:0.72rem;opacity:0.6;margin:8px 0 4px;">
+      Contents — drag to set page order, then Save:
     </div>
-    <input type="text" name="items" value="{{#each items}}{{this}},{{/each}}" placeholder="slug, slug, slug…" style="width:100%;margin-bottom:6px;box-sizing:border-box;font-size:0.78rem;">
-    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+    <div data-sortable data-sort-name="items" style="border:1px dashed rgba(128,128,128,0.3);border-radius:6px;min-height:34px;">
+      {{#each resolved}}
+      <div data-sort-item="{{slug}}" draggable="true"
+        style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid rgba(128,128,128,0.12);font-size:0.8rem;">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          {{title}} <span style="opacity:0.55;">· {{kind}} · {{status}}</span>
+        </span>
+        <button type="button" class="trellis-btn trellis-btn-sm"
+          data-method="DELETE" data-confirm="Remove from this issue?" data-post="/pencraft/issues/{{issue_slug}}/items/{{slug}}">✕</button>
+      </div>
+      {{else}}
+      <div style="padding:8px;font-size:0.75rem;opacity:0.55;">No documents yet — add approved or published pieces below.</div>
+      {{/each}}
+    </div>
+
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+      <select data-change-post="/pencraft/issues/{{slug}}/items" data-change-field="doc"
+        style="flex:1;min-width:160px;padding:4px 6px;font-size:0.78rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+        <option value="">+ Add document…</option>
+        {{#each available}}<option value="{{slug}}">{{title}} ({{kind}})</option>{{/each}}
+      </select>
       <select name="status" style="padding:4px 6px;font-size:0.78rem;">
         <option value="planning"{{#ifeq status planning}} selected{{/ifeq}}>planning</option>
         <option value="assembling"{{#ifeq status assembling}} selected{{/ifeq}}>assembling</option>
