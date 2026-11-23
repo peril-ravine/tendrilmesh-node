@@ -1384,7 +1384,89 @@ final class Kernel
         // Deep clone: merge() mutates sections in place.
         $config = unserialize(serialize($config));
 
-        return $this->content !== null ? $this->content->merge($config) : $config;
+        $config = $this->content !== null ? $this->content->merge($config) : $config;
+
+        // Opt-in village: site definitions carrying "village": true get a
+        // default /village page unless they define their own route. The
+        // flag is the same one NodeConfig scans for hello metadata, so
+        // "hosts a village" and "shows the village page" stay in sync.
+        if (($config->village ?? null) === true
+            && $this->sites->pageObjectForRoute($config, '/village') === null) {
+            $this->injectDefaultVillagePage($config);
+        }
+
+        return $config;
+    }
+
+    /**
+     * Append a generic /village page (explorable village scene + intro)
+     * to a merged site config that opted in via "village": true.
+     */
+    private function injectDefaultVillagePage(object $config): void
+    {
+        $siteTitle = (string) ($config->site->title ?? 'The Village');
+        $page = json_decode((string) json_encode([
+            'slug' => 'village',
+            'title' => 'The Village',
+            'route' => '/village',
+            'meta' => [
+                'description' => 'Visit the village — a trust-based community on the Trellis mesh.',
+                'keywords' => 'village, community, trust',
+            ],
+            'sections' => [
+                [
+                    'id' => 'village-header',
+                    'type' => 'header',
+                    'config' => ['showLogin' => true, 'logoText' => $siteTitle],
+                    'content' => [
+                        'navigation' => [
+                            ['text' => 'Home', 'link' => '/'],
+                            ['text' => 'Village', 'link' => '/village'],
+                        ],
+                    ],
+                ],
+                [
+                    'id' => 'village-scene',
+                    'type' => 'villageScene',
+                    'config' => [],
+                    'content' => [
+                        'title' => 'The Village',
+                        'view' => 'firstPerson',
+                        'theme' => 'fairy',
+                    ],
+                ],
+                [
+                    'id' => 'village-about',
+                    'type' => 'body',
+                    'content' => [
+                        'html' => '<p>Villages on the Trellis mesh are places neighbors gather — everyone arrives as a <strong>stranger</strong>, denizens vouch for newcomers, and your wandering avatar keeps a journal of who you meet.</p><p>Sign in to enter the village.</p>',
+                    ],
+                ],
+                [
+                    'id' => 'village-footer',
+                    'type' => 'footer',
+                    'config' => ['variant' => 'noir'],
+                    'content' => [
+                        'brand' => [
+                            'name' => $siteTitle,
+                            'tagline' => 'Built on Trellis.',
+                            'logo' => '',
+                        ],
+                        'bottom' => [
+                            'copyright' => '© '.$siteTitle.'. Built on Trellis.',
+                            'links' => [['text' => 'Home', 'link' => '/']],
+                        ],
+                    ],
+                ],
+            ],
+        ]));
+        if (! $page instanceof \stdClass) {
+            return;
+        }
+        if (! isset($config->pages) || ! is_array($config->pages)) {
+            $config->pages = [];
+        }
+        $config->pages[] = $page;
     }
 
     private function authResponse(
