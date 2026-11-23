@@ -57,3 +57,33 @@ it('keeps a site-defined /village page untouched', function () {
         ->and($body['page']['title'])->toBe('Custom Village')
         ->and($body['sections'])->toHaveCount(1);
 });
+
+it('adds the village tab to a curated OPA views list', function () {
+    [$kernel] = KernelFactory::make('viltab');
+    file_put_contents(villageDefPath('viltab'), json_encode([
+        'site' => ['title' => 'Tab Site'],
+        'village' => true,
+        'dashboard' => ['opa' => ['views' => ['overview', 'site']]],
+        'pages' => [],
+    ]));
+
+    $res = $kernel->handle('GET', '/api/site-config', '', 'viltab.test');
+    $body = json_decode($res->body, true);
+
+    expect($res->status)->toBe(200)
+        ->and($body['dashboard']['opa']['views'])->toContain('village');
+});
+
+it('leaves curated views alone without the village flag', function () {
+    [$kernel] = KernelFactory::make('noviltab');
+    file_put_contents(villageDefPath('noviltab'), json_encode([
+        'site' => ['title' => 'NoTab Site'],
+        'dashboard' => ['opa' => ['views' => ['overview', 'site']]],
+        'pages' => [],
+    ]));
+
+    $res = $kernel->handle('GET', '/api/site-config', '', 'noviltab.test');
+    $body = json_decode($res->body, true);
+
+    expect($body['dashboard']['opa']['views'])->toBe(['overview', 'site']);
+});

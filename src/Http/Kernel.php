@@ -1390,9 +1390,11 @@ final class Kernel
         // default /village page unless they define their own route. The
         // flag is the same one NodeConfig scans for hello metadata, so
         // "hosts a village" and "shows the village page" stay in sync.
-        if (($config->village ?? null) === true
-            && $this->sites->pageObjectForRoute($config, '/village') === null) {
-            $this->injectDefaultVillagePage($config);
+        if (($config->village ?? null) === true) {
+            if ($this->sites->pageObjectForRoute($config, '/village') === null) {
+                $this->injectDefaultVillagePage($config);
+            }
+            $this->ensureVillageDashboardTab($config);
         }
 
         return $config;
@@ -1467,6 +1469,34 @@ final class Kernel
             $config->pages = [];
         }
         $config->pages[] = $page;
+    }
+
+    /**
+     * OPA nav is an allowlist: `dashboard.opa.views` decides which tabs
+     * exist, so hosting a village didn't surface the Village tab on
+     * sites with a curated view list. Append the built-in 'village'
+     * entry when missing; sites without a views list already get the
+     * full registry (which includes Village).
+     */
+    private function ensureVillageDashboardTab(object $config): void
+    {
+        $dashboard = $config->dashboard ?? null;
+        $opa = is_object($dashboard) ? ($dashboard->opa ?? null) : null;
+        if (! is_object($opa)) {
+            return;
+        }
+        $views = $opa->views ?? null;
+        if (! is_array($views) || $views === []) {
+            return;
+        }
+        foreach ($views as $view) {
+            $id = is_string($view) ? $view : (is_object($view) ? ($view->id ?? null) : null);
+            if ($id === 'village') {
+                return;
+            }
+        }
+        $views[] = 'village';
+        $opa->views = $views;
     }
 
     private function authResponse(

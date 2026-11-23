@@ -3,15 +3,15 @@
 declare(strict_types=1);
 
 /*
- * Test-fleet site-definition smoke test — every node under
- * code/Nodes/test/<slug>/storage/site-definitions/*.json must be valid
+ * Node-fleet site-definition smoke test — every node under
+ * code/Nodes/<slug>/storage/site-definitions/*.json must be valid
  * JSON with a site block, a pages array, and well-formed sections.
  * Runs only when the fleet exists on disk (skips cleanly otherwise).
  */
 
 function fleetSiteDefs(): array
 {
-    $root = dirname(__DIR__, 3).'/Nodes/test';
+    $root = dirname(__DIR__, 3).'/Nodes';
     if (! is_dir($root)) {
         return [];
     }
@@ -25,7 +25,7 @@ function fleetSiteDefs(): array
 
 test('test fleet site-definitions are present and valid', function () {
     $defs = fleetSiteDefs();
-    expect($defs)->not->toBeEmpty('Nodes/test fleet not found — expected scaffolded nodes');
+    expect($defs)->not->toBeEmpty('Nodes fleet not found — expected node directories');
 
     foreach ($defs as $file => $doc) {
         $rel = str_replace(dirname(__DIR__, 3).'/', '', $file);
@@ -49,7 +49,7 @@ test('test fleet site-definitions are present and valid', function () {
 test('every fleet node boots its site definition', function () {
     // Each node's Kernel resolves its site-def by TRELLIS_SITE_DOMAIN;
     // assert the served home page references the node's own domain def.
-    $root = dirname(__DIR__, 3).'/Nodes/test';
+    $root = dirname(__DIR__, 3).'/Nodes';
     foreach (glob($root.'/*/storage/site-definitions/*.json') ?: [] as $file) {
         $doc = json_decode((string) file_get_contents($file), true);
         $slug = basename(dirname(dirname($file)));
