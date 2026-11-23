@@ -1,0 +1,137 @@
+<?php
+
+declare(strict_types=1);
+
+use Trellis\Node\Http\Kernel;
+use Trellis\Node\Tests\Support\KernelFactory;
+
+function videoKernel(): Kernel
+{
+    [$kernel] = KernelFactory::make('video');
+
+    return $kernel;
+}
+
+function videoUser(Kernel $kernel, string $email, string $name = 'Member'): string
+{
+    $reg = json_decode($kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => $name, 'email' => $email, 'password' => 'password123']),
+        'video.test')->body, true);
+
+    return 'Bearer '.$reg['token'];
+}
+
+// First registered user auto-becomes admin.
+function videoAdmin(Kernel $kernel, string $email): string
+{
+    return videoUser($kernel, $email, 'Admin');
+}
+
+function videoJson($response): array
+{
+    return json_decode($response->body, true) ?? [];
+}
+
+function videoAuthed(Kernel $kernel, string $method, string $path, string $auth, array $body = []): array
+{
+    $response = $kernel->handle($method, $path, json_encode($body), 'video.test', [], null, $auth);
+
+    return [$response->status, videoJson($response)];
+}
+
+test('video api requires authentication', function () {
+    $kernel = videoKernel();
+
+    expect($kernel->handle('GET', '/api/video/rooms', '', 'video.test')->status)->toBe(401)
+        ->and($kernel->handle('POST', '/api/video/rooms', '{}', 'video.test')->status)->toBe(401);
+});
+
+test('room lifecycle: create, join, signal, leave, close', function () {
+    $kernel = videoKernel();
+    $admin = videoAdmin($kernel, 'admin@video.test');
+    $member = videoUser($kernel, 'member@video.test', 'Member One');
+
+    // Create room
+    [$s, $b] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin, ['name' => 'Board call']);
+    expect($s)->toBe(201)
+        ->and($b['room']['name'])->toBe('Board call')
+        ->and($b['room']['slug'])->toStartWith('v')
+        ->and($b['room']['channel'])->toStartWith('video.room.v')
+        ->and($b['room']['members'])->toBe([]);
+    $slug = $b['room']['slug'];
+
+    // Second create gets a distinct slug
+    [, $b2] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin);
+    expect($b2['room']['slug'])->not->toBe($slug)
+        ->and($b2['room']['name'])->toBe('Call');
+
+    // Admin joins, member joins
+    [, $j1] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $admin);
+    expect($j1['room']['members'])->toHaveCount(1)
+        ->and($j1['room']['members'][0]['name'])->toBe('Admin');
+
+    [, $j2] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $member);
+    expect($j2['room']['members'])->toHaveCount(2);
+
+    // Re-join is idempotent (still 2 members)
+    [, $j3] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $member);
+    expect($j3['room']['members'])->toHaveCount(2);
+
+    // Room detail shows channel + roster
+    [$gs, $gb] = videoAuthed($kernel, 'GET', "/api/video/rooms/$slug", $member);
+    expect($gs)->toBe(200)
+        ->and($gb['room']['channel'])->toBe('video.room.'.$slug);
+
+    // Signal allowed for members
+    [$ss, $sb] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $member,
+        ['type' => 'offer', 'to' => 'v-admin', 'data' => ['sdp' => 'x']]);
+    expect($ss)->toBe(200)
+        ->and($sb['type'])->toBe('offer')
+        ->and($sb['to'])->toBe('v-admin');
+
+    // Bad signal type rejected
+    [$bs] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $member, ['type' => 'hack']);
+    expect($bs)->toBe(422);
+
+    // Non-member cannot signal
+    $outsider = videoUser($kernel, 'out@video.test', 'Outsider');
+    [$os] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $outsider,
+        ['type' => 'offer', 'data' => []]);
+    expect($os)->toBe(403);
+
+    // Member leaves
+    [, $lv] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/leave", $member);
+    expect($lv['left'])->toBeTrue();
+    [, $after] = videoAuthed($kernel, 'GET', "/api/video/rooms/$slug", $admin);
+    expect($after['room']['members'])->toHaveCount(1);
+
+    // Outsider still can't signal after leaving
+    [$os2] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $member,
+        ['type' => 'ice', 'data' => []]);
+    expect($os2)->toBe(403);
+
+    // Non-creator non-admin cannot close; creator can
+    [, $dc] = videoAuthed($kernel, 'DELETE', "/api/video/rooms/$slug", $member);
+    expect($dc['closed'] ?? null)->toBeNull();
+    [$del, $db] = videoAuthed($kernel, 'DELETE', "/api/video/rooms/$slug", $admin);
+    expect($del)->toBe(200)->and($db['closed'])->toBeTrue();
+
+    // Closed room rejects joins
+    [$cj, $jb] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $admin);
+    expect($cj)->toBe(410);
+});
+
+test('room list shows member counts', function () {
+    $kernel = videoKernel();
+    $admin = videoAdmin($kernel, 'admin2@video.test');
+    videoUser($kernel, 'm2@video.test', 'Second');
+
+    [, $b] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin, ['name' => 'Standup']);
+    $slug = $b['room']['slug'];
+    videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $admin);
+
+    [, $list] = videoAuthed($kernel, 'GET', '/api/video/rooms', $admin);
+    $room = collect($list['rooms'])->firstWhere('slug', $slug);
+    expect($room['member_count'])->toBe(1)
+        ->and($room['name'])->toBe('Standup');
+});

@@ -41,6 +41,7 @@ use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VaultApi;
+use Trellis\Node\Api\VideoApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Api\WebhooksApi;
 use Trellis\Node\Api\WorkflowsApi;
@@ -144,6 +145,7 @@ final class KernelFactory
             new LibraryApi($store, $storage),
             new QrApi($store),
             new PencraftApi($store),
+            new VideoApi($store),
         );
 
         return [$kernel, $store, $sites, $config];

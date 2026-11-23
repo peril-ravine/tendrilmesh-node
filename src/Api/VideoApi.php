@@ -1,0 +1,296 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Trellis\Node\Api;
+
+use Trellis\Node\Content\ContentStore;
+use Trellis\Node\Realtime\ReverbBroadcaster;
+
+/**
+ * Video room signaling for WebRTC mesh calls.
+ *
+ * The node is a signaling relay only — media flows peer-to-peer
+ * between clients. Rooms are persisted so late joiners can fetch the
+ * roster; the room slug doubles as an unguessable channel capability
+ * (`video.room.{slug}`) since the WASM client has no private-channel
+ * auth flow yet.
+ *
+ * Routes (all under /api/video, all auth-required):
+ *   GET    /video/rooms                     list rooms + member counts
+ *   POST   /video/rooms                     {name?} → create room
+ *   GET    /video/rooms/{slug}              room + members + channel
+ *   POST   /video/rooms/{slug}/join         join (idempotent, max 8)
+ *   POST   /video/rooms/{slug}/leave        leave
+ *   DELETE /video/rooms/{slug}              close room (admin or creator)
+ *   POST   /video/rooms/{slug}/signal       relay {type,to?,data} to channel
+ *
+ * Every join/leave/signal broadcasts on the room channel so clients
+ * can keep roster and peer state live without polling.
+ */
+final class VideoApi
+{
+    private const ROOMS = 'video_rooms';
+
+    private const MAX_MEMBERS = 8;
+
+    public function __construct(
+        private readonly ContentStore $store,
+        private readonly ?ReverbBroadcaster $realtime = null,
+    ) {}
+
+    /** @return array{status: int, body: mixed}|null */
+    public function handle(
+        string $method,
+        string $path,
+        array $query,
+        array $input,
+        ?array $actor,
+    ): ?array {
+        $rest = substr($path, strlen('/api/video'));
+        $rest = $rest === '' ? '/' : $rest;
+
+        if ($actor === null) {
+            return in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true) && $rest !== '/'
+                ? ['status' => 401, 'body' => ['error' => 'Authentication required.']]
+                : null;
+        }
+
+        return match (true) {
+            $rest === '/rooms' && $method === 'GET' => $this->rooms(),
+            $rest === '/rooms' && $method === 'POST' => $this->createRoom($input, $actor),
+            preg_match('#^/rooms/([a-z0-9]{6,32})$#', $rest, $m) === 1 && $method === 'GET' => $this->room($m[1]),
+            preg_match('#^/rooms/([a-z0-9]{6,32})/join$#', $rest, $m) === 1 && $method === 'POST' => $this->join($m[1], $actor),
+            preg_match('#^/rooms/([a-z0-9]{6,32})/leave$#', $rest, $m) === 1 && $method === 'POST' => $this->leave($m[1], $actor),
+            preg_match('#^/rooms/([a-z0-9]{6,32})/signal$#', $rest, $m) === 1 && $method === 'POST' => $this->signal($m[1], $input, $actor),
+            preg_match('#^/rooms/([a-z0-9]{6,32})$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteRoom($m[1], $actor),
+            default => null,
+        };
+    }
+
+    private function ok(array $body, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => $body];
+    }
+
+    private function err(string $message, int $status = 400): array
+    {
+        return ['status' => $status, 'body' => ['error' => $message]];
+    }
+
+    private function channel(string $slug): string
+    {
+        return 'video.room.'.$slug;
+    }
+
+    private function isAdmin(array $actor): bool
+    {
+        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function membersOf(object $room): array
+    {
+        $members = json_decode(json_encode($room->members ?? []), true);
+
+        return is_array($members) ? $members : [];
+    }
+
+    private function memberIndex(array $members, int $userId): ?int
+    {
+        foreach ($members as $i => $m) {
+            if ((int) ($m['user_id'] ?? 0) === $userId) {
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    private function rooms(): array
+    {
+        $rooms = [];
+        foreach ($this->store->all(self::ROOMS) as $room) {
+            $members = $this->membersOf($room);
+            $rooms[] = [
+                'slug' => $room->slug ?? '',
+                'name' => $room->name ?? 'Call',
+                'status' => $room->status ?? 'open',
+                'member_count' => count($members),
+                'created_by' => $room->created_by ?? '',
+                'created_at' => $room->created_at ?? '',
+            ];
+        }
+        usort($rooms, fn ($a, $b) => strcmp((string) $b['created_at'], (string) $a['created_at']));
+
+        return $this->ok(['rooms' => $rooms]);
+    }
+
+    private function createRoom(array $input, array $actor): array
+    {
+        $name = trim((string) ($input['name'] ?? ''));
+        $slug = 'v'.bin2hex(random_bytes(5));
+
+        $item = [
+            'slug' => $slug,
+            'name' => $name !== '' ? $name : 'Call',
+            'status' => 'open',
+            'members' => [],
+            'created_by' => (string) ($actor['name'] ?? ''),
+            'created_by_id' => (int) ($actor['user_id'] ?? 0),
+            'created_at' => gmdate('c'),
+        ];
+
+        $this->store->upsert(self::ROOMS, $item, $slug);
+
+        return $this->ok(['room' => $this->roomPayload($this->store->find(self::ROOMS, $slug))], 201);
+    }
+
+    private function room(string $slug): array
+    {
+        $room = $this->store->find(self::ROOMS, $slug);
+        if ($room === null) {
+            return $this->err('Room not found.', 404);
+        }
+
+        return $this->ok(['room' => $this->roomPayload($room)]);
+    }
+
+    /** @return array<string, mixed> */
+    private function roomPayload(object $room): array
+    {
+        $slug = (string) ($room->slug ?? '');
+
+        return [
+            'slug' => $slug,
+            'name' => $room->name ?? 'Call',
+            'status' => $room->status ?? 'open',
+            'channel' => $this->channel($slug),
+            'members' => $this->membersOf($room),
+            'created_by' => $room->created_by ?? '',
+            'created_at' => $room->created_at ?? '',
+        ];
+    }
+
+    private function join(string $slug, array $actor): array
+    {
+        $room = $this->store->find(self::ROOMS, $slug);
+        if ($room === null) {
+            return $this->err('Room not found.', 404);
+        }
+        if (($room->status ?? 'open') !== 'open') {
+            return $this->err('Room is closed.', 410);
+        }
+
+        $data = json_decode(json_encode($room), true);
+        $members = is_array($data['members'] ?? null) ? $data['members'] : [];
+        $userId = (int) ($actor['user_id'] ?? 0);
+
+        if (($idx = $this->memberIndex($members, $userId)) !== null) {
+            // Refresh presence on re-join.
+            $members[$idx]['name'] = (string) ($actor['name'] ?? $members[$idx]['name'] ?? '');
+            $members[$idx]['joined_at'] = gmdate('c');
+        } else {
+            if (count($members) >= self::MAX_MEMBERS) {
+                return $this->err('Room is full.', 409);
+            }
+            $members[] = [
+                'user_id' => $userId,
+                'name' => (string) ($actor['name'] ?? ''),
+                'joined_at' => gmdate('c'),
+            ];
+        }
+        $data['members'] = $members;
+
+        $this->store->upsert(self::ROOMS, $data, $slug);
+        $this->broadcastPresence($slug, 'member-joined', $actor);
+
+        return $this->ok(['room' => $this->roomPayload($this->store->find(self::ROOMS, $slug))]);
+    }
+
+    private function leave(string $slug, array $actor): array
+    {
+        $room = $this->store->find(self::ROOMS, $slug);
+        if ($room === null) {
+            return $this->err('Room not found.', 404);
+        }
+
+        $data = json_decode(json_encode($room), true);
+        $members = is_array($data['members'] ?? null) ? $data['members'] : [];
+        $userId = (int) ($actor['user_id'] ?? 0);
+        $idx = $this->memberIndex($members, $userId);
+
+        if ($idx !== null) {
+            array_splice($members, $idx, 1);
+            $data['members'] = $members;
+            $this->store->upsert(self::ROOMS, $data, $slug);
+            $this->broadcastPresence($slug, 'member-left', $actor);
+        }
+
+        return $this->ok(['left' => true]);
+    }
+
+    private function signal(string $slug, array $input, array $actor): array
+    {
+        $room = $this->store->find(self::ROOMS, $slug);
+        if ($room === null) {
+            return $this->err('Room not found.', 404);
+        }
+
+        $members = $this->membersOf($room);
+        $userId = (int) ($actor['user_id'] ?? 0);
+        if ($this->memberIndex($members, $userId) === null) {
+            return $this->err('Join the room before signaling.', 403);
+        }
+
+        $type = (string) ($input['type'] ?? '');
+        if (! in_array($type, ['offer', 'answer', 'ice', 'bye'], true)) {
+            return $this->err('Unknown signal type.', 422);
+        }
+
+        $to = isset($input['to']) ? (string) $input['to'] : null;
+        $data = [
+            'type' => $type,
+            'to' => $to,
+            'data' => $input['data'] ?? null,
+        ];
+
+        $this->realtime?->broadcast('video-signal', [$this->channel($slug)], [
+            'from' => ['user_id' => $userId, 'name' => (string) ($actor['name'] ?? '')],
+            'to' => $to,
+            'type' => $type,
+            'data' => $input['data'] ?? null,
+            'at' => gmdate('c'),
+        ]);
+
+        return $this->ok(['relayed' => $this->realtime !== null] + $data);
+    }
+
+    private function deleteRoom(string $slug, array $actor): array
+    {
+        $room = $this->store->find(self::ROOMS, $slug);
+        if ($room === null) {
+            return $this->err('Room not found.', 404);
+        }
+
+        $creator = (int) ($room->created_by_id ?? 0);
+        if (! $this->isAdmin($actor) && $creator !== (int) ($actor['user_id'] ?? 0)) {
+            return $this->err('Only the room creator or an admin can close it.', 403);
+        }
+
+        $data = json_decode(json_encode($room), true);
+        $data['status'] = 'closed';
+        $this->store->upsert(self::ROOMS, $data, $slug);
+        $this->broadcastPresence($slug, 'room-closed', $actor);
+
+        return $this->ok(['closed' => true]);
+    }
+
+    private function broadcastPresence(string $slug, string $event, array $actor): void
+    {
+        $this->realtime?->broadcast($event, [$this->channel($slug)], [
+            'user' => ['user_id' => (int) ($actor['user_id'] ?? 0), 'name' => (string) ($actor['name'] ?? '')],
+            'at' => gmdate('c'),
+        ]);
+    }
+}

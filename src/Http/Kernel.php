@@ -40,6 +40,7 @@ use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
 use Trellis\Node\Api\VaultApi;
+use Trellis\Node\Api\VideoApi;
 use Trellis\Node\Api\VillageApi;
 use Trellis\Node\Api\WebhooksApi;
 use Trellis\Node\Api\WorkflowsApi;
@@ -112,6 +113,7 @@ final class Kernel
         private readonly ?LibraryApi $library = null,
         private readonly ?QrApi $qr = null,
         private readonly ?PencraftApi $pencraft = null,
+        private readonly ?VideoApi $video = null,
     ) {}
 
     /**
@@ -763,6 +765,12 @@ final class Kernel
 
         // Pencraft editorial board: /api/pencraft/*
         if (($r = $this->dispatchSimple($this->pencraft, ['/api/pencraft'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
+        }
+
+        // Video room signaling: /api/video/*
+        if (($r = $this->dispatchSimple($this->video, ['/api/video'],
             $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
             return $r;
         }
