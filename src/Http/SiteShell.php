@@ -41,6 +41,16 @@ final class SiteShell
     }
 
     /**
+     * Editorial board workspace — issues, pencraft documents, and
+     * edition assembly. Auth-gated client-side; the pencraft API
+     * enforces roles on every call.
+     */
+    public static function office(array $siteConfig, string $schemeHost, string $storagePath): string
+    {
+        return self::render('office', $siteConfig, $schemeHost, 'Trellis Office', $storagePath);
+    }
+
+    /**
      * @param  array<string, mixed>  $siteConfig
      */
     private static function render(string $app, array $siteConfig, string $schemeHost, string $fallbackTitle, string $storagePath): string
