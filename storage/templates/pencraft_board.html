@@ -92,11 +92,11 @@
     {{#if notes}}<div style="font-size:0.72rem;opacity:0.6;margin:3px 0;">{{notes}}</div>{{/if}}
 
     <div style="font-size:0.72rem;opacity:0.6;margin:8px 0 4px;">
-      Contents — drag to set page order, then Save:
+      Contents — drag (or focus a row and Alt+&uarr;/&darr;) to set page order, then Save:
     </div>
     <div data-sortable data-sort-name="items" style="border:1px dashed rgba(128,128,128,0.3);border-radius:6px;min-height:34px;">
       {{#each resolved}}
-      <div data-sort-item="{{slug}}" draggable="true"
+      <div data-sort-item="{{slug}}" draggable="true" tabindex="0"
         style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid rgba(128,128,128,0.12);font-size:0.8rem;">
         <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
           {{title}} <span style="opacity:0.55;">· {{kind}} · {{status}}</span>
