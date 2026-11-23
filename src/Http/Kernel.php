@@ -949,6 +949,25 @@ final class Kernel
             ]);
         }
 
+        // Node downloads: /downloads/{file} serves binaries kept in
+        // storage/downloads (gitignored) — e.g. mobile APKs advertised
+        // by the site-def's mobile.download manifest.
+        if ($method === 'GET' && preg_match('#^/downloads/([A-Za-z0-9._-]+)$#', $path, $m) === 1) {
+            $name = $m[1];
+            if (str_contains($name, '..')) {
+                return Response::json(['error' => 'Not found'], 404);
+            }
+            $file = rtrim($this->config->storagePath, '/').'/downloads/'.$name;
+            if (! is_file($file)) {
+                return Response::json(['error' => 'Not found'], 404);
+            }
+            $mime = str_ends_with(strtolower($name), '.apk')
+                ? 'application/vnd.android.package-archive'
+                : 'application/octet-stream';
+
+            return Response::file($file, $mime);
+        }
+
         // Site configuration API consumed by the Dart WASM frontend.
         // objectForDomain preserves empty JSON objects ({}) — the assoc
         // decode used for shell rendering would emit them as [].

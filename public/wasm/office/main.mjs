@@ -425,6 +425,7 @@ class CompiledApp {
       _1103: (x0,x1) => x0[x1],
       _1104: (x0,x1,x2) => { x0[x1] = x2 },
       _1152: x0 => x0.content,
+      _1269: (x0,x1) => { x0.text = x1 },
       _1283: (x0,x1) => { x0.href = x1 },
       _1476: (x0,x1) => { x0.playsInline = x1 },
       _1506: (x0,x1) => { x0.srcObject = x1 },
