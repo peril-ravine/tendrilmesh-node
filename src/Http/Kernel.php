@@ -1268,6 +1268,7 @@ final class Kernel
             && (str_starts_with($path, '/api/conversations')
                 || str_starts_with($path, '/api/notifications')
                 || str_starts_with($path, '/api/notification-preferences')
+                || str_starts_with($path, '/api/members')
                 || str_starts_with($path, '/api/admin/conversations'))) {
             $input = json_decode($rawBody, true);
             $result = $this->messaging->handle(

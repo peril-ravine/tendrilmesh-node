@@ -22,6 +22,7 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  *   GET  /api/notifications/unread-count
  *   POST /api/notifications/{id}/read
  *   POST /api/notifications/read-all
+ *   GET  /api/members                    minimal directory (id, name, role)
  *   GET  /api/notification-preferences
  *   PUT  /api/notification-preferences
  *
@@ -74,6 +75,7 @@ final class MessagingApi
             return str_starts_with($path, '/api/conversations')
                 || str_starts_with($path, '/api/notifications')
                 || str_starts_with($path, '/api/notification-preferences')
+                || str_starts_with($path, '/api/members')
                 ? $this->error('Unauthenticated', 401)
                 : null;
         }
@@ -93,6 +95,7 @@ final class MessagingApi
                 'marked' => $this->store->markAllNotificationsRead($userId),
             ]),
             $method === 'POST' && preg_match('#^/api/notifications/(\d+)/read$#', $path, $m) === 1 => $this->notificationRead((int) $m[1], $userId),
+            $method === 'GET' && $path === '/api/members' => $this->ok(['data' => $this->memberDirectory()]),
             $method === 'GET' && $path === '/api/notification-preferences' => $this->ok([
                 'preferences' => $this->publicPreferences($this->store->notificationPreferences($userId)),
             ]),
@@ -222,6 +225,23 @@ final class MessagingApi
         $this->store->markConversationRead($conversationId, $userId);
 
         return $this->ok(['ok' => true]);
+    }
+
+    /**
+     * Minimal member directory for starting conversations — id, name,
+     * and role only (no emails or other PII).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function memberDirectory(): array
+    {
+        $page = $this->store->usersPage(null, null, 100, 1);
+
+        return array_map(fn (array $u) => [
+            'id' => (int) $u['id'],
+            'name' => (string) ($u['name'] ?? ''),
+            'role' => (string) ($u['role'] ?? 'user'),
+        ], $page['data']);
     }
 
     // ------------------------------------------------------------------

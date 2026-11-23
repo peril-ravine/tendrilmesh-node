@@ -133,3 +133,18 @@ test('admin conversation endpoints and comment-approval notification', function 
     expect($types)->toContain('comment.approved')
         ->and($types)->toContain('message.new');
 });
+
+test('member directory lists id name role without email', function () {
+    [$kernel] = messagingKernel();
+    $alice = msgRegister($kernel, 'Alice', 'alice@members.dev');
+    msgRegister($kernel, 'Bob', 'bob@members.dev');
+
+    expect(msgCall($kernel, 'GET', '/api/members', null, null)->status)->toBe(401);
+
+    $res = msgCall($kernel, 'GET', '/api/members', null, $alice['token']);
+    expect($res->status)->toBe(200);
+    $members = json_decode($res->body, true)['data'];
+    expect($members)->toHaveCount(2);
+    expect($members[0])->toHaveKeys(['id', 'name', 'role'])
+        ->and($members[0])->not->toHaveKey('email');
+});
