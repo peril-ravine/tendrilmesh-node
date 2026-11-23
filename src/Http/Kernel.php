@@ -1386,11 +1386,12 @@ final class Kernel
 
         $config = $this->content !== null ? $this->content->merge($config) : $config;
 
-        // Opt-in village: site definitions carrying "village": true get a
-        // default /village page unless they define their own route. The
-        // flag is the same one NodeConfig scans for hello metadata, so
-        // "hosts a village" and "shows the village page" stay in sync.
-        if (($config->village ?? null) === true) {
+        // Opt-in village: a site definition carrying "village": true, or
+        // a node actually hosting its settlement (the admin host
+        // toggle), gets a default /village page unless it defines its
+        // own route — plus the OPA Village tab on curated dashboards.
+        if (($config->village ?? null) === true
+            || $this->village?->isHosting() === true) {
             if ($this->sites->pageObjectForRoute($config, '/village') === null) {
                 $this->injectDefaultVillagePage($config);
             }
@@ -1480,7 +1481,10 @@ final class Kernel
      */
     private function ensureVillageDashboardTab(object $config): void
     {
-        $dashboard = $config->dashboard ?? null;
+        // Dashboard config lives at site.dashboard on site defs (and may
+        // also arrive merged at top level) — check both.
+        $dashboard = $config->dashboard
+            ?? (is_object($config->site ?? null) ? ($config->site->dashboard ?? null) : null);
         $opa = is_object($dashboard) ? ($dashboard->opa ?? null) : null;
         if (! is_object($opa)) {
             return;

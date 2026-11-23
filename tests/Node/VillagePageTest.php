@@ -28,10 +28,25 @@ it('serves a default /village page when the site opts in', function () {
         ->toContain('villageScene');
 });
 
-it('does not inject /village without the opt-in flag', function () {
-    [$kernel] = KernelFactory::make('novil');
+it('injects /village when the node hosts its settlement (no flag needed)', function () {
+    // villageHosted defaults to true for configs without an explicit
+    // hosted flag — hosting is the runtime opt-in.
+    [$kernel] = KernelFactory::make('hosted');
 
-    $res = $kernel->handle('GET', '/api/rendering-config', '', 'novil.test',
+    $res = $kernel->handle('GET', '/api/rendering-config', '', 'hosted.test',
+        ['route' => '/village']);
+    $body = json_decode($res->body, true);
+
+    expect($res->status)->toBe(200)
+        ->and($body['page']['route'])->toBe('/village');
+});
+
+it('does not inject /village when hosting is off and no flag', function () {
+    [$kernel, $store] = KernelFactory::make('unhosted');
+    // defaultSlug() falls back to 'the-village' when defaultSite is unset.
+    $store->kvSet('village_cfg_the-village', json_encode(['hosted' => false]));
+
+    $res = $kernel->handle('GET', '/api/rendering-config', '', 'unhosted.test',
         ['route' => '/village']);
 
     expect($res->status)->toBe(404);
@@ -74,8 +89,9 @@ it('adds the village tab to a curated OPA views list', function () {
         ->and($body['dashboard']['opa']['views'])->toContain('village');
 });
 
-it('leaves curated views alone without the village flag', function () {
-    [$kernel] = KernelFactory::make('noviltab');
+it('leaves curated views alone when hosting is off', function () {
+    [$kernel, $store] = KernelFactory::make('noviltab');
+    $store->kvSet('village_cfg_the-village', json_encode(['hosted' => false]));
     file_put_contents(villageDefPath('noviltab'), json_encode([
         'site' => ['title' => 'NoTab Site'],
         'dashboard' => ['opa' => ['views' => ['overview', 'site']]],

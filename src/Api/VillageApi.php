@@ -3838,6 +3838,15 @@ final class VillageApi
     }
 
     /**
+     * Whether this node actively hosts its own village settlement —
+     * the runtime opt-in that surfaces /village and the dashboard tab.
+     */
+    public function isHosting(): bool
+    {
+        return $this->villageHosted($this->defaultSlug());
+    }
+
+    /**
      * Village hosting lifecycle — the master switch for the
      * settlement. GET reports state (admin-only); POST {hosted: bool}
      * creates/destroys the hosted village:
