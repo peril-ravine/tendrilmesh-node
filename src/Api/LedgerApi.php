@@ -26,6 +26,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class LedgerApi
 {
+    use ApiResponses;
+
     private const ACCOUNT_TYPES = ['asset', 'liability', 'equity', 'income', 'expense'];
 
     public function __construct(
@@ -186,17 +188,5 @@ final class LedgerApi
         }
 
         return $this->ok($entry);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function error(string $message, int $status): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

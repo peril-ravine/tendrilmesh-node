@@ -31,6 +31,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class CapabilitiesApi
 {
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
     ) {}
@@ -52,11 +54,6 @@ final class CapabilitiesApi
             preg_match('#^/(\d+)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->revoke((int) $m[1], $actor),
             default => $this->error('Not found.', 404),
         };
-    }
-
-    private function isAdmin(?array $actor): bool
-    {
-        return $actor !== null && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     private function issue(array $input, ?array $actor): array
@@ -118,17 +115,5 @@ final class CapabilitiesApi
         }
 
         return $this->ok(['capability' => $cap]);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function error(string $message, int $status): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

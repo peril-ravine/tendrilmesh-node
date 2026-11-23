@@ -26,6 +26,8 @@ use Trellis\Node\Geo\GeoMath;
  */
 final class GeoApi
 {
+    use ApiResponses;
+
     public function __construct(private readonly ContentStore $store) {}
 
     /** @return array{status: int, body: mixed} */
@@ -51,11 +53,6 @@ final class GeoApi
         }
 
         return $this->error('Not found.', 404);
-    }
-
-    private function isAdmin(?array $actor): bool
-    {
-        return $actor !== null && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** @param  array<string, mixed>|null  $actor  @param  array<string, mixed>  $input */
@@ -263,16 +260,5 @@ final class GeoApi
     private function haversineKm(float $lat1, float $lng1, float $lat2, float $lng2): float
     {
         return GeoMath::haversineKm($lat1, $lng1, $lat2, $lng2);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

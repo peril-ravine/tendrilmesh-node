@@ -34,6 +34,8 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  */
 final class SchedulingApi
 {
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
@@ -84,11 +86,6 @@ final class SchedulingApi
         }
 
         return $this->error('Not found.', 404);
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     private function canAdminAssets(array $actor): bool

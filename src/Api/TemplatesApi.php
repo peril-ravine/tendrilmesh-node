@@ -38,6 +38,9 @@ use Trellis\Node\Site\SiteConfigStore;
  */
 final class TemplatesApi
 {
+    use ApiResponses;
+    use ResolvesProxyActors;
+
     private const CACHE_TTL = 3600;
 
     private const MAX_PEERS = 4;
@@ -219,42 +222,6 @@ final class TemplatesApi
         return $this->ok(['key' => $key, 'deleted' => true]);
     }
 
-    private function isAdmin(?array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
-    }
-
-    /**
-     * Resolve a proxy-claim actor into a local shadow user (same pattern
-     * as SocialApi) so remote-admin calls carry a role.
-     *
-     * @param  array<string, mixed>|null  $claims
-     * @return array{name: string, user_id: int|null, role: string, kind: string}|null
-     */
-    private function actorFromProxyClaims(?array $claims): ?array
-    {
-        if ($claims === null) {
-            return null;
-        }
-        $email = strtolower(trim((string) ($claims['email'] ?? '')));
-        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            return null;
-        }
-        $privileged = in_array($claims['role'] ?? '', ['admin', 'superAdmin'], true);
-        $user = $this->store->ensureProxyUser(
-            $email,
-            trim((string) ($claims['name'] ?? '')),
-            $privileged
-        );
-
-        return [
-            'name' => (string) ($claims['name'] ?? $email),
-            'user_id' => $user['id'],
-            'role' => $user['role'],
-            'kind' => 'proxy',
-        ];
-    }
-
     // ------------------------------------------------------------------
     // Resolution helpers
     // ------------------------------------------------------------------
@@ -362,17 +329,5 @@ final class TemplatesApi
         usort($peers, static fn (array $a, array $b): int => (float) ($b['trust_level'] ?? 0) <=> (float) ($a['trust_level'] ?? 0));
 
         return array_slice($peers, 0, self::MAX_PEERS);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, mixed>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

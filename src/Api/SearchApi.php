@@ -16,6 +16,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class SearchApi
 {
+    use ApiResponses;
+
     public function __construct(private readonly ContentStore $store) {}
 
     /** @return array{status: int, body: mixed} */
@@ -43,10 +45,5 @@ final class SearchApi
     private function ok(mixed $body): array
     {
         return ['status' => 200, 'body' => $body];
-    }
-
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

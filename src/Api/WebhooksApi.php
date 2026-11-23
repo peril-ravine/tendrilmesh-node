@@ -30,6 +30,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class WebhooksApi
 {
+    use ApiResponses;
+
     private readonly Client $http;
 
     public function __construct(
@@ -218,17 +220,5 @@ final class WebhooksApi
 
             return false;
         }
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function error(string $message, int $status): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

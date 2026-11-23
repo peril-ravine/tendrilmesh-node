@@ -22,6 +22,9 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  */
 final class SocialApi
 {
+    use ApiResponses;
+    use ResolvesProxyActors;
+
     /**
      * Community post board kinds: feed, mutual aid, restorative circle.
      * `bulletin` is the global announcement board — community_id NULL.
@@ -770,31 +773,6 @@ final class SocialApi
         return $this->ok(['report_id' => $reportId, 'action' => $action]);
     }
 
-    /** Resolve a Control proxy identity to its shadow user, same as VillageApi. */
-    private function actorFromProxyClaims(?array $claims): ?array
-    {
-        if ($claims === null) {
-            return null;
-        }
-        $email = strtolower(trim((string) ($claims['email'] ?? '')));
-        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            return null;
-        }
-        $privileged = in_array($claims['role'] ?? '', ['admin', 'superAdmin'], true);
-        $user = $this->store->ensureProxyUser(
-            $email,
-            trim((string) ($claims['name'] ?? '')),
-            $privileged
-        );
-
-        return [
-            'name' => (string) ($claims['name'] ?? $email),
-            'user_id' => $user['id'],
-            'role' => $user['role'],
-            'kind' => 'proxy',
-        ];
-    }
-
     private function requireUser(?int $userId): ?array
     {
         return $userId !== null ? $this->store->findUser($userId) : null;
@@ -948,16 +926,5 @@ final class SocialApi
         $domain = (string) ($this->config?->defaultSite ?? 'social');
         $this->realtime->broadcast('social.updated',
             ["social-updates.{$domain}"], $data + ['kind' => $kind]);
-    }
-
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, string>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

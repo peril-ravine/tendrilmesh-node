@@ -47,6 +47,9 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  */
 final class WorkflowsApi
 {
+    use ApiResponses;
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
@@ -96,11 +99,6 @@ final class WorkflowsApi
         }
 
         return $this->error('Not found.', 404);
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** Effective capability set for an actor: role + permissions + badges. */
@@ -491,11 +489,5 @@ final class WorkflowsApi
     private function ok(mixed $body): array
     {
         return ['status' => 200, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, mixed>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

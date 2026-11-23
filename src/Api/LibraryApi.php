@@ -22,6 +22,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class LibraryApi
 {
+    use ApiResponses;
+
     private const ALLOWED_MIMES = [
         'image/jpeg' => 'jpg',
         'image/png' => 'png',
@@ -69,11 +71,6 @@ final class LibraryApi
         }
 
         return null;
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** @param  array<string, mixed>|null  $actor */

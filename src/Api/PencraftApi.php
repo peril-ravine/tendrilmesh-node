@@ -39,6 +39,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class PencraftApi
 {
+    use ApiResponses;
+
     private const DOC_STATUSES = ['draft', 'in_review', 'approved', 'published'];
 
     private const KINDS = ['article', 'artwork', 'letter', 'photo', 'column', 'other'];
@@ -94,21 +96,6 @@ final class PencraftApi
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteIssue($m[1], $actor),
             default => null,
         };
-    }
-
-    private function ok(array $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    private function err(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** @return array<int, stdClass> */

@@ -23,26 +23,11 @@ use Trellis\Node\Content\ContentStore;
  */
 final class TimelineApi
 {
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
     ) {}
-
-    private function isAdmin(array $actor): bool
-    {
-        return ($actor['role'] ?? '') === 'admin' || ($actor['role'] ?? '') === 'superAdmin';
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, mixed>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
-    }
 
     // ------------------------------------------------------------------
     // Public endpoints

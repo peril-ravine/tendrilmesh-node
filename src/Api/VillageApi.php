@@ -25,6 +25,9 @@ use Trellis\Node\World\WorldMap;
  */
 final class VillageApi
 {
+    use ApiResponses;
+    use ResolvesProxyActors;
+
     /** Role ordering — higher rank implies the lower roles' privileges. */
     private const ROLE_RANK = [
         'stranger' => 0,
@@ -2570,12 +2573,6 @@ final class VillageApi
         }
 
         return null;
-    }
-
-    private function isAdmin(?array $actor): bool
-    {
-        return $actor !== null
-            && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /**
@@ -6827,41 +6824,6 @@ final class VillageApi
         $this->recordNews($slug, 'tavern', $text);
     }
 
-    /**
-     * Control-plane proxy identity: the control app asserts who the
-     * caller is (HMAC-verified upstream in NodeBridgeController); we
-     * map them onto a node-local shadow user so village membership,
-     * roles, and vitals actions work for dashboard users. Control
-     * admins/superadmins become node admins — on The Village that
-     * makes the control superadmin the mayor on join.
-     *
-     * @param  array{email?: string, name?: string, role?: string}|null  $claims
-     * @return array{name: string, user_id: int|null, role: string, kind: string}|null
-     */
-    private function actorFromProxyClaims(?array $claims): ?array
-    {
-        if ($claims === null) {
-            return null;
-        }
-        $email = strtolower(trim((string) ($claims['email'] ?? '')));
-        if ($email === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            return null;
-        }
-        $privileged = in_array($claims['role'] ?? '', ['admin', 'superAdmin'], true);
-        $user = $this->store->ensureProxyUser(
-            $email,
-            trim((string) ($claims['name'] ?? '')),
-            $privileged
-        );
-
-        return [
-            'name' => (string) ($claims['name'] ?? $email),
-            'user_id' => $user['id'],
-            'role' => $user['role'],
-            'kind' => 'proxy',
-        ];
-    }
-
     // ------------------------------------------------------------------
     // Explorer discovery -> trade -> roads.
     //
@@ -8762,17 +8724,5 @@ final class VillageApi
         $this->broadcastVillageUpdate('news', [
             'village' => $slug, 'kind' => $kind, 'text' => $text,
         ]);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, string>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

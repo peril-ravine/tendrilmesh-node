@@ -17,6 +17,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class DashboardApi
 {
+    use ApiResponses;
+
     // Node roles are user|admin only — superAdmin is a Trellis-Control
     // (network admin) role and is never assigned on a node.
     private const ALLOWED_ROLES = ['user', 'admin'];
@@ -59,23 +61,6 @@ final class DashboardApi
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
     ) {}
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, mixed>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return ($actor['role'] ?? '') === 'admin' || ($actor['role'] ?? '') === 'superAdmin';
-    }
 
     // ------------------------------------------------------------------
     // Profile

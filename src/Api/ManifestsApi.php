@@ -27,6 +27,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class ManifestsApi
 {
+    use ApiResponses;
+
     private const KINDS = ['aircraft', 'vehicle', 'vessel', 'other'];
 
     private const STATUSES = ['open', 'locked', 'departed', 'closed'];
@@ -194,17 +196,5 @@ final class ManifestsApi
         $m['metadata'] = isset($m['metadata']) ? json_decode((string) $m['metadata'], true) : null;
 
         return $m;
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function error(string $message, int $status): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

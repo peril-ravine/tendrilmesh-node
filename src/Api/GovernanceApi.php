@@ -32,6 +32,9 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  */
 final class GovernanceApi
 {
+    use ApiResponses;
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
@@ -85,11 +88,6 @@ final class GovernanceApi
         }
 
         return $this->error('Not found.', 404);
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** @param  array<string, mixed>  $actor  @param  array<string, mixed>  $input */
@@ -372,10 +370,5 @@ final class GovernanceApi
     private function ok(mixed $body): array
     {
         return ['status' => 200, 'body' => $body];
-    }
-
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

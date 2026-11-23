@@ -18,6 +18,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class ReputationApi
 {
+    use ApiResponses;
+
     /** Minimum score required to establish trust / access P2P resources. */
     private const P2P_MIN_SCORE = 10.0;
 
@@ -475,11 +477,6 @@ final class ReputationApi
         }
 
         return $result;
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return ($actor['role'] ?? '') === 'admin' || ($actor['role'] ?? '') === 'superAdmin';
     }
 
     private function accessLevel(float $score): string

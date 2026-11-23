@@ -28,6 +28,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class TelemetryApi
 {
+    use ApiResponses;
+
     private const OPS = ['gt', 'gte', 'lt', 'lte', 'eq'];
 
     public function __construct(
@@ -142,17 +144,5 @@ final class TelemetryApi
         $this->store->setTelemetryRuleActive($id, (bool) ($input['active'] ?? true));
 
         return $this->ok(['id' => $id, 'active' => (bool) ($input['active'] ?? true)]);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function error(string $message, int $status): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

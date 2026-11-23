@@ -53,6 +53,8 @@ use Trellis\Node\Site\SiteConfigStore;
  */
 final class BookingApi
 {
+    use ApiResponses;
+
     private ?string $requestHost = null;
 
     public function __construct(
@@ -2051,12 +2053,6 @@ final class BookingApi
     // ------------------------------------------------------------------
 
     /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
-    private function isAdmin(array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
-    }
-
-    /** @param array{name?: string, user_id?: int|null, role?: string, kind?: string} $actor */
     /**
      * Fully-rendered current-week availability grid for the template
      * widget: Sunday-first week in the provider timezone, 30-minute
@@ -2557,17 +2553,5 @@ final class BookingApi
             'policy_version' => $row['policy_version'] ?? null,
             'retention_until' => $row['retention_until'] ?? null,
         ];
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, mixed>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

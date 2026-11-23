@@ -26,6 +26,8 @@ use Trellis\Node\Site\SiteConfigStore;
  */
 final class TenancyApi
 {
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly SiteConfigStore $sites,
@@ -59,11 +61,6 @@ final class TenancyApi
         }
 
         return $this->error('Not found.', 404);
-    }
-
-    private function isAdmin(?array $actor): bool
-    {
-        return $actor !== null && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** @param  array<string, mixed>|null  $actor  @param  array<string, mixed>  $input */
@@ -159,16 +156,5 @@ final class TenancyApi
     private function isAssoc(array $arr): bool
     {
         return $arr !== [] && array_keys($arr) !== range(0, count($arr) - 1);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

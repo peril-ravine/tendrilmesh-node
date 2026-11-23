@@ -16,6 +16,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class ObservabilityApi
 {
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
@@ -78,11 +80,6 @@ final class ObservabilityApi
         }
 
         return null;
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return ($actor['role'] ?? '') === 'admin' || ($actor['role'] ?? '') === 'superAdmin';
     }
 
     /** @return array{host: string, port: int, uptime_seconds: int} */

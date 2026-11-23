@@ -26,6 +26,8 @@ use Trellis\Node\Geo\GeoMath;
  */
 final class QuotesApi
 {
+    use ApiResponses;
+
     public function __construct(
         private readonly ContentStore $store,
     ) {}
@@ -181,17 +183,5 @@ final class QuotesApi
         $card['config'] = json_decode((string) $card['config'], true) ?: [];
 
         return $card;
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function error(string $message, int $status): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

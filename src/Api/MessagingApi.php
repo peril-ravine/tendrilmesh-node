@@ -32,6 +32,8 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  */
 final class MessagingApi
 {
+    use ApiResponses;
+
     private const CONVERSATION_TYPES = ['direct', 'support', 'group'];
 
     private const MESSAGE_TYPES = ['text', 'audio', 'video', 'system'];
@@ -41,23 +43,6 @@ final class MessagingApi
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?NodeConfig $config = null,
     ) {}
-
-    private function isAdmin(array $actor): bool
-    {
-        return ($actor['role'] ?? '') === 'admin' || ($actor['role'] ?? '') === 'superAdmin';
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    /** @return array{status: int, body: array<string, mixed>} */
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
-    }
 
     /**
      * @param  array<string, mixed>  $query

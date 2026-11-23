@@ -36,6 +36,8 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  */
 final class VideoApi
 {
+    use ApiResponses;
+
     private const ROOMS = 'video_rooms';
 
     private const MAX_MEMBERS = 8;
@@ -75,24 +77,9 @@ final class VideoApi
         };
     }
 
-    private function ok(array $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    private function err(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
-    }
-
     private function channel(string $slug): string
     {
         return 'video.room.'.$slug;
-    }
-
-    private function isAdmin(array $actor): bool
-    {
-        return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** @return array<int, array<string, mixed>> */

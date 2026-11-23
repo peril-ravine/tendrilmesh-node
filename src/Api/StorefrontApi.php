@@ -47,6 +47,8 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  */
 final class StorefrontApi
 {
+    use ApiResponses;
+
     private const ORDER_STATUSES = ['pending', 'paid', 'fulfilled', 'refunded', 'cancelled'];
 
     private const PAYMENT_STATUSES = ['pending', 'authorized', 'captured', 'held_escrow', 'released', 'refunded', 'failed'];
@@ -528,11 +530,6 @@ final class StorefrontApi
     // Admin
     // ------------------------------------------------------------------
 
-    private function isAdmin(?array $actor): bool
-    {
-        return $actor !== null && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
-    }
-
     private function admin(string $method, string $rest, array $query, array $input, ?array $actor): array
     {
         if (! $this->isAdmin($actor)) {
@@ -674,16 +671,5 @@ final class StorefrontApi
         }
 
         return $this->ok(['auction' => $this->store->findAuction($id)]);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }

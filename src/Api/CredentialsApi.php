@@ -22,6 +22,8 @@ use Trellis\Node\Content\ContentStore;
  */
 final class CredentialsApi
 {
+    use ApiResponses;
+
     public function __construct(private readonly ContentStore $store) {}
 
     /** @return array{status: int, body: mixed} */
@@ -44,11 +46,6 @@ final class CredentialsApi
         }
 
         return $this->error('Not found.', 404);
-    }
-
-    private function isAdmin(?array $actor): bool
-    {
-        return $actor !== null && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
     /** Stable subject identifier for the actor (email preferred). */
@@ -158,16 +155,5 @@ final class CredentialsApi
         $this->store->revokeCredential($id, (string) ($input['reason'] ?? 'revoked'));
 
         return $this->ok(['credential' => $this->store->findCredential($id)]);
-    }
-
-    /** @return array{status: int, body: mixed} */
-    private function ok(mixed $body, int $status = 200): array
-    {
-        return ['status' => $status, 'body' => $body];
-    }
-
-    private function error(string $message, int $status = 400): array
-    {
-        return ['status' => $status, 'body' => ['error' => $message]];
     }
 }
