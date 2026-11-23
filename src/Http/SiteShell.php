@@ -232,7 +232,7 @@ final class SiteShell
      * matching trellis-control's blade templates. Empty when Reverb
      * isn't configured — clients then fall back to REST polling.
      */
-    private static function reverbWsUrl(): string
+    public static function reverbWsUrl(): string
     {
         $env = static fn (string $key, ?string $default = null): ?string => $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key) ?: $default;
 

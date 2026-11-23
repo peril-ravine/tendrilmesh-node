@@ -939,6 +939,16 @@ final class Kernel
             );
         }
 
+        // Realtime endpoint: WS URL + site domain for non-browser clients
+        // (Flutter, scripts). Public — the app key is a Pusher-protocol
+        // capability, not a secret. Empty ws_url means "poll instead".
+        if ($method === 'GET' && $path === '/api/realtime') {
+            return Response::json([
+                'ws_url' => SiteShell::reverbWsUrl(),
+                'site_domain' => (string) ($this->config->defaultSite ?? ''),
+            ]);
+        }
+
         // Site configuration API consumed by the Dart WASM frontend.
         // objectForDomain preserves empty JSON objects ({}) — the assoc
         // decode used for shell rendering would emit them as [].
