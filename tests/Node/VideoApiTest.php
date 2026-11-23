@@ -200,3 +200,28 @@ test('signal inbox: members poll signals, own signals not echoed', function () {
         'video.test', [], null, $outsider);
     expect($poll4->status)->toBe(403);
 });
+
+test('ring and end broadcast call events for any authed user', function () {
+    $kernel = videoKernel();
+    $admin = videoAdmin($kernel, 'admin@video.test');
+    $member = videoUser($kernel, 'member@video.test', 'Member One');
+
+    [, $b] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin,
+        ['name' => 'Chat call', 'ref' => 'conv-7']);
+    $slug = $b['room']['slug'];
+
+    // Ring requires auth and an open room.
+    expect($kernel->handle('POST', "/api/video/rooms/$slug/ring", '{}',
+        'video.test')->status)->toBe(401);
+
+    [$s, $r] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/ring", $member,
+        ['conversation_id' => 7]);
+    expect($s)->toBe(200)->and($r['ringing'])->toBeTrue();
+
+    [$s2, $e] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/end", $member);
+    expect($s2)->toBe(200)->and($e['ended'])->toBeTrue();
+
+    // Unknown room → 404 on both.
+    expect(videoAuthed($kernel, 'POST', '/api/video/rooms/vnosuchroom/ring', $member)[0])->toBe(404)
+        ->and(videoAuthed($kernel, 'POST', '/api/video/rooms/vnosuchroom/end', $member)[0])->toBe(404);
+});

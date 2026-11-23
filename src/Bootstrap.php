@@ -224,7 +224,7 @@ final class Bootstrap
         $this->library = new LibraryApi($this->content, $this->config->storagePath);
         $this->qr = new QrApi($this->content);
         $this->pencraft = new PencraftApi($this->content);
-        $this->video = new VideoApi($this->content, $realtime);
+        $this->video = new VideoApi($this->content, $realtime, $this->config);
         $this->tenancy = new TenancyApi($this->content, $this->sites);
         $this->credentials = new CredentialsApi($this->content);
         $this->geo = new GeoApi($this->content);

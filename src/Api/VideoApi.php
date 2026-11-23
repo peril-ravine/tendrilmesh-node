@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 
@@ -45,6 +46,7 @@ final class VideoApi
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     /** @return array{status: int, body: mixed}|null */
@@ -70,6 +72,8 @@ final class VideoApi
             preg_match('#^/rooms/([a-z0-9]{6,32})$#', $rest, $m) === 1 && $method === 'GET' => $this->room($m[1]),
             preg_match('#^/rooms/([a-z0-9]{6,32})/join$#', $rest, $m) === 1 && $method === 'POST' => $this->join($m[1], $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/leave$#', $rest, $m) === 1 && $method === 'POST' => $this->leave($m[1], $actor),
+            preg_match('#^/rooms/([a-z0-9]{6,32})/ring$#', $rest, $m) === 1 && $method === 'POST' => $this->ring($m[1], $input, $actor),
+            preg_match('#^/rooms/([a-z0-9]{6,32})/end$#', $rest, $m) === 1 && $method === 'POST' => $this->endRing($m[1], $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/signal$#', $rest, $m) === 1 && $method === 'POST' => $this->signal($m[1], $input, $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/signals$#', $rest, $m) === 1 && $method === 'GET' => $this->signals($m[1], $query, $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteRoom($m[1], $actor),
@@ -354,6 +358,56 @@ final class VideoApi
         $this->broadcastPresence($slug, 'room-closed', $actor);
 
         return $this->ok(['closed' => true]);
+    }
+
+    /**
+     * Ring the room on the social-updates channel so every signed-in
+     * client (chat apps, office) can pop an incoming-call prompt —
+     * the room channel alone only reaches people already inside.
+     */
+    private function ring(string $slug, array $input, array $actor): array
+    {
+        $room = $this->store->find(self::ROOMS, $slug);
+        if ($room === null) {
+            return $this->err('Room not found.', 404);
+        }
+        if (($room->status ?? 'open') !== 'open') {
+            return $this->err('Room is closed.', 410);
+        }
+
+        $this->broadcastCall('call.incoming', $slug, $actor, [
+            'room_name' => (string) ($room->name ?? ''),
+            'conversation_id' => isset($input['conversation_id'])
+                ? (int) $input['conversation_id'] : null,
+            'ring_id' => (int) (microtime(true) * 1000),
+        ]);
+
+        return $this->ok(['ringing' => true]);
+    }
+
+    /** Dismiss outstanding rings — caller hung up before anyone joined. */
+    private function endRing(string $slug, array $actor): array
+    {
+        if ($this->store->find(self::ROOMS, $slug) === null) {
+            return $this->err('Room not found.', 404);
+        }
+        $this->broadcastCall('call.ended', $slug, $actor, []);
+
+        return $this->ok(['ended' => true]);
+    }
+
+    /** @param array<string, mixed> $extra */
+    private function broadcastCall(string $event, string $slug, array $actor, array $extra): void
+    {
+        $domain = (string) ($this->config?->defaultSite ?? 'social');
+        $this->realtime?->broadcast($event, ["social-updates.{$domain}"], [
+            'room' => $slug,
+            'user' => [
+                'user_id' => (int) ($actor['user_id'] ?? 0),
+                'name' => (string) ($actor['name'] ?? ''),
+            ],
+            'at' => gmdate('c'),
+        ] + $extra);
     }
 
     private function broadcastPresence(string $slug, string $event, array $actor): void
