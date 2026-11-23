@@ -152,3 +152,51 @@ test('room creation is idempotent by ref', function () {
         ->and($b['room']['ref'])->toBe('conv-42')
         ->and($c['room']['slug'])->not->toBe($a['room']['slug']);
 });
+
+test('signal inbox: members poll signals, own signals not echoed', function () {
+    $kernel = videoKernel();
+    $admin = videoAdmin($kernel, 'admin4@video.test');
+    $member = videoUser($kernel, 'm4@video.test', 'Member Four');
+
+    [, $b] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin);
+    $slug = $b['room']['slug'];
+    videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $admin);
+    videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $member);
+
+    // Admin signals member; member signals admin.
+    videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $admin,
+        ['type' => 'offer', 'to' => 'u'.$memberId = 0, 'data' => ['sdp' => 'x']]);
+    [, $sig] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $admin,
+        ['type' => 'ice', 'to' => 'u2', 'data' => ['candidate' => 'c']]);
+
+    // Member polls — sees admin's signals, not their own (none sent).
+    $poll = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
+        'video.test', ['after' => 0], null, $member);
+    expect($poll->status)->toBe(200);
+    $body = json_decode($poll->body, true);
+    expect($body['signals'])->toHaveCount(2)
+        ->and($body['latest'])->toBe(2)
+        ->and($body['signals'][0]['from']['name'])->toBe('Admin')
+        ->and($body['signals'][0]['seq'])->toBe(1);
+
+    // after=1 → only second signal
+    $poll2 = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
+        'video.test', ['after' => 1], null, $member);
+    $body2 = json_decode($poll2->body, true);
+    expect($body2['signals'])->toHaveCount(1)
+        ->and($body2['signals'][0]['seq'])->toBe(2);
+
+    // Member sends a signal; polling as member must not echo it back.
+    videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $member,
+        ['type' => 'answer', 'to' => 'u1', 'data' => ['sdp' => 'a']]);
+    $poll3 = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
+        'video.test', ['after' => 2], null, $member);
+    $body3 = json_decode($poll3->body, true);
+    expect($body3['signals'])->toHaveCount(0);
+
+    // Non-member cannot read the inbox.
+    $outsider = videoUser($kernel, 'o5@video.test', 'Out');
+    $poll4 = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
+        'video.test', [], null, $outsider);
+    expect($poll4->status)->toBe(403);
+});

@@ -27,6 +27,9 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  *   POST   /video/rooms/{slug}/leave        leave
  *   DELETE /video/rooms/{slug}              close room (admin or creator)
  *   POST   /video/rooms/{slug}/signal       relay {type,to?,data} to channel
+ *                                          and append to the room's signal
+ *                                          inbox (transport-agnostic fallback)
+ *   GET    /video/rooms/{slug}/signals?after=N  poll inbox for seq > N
  *
  * Every join/leave/signal broadcasts on the room channel so clients
  * can keep roster and peer state live without polling.
@@ -66,6 +69,7 @@ final class VideoApi
             preg_match('#^/rooms/([a-z0-9]{6,32})/join$#', $rest, $m) === 1 && $method === 'POST' => $this->join($m[1], $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/leave$#', $rest, $m) === 1 && $method === 'POST' => $this->leave($m[1], $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/signal$#', $rest, $m) === 1 && $method === 'POST' => $this->signal($m[1], $input, $actor),
+            preg_match('#^/rooms/([a-z0-9]{6,32})/signals$#', $rest, $m) === 1 && $method === 'GET' => $this->signals($m[1], $query, $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteRoom($m[1], $actor),
             default => null,
         };
@@ -272,6 +276,27 @@ final class VideoApi
             'data' => $input['data'] ?? null,
         ];
 
+        // Inbox entry — the polling fallback for clients without a
+        // WebSocket (Flutter, degraded networks). Capped so rooms
+        // don't grow unboundedly.
+        $log = $this->signalLog($room);
+        $seq = (int) ($room->signal_seq ?? 0) + 1;
+        $log[] = [
+            'seq' => $seq,
+            'from' => ['user_id' => $userId, 'name' => (string) ($actor['name'] ?? '')],
+            'to' => $to,
+            'type' => $type,
+            'data' => $input['data'] ?? null,
+            'at' => gmdate('c'),
+        ];
+        if (count($log) > 300) {
+            $log = array_slice($log, -300);
+        }
+        $roomData = json_decode(json_encode($room), true);
+        $roomData['signals'] = $log;
+        $roomData['signal_seq'] = $seq;
+        $this->store->upsert(self::ROOMS, $roomData, $slug);
+
         $this->realtime?->broadcast('video-signal', [$this->channel($slug)], [
             'from' => ['user_id' => $userId, 'name' => (string) ($actor['name'] ?? '')],
             'to' => $to,
@@ -280,7 +305,48 @@ final class VideoApi
             'at' => gmdate('c'),
         ]);
 
-        return $this->ok(['relayed' => $this->realtime !== null] + $data);
+        return $this->ok(['relayed' => $this->realtime !== null, 'seq' => $seq] + $data);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function signalLog(object $room): array
+    {
+        $decoded = json_decode(json_encode($room->signals ?? []), true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Poll the room's signal inbox. Members only; returns entries with
+     * seq greater than `after` (default 0 = full recent window).
+     */
+    private function signals(string $slug, array $query, array $actor): array
+    {
+        $room = $this->store->find(self::ROOMS, $slug);
+        if ($room === null) {
+            return $this->err('Room not found.', 404);
+        }
+
+        $members = $this->membersOf($room);
+        $userId = (int) ($actor['user_id'] ?? 0);
+        if ($this->memberIndex($members, $userId) === null) {
+            return $this->err('Join the room before reading signals.', 403);
+        }
+
+        $after = max(0, (int) ($query['after'] ?? 0));
+        $log = $this->signalLog($room);
+        $fresh = array_values(array_filter($log, fn ($s) => (int) ($s['seq'] ?? 0) > $after));
+
+        // Don't echo a member's own signals back to them.
+        $fresh = array_values(array_filter(
+            $fresh,
+            fn ($s) => (int) ($s['from']['user_id'] ?? 0) !== $userId
+        ));
+
+        return $this->ok([
+            'signals' => $fresh,
+            'latest' => (int) ($room->signal_seq ?? 0),
+        ]);
     }
 
     private function deleteRoom(string $slug, array $actor): array
