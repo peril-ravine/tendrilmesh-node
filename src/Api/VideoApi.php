@@ -18,7 +18,10 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  *
  * Routes (all under /api/video, all auth-required):
  *   GET    /video/rooms                     list rooms + member counts
- *   POST   /video/rooms                     {name?} → create room
+ *   POST   /video/rooms                     {name?, ref?} → create room
+ *                                          (ref makes creation idempotent:
+ *                                          an open room with the same ref
+ *                                          is returned instead)
  *   GET    /video/rooms/{slug}              room + members + channel
  *   POST   /video/rooms/{slug}/join         join (idempotent, max 8)
  *   POST   /video/rooms/{slug}/leave        leave
@@ -129,6 +132,18 @@ final class VideoApi
     private function createRoom(array $input, array $actor): array
     {
         $name = trim((string) ($input['name'] ?? ''));
+        $ref = preg_replace('/[^a-zA-Z0-9_-]/', '', (string) ($input['ref'] ?? ''));
+        $ref = $ref !== '' ? substr($ref, 0, 64) : null;
+
+        // Idempotent by ref: reuse an open room with the same ref.
+        if ($ref !== null) {
+            foreach ($this->store->all(self::ROOMS) as $existing) {
+                if (($existing->ref ?? null) === $ref && ($existing->status ?? 'open') === 'open') {
+                    return $this->ok(['room' => $this->roomPayload($existing)]);
+                }
+            }
+        }
+
         $slug = 'v'.bin2hex(random_bytes(5));
 
         $item = [
@@ -136,6 +151,7 @@ final class VideoApi
             'name' => $name !== '' ? $name : 'Call',
             'status' => 'open',
             'members' => [],
+            'ref' => $ref,
             'created_by' => (string) ($actor['name'] ?? ''),
             'created_by_id' => (int) ($actor['user_id'] ?? 0),
             'created_at' => gmdate('c'),
@@ -167,6 +183,7 @@ final class VideoApi
             'status' => $room->status ?? 'open',
             'channel' => $this->channel($slug),
             'members' => $this->membersOf($room),
+            'ref' => $room->ref ?? null,
             'created_by' => $room->created_by ?? '',
             'created_at' => $room->created_at ?? '',
         ];

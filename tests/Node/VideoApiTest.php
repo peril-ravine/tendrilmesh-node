@@ -135,3 +135,20 @@ test('room list shows member counts', function () {
     expect($room['member_count'])->toBe(1)
         ->and($room['name'])->toBe('Standup');
 });
+
+test('room creation is idempotent by ref', function () {
+    $kernel = videoKernel();
+    $admin = videoAdmin($kernel, 'admin3@video.test');
+
+    [, $a] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin,
+        ['name' => 'Board chat', 'ref' => 'conv-42']);
+    [, $b] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin,
+        ['name' => 'Different name', 'ref' => 'conv-42']);
+    [, $c] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin,
+        ['name' => 'Other', 'ref' => 'conv-43']);
+
+    expect($b['room']['slug'])->toBe($a['room']['slug'])
+        ->and($b['room']['name'])->toBe('Board chat')
+        ->and($b['room']['ref'])->toBe('conv-42')
+        ->and($c['room']['slug'])->not->toBe($a['room']['slug']);
+});
