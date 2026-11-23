@@ -1217,6 +1217,138 @@ test('roads stamp requester trust and strangers pave slowest', function () {
     expect($res2['road']['trust'] ?? null)->toBe(0);
 });
 
+test('roads never ford water — bridges span at most four cells', function () {
+    [$kernel, $store] = villageKernel();
+    villageCall($kernel, 'GET', '/api/village/info', null, null);
+    $world = new WorldMap($store);
+    $world->ensureCoverage(0, 0, 10);
+
+    // Village cells are always land — same exemption the API applies,
+    // including the home village's implicit 0,0 cell.
+    $villageCells = ['0,0' => true];
+    foreach (['village_geo_assignments', 'village_geo_reports'] as $k) {
+        $raw = $store->kvGet($k);
+        $map = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        foreach ((array) $map as $rec) {
+            if (is_array($rec) && isset($rec['x'], $rec['y'])) {
+                $villageCells[((int) $rec['x']).','.(int) $rec['y']] = true;
+            }
+        }
+    }
+
+    // Independent restatement of the spec: the longest run of
+    // consecutive river/marsh atlas cells along the route, with the
+    // endpoint (bank) cells excluded.
+    $span = function (int $ax, int $ay, int $bx, int $by) use ($world, $villageCells): int {
+        $cells = max(1, max(abs($bx - $ax), abs($by - $ay)));
+        $steps = max(2, $cells * 4);
+        $max = 0;
+        $run = 0;
+        $px = null;
+        $py = null;
+        for ($i = 1; $i < $steps; $i++) {
+            $t = $i / $steps;
+            $x = (int) round($ax + ($bx - $ax) * $t);
+            $y = (int) round($ay + ($by - $ay) * $t);
+            if ($x === $px && $y === $py) {
+                continue;
+            }
+            $px = $x;
+            $py = $y;
+            $wetCell = ! isset($villageCells[$x.','.$y])
+                && in_array($world->terrainAt($x, $y), ['river', 'marsh'], true);
+            if ($wetCell) {
+                $run++;
+                $max = max($max, $run);
+            } else {
+                $run = 0;
+            }
+        }
+
+        return $max;
+    };
+
+    $wet = [];
+    for ($x = -8; $x <= 8; $x++) {
+        for ($y = -8; $y <= 8; $y++) {
+            if (isset($villageCells[$x.','.$y])) {
+                continue;
+            }
+            if (in_array($world->terrainAt($x, $y), ['river', 'marsh'], true)) {
+                $wet[] = [$x, $y];
+            }
+        }
+    }
+    expect($wet)->not->toBeEmpty();
+
+    // An endpoint sitting on a river cell can't anchor a road.
+    $bad = villageCall($kernel, 'POST', '/api/village/roads', json_encode([
+        'a' => ['x' => $wet[0][0], 'y' => $wet[0][1]],
+        'b' => ['x' => 0, 'y' => 0],
+    ]), null);
+    expect($bad->status)->toBe(422);
+
+    // Hunt real terrain for a narrow (bridgeable) and a wide crossing.
+    $narrow = null;
+    $wide = null;
+    foreach ($wet as [$rx, $ry]) {
+        foreach ([2, 3, 4, 5, 6] as $d) {
+            foreach ([[1, 0], [-1, 0], [0, 1], [0, -1],
+                [1, 1], [-1, -1], [1, -1], [-1, 1]] as [$dx, $dy]) {
+                $a = [$rx - $dx * $d, $ry - $dy * $d];
+                $b = [$rx + $dx * $d, $ry + $dy * $d];
+                foreach ([$a, $b] as $p) {
+                    if ($p[0] < -8 || $p[0] > 8 || $p[1] < -8 || $p[1] > 8
+                        || in_array($world->terrainAt($p[0], $p[1]),
+                            ['river', 'marsh'], true)) {
+                        continue 2;
+                    }
+                }
+                $s = $span($a[0], $a[1], $b[0], $b[1]);
+                if ($s >= 1 && $s <= 4 && $narrow === null) {
+                    $narrow = [$a, $b, $s];
+                }
+                if ($s > 4 && $wide === null) {
+                    $wide = [$a, $b, $s];
+                }
+            }
+        }
+        if ($narrow !== null && $wide !== null) {
+            break;
+        }
+    }
+
+    expect($narrow)->not->toBeNull('no bridgeable crossing found on the map');
+    expect($wide)->not->toBeNull('no unbridgeable crossing found on the map');
+
+    // Narrow water → 201, flagged as a bridge within the four-cell cap.
+    [$a, $b] = $narrow;
+    $res = villageCall($kernel, 'POST', '/api/village/roads', json_encode([
+        'a' => ['x' => $a[0], 'y' => $a[1]],
+        'b' => ['x' => $b[0], 'y' => $b[1]],
+    ]), null);
+    expect($res->status)->toBe(201);
+    $road = villageBody($res)['road'];
+    expect($road['bridge'])->toBeTrue()
+        ->and($road['water_cells'])->toBe($narrow[2])
+        ->and($road['water_cells'])->toBeLessThanOrEqual(4);
+
+    // Wide water → refused outright; no road is recorded.
+    [$a, $b] = $wide;
+    $res2 = villageCall($kernel, 'POST', '/api/village/roads', json_encode([
+        'a' => ['x' => $a[0], 'y' => $a[1]],
+        'b' => ['x' => $b[0], 'y' => $b[1]],
+    ]), null);
+    expect($res2->status)->toBe(422);
+    $roads = villageBody(villageCall($kernel, 'GET', '/api/village/roads', null, null));
+    expect(collect($roads['roads'])->contains(
+        fn ($r) => ($r['a']['x'] ?? null) === $a[0]
+            && ($r['a']['y'] ?? null) === $a[1]
+            && ($r['b']['x'] ?? null) === $b[0]
+            && ($r['b']['y'] ?? null) === $b[1]
+    ))->toBeFalse();
+});
+
 test('geomap reset is admin-only, confirmed, and clears exploration state', function () {
     [$kernel, $store] = villageKernel();
     villageCall($kernel, 'GET', '/api/village/info', null, null);

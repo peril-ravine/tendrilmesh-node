@@ -8324,6 +8324,7 @@ final class VillageApi
         // village's worker crew shaves time off the pace — a full
         // founding crew (3) paves ~28% faster than one hand.
         $world = $this->worldMap();
+        $villageCells = $this->villageGeoCells();
         foreach ($roads as &$r) {
             $ax = (int) ($r['a']['x'] ?? 0);
             $ay = (int) ($r['a']['y'] ?? 0);
@@ -8333,7 +8334,7 @@ final class VillageApi
                 ? (int) $r['cells']
                 : $this->roadCellCount($ax, $ay, $bx, $by);
             $bridge = (bool) ($r['bridge'] ?? false)
-                || $this->roadCrossesWater($world, $ax, $ay, $bx, $by);
+                || $this->roadCrossesWater($world, $ax, $ay, $bx, $by, $villageCells);
             $r['cells'] = $cells;
             $r['bridge'] = $bridge;
             $seconds = $cells * 3600.0 * ($bridge ? 4.0 : 1.0);
@@ -8353,6 +8354,14 @@ final class VillageApi
     /** Atlas cells a road spans — Chebyshev steps between endpoints. */
     /** Lazily-built world map for terrain lookups. */
     private ?WorldMap $worldMap = null;
+
+    /**
+     * Widest water crossing a road bridge can span, in atlas cells.
+     * Roads never ford water: a crossing becomes a bridge (4× build
+     * time, see [readRoads]) and only when the contiguous water run
+     * is at most this many cells, bank to bank.
+     */
+    private const MAX_BRIDGE_CELLS = 4;
 
     /**
      * Shared world map for the request — the cell grid is large, so
@@ -8487,11 +8496,56 @@ final class VillageApi
     }
 
     /**
+     * Atlas cells that hold a village — always land for water rules,
+     * mirroring the atlasWaterAt exemption (a settlement can sit on a
+     * river cell; the village is the bridge).
+     *
+     * @return array<string, true> 'x,y' => true
+     */
+    private function villageGeoCells(): array
+    {
+        $out = [];
+        foreach ($this->readGeoAssignments() as $a) {
+            $x = (int) ($a['x'] ?? -9999);
+            $y = (int) ($a['y'] ?? -9999);
+            if ($x !== -9999 && $y !== -9999) {
+                $out[$x.','.$y] = true;
+            }
+        }
+        foreach ($this->readGeoReportsRaw() as $rep) {
+            $x = (int) ($rep['x'] ?? -9999);
+            $y = (int) ($rep['y'] ?? -9999);
+            if ($x !== -9999 && $y !== -9999) {
+                $out[$x.','.$y] = true;
+            }
+        }
+        $cfg = $this->villageConfig($this->defaultSlug());
+        if (isset($cfg['geo_x'], $cfg['geo_y'])) {
+            $out[((int) $cfg['geo_x']).','.(int) $cfg['geo_y']] = true;
+        }
+
+        return $out;
+    }
+
+    /** Whether atlas cell [$x,$y] is water for road purposes. */
+    private function roadCellIsWater(WorldMap $world, int $x, int $y, array $villageCells): bool
+    {
+        if (isset($villageCells[$x.','.$y])) {
+            return false;
+        }
+
+        return in_array($world->terrainAt($x, $y), ['river', 'marsh'], true);
+    }
+
+    /**
      * Whether the straight-line route between two atlas cells crosses
      * water terrain (rivers, marsh pools). Sampled along the line so
-     * a road that clips a river bend still needs a bridge.
+     * a road that clips a river bend still needs a bridge. Cells
+     * holding a village count as land.
+     *
+     * @param  array<string, true>  $villageCells
      */
-    private function roadCrossesWater(WorldMap $world, int $ax, int $ay, int $bx, int $by): bool
+    private function roadCrossesWater(WorldMap $world, int $ax, int $ay, int $bx, int $by, array $villageCells = []): bool
     {
         $world->ensureCoverage($ax, $ay, 1);
         $world->ensureCoverage($bx, $by, 1);
@@ -8501,13 +8555,50 @@ final class VillageApi
             $t = $i / $steps;
             $x = (int) round($ax + ($bx - $ax) * $t);
             $y = (int) round($ay + ($by - $ay) * $t);
-            $terrain = $world->terrainAt($x, $y);
-            if ($terrain === 'river' || $terrain === 'marsh') {
+            if ($this->roadCellIsWater($world, $x, $y, $villageCells)) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Longest run of consecutive water atlas cells along the route —
+     * the bridge span a road would need. Endpoint cells are excluded
+     * (they are the banks); interior river/marsh cells count, except
+     * cells holding a village (always land).
+     *
+     * @param  array<string, true>  $villageCells
+     */
+    private function roadWaterSpan(WorldMap $world, int $ax, int $ay, int $bx, int $by, array $villageCells = []): int
+    {
+        $world->ensureCoverage($ax, $ay, 1);
+        $world->ensureCoverage($bx, $by, 1);
+        $cells = $this->roadCellCount($ax, $ay, $bx, $by);
+        $steps = max(2, $cells * 4);
+        $maxRun = 0;
+        $run = 0;
+        $prevX = null;
+        $prevY = null;
+        for ($i = 1; $i < $steps; $i++) {
+            $t = $i / $steps;
+            $x = (int) round($ax + ($bx - $ax) * $t);
+            $y = (int) round($ay + ($by - $ay) * $t);
+            if ($x === $prevX && $y === $prevY) {
+                continue;
+            }
+            $prevX = $x;
+            $prevY = $y;
+            if ($this->roadCellIsWater($world, $x, $y, $villageCells)) {
+                $run++;
+                $maxRun = max($maxRun, $run);
+            } else {
+                $run = 0;
+            }
+        }
+
+        return $maxRun;
     }
 
     /** @return array{status: int, body: mixed} */
@@ -8555,13 +8646,36 @@ final class VillageApi
             }
         }
         $world = $this->worldMap();
+        $villageCells = $this->villageGeoCells();
+        // The requester's own cell is land to it even before geo
+        // registration lands — same exemption atlasWaterAt applies.
+        // Remote villages are covered by their geo reports instead.
+        if ($village !== '' && $this->store->villageBySlug($village) !== null) {
+            $own = $this->villageConfig($village);
+            $villageCells[((int) ($own['geo_x'] ?? 0)).','.((int) ($own['geo_y'] ?? 0))] = true;
+        }
+        // Roads never ford water — crossings become bridges, and only
+        // spans of up to MAX_BRIDGE_CELLS atlas cells can be bridged,
+        // bank to bank. Wider water has no road at all; endpoints on
+        // water can't anchor one either unless a village holds the
+        // cell (village cells are always land).
+        foreach ([[$ax, $ay], [$bx, $by]] as [$ex, $ey]) {
+            if ($this->roadCellIsWater($world, $ex, $ey, $villageCells)) {
+                return $this->error('Roads must start and end on land', 422);
+            }
+        }
+        $waterSpan = $this->roadWaterSpan($world, $ax, $ay, $bx, $by, $villageCells);
+        if ($waterSpan > self::MAX_BRIDGE_CELLS) {
+            return $this->error('Water too wide to bridge — no road across it', 422);
+        }
         $road = [
             'a' => ['x' => $ax, 'y' => $ay],
             'b' => ['x' => $bx, 'y' => $by],
             'village' => mb_substr($village, 0, 80),
             'trust' => $trustScore,
             'cells' => $this->roadCellCount($ax, $ay, $bx, $by),
-            'bridge' => $this->roadCrossesWater($world, $ax, $ay, $bx, $by),
+            'bridge' => $waterSpan > 0,
+            'water_cells' => $waterSpan,
             'ts' => time(),
         ];
         $roads[] = $road;
