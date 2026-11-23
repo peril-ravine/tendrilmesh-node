@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 
@@ -30,6 +31,7 @@ final class ClaimsApi
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     /** @return array{status: int, body: mixed} */
@@ -124,7 +126,7 @@ final class ClaimsApi
     /** @param  array<string, mixed>|null  $claim */
     private function broadcast(string $event, string $resourceType, ?array $claim): void
     {
-        $this->realtime?->broadcast($event, ["claims.{$resourceType}"], [
+        $this->realtime?->broadcast($event, ['claims.'.$resourceType.'.'.$this->channelDomain()], [
             'claim' => $claim,
             'at' => gmdate('c'),
         ]);
@@ -140,5 +142,12 @@ final class ClaimsApi
     private function error(string $message, int $status = 400, ?array $extra = null): array
     {
         return ['status' => $status, 'body' => ['error' => $message] + ($extra ?? [])];
+    }
+
+    /** Channel domain suffix — matches the node's site domain so
+     *  fan-out Reverb endpoints can't cross-deliver between nodes. */
+    private function channelDomain(): string
+    {
+        return (string) ($this->config?->defaultSite ?? 'local');
     }
 }

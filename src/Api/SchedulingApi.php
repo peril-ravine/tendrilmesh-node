@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 
@@ -39,6 +40,7 @@ final class SchedulingApi
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     /** @return array{status: int, body: mixed} */
@@ -182,7 +184,7 @@ final class SchedulingApi
         }
 
         $booking = $this->store->findScheduleBooking($id['id']);
-        $this->realtime?->broadcast('schedule.booking.created', ["schedule.{$asset['key']}"], [
+        $this->realtime?->broadcast('schedule.booking.created', ['schedule.'.$asset['key'].'.'.$this->channelDomain()], [
             'booking' => $booking, 'at' => gmdate('c'),
         ]);
 
@@ -373,7 +375,7 @@ final class SchedulingApi
 
         $bookings = $this->store->bookingGroupBookings($result['group_id']);
         foreach ($assets as $asset) {
-            $this->realtime?->broadcast('schedule.booking.created', ["schedule.{$asset['key']}"], [
+            $this->realtime?->broadcast('schedule.booking.created', ['schedule.'.$asset['key'].'.'.$this->channelDomain()], [
                 'booking' => null, 'group_id' => $result['group_id'], 'at' => gmdate('c'),
             ]);
         }
@@ -446,7 +448,7 @@ final class SchedulingApi
         $fresh = $this->store->findScheduleBooking($id);
         $asset = $this->store->findScheduleAsset((int) $booking['asset_id']);
         if ($asset !== null) {
-            $this->realtime?->broadcast('schedule.booking.updated', ["schedule.{$asset['key']}"], [
+            $this->realtime?->broadcast('schedule.booking.updated', ['schedule.'.$asset['key'].'.'.$this->channelDomain()], [
                 'booking' => $fresh, 'at' => gmdate('c'),
             ]);
         }
@@ -579,5 +581,12 @@ final class SchedulingApi
     private function error(string $message, int $status = 400, ?array $extra = null): array
     {
         return ['status' => $status, 'body' => ['error' => $message] + ($extra ?? [])];
+    }
+
+    /** Channel domain suffix — matches the node's site domain so
+     *  fan-out Reverb endpoints can't cross-deliver between nodes. */
+    private function channelDomain(): string
+    {
+        return (string) ($this->config?->defaultSite ?? 'local');
     }
 }

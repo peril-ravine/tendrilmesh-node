@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 
@@ -38,6 +39,7 @@ final class GovernanceApi
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     /** @return array{status: int, body: mixed} */
@@ -358,17 +360,24 @@ final class GovernanceApi
 
     private function broadcastScorecard(int $id, string $event, array $data): void
     {
-        $this->realtime?->broadcast($event, ["governance.scorecard.{$id}"], $data);
+        $this->realtime?->broadcast($event, ['governance.scorecard.'.$id.'.'.$this->channelDomain()], $data);
     }
 
     private function broadcast(int $ballotId, string $event, mixed $data): void
     {
-        $this->realtime?->broadcast($event, ["governance.{$ballotId}"], is_array($data) ? $data : []);
+        $this->realtime?->broadcast($event, ['governance.'.$ballotId.'.'.$this->channelDomain()], is_array($data) ? $data : []);
     }
 
     /** @return array{status: int, body: mixed} */
     private function ok(mixed $body): array
     {
         return ['status' => 200, 'body' => $body];
+    }
+
+    /** Channel domain suffix — matches the node's site domain so
+     *  fan-out Reverb endpoints can't cross-deliver between nodes. */
+    private function channelDomain(): string
+    {
+        return (string) ($this->config?->defaultSite ?? 'local');
     }
 }

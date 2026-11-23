@@ -80,7 +80,7 @@ test('room lifecycle: create, join, signal, leave, close', function () {
     // Room detail shows channel + roster
     [$gs, $gb] = videoAuthed($kernel, 'GET', "/api/video/rooms/$slug", $member);
     expect($gs)->toBe(200)
-        ->and($gb['room']['channel'])->toBe('video.room.'.$slug);
+        ->and($gb['room']['channel'])->toBe('video.room.'.$slug.'.local');
 
     // Signal allowed for members
     [$ss, $sb] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $member,

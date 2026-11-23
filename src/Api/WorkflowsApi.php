@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 
@@ -54,6 +55,7 @@ final class WorkflowsApi
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?WebhooksApi $webhooks = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     /** @return array{status: int, body: mixed} */
@@ -229,7 +231,7 @@ final class WorkflowsApi
             $actor['user_id'] ?? null,
         );
         $this->store->addWorkflowTransition($id, null, (string) $first, $actor['user_id'] ?? null, 'created');
-        $this->realtime?->broadcast('workflow.instance.created', ["workflows.{$key}"], [
+        $this->realtime?->broadcast('workflow.instance.created', ['workflows.'.$key.'.'.$this->channelDomain()], [
             'instance_id' => $id, 'workflow' => $key, 'stage' => $first,
             'subject_type' => (string) ($input['subject_type'] ?? 'generic'),
             'subject_id' => $input['subject_id'] ?? null, 'at' => gmdate('c'),
@@ -316,7 +318,7 @@ final class WorkflowsApi
             true
         );
         $this->store->addWorkflowTransition($id, $from, $to, $actor['user_id'] ?? null, $note);
-        $this->realtime?->broadcast('workflow.transition', ["workflows.{$workflow['key']}"], [
+        $this->realtime?->broadcast('workflow.transition', ['workflows.'.$workflow['key'].'.'.$this->channelDomain()], [
             'instance_id' => $id, 'workflow' => $workflow['key'],
             'from' => $from, 'to' => $to, 'status' => $status,
             'actor' => $actor['user_id'] ?? null, 'note' => $note, 'at' => gmdate('c'),
@@ -386,7 +388,7 @@ final class WorkflowsApi
                 $this->store->addWorkflowTransition(
                     (int) $inst['id'], (string) $inst['current_stage'], $to, null, $note
                 );
-                $this->realtime?->broadcast('workflow.transition', ["workflows.{$workflow['key']}"], [
+                $this->realtime?->broadcast('workflow.transition', ['workflows.'.$workflow['key'].'.'.$this->channelDomain()], [
                     'instance_id' => (int) $inst['id'], 'workflow' => $workflow['key'],
                     'from' => $inst['current_stage'], 'to' => $to,
                     'status' => $terminal ? 'completed' : 'active',
@@ -489,5 +491,12 @@ final class WorkflowsApi
     private function ok(mixed $body): array
     {
         return ['status' => 200, 'body' => $body];
+    }
+
+    /** Channel domain suffix — matches the node's site domain so
+     *  fan-out Reverb endpoints can't cross-deliver between nodes. */
+    private function channelDomain(): string
+    {
+        return (string) ($this->config?->defaultSite ?? 'local');
     }
 }

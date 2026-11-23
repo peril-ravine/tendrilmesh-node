@@ -74,6 +74,9 @@ final class SiteShell
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
         $wsUrl = self::e(self::reverbWsUrl());
+        // Ordered failover candidates (primary first) as a JSON array —
+        // clients try each until one connects.
+        $wsUrls = self::e((string) json_encode(self::reverbWsUrls()));
         // Site-specific theming is frontend-only — dashboards keep the
         // shared generic look regardless of the site's public face.
         $isFrontend = $app === 'frontend';
@@ -140,6 +143,7 @@ final class SiteShell
             <meta name="robots" content="{$robots}">
             <meta name="api-url" content="{$apiUrl}">
             <meta name="ws-url" content="{$wsUrl}">
+            <meta name="ws-urls" content="{$wsUrls}">
             <meta name="domain" content="{$host}">
             <meta name="site-domain" content="{$siteDomain}">
             {$fontLinks}
@@ -246,6 +250,76 @@ final class SiteShell
         $port = (string) $env('REVERB_PORT', '8080');
 
         return "{$scheme}://{$host}:{$port}/app/{$key}?protocol=7&client=js&version=8.4.0-rc2&flash=false";
+    }
+
+    /**
+     * Ordered Pusher-protocol WebSocket URLs — primary first, then any
+     * REVERB_FANOUT_HOSTS / REVERB_ENDPOINTS backups. The node publishes
+     * every broadcast to all of them, so a client that fails over keeps
+     * receiving live events. Empty when Reverb isn't configured.
+     *
+     * @return array<int, string>
+     */
+    public static function reverbWsUrls(): array
+    {
+        $env = static fn (string $key, ?string $default = null): ?string => $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key) ?: $default;
+
+        $key = (string) $env('REVERB_APP_KEY', '');
+        if ($key === '') {
+            return [];
+        }
+
+        $build = static function (string $scheme, string $host, int $port) use ($key): string {
+            $ws = strtolower($scheme) === 'https' ? 'wss' : 'ws';
+
+            return "{$ws}://{$host}:{$port}/app/{$key}?protocol=7&client=js&version=8.4.0-rc2&flash=false";
+        };
+
+        $urls = [];
+        $primary = $build(
+            strtolower((string) $env('REVERB_SCHEME', 'http')) === 'https' ? 'https' : 'http',
+            (string) $env('REVERB_HOST', 'localhost'),
+            (int) $env('REVERB_PORT', '8080'),
+        );
+        $urls[] = $primary;
+
+        // Explicit endpoints (per-endpoint keys possible).
+        $raw = (string) $env('REVERB_ENDPOINTS', '');
+        if ($raw !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                foreach ($decoded as $ep) {
+                    if (! is_array($ep)) {
+                        continue;
+                    }
+                    $epKey = (string) ($ep['key'] ?? $key);
+                    $host = (string) ($ep['host'] ?? '');
+                    if ($epKey === '' || $host === '') {
+                        continue;
+                    }
+                    $url = $build(
+                        strtolower((string) ($ep['scheme'] ?? 'http')) === 'https' ? 'https' : 'http',
+                        $host,
+                        (int) ($ep['port'] ?? 8080),
+                    );
+                    // The URL embeds the app key — endpoints with their
+                    // own key need their own URL shape; substitute it.
+                    $urls[] = str_replace("/app/{$key}?", "/app/{$epKey}?", $url);
+                }
+            }
+        }
+
+        foreach (array_filter(array_map('trim', explode(',', (string) $env('REVERB_FANOUT_HOSTS', '')))) as $target) {
+            $parts = parse_url($target);
+            $host = (string) ($parts['host'] ?? '');
+            if ($host === '') {
+                continue;
+            }
+            $scheme = ($parts['scheme'] ?? 'http') === 'https' ? 'https' : 'http';
+            $urls[] = $build($scheme, $host, (int) ($parts['port'] ?? ($scheme === 'https' ? 443 : 8080)));
+        }
+
+        return array_values(array_unique($urls));
     }
 
     private static function e(string $value): string

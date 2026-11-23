@@ -83,7 +83,11 @@ final class VideoApi
 
     private function channel(string $slug): string
     {
-        return 'video.room.'.$slug;
+        // Domain-suffixed like every other channel — with fan-out
+        // Reverb endpoints, bare slugs could collide across nodes.
+        $domain = (string) ($this->config?->defaultSite ?? 'local');
+
+        return "video.room.{$slug}.{$domain}";
     }
 
     /** @return array<int, array<string, mixed>> */

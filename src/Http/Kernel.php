@@ -170,7 +170,7 @@ final class Kernel
             // Surface request errors on the server-logs channel for the
             // log viewer widget (INFO traffic stays in the DB only).
             if ($response->status >= 400) {
-                $this->realtime?->broadcast('log-emitted', ['server-logs'], [
+                $this->realtime?->broadcast('log-emitted', ["server-logs.{$this->channelDomain($host)}"], [
                     'timestamp' => date('c'),
                     'level' => $response->status >= 500 ? 'ERROR' : 'WARNING',
                     'method' => $method,
@@ -945,6 +945,7 @@ final class Kernel
         if ($method === 'GET' && $path === '/api/realtime') {
             return Response::json([
                 'ws_url' => SiteShell::reverbWsUrl(),
+                'ws_urls' => SiteShell::reverbWsUrls(),
                 'site_domain' => (string) ($this->config->defaultSite ?? ''),
             ]);
         }

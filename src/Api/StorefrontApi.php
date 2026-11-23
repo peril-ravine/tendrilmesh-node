@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Trellis\Node\Api;
 
+use Trellis\Node\Config\NodeConfig;
 use Trellis\Node\Content\ContentStore;
 use Trellis\Node\Realtime\ReverbBroadcaster;
 
@@ -57,6 +58,7 @@ final class StorefrontApi
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?WebhooksApi $webhooks = null,
+        private readonly ?NodeConfig $config = null,
     ) {}
 
     /** @return array{status: int, body: mixed} */
@@ -271,7 +273,7 @@ final class StorefrontApi
             return $this->error('No valid items in cart.', 422);
         }
         $this->store->setCartStatus((int) $cart['id'], 'checked_out');
-        $this->realtime?->broadcast('store.order.created', ['store.orders'], [
+        $this->realtime?->broadcast('store.order.created', ['store.orders.'.$this->channelDomain()], [
             'order_id' => $orderId, 'at' => gmdate('c'),
         ]);
 
@@ -477,7 +479,7 @@ final class StorefrontApi
             return $this->error($result['error'], $result['status']);
         }
         $gb = $result['group_buy'];
-        $this->realtime?->broadcast('store.groupbuy.updated', ['store.groupbuys'], [
+        $this->realtime?->broadcast('store.groupbuy.updated', ['store.groupbuys.'.$this->channelDomain()], [
             'group_buy_id' => $id, 'status' => $gb['status'], 'committed_qty' => $gb['committed_qty'],
         ]);
 
@@ -518,7 +520,7 @@ final class StorefrontApi
         if (! ($result['ok'] ?? false)) {
             return $this->error((string) ($result['error'] ?? 'Bid rejected.'), 409);
         }
-        $this->realtime?->broadcast('store.auction.bid', ["store.auctions.{$auctionId}"], [
+        $this->realtime?->broadcast('store.auction.bid', ['store.auctions.'.$auctionId.'.'.$this->channelDomain()], [
             'auction_id' => $auctionId, 'bid_id' => $result['bid_id'],
             'amount_cents' => $amount, 'ends_at' => $result['ends_at'], 'at' => gmdate('c'),
         ]);
@@ -671,5 +673,12 @@ final class StorefrontApi
         }
 
         return $this->ok(['auction' => $this->store->findAuction($id)]);
+    }
+
+    /** Channel domain suffix — matches the node's site domain so
+     *  fan-out Reverb endpoints can't cross-deliver between nodes. */
+    private function channelDomain(): string
+    {
+        return (string) ($this->config?->defaultSite ?? 'local');
     }
 }
