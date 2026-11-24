@@ -43,7 +43,8 @@ final class PencraftApi
 
     private const DOC_STATUSES = ['draft', 'in_review', 'approved', 'published'];
 
-    private const KINDS = ['article', 'artwork', 'letter', 'photo', 'column', 'other'];
+    private const KINDS = ['article', 'artwork', 'letter', 'photo', 'column',
+        'want_ad', 'crossword', 'doodle', 'other'];
 
     private const ISSUE_STATUSES = ['planning', 'assembling', 'locked', 'released'];
 
