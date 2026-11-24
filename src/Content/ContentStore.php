@@ -969,6 +969,41 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_conv_messages ON conversation_messages (conversation_id, id)');
 
+        // Chat upgrades: replies, media attachments, polls.
+        $msgColumns = array_column(
+            $this->db->query('PRAGMA table_info(conversation_messages)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        foreach ([
+            'reply_to_id' => 'INTEGER',
+            'attachment_url' => 'TEXT',
+            'attachment_type' => 'TEXT',
+        ] as $col => $type) {
+            if (! in_array($col, $msgColumns, true)) {
+                $this->db->exec("ALTER TABLE conversation_messages ADD COLUMN {$col} {$type}");
+            }
+        }
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS message_poll_options (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_poll_opts_msg ON message_poll_options (message_id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS message_poll_votes (
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                option_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (message_id, user_id)
+            )
+        SQL);
+
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS conversation_participants (
                 conversation_id INTEGER NOT NULL,
@@ -5360,7 +5395,8 @@ final class ContentStore
     public function conversationParticipants(int $conversationId): array
     {
         $stmt = $this->db->prepare(
-            'SELECT p.user_id, p.joined_at, p.last_read_at, u.name, u.email
+            'SELECT p.user_id, p.joined_at, p.last_read_at, u.name, u.email,
+                    u.avatar_path, u.last_activity, u.preferences
              FROM conversation_participants p LEFT JOIN users u ON u.id = p.user_id
              WHERE p.conversation_id = :id ORDER BY p.joined_at ASC'
         );
@@ -5391,16 +5427,31 @@ final class ContentStore
     public function createConversationMessage(array $input): array
     {
         $this->db->prepare(
-            'INSERT INTO conversation_messages (conversation_id, sender_id, body, message_type, media_id)
-             VALUES (:cid, :sender, :body, :type, :media)'
+            'INSERT INTO conversation_messages
+                (conversation_id, sender_id, body, message_type, media_id, reply_to_id, attachment_url, attachment_type)
+             VALUES (:cid, :sender, :body, :type, :media, :reply, :att_url, :att_type)'
         )->execute([
             'cid' => (int) ($input['conversation_id'] ?? 0),
             'sender' => (int) ($input['sender_id'] ?? 0),
             'body' => $input['body'] ?? null,
             'type' => (string) ($input['message_type'] ?? 'text'),
             'media' => $input['media_id'] ?? null,
+            'reply' => $input['reply_to_id'] ?? null,
+            'att_url' => $input['attachment_url'] ?? null,
+            'att_type' => $input['attachment_type'] ?? null,
         ]);
         $id = (int) $this->db->lastInsertId();
+
+        foreach ((array) ($input['poll_options'] ?? []) as $i => $label) {
+            $label = trim((string) $label);
+            if ($label === '') {
+                continue;
+            }
+            $this->db->prepare(
+                'INSERT INTO message_poll_options (message_id, label, position) VALUES (:mid, :label, :pos)'
+            )->execute(['mid' => $id, 'label' => $label, 'pos' => $i]);
+        }
+
         $this->updateConversation((int) $input['conversation_id'], [
             'last_message_at' => date('Y-m-d H:i:s'),
         ]);
@@ -5410,17 +5461,146 @@ final class ContentStore
         return $stmt->fetch(PDO::FETCH_ASSOC);
     }
 
+    /** Message row enriched with sender/reply context (same shape as
+     *  messagesForConversation rows). */
+    public function findConversationMessage(int $id): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT m.*, u.name AS sender_name, u.avatar_path AS sender_avatar,
+                    u.preferences AS sender_preferences,
+                    r.body AS reply_body, ru.name AS reply_sender_name,
+                    ru.preferences AS reply_sender_preferences
+             FROM conversation_messages m
+             LEFT JOIN users u ON u.id = m.sender_id
+             LEFT JOIN conversation_messages r ON r.id = m.reply_to_id
+             LEFT JOIN users ru ON ru.id = r.sender_id
+             WHERE m.id = :id'
+        );
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
     /** @return array<int, array<string, mixed>> */
     public function messagesForConversation(int $conversationId): array
     {
         $stmt = $this->db->prepare(
-            'SELECT m.*, u.name AS sender_name FROM conversation_messages m
+            'SELECT m.*, u.name AS sender_name, u.avatar_path AS sender_avatar,
+                    u.preferences AS sender_preferences,
+                    r.body AS reply_body, ru.name AS reply_sender_name,
+                    ru.preferences AS reply_sender_preferences
+             FROM conversation_messages m
              LEFT JOIN users u ON u.id = m.sender_id
+             LEFT JOIN conversation_messages r ON r.id = m.reply_to_id
+             LEFT JOIN users ru ON ru.id = r.sender_id
              WHERE m.conversation_id = :id ORDER BY m.id ASC'
         );
         $stmt->execute(['id' => $conversationId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Poll options + votes for a set of poll messages.
+     *
+     * @param  array<int, int>  $messageIds
+     * @return array<int, array{options: array<int, array<string, mixed>>, votes: array<int, int>}>
+     *                                                                                              message_id => options + user_id => option_id
+     */
+    public function pollDataForMessages(array $messageIds): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $messageIds)));
+        if ($ids === []) {
+            return [];
+        }
+        $in = implode(',', array_fill(0, count($ids), '?'));
+
+        $optStmt = $this->db->prepare(
+            "SELECT id, message_id, label, position FROM message_poll_options
+             WHERE message_id IN ({$in}) ORDER BY position ASC, id ASC"
+        );
+        $optStmt->execute($ids);
+        $options = [];
+        foreach ($optStmt->fetchAll(PDO::FETCH_ASSOC) as $o) {
+            $options[(int) $o['message_id']][] = $o;
+        }
+
+        $voteStmt = $this->db->prepare(
+            "SELECT message_id, user_id, option_id FROM message_poll_votes
+             WHERE message_id IN ({$in})"
+        );
+        $voteStmt->execute($ids);
+        $votes = [];
+        foreach ($voteStmt->fetchAll(PDO::FETCH_ASSOC) as $v) {
+            $votes[(int) $v['message_id']][(int) $v['user_id']] = (int) $v['option_id'];
+        }
+
+        $out = [];
+        foreach ($ids as $mid) {
+            $out[$mid] = [
+                'options' => $options[$mid] ?? [],
+                'votes' => $votes[$mid] ?? [],
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Cast or change a poll vote. option_id null retracts the vote.
+     * Returns false when the option doesn't belong to the message.
+     */
+    public function castPollVote(int $messageId, int $userId, ?int $optionId): bool
+    {
+        if ($optionId !== null) {
+            $check = $this->db->prepare(
+                'SELECT 1 FROM message_poll_options WHERE id = :oid AND message_id = :mid'
+            );
+            $check->execute(['oid' => $optionId, 'mid' => $messageId]);
+            if ($check->fetchColumn() === false) {
+                return false;
+            }
+            $this->db->prepare(
+                'INSERT INTO message_poll_votes (message_id, user_id, option_id) VALUES (:mid, :uid, :oid)
+                 ON CONFLICT (message_id, user_id) DO UPDATE SET option_id = excluded.option_id, created_at = datetime(\'now\')'
+            )->execute(['mid' => $messageId, 'uid' => $userId, 'oid' => $optionId]);
+        } else {
+            $this->db->prepare(
+                'DELETE FROM message_poll_votes WHERE message_id = :mid AND user_id = :uid'
+            )->execute(['mid' => $messageId, 'uid' => $userId]);
+        }
+
+        return true;
+    }
+
+    /** Presence heartbeat — bumps users.last_activity. */
+    public function touchUserActivity(int $userId): void
+    {
+        $this->db->prepare(
+            "UPDATE users SET last_activity = datetime('now'), updated_at = datetime('now') WHERE id = :id"
+        )->execute(['id' => $userId]);
+    }
+
+    /** Presence fields for a set of users (member directory). */
+    public function memberPresence(array $userIds): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $userIds)));
+        if ($ids === []) {
+            return [];
+        }
+        $in = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->prepare(
+            "SELECT id, avatar_path, last_activity, preferences FROM users WHERE id IN ({$in})"
+        );
+        $stmt->execute($ids);
+
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $u) {
+            $out[(int) $u['id']] = $u;
+        }
+
+        return $out;
     }
 
     public function markConversationRead(int $conversationId, int $userId): void

@@ -148,3 +148,156 @@ test('member directory lists id name role without email', function () {
     expect($members[0])->toHaveKeys(['id', 'name', 'role'])
         ->and($members[0])->not->toHaveKey('email');
 });
+
+test('message replies quote the original in the same conversation', function () {
+    [$kernel] = messagingKernel();
+    $alice = msgRegister($kernel, 'Alice', 'alice@reply.dev');
+    $bob = msgRegister($kernel, 'Bob', 'bob@reply.dev');
+
+    $conv = json_decode(msgCall($kernel, 'POST', '/api/conversations',
+        json_encode(['type' => 'direct', 'participant_ids' => [$alice['user']['id']]]),
+        $bob['token'])->body, true)['conversation'];
+
+    $m1 = json_decode(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages",
+        '{"body":"first"}', $bob['token'])->body, true)['message'];
+
+    // Reply to it
+    $m2 = json_decode(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages",
+        json_encode(['body' => 'reply!', 'reply_to_id' => $m1['id']]), $bob['token'])->body, true)['message'];
+    expect($m2['reply_to']['id'])->toBe($m1['id'])
+        ->and($m2['reply_to']['body'])->toBe('first')
+        ->and($m2['reply_to']['sender_name'])->toBe('Bob');
+
+    // Cross-conversation reply rejected
+    $other = json_decode(msgCall($kernel, 'POST', '/api/conversations',
+        json_encode(['type' => 'direct', 'participant_ids' => [$alice['user']['id']]]),
+        $bob['token'])->body, true)['conversation'];
+    expect(msgCall($kernel, 'POST', "/api/conversations/{$other['id']}/messages",
+        json_encode(['body' => 'x', 'reply_to_id' => $m1['id']]), $bob['token'])->status)->toBe(422);
+});
+
+test('image attachment validation and serialization', function () {
+    [$kernel] = messagingKernel();
+    $alice = msgRegister($kernel, 'Alice', 'alice@img.dev');
+    $bob = msgRegister($kernel, 'Bob', 'bob@img.dev');
+
+    $conv = json_decode(msgCall($kernel, 'POST', '/api/conversations',
+        json_encode(['type' => 'direct', 'participant_ids' => [$alice['user']['id']]]),
+        $bob['token'])->body, true)['conversation'];
+
+    // Arbitrary URL rejected
+    expect(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages",
+        '{"message_type":"image","attachment_url":"https://evil.example/x.png"}', $bob['token'])->status)->toBe(422);
+
+    // Uploaded-asset path accepted, caption optional
+    $msg = json_decode(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages",
+        '{"message_type":"image","attachment_url":"/wasm/user-assets/u2-abc123.png","body":"look at this"}',
+        $bob['token'])->body, true)['message'];
+    expect($msg['attachment_url'])->toBe('/wasm/user-assets/u2-abc123.png')
+        ->and($msg['attachment_type'])->toBe('image')
+        ->and($msg['body'])->toBe('look at this');
+
+    // Image without attachment rejected
+    expect(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages",
+        '{"message_type":"image"}', $bob['token'])->status)->toBe(422);
+});
+
+test('polls: create, vote, change, retract, results', function () {
+    [$kernel] = messagingKernel();
+    $alice = msgRegister($kernel, 'Alice', 'alice@poll.dev');
+    $bob = msgRegister($kernel, 'Bob', 'bob@poll.dev');
+    $carol = msgRegister($kernel, 'Carol', 'carol@poll.dev');
+
+    $conv = json_decode(msgCall($kernel, 'POST', '/api/conversations',
+        json_encode(['type' => 'group', 'subject' => 'Board', 'participant_ids' => [$alice['user']['id'], $carol['user']['id']]]),
+        $bob['token'])->body, true)['conversation'];
+
+    // Needs 2+ options
+    expect(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages",
+        '{"message_type":"poll","body":"When?","poll_options":["Fri"]}', $bob['token'])->status)->toBe(422);
+
+    $poll = json_decode(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages",
+        '{"message_type":"poll","body":"When is the meeting?","poll_options":["Sat 2pm","Sun 2pm","Sun 4pm"]}',
+        $bob['token'])->body, true)['message'];
+    expect($poll['poll']['options'])->toHaveCount(3)
+        ->and($poll['poll']['options'][0]['votes'])->toBe(0);
+
+    $optA = $poll['poll']['options'][0]['id'];
+    $optB = $poll['poll']['options'][1]['id'];
+
+    // Bob votes A; Alice votes B; Carol changes A→B
+    msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$poll['id']}/vote",
+        json_encode(['option_id' => $optA]), $bob['token']);
+    msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$poll['id']}/vote",
+        json_encode(['option_id' => $optB]), $alice['token']);
+    msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$poll['id']}/vote",
+        json_encode(['option_id' => $optA]), $carol['token']);
+    msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$poll['id']}/vote",
+        json_encode(['option_id' => $optB]), $carol['token']);
+
+    // Carol's view: B has 2 votes and is hers; A has 1
+    $detail = json_decode(msgCall($kernel, 'GET', "/api/conversations/{$conv['id']}", null, $carol['token'])->body, true);
+    $pollMsg = collect($detail['messages'])->firstWhere('id', $poll['id']);
+    expect($pollMsg['poll']['options'][0]['votes'])->toBe(1)
+        ->and($pollMsg['poll']['options'][0]['voted_by_me'])->toBeFalse()
+        ->and($pollMsg['poll']['options'][1]['votes'])->toBe(2)
+        ->and($pollMsg['poll']['options'][1]['voted_by_me'])->toBeTrue();
+
+    // Retract Bob's vote
+    msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$poll['id']}/vote",
+        '{"option_id":null}', $bob['token']);
+    $detail2 = json_decode(msgCall($kernel, 'GET', "/api/conversations/{$conv['id']}", null, $alice['token'])->body, true);
+    $pollMsg2 = collect($detail2['messages'])->firstWhere('id', $poll['id']);
+    expect($pollMsg2['poll']['options'][1]['votes'])->toBe(2);
+
+    // Non-participant can't vote; bad option rejected
+    $outsider = msgRegister($kernel, 'Outsider', 'out@poll.dev');
+    expect(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$poll['id']}/vote",
+        json_encode(['option_id' => $optA]), $outsider['token'])->status)->toBe(404);
+    expect(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$poll['id']}/vote",
+        '{"option_id":99999}', $alice['token'])->status)->toBe(422);
+});
+
+test('presence ping marks user online in member directory', function () {
+    [$kernel] = messagingKernel();
+    $alice = msgRegister($kernel, 'Alice', 'alice@presence.dev');
+    msgRegister($kernel, 'Bob', 'bob@presence.dev');
+
+    // Before ping: nobody online (last_activity null)
+    $before = json_decode(msgCall($kernel, 'GET', '/api/members', null, $alice['token'])->body, true)['data'];
+    expect(collect($before)->every(fn ($m) => $m['is_online'] === false))->toBeTrue();
+
+    // Ping requires auth
+    expect(msgCall($kernel, 'POST', '/api/presence/ping', null, null)->status)->toBe(401);
+
+    // Alice pings → she's online
+    expect(msgCall($kernel, 'POST', '/api/presence/ping', null, $alice['token'])->status)->toBe(200);
+    $after = json_decode(msgCall($kernel, 'GET', '/api/members', null, $alice['token'])->body, true)['data'];
+    $aliceRow = collect($after)->firstWhere('id', $alice['user']['id']);
+    expect($aliceRow['is_online'])->toBeTrue()
+        ->and($aliceRow)->toHaveKeys(['avatar_url', 'last_seen']);
+});
+
+test('chat_name preference overrides display name in chat', function () {
+    [$kernel] = messagingKernel();
+    $alice = msgRegister($kernel, 'Alice Anderson', 'alice@nick.dev');
+    $bob = msgRegister($kernel, 'Bob', 'bob@nick.dev');
+
+    // Alice sets a chat nickname via profile preferences
+    $put = msgCall($kernel, 'PUT', '/api/auth/profile',
+        '{"preferences":{"chat_name":"Al"}}', $alice['token']);
+    expect($put->status)->toBe(200);
+
+    $conv = json_decode(msgCall($kernel, 'POST', '/api/conversations',
+        json_encode(['type' => 'direct', 'participant_ids' => [$bob['user']['id']]]),
+        $alice['token'])->body, true)['conversation'];
+
+    msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages", '{"body":"hi"}', $alice['token']);
+
+    $detail = json_decode(msgCall($kernel, 'GET', "/api/conversations/{$conv['id']}", null, $bob['token'])->body, true);
+    expect($detail['messages'][0]['sender_name'])->toBe('Al');
+
+    $participants = collect($detail['participants'])->keyBy('user_id');
+    expect($participants[$alice['user']['id']]['name'])->toBe('Al')
+        ->and($participants[$alice['user']['id']]['real_name'])->toBe('Alice Anderson');
+});

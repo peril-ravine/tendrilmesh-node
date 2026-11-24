@@ -36,7 +36,10 @@ final class MessagingApi
 
     private const CONVERSATION_TYPES = ['direct', 'support', 'group'];
 
-    private const MESSAGE_TYPES = ['text', 'audio', 'video', 'system'];
+    private const MESSAGE_TYPES = ['text', 'audio', 'video', 'system', 'image', 'poll'];
+
+    /** Seconds of last_activity that count as "online". */
+    private const ONLINE_WINDOW = 120;
 
     public function __construct(
         private readonly ContentStore $store,
@@ -61,6 +64,7 @@ final class MessagingApi
                 || str_starts_with($path, '/api/notifications')
                 || str_starts_with($path, '/api/notification-preferences')
                 || str_starts_with($path, '/api/members')
+                || str_starts_with($path, '/api/presence')
                 ? $this->error('Unauthenticated', 401)
                 : null;
         }
@@ -71,6 +75,8 @@ final class MessagingApi
             $method === 'POST' && $path === '/api/conversations' => $this->conversationCreate($input, $userId),
             $method === 'GET' && preg_match('#^/api/conversations/(\d+)$#', $path, $m) === 1 => $this->conversationDetail((int) $m[1], $userId),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages$#', $path, $m) === 1 => $this->messageCreate((int) $m[1], $input, $userId, $path),
+            $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages/(\d+)/vote$#', $path, $m) === 1 => $this->pollVote((int) $m[1], (int) $m[2], $input, $userId),
+            $method === 'POST' && $path === '/api/presence/ping' => $this->presencePing($userId),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/read$#', $path, $m) === 1 => $this->conversationRead((int) $m[1], $userId),
             $method === 'GET' && $path === '/api/notifications' => $this->notificationList($userId, $query),
             $method === 'GET' && $path === '/api/notifications/unread-count' => $this->ok([
@@ -110,8 +116,10 @@ final class MessagingApi
             if (($c['type'] ?? '') === 'direct') {
                 foreach ($this->store->conversationParticipants((int) $c['id']) as $p) {
                     if ((int) $p['user_id'] !== $userId) {
-                        $pub['peer_name'] = $p['name'];
+                        $pub['peer_name'] = $this->displayName((string) ($p['name'] ?? ''), $p['preferences'] ?? null);
                         $pub['peer_id'] = (int) $p['user_id'];
+                        $pub['peer_avatar'] = $p['avatar_path'] ?? null;
+                        $pub['peer_online'] = $this->isOnline($p['last_activity'] ?? null);
                         break;
                     }
                 }
@@ -149,7 +157,7 @@ final class MessagingApi
             }
         }
 
-        return $this->ok(['ok' => true, 'conversation' => $this->publicConversationDetail($id)], 201);
+        return $this->ok(['ok' => true, 'conversation' => $this->publicConversationDetail($id, $userId)], 201);
     }
 
     private function conversationDetail(int $id, int $userId): array
@@ -159,7 +167,7 @@ final class MessagingApi
             return $this->error('Conversation not found', 404);
         }
 
-        return $this->ok($this->publicConversationDetail($id));
+        return $this->ok($this->publicConversationDetail($id, $userId));
     }
 
     /** @param array<string, mixed> $input */
@@ -181,8 +189,53 @@ final class MessagingApi
         if (! in_array($type, self::MESSAGE_TYPES, true)) {
             return $this->error('message_type must be one of: '.implode(', ', self::MESSAGE_TYPES), 422);
         }
-        if ($type !== 'system' && $body === '') {
+
+        // Reply target must be a message in this same conversation.
+        $replyToId = null;
+        if (isset($input['reply_to_id']) && (int) $input['reply_to_id'] > 0) {
+            $reply = $this->store->findConversationMessage((int) $input['reply_to_id']);
+            if ($reply === null || (int) $reply['conversation_id'] !== $conversationId) {
+                return $this->error('reply_to_id must reference a message in this conversation', 422);
+            }
+            $replyToId = (int) $reply['id'];
+        }
+
+        // Media attachment: only files uploaded through the user-assets
+        // pipeline may be attached (prevents hotlinking arbitrary URLs).
+        $attachmentUrl = null;
+        $attachmentType = null;
+        $attUrl = trim((string) ($input['attachment_url'] ?? ''));
+        if ($attUrl !== '') {
+            if (! str_starts_with($attUrl, '/wasm/user-assets/')) {
+                return $this->error('attachment_url must be an uploaded user asset', 422);
+            }
+            $attachmentUrl = $attUrl;
+            $attachmentType = in_array($type, ['image', 'video'], true) ? $type : 'image';
+        }
+
+        // Poll options (message_type 'poll'): 2–10 short labels.
+        $pollOptions = [];
+        if ($type === 'poll') {
+            foreach ((array) ($input['poll_options'] ?? []) as $label) {
+                $label = trim((string) $label);
+                if ($label !== '') {
+                    $pollOptions[] = mb_substr($label, 0, 200);
+                }
+            }
+            $pollOptions = array_values(array_unique($pollOptions));
+            if (count($pollOptions) < 2) {
+                return $this->error('poll needs at least 2 options', 422);
+            }
+        }
+
+        // Body rules per type: system/polls need text; attachments may
+        // ride on an optional caption; plain media needs the attachment.
+        $needsBody = $type !== 'system' && $type !== 'image' && $type !== 'video';
+        if ($needsBody && $body === '') {
             return $this->error('body is required', 422);
+        }
+        if (in_array($type, ['image', 'video'], true) && $attachmentUrl === null) {
+            return $this->error('image/video messages need attachment_url', 422);
         }
         if (mb_strlen($body) > 10000) {
             return $this->error('Message is too long', 422);
@@ -194,12 +247,61 @@ final class MessagingApi
             'body' => $body !== '' ? $body : null,
             'message_type' => $type,
             'media_id' => $input['media_id'] ?? null,
+            'reply_to_id' => $replyToId,
+            'attachment_url' => $attachmentUrl,
+            'attachment_type' => $attachmentType,
+            'poll_options' => $pollOptions,
         ]);
+        // Re-fetch enriched so reply_to/poll serialize in the response.
+        $message = $this->store->findConversationMessage((int) $message['id']) ?? $message;
 
         $this->notifyParticipants($conversationId, $userId, $body);
         $this->broadcastMessage($conversationId);
 
-        return $this->ok(['ok' => true, 'message' => $this->publicMessage($message)], 201);
+        return $this->ok(['ok' => true, 'message' => $this->publicMessage($message, $userId)], 201);
+    }
+
+    /**
+     * Poll vote: {option_id} to vote/change, {option_id: null} to
+     * retract. One vote per member; changing replaces it.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function pollVote(int $conversationId, int $messageId, array $input, int $userId): array
+    {
+        $conversation = $this->store->findConversation($conversationId);
+        if ($conversation === null || ! $this->store->isParticipant($conversationId, $userId)) {
+            return $this->error('Conversation not found', 404);
+        }
+        $message = $this->store->findConversationMessage($messageId);
+        if ($message === null || (int) $message['conversation_id'] !== $conversationId) {
+            return $this->error('Message not found', 404);
+        }
+        if (($message['message_type'] ?? '') !== 'poll') {
+            return $this->error('Message is not a poll', 422);
+        }
+
+        $optionId = isset($input['option_id']) && $input['option_id'] !== null
+            ? (int) $input['option_id']
+            : null;
+        if (! $this->store->castPollVote($messageId, $userId, $optionId)) {
+            return $this->error('Poll option not found', 422);
+        }
+
+        $this->broadcastMessage($conversationId);
+
+        return $this->ok([
+            'ok' => true,
+            'poll' => $this->publicPoll($messageId, $userId),
+        ]);
+    }
+
+    /** Presence heartbeat — the chat tab pings every ~45s while open. */
+    private function presencePing(int $userId): array
+    {
+        $this->store->touchUserActivity($userId);
+
+        return $this->ok(['ok' => true, 'server_time' => date('c')]);
     }
 
     private function conversationRead(int $conversationId, int $userId): array
@@ -221,12 +323,23 @@ final class MessagingApi
     private function memberDirectory(): array
     {
         $page = $this->store->usersPage(null, null, 100, 1);
+        $presence = $this->store->memberPresence(array_map(
+            fn (array $u) => (int) $u['id'], $page['data']
+        ));
 
-        return array_map(fn (array $u) => [
-            'id' => (int) $u['id'],
-            'name' => (string) ($u['name'] ?? ''),
-            'role' => (string) ($u['role'] ?? 'user'),
-        ], $page['data']);
+        return array_map(function (array $u) use ($presence) {
+            $p = $presence[(int) $u['id']] ?? [];
+
+            return [
+                'id' => (int) $u['id'],
+                'name' => $this->displayName((string) ($u['name'] ?? ''), $p['preferences'] ?? null),
+                'real_name' => (string) ($u['name'] ?? ''),
+                'role' => (string) ($u['role'] ?? 'user'),
+                'avatar_url' => $p['avatar_path'] ?? null,
+                'is_online' => $this->isOnline($p['last_activity'] ?? null),
+                'last_seen' => $p['last_activity'] ?? null,
+            ];
+        }, $page['data']);
     }
 
     // ------------------------------------------------------------------
@@ -368,40 +481,116 @@ final class MessagingApi
         ];
     }
 
-    private function publicConversationDetail(int $id): array
+    private function publicConversationDetail(int $id, ?int $userId = null): array
     {
         $conversation = $this->store->findConversation($id);
         $detail = $this->publicConversation($conversation);
         $detail['participants'] = array_map(
             fn (array $p) => [
                 'user_id' => (int) $p['user_id'],
-                'name' => $p['name'],
+                'name' => $this->displayName((string) ($p['name'] ?? ''), $p['preferences'] ?? null),
+                'real_name' => (string) ($p['name'] ?? ''),
+                'avatar_url' => $p['avatar_path'] ?? null,
+                'is_online' => $this->isOnline($p['last_activity'] ?? null),
+                'last_seen' => $p['last_activity'] ?? null,
                 'joined_at' => $p['joined_at'],
                 'last_read_at' => $p['last_read_at'],
             ],
             $this->store->conversationParticipants($id)
         );
         $detail['messages'] = array_map(
-            fn (array $m) => $this->publicMessage($m),
+            fn (array $m) => $this->publicMessage($m, $userId),
             $this->store->messagesForConversation($id)
         );
 
         return $detail;
     }
 
-    /** @param array<string, mixed> $m */
-    private function publicMessage(array $m): array
+    /**
+     * Chat display name: preferences.chat_name wins over the account
+     * name so members can pick a nickname without changing their login.
+     */
+    private function displayName(string $name, mixed $prefsJson): string
     {
-        return [
+        $prefs = is_string($prefsJson) && $prefsJson !== ''
+            ? json_decode($prefsJson, true)
+            : (is_array($prefsJson) ? $prefsJson : null);
+        $chat = is_array($prefs) ? trim((string) ($prefs['chat_name'] ?? '')) : '';
+
+        return $chat !== '' ? $chat : $name;
+    }
+
+    /** last_activity within ONLINE_WINDOW seconds → online. */
+    private function isOnline(mixed $lastActivity): bool
+    {
+        if (! is_string($lastActivity) || $lastActivity === '') {
+            return false;
+        }
+        $ts = strtotime($lastActivity.' UTC');
+
+        return $ts !== false && $ts >= time() - self::ONLINE_WINDOW;
+    }
+
+    /** Poll block for one message: options, tallies, voted_by_me. */
+    private function publicPoll(int $messageId, int $userId): array
+    {
+        $data = $this->store->pollDataForMessages([$messageId])[$messageId]
+            ?? ['options' => [], 'votes' => []];
+
+        $options = [];
+        foreach ($data['options'] as $o) {
+            $oid = (int) $o['id'];
+            $count = count(array_filter(
+                $data['votes'], fn (int $v) => $v === $oid
+            ));
+            $options[] = [
+                'id' => $oid,
+                'label' => (string) $o['label'],
+                'votes' => $count,
+                'voted_by_me' => ($data['votes'][$userId] ?? null) === $oid,
+            ];
+        }
+
+        return ['options' => $options];
+    }
+
+    /** @param array<string, mixed> $m */
+    private function publicMessage(array $m, ?int $userId = null): array
+    {
+        $out = [
             'id' => (int) $m['id'],
             'conversation_id' => (int) $m['conversation_id'],
             'sender_id' => (int) $m['sender_id'],
-            'sender_name' => $m['sender_name'] ?? null,
+            'sender_name' => $this->displayName(
+                (string) ($m['sender_name'] ?? ''), $m['sender_preferences'] ?? null
+            ),
+            'sender_avatar' => $m['sender_avatar'] ?? null,
             'body' => $m['body'],
             'message_type' => $m['message_type'],
             'media_id' => $m['media_id'] !== null ? (int) $m['media_id'] : null,
+            'attachment_url' => $m['attachment_url'] ?? null,
+            'attachment_type' => $m['attachment_type'] ?? null,
             'created_at' => $m['created_at'],
         ];
+
+        if (! empty($m['reply_to_id'])) {
+            $out['reply_to'] = [
+                'id' => (int) $m['reply_to_id'],
+                'sender_name' => $this->displayName(
+                    (string) ($m['reply_sender_name'] ?? ''),
+                    $m['reply_sender_preferences'] ?? null
+                ),
+                'body' => isset($m['reply_body']) && $m['reply_body'] !== null
+                    ? mb_substr((string) $m['reply_body'], 0, 140)
+                    : '',
+            ];
+        }
+
+        if (($m['message_type'] ?? '') === 'poll') {
+            $out['poll'] = $this->publicPoll((int) $m['id'], $userId ?? 0);
+        }
+
+        return $out;
     }
 
     /** @param array<string, mixed> $n */
