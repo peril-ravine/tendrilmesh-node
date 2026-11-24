@@ -27,6 +27,10 @@ use Trellis\Node\Content\ContentStore;
  *           (consume — qty only), inventory_adjust (stock correction).
  *           All members read everything; members edit/delete only
  *           their own entries, admins can moderate all.
+ *   shipments — fulfillment batches (pick/pack/ship). A shipment holds
+ *           order labels and a consumables list (e.g. 1 envelope +
+ *           1 stamp per package); packing an order automatically posts
+ *           inventory_out entries to the ledger so stock stays true.
  *
  * Items carry `owner` = user_id inside their data payload and use the
  * `private` status column so /api/content/{collection} (published-only)
@@ -54,6 +58,14 @@ use Trellis\Node\Content\ContentStore;
  *   PUT    /api/studio/ledger/entries/{slug} (creator or admin)
  *   DELETE /api/studio/ledger/entries/{slug} (creator or admin)
  *   GET    /api/studio/ledger/summary        totals + inventory stock levels
+ *   GET    /api/studio/shipments?status=open|done|all
+ *   POST   /api/studio/shipments            {title, orders?: [label…], consumables?: [{item, qty, unit}]}
+ *   GET    /api/studio/shipments/{slug}
+ *   PUT    /api/studio/shipments/{slug}     {title?, status?}
+ *   POST   /api/studio/shipments/{slug}/orders          {label}
+ *   DELETE /api/studio/shipments/{slug}/orders/{oid}
+ *   POST   /api/studio/shipments/{slug}/orders/{oid}/transition  {to: pending|packed|shipped}
+ *   DELETE /api/studio/shipments/{slug}      (creator or admin)
  */
 final class StudioApi
 {
@@ -66,6 +78,8 @@ final class StudioApi
     private const MEETINGS = 'studio_meetings';
 
     private const LEDGER = 'studio_ledger';
+
+    private const SHIPMENTS = 'studio_shipments';
 
     private const LEDGER_KINDS = [
         'income', 'expense', 'contribution',
@@ -110,6 +124,9 @@ final class StudioApi
             str_starts_with($rest, 'ledger/entries/') => $this->ledgerEntryItem(
                 $method, substr($rest, 15), $input, $actor),
             $rest === 'ledger/summary' => $this->ledgerSummary($method),
+            $rest === 'shipments' => $this->shipments($method, $query, $input, $actor),
+            str_starts_with($rest, 'shipments/') => $this->shipmentRoute(
+                $method, substr($rest, 10), $input, $actor),
             default => $this->error('Unknown studio resource', 404),
         };
     }
@@ -958,6 +975,457 @@ final class StudioApi
             'unit' => (string) ($item->unit ?? ''),
             'note' => (string) ($item->note ?? ''),
             'entry_date' => (string) ($item->entry_date ?? ''),
+            'created_by' => (int) ($item->created_by ?? 0),
+            'created_by_name' => (string) ($item->created_by_name ?? ''),
+            'updated_at' => (string) ($item->updated_at ?? ''),
+            'created_at' => (string) ($item->created_at ?? ''),
+        ];
+    }
+
+    // ------------------------------------------------ shipments (fulfillment)
+
+    private function shipments(string $method, array $query, array $input, array $actor): array
+    {
+        if ($method === 'GET') {
+            $status = (string) ($query['status'] ?? 'open');
+            $items = array_values(array_filter(
+                $this->store->all(self::SHIPMENTS),
+                static fn ($s) => $status === 'all'
+                    || (string) ($s->status ?? 'open') === $status,
+            ));
+            usort($items, static fn ($a, $b) => strcmp((string) ($b->created_at ?? ''), (string) ($a->created_at ?? '')));
+
+            return $this->ok(['items' => array_map(
+                static fn ($i) => self::shipmentOut($i), $items)]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->error('title is required', 422);
+        }
+        $orders = self::normalizeOrderLabels($input['orders'] ?? []);
+        if ($orders === null) {
+            return $this->error('orders must be a list of label strings', 422);
+        }
+        $consumables = self::normalizeConsumables($input['consumables'] ?? []);
+        if ($consumables === null) {
+            return $this->error('consumables must be [{item, qty, unit?}]', 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $orderRows = array_map(
+            static fn ($label) => [
+                'id' => 'o-'.bin2hex(random_bytes(3)),
+                'label' => $label,
+                'status' => 'pending',
+                'packed_by' => null,
+                'packed_by_name' => null,
+                'packed_at' => null,
+                'shipped_by' => null,
+                'shipped_by_name' => null,
+                'shipped_at' => null,
+                'consumables_posted' => false,
+            ],
+            $orders,
+        );
+        $item = [
+            'title' => mb_substr($title, 0, 200),
+            // 'status' feeds the content_items column (always private);
+            // the shipment lifecycle lives in 'shipment_status' because
+            // all() overwrites ->status with the column value.
+            'status' => self::STATUS,
+            'shipment_status' => 'open',
+            'issue_ref' => mb_substr(trim((string) ($input['issue_ref'] ?? '')), 0, 100),
+            'consumables' => $consumables,
+            'orders' => $orderRows,
+            'created_by' => $uid,
+            'created_by_name' => (string) ($actor['name'] ?? ''),
+        ];
+
+        $slug = $this->slugFor('ship', $uid);
+        $this->store->upsert(self::SHIPMENTS, $item, $slug);
+
+        return ['status' => 201, 'body' => ['shipment' => self::shipmentOut(
+            $this->fetchItem(self::SHIPMENTS, $slug))]];
+    }
+
+    private function shipmentRoute(string $method, string $rest, array $input, array $actor): array
+    {
+        // shipments/{slug}/orders/{oid}/transition
+        if (preg_match('#^([^/]+)/orders/([^/]+)/transition$#', $rest, $m) === 1) {
+            return $this->shipmentTransition($method, $m[1], $m[2], $input, $actor);
+        }
+        // shipments/{slug}/orders/{oid}
+        if (preg_match('#^([^/]+)/orders/([^/]+)$#', $rest, $m) === 1) {
+            return $this->shipmentOrderItem($method, $m[1], $m[2], $input, $actor);
+        }
+        // shipments/{slug}/orders
+        if (preg_match('#^([^/]+)/orders$#', $rest, $m) === 1) {
+            return $this->shipmentOrderAdd($method, $m[1], $input, $actor);
+        }
+
+        return $this->shipmentItem($method, $rest, $input, $actor);
+    }
+
+    private function shipmentItem(string $method, string $slug, array $input, array $actor): array
+    {
+        $item = $this->fetchItem(self::SHIPMENTS, $slug);
+        if ($item === null) {
+            return $this->error('Not found', 404);
+        }
+        if ($method === 'GET') {
+            return $this->ok(['shipment' => self::shipmentOut($item)]);
+        }
+        if ($method === 'DELETE') {
+            if (! $this->isAdmin($actor)
+                && (int) ($item->created_by ?? 0) !== (int) $actor['user_id']) {
+                return $this->error('Not found', 404);
+            }
+            $this->store->delete(self::SHIPMENTS, $slug);
+
+            return $this->ok(['deleted' => true]);
+        }
+        if ($method !== 'PUT') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $data = get_object_vars($item);
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data['status'] = self::STATUS;
+
+        if (array_key_exists('title', $input)) {
+            $title = trim((string) $input['title']);
+            if ($title === '') {
+                return $this->error('title cannot be empty', 422);
+            }
+            $data['title'] = mb_substr($title, 0, 200);
+        }
+        if (array_key_exists('status', $input)) {
+            $status = (string) $input['status'];
+            if (! in_array($status, ['open', 'done', 'cancelled'], true)) {
+                return $this->error('status must be open|done|cancelled', 422);
+            }
+            $data['shipment_status'] = $status;
+        }
+        $this->store->upsert(self::SHIPMENTS, $data, $slug);
+
+        return $this->ok(['shipment' => self::shipmentOut(
+            $this->fetchItem(self::SHIPMENTS, $slug))]);
+    }
+
+    private function shipmentData(string $slug): ?array
+    {
+        $item = $this->fetchItem(self::SHIPMENTS, $slug);
+        if ($item === null) {
+            return null;
+        }
+        $data = get_object_vars($item);
+        // Nested JSON decodes to stdClass — normalize to arrays so the
+        // mutation helpers can use array access.
+        $data['orders'] = array_values(array_map(
+            static fn ($o) => is_object($o) ? get_object_vars($o) : (array) $o,
+            (array) ($data['orders'] ?? []),
+        ));
+        $data['consumables'] = array_values(array_map(
+            static fn ($c) => is_object($c) ? get_object_vars($c) : (array) $c,
+            (array) ($data['consumables'] ?? []),
+        ));
+
+        return $data;
+    }
+
+    private function shipmentSave(string $slug, array $data): void
+    {
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data['status'] = self::STATUS;
+        $this->store->upsert(self::SHIPMENTS, $data, $slug);
+    }
+
+    private function shipmentOrderAdd(string $method, string $slug, array $input, array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $data = $this->shipmentData($slug);
+        if ($data === null) {
+            return $this->error('Not found', 404);
+        }
+        $label = trim((string) ($input['label'] ?? ''));
+        if ($label === '' || strlen($label) > 300) {
+            return $this->error('label is required (max 300 chars)', 422);
+        }
+        $orders = $data['orders'] ?? [];
+        if (count($orders) >= 500) {
+            return $this->error('shipment is full (500 orders)', 422);
+        }
+        $orders[] = [
+            'id' => 'o-'.bin2hex(random_bytes(3)),
+            'label' => $label,
+            'status' => 'pending',
+            'packed_by' => null,
+            'packed_by_name' => null,
+            'packed_at' => null,
+            'shipped_by' => null,
+            'shipped_by_name' => null,
+            'shipped_at' => null,
+            'consumables_posted' => false,
+        ];
+        $data['orders'] = $orders;
+        // A new pending order reopens a finished batch.
+        if (($data['shipment_status'] ?? 'open') === 'done') {
+            $data['shipment_status'] = 'open';
+        }
+        $this->shipmentSave($slug, $data);
+
+        return $this->ok(['shipment' => self::shipmentOut(
+            $this->fetchItem(self::SHIPMENTS, $slug))]);
+    }
+
+    private function shipmentOrderItem(string $method, string $slug, string $oid, array $input, array $actor): array
+    {
+        if ($method !== 'DELETE') {
+            return $this->error('Method not allowed', 405);
+        }
+        $data = $this->shipmentData($slug);
+        if ($data === null) {
+            return $this->error('Not found', 404);
+        }
+        $orders = $data['orders'] ?? [];
+        $idx = $this->findOrder($orders, $oid);
+        if ($idx === null) {
+            return $this->error('Not found', 404);
+        }
+        // Packed/shipped orders are records — creator/admin only.
+        $packed = in_array($orders[$idx]['status'] ?? '', ['packed', 'shipped'], true);
+        if ($packed
+            && ! $this->isAdmin($actor)
+            && (int) ($data['created_by'] ?? 0) !== (int) $actor['user_id']) {
+            return $this->error('Not found', 404);
+        }
+        array_splice($orders, $idx, 1);
+        $data['orders'] = array_values($orders);
+        $this->shipmentSave($slug, $data);
+
+        return $this->ok(['shipment' => self::shipmentOut(
+            $this->fetchItem(self::SHIPMENTS, $slug))]);
+    }
+
+    private function shipmentTransition(string $method, string $slug, string $oid, array $input, array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $data = $this->shipmentData($slug);
+        if ($data === null) {
+            return $this->error('Not found', 404);
+        }
+        if ((string) ($data['shipment_status'] ?? 'open') === 'cancelled') {
+            return $this->error('Shipment is cancelled', 422);
+        }
+        $orders = $data['orders'] ?? [];
+        $idx = $this->findOrder($orders, $oid);
+        if ($idx === null) {
+            return $this->error('Not found', 404);
+        }
+        $to = (string) ($input['to'] ?? '');
+        if (! in_array($to, ['pending', 'packed', 'shipped'], true)) {
+            return $this->error('to must be pending|packed|shipped', 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $name = (string) ($actor['name'] ?? '');
+        $now = date('Y-m-d H:i:s');
+        $order = $orders[$idx];
+        $from = (string) ($order['status'] ?? 'pending');
+
+        // Legal moves: pending→packed→shipped, anything→pending (reopen).
+        $legal = match ($to) {
+            'packed' => $from === 'pending',
+            'shipped' => $from === 'packed',
+            'pending' => $from !== 'pending',
+            default => false,
+        };
+        if (! $legal) {
+            return $this->error("Cannot move order from {$from} to {$to}", 422);
+        }
+
+        $order['status'] = $to;
+        if ($to === 'packed') {
+            $order['packed_by'] = $uid;
+            $order['packed_by_name'] = $name;
+            $order['packed_at'] = $now;
+            // First pack posts consumable usage to the ledger — once.
+            if (! ($order['consumables_posted'] ?? false)) {
+                $this->postFulfillmentUsage($data, $order, $actor);
+                $order['consumables_posted'] = true;
+            }
+        } elseif ($to === 'shipped') {
+            $order['shipped_by'] = $uid;
+            $order['shipped_by_name'] = $name;
+            $order['shipped_at'] = $now;
+        } else {
+            // Reopen — consumables stay consumed (fix via ledger adjust).
+            $order['packed_by'] = null;
+            $order['packed_by_name'] = null;
+            $order['packed_at'] = null;
+            $order['shipped_by'] = null;
+            $order['shipped_by_name'] = null;
+            $order['shipped_at'] = null;
+        }
+        $orders[$idx] = $order;
+        $data['orders'] = $orders;
+
+        // Auto-complete when every order has shipped.
+        $allShipped = $orders !== [] && ! array_filter(
+            $orders, static fn ($o) => ($o['status'] ?? '') !== 'shipped');
+        if ($allShipped && ($data['shipment_status'] ?? 'open') === 'open') {
+            $data['shipment_status'] = 'done';
+        } elseif (! $allShipped && ($data['shipment_status'] ?? '') === 'done') {
+            $data['shipment_status'] = 'open';
+        }
+
+        $this->shipmentSave($slug, $data);
+
+        return $this->ok(['shipment' => self::shipmentOut(
+            $this->fetchItem(self::SHIPMENTS, $slug))]);
+    }
+
+    /** Write one inventory_out ledger entry per consumable. */
+    private function postFulfillmentUsage(array $shipment, array $order, array $actor): void
+    {
+        $consumables = $shipment['consumables'] ?? [];
+        if (! is_array($consumables)) {
+            return;
+        }
+        $uid = (int) $actor['user_id'];
+        $note = 'Fulfillment · '.(string) ($shipment['title'] ?? '')
+            .' · '.(string) ($order['label'] ?? '');
+        foreach ($consumables as $c) {
+            if (! is_array($c) || ($c['item'] ?? '') === '') {
+                continue;
+            }
+            $this->store->upsert(self::LEDGER, [
+                'kind' => 'inventory_out',
+                'category' => 'fulfillment',
+                'amount_cents' => 0,
+                'qty' => (float) ($c['qty'] ?? 0),
+                'item' => (string) $c['item'],
+                'unit' => (string) ($c['unit'] ?? ''),
+                'note' => $note,
+                'entry_date' => date('Y-m-d'),
+                'created_by' => $uid,
+                'created_by_name' => (string) ($actor['name'] ?? ''),
+                'status' => self::STATUS,
+            ], $this->slugFor('led', $uid));
+        }
+    }
+
+    /** @return list<string>|null */
+    private static function normalizeOrderLabels(mixed $orders): ?array
+    {
+        if (! is_array($orders)) {
+            return null;
+        }
+        $out = [];
+        foreach ($orders as $label) {
+            if (! is_string($label)) {
+                return null;
+            }
+            $label = trim($label);
+            if ($label !== '') {
+                $out[] = mb_substr($label, 0, 300);
+            }
+        }
+        if (count($out) > 500) {
+            return null;
+        }
+
+        return $out;
+    }
+
+    /** @return list<array{item: string, qty: float, unit: string}>|null */
+    private static function normalizeConsumables(mixed $consumables): ?array
+    {
+        if (! is_array($consumables)) {
+            return null;
+        }
+        $out = [];
+        foreach ($consumables as $c) {
+            if (! is_array($c)) {
+                return null;
+            }
+            $item = trim((string) ($c['item'] ?? ''));
+            $qty = $c['qty'] ?? null;
+            if ($item === '' || ! is_numeric($qty) || (float) $qty <= 0) {
+                return null;
+            }
+            $out[] = [
+                'item' => mb_substr($item, 0, 100),
+                'qty' => (float) $qty,
+                'unit' => mb_substr(trim((string) ($c['unit'] ?? '')), 0, 20),
+            ];
+        }
+
+        return $out;
+    }
+
+    /** @param list<array<string, mixed>> $orders */
+    private function findOrder(array $orders, string $oid): ?int
+    {
+        foreach ($orders as $i => $o) {
+            if (($o['id'] ?? '') === $oid) {
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    /** @return array<string, mixed> */
+    private static function shipmentOut(object $item): array
+    {
+        $orders = [];
+        $packed = $shipped = 0;
+        foreach ((array) ($item->orders ?? []) as $o) {
+            if (! is_array($o) && ! is_object($o)) {
+                continue;
+            }
+            $o = is_object($o) ? get_object_vars($o) : $o;
+            $status = (string) ($o['status'] ?? 'pending');
+            if ($status === 'packed') {
+                $packed++;
+            } elseif ($status === 'shipped') {
+                $shipped++;
+            }
+            $orders[] = [
+                'id' => (string) ($o['id'] ?? ''),
+                'label' => (string) ($o['label'] ?? ''),
+                'status' => $status,
+                'packed_by_name' => $o['packed_by_name'] ?? null,
+                'packed_at' => $o['packed_at'] ?? null,
+                'shipped_by_name' => $o['shipped_by_name'] ?? null,
+                'shipped_at' => $o['shipped_at'] ?? null,
+            ];
+        }
+
+        return [
+            'slug' => (string) ($item->slug ?? ''),
+            'title' => (string) ($item->title ?? ''),
+            'status' => (string) ($item->shipment_status ?? 'open'),
+            'issue_ref' => (string) ($item->issue_ref ?? ''),
+            'consumables' => array_values(array_map(
+                static fn ($c) => is_object($c) ? get_object_vars($c) : (array) $c,
+                (array) ($item->consumables ?? []),
+            )),
+            'orders' => $orders,
+            'progress' => [
+                'total' => count($orders),
+                'packed' => $packed,
+                'shipped' => $shipped,
+            ],
             'created_by' => (int) ($item->created_by ?? 0),
             'created_by_name' => (string) ($item->created_by_name ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),

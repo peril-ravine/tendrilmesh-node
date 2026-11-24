@@ -347,3 +347,88 @@ test('ledger entries never appear in the public content API', function () {
     $pub = stJson($kernel->handle('GET', '/api/content/studio_ledger', '', 'st.test'));
     expect($pub['items'] ?? [])->toBe([]);
 });
+
+test('shipments: fulfillment flow posts inventory usage to ledger', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'sa@st.test', 'Alice');
+    $bob = stUser($kernel, 'sb@st.test', 'Bob');
+
+    // Stock the envelopes first
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'inventory_in', 'item' => 'Envelopes',
+            'qty' => 100, 'unit' => 'count', 'amount_cents' => 0]),
+        'st.test', [], null, $alice);
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'inventory_in', 'item' => 'Stamps',
+            'qty' => 100, 'unit' => 'count', 'amount_cents' => 0]),
+        'st.test', [], null, $alice);
+
+    // Create a fulfillment batch for Issue 12
+    $created = stJson($kernel->handle('POST', '/api/studio/shipments',
+        json_encode([
+            'title' => 'Issue 12 mailing',
+            'orders' => ['Jane D. — 12 Pine St', 'Bob R. — 44 Oak Ave'],
+            'consumables' => [
+                ['item' => 'Envelopes', 'qty' => 1, 'unit' => 'count'],
+                ['item' => 'Stamps', 'qty' => 1, 'unit' => 'count'],
+            ],
+        ]), 'st.test', [], null, $alice));
+    $ship = $created['shipment'];
+    expect($ship['status'])->toBe('open')
+        ->and($ship['progress'])->toBe(['total' => 2, 'packed' => 0, 'shipped' => 0]);
+    $slug = $ship['slug'];
+    $oid1 = $ship['orders'][0]['id'];
+    $oid2 = $ship['orders'][1]['id'];
+
+    // Stock unchanged before packing
+    $sum = stJson($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $bob));
+    expect($sum['inventory']['Envelopes']['on_hand'])->toBe(100);
+
+    // Illegal transition: pending → shipped
+    expect($kernel->handle('POST', "/api/studio/shipments/{$slug}/orders/{$oid1}/transition",
+        json_encode(['to' => 'shipped']), 'st.test', [], null, $bob)->status)->toBe(422);
+
+    // Pack order 1 as Bob — posts 1 envelope + 1 stamp to ledger
+    $packed = stJson($kernel->handle('POST', "/api/studio/shipments/{$slug}/orders/{$oid1}/transition",
+        json_encode(['to' => 'packed']), 'st.test', [], null, $bob));
+    expect($packed['shipment']['orders'][0]['status'])->toBe('packed')
+        ->and($packed['shipment']['orders'][0]['packed_by_name'])->toBe('Bob')
+        ->and($packed['shipment']['progress']['packed'])->toBe(1);
+
+    $sum = stJson($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $alice));
+    expect($sum['inventory']['Envelopes']['on_hand'])->toBe(99)
+        ->and($sum['inventory']['Stamps']['on_hand'])->toBe(99);
+
+    // Re-pack guard: reopen then re-pack must NOT double-post
+    $kernel->handle('POST', "/api/studio/shipments/{$slug}/orders/{$oid1}/transition",
+        json_encode(['to' => 'pending']), 'st.test', [], null, $bob);
+    $kernel->handle('POST', "/api/studio/shipments/{$slug}/orders/{$oid1}/transition",
+        json_encode(['to' => 'packed']), 'st.test', [], null, $bob);
+    $sum = stJson($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $alice));
+    expect($sum['inventory']['Envelopes']['on_hand'])->toBe(99); // still 99, not 98
+
+    // Ship both orders → batch auto-completes
+    $kernel->handle('POST', "/api/studio/shipments/{$slug}/orders/{$oid1}/transition",
+        json_encode(['to' => 'shipped']), 'st.test', [], null, $bob);
+    // pack + ship order 2
+    $kernel->handle('POST', "/api/studio/shipments/{$slug}/orders/{$oid2}/transition",
+        json_encode(['to' => 'packed']), 'st.test', [], null, $alice);
+    $final = stJson($kernel->handle('POST', "/api/studio/shipments/{$slug}/orders/{$oid2}/transition",
+        json_encode(['to' => 'shipped']), 'st.test', [], null, $alice));
+    expect($final['shipment']['status'])->toBe('done')
+        ->and($final['shipment']['progress']['shipped'])->toBe(2);
+
+    // Final stock: 100 - 2 orders = 98 each
+    $sum = stJson($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $alice));
+    expect($sum['inventory']['Envelopes']['on_hand'])->toBe(98)
+        ->and($sum['inventory']['Stamps']['on_hand'])->toBe(98);
+
+    // Add-order + delete-order paths
+    $withOrder = stJson($kernel->handle('POST', "/api/studio/shipments/{$slug}/orders",
+        json_encode(['label' => 'Late subscriber — 9 Elm Rd']), 'st.test', [], null, $alice));
+    expect($withOrder['shipment']['progress']['total'])->toBe(3)
+        ->and($withOrder['shipment']['status'])->toBe('open'); // reopened by new pending order
+
+    // Bob cannot delete Alice's shipment; Alice can
+    expect($kernel->handle('DELETE', "/api/studio/shipments/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404);
+});
