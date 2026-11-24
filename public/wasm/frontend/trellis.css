@@ -46,12 +46,27 @@ a {
   min-height: 100vh;
   position: relative;
   color: white;
+  background-size: cover;
+  background-position: center;
+}
+
+.hero-overlay {
+  position: absolute;
+  inset: 0;
 }
 
 .hero-text {
+  position: relative;
+  z-index: 1;
   text-align: center;
   padding: 2rem;
   max-width: 800px;
+}
+
+/* The hero CTA sits tighter than the base .cta-button. */
+.hero-section .cta-button {
+  padding: 12px 24px;
+  margin-top: 16px;
 }
 
 /* contentPosition: 'bottom' — park the text/CTA block near the baseline
@@ -1896,6 +1911,26 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
 .village-fp-pack-btn:hover {
   background: rgba(200, 168, 106, 0.32);
 }
+/* First-person landing — shown before the heavy renderer mounts. */
+.village-fp-landing {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.9rem;
+  height: 100%;
+  min-height: 220px;
+  color: inherit;
+}
+.village-fp-enter {
+  padding: 0.6rem 1.4rem;
+  border-radius: 8px;
+  border: 0;
+  cursor: pointer;
+  background: var(--accent, #5f7f45);
+  color: #fff;
+  font-size: 0.95rem;
+}
 .village-fp-known {
   position: absolute;
   right: 10px;
@@ -2093,6 +2128,81 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
   display: block;
   border-radius: 8px;
 }
+/* Village map overlays — visitor overview card + zoom controls. */
+.village-map-overview {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  max-width: 230px;
+  background: rgba(18, 26, 20, 0.88);
+  border: 1px solid rgba(240, 230, 200, 0.18);
+  border-radius: 8px;
+  color: #efe6cc;
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  backdrop-filter: blur(3px);
+}
+.village-map-overview-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+}
+.village-map-overview-title {
+  font-weight: 600;
+}
+.village-map-overview-status {
+  opacity: 0.6;
+}
+.village-map-overview-stats {
+  opacity: 0.85;
+  margin: 2px 0 6px;
+}
+.village-map-overview-list {
+  max-height: 120px;
+  overflow-y: auto;
+}
+.village-map-overview-row {
+  padding: 1px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.village-map-overview-enter {
+  display: inline-block;
+  margin-top: 6px;
+  color: #e8c86a;
+  text-decoration: none;
+}
+.village-map-controls {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+  z-index: 2;
+}
+.village-map-ctl-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(20, 30, 22, 0.85);
+  color: #f0e6c8;
+  font-size: 14px;
+  cursor: pointer;
+}
+.village-map-hint {
+  position: absolute;
+  left: 10px;
+  bottom: 6px;
+  font-size: 10px;
+  color: rgba(240, 230, 200, 0.5);
+  pointer-events: none;
+}
 .village-tavern-panel { position: absolute; left: 12px; bottom: 44px; z-index: 5; }
 .village-wander-btn {
   position: absolute;
@@ -2161,6 +2271,232 @@ textarea.contact-input { min-height: 140px; resize: vertical; }
 }
 .village-leave-btn:hover {
   background: rgba(60, 48, 32, 0.85);
+}
+
+/* Village social widget — member social surface inside the dashboard.
+   Width/height stay inline (widget config); everything else is here. */
+.village-social {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  font-size: 0.85rem;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  border-radius: 12px;
+  background: var(--surface, #1a1a1a);
+  color: var(--text, #eee);
+}
+.village-social-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.7;
+}
+.village-social-error-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  opacity: 0.8;
+  padding: 1rem;
+  text-align: center;
+}
+.village-social-login {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 1.25rem;
+}
+.village-social-login-title {
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+.village-social-login-sub {
+  font-size: 0.78rem;
+  opacity: 0.65;
+  text-align: center;
+  max-width: 26rem;
+}
+.village-social-node-name {
+  font-size: 0.75rem;
+  opacity: 0.55;
+}
+.village-social-login-error {
+  color: var(--color-error, #e0705f);
+  font-size: 0.8rem;
+}
+.village-social-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  font-size: 0.82rem;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+}
+.village-social-select {
+  padding: 5px 8px;
+  font-size: 0.8rem;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: transparent;
+  color: inherit;
+}
+.village-social-select-sm {
+  padding: 3px 6px;
+  font-size: 0.75rem;
+}
+.village-social-login-btn {
+  padding: 7px 18px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+.village-social-app {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.village-social-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  flex-wrap: wrap;
+}
+.village-social-head-name {
+  font-size: 0.9rem;
+}
+.village-social-spacer {
+  flex: 1;
+}
+.village-social-who {
+  font-size: 0.78rem;
+  opacity: 0.7;
+}
+.village-social-refresh {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.95rem;
+  padding: 2px 6px;
+  opacity: 0.7;
+}
+.village-social-signout {
+  background: none;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.72rem;
+  padding: 3px 9px;
+  opacity: 0.75;
+}
+.village-social-errbar {
+  padding: 7px 14px;
+  font-size: 0.78rem;
+  color: var(--color-error, #e0705f);
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+}
+.village-social-composer {
+  display: flex;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+}
+.village-social-composer-input {
+  flex: 1;
+  resize: vertical;
+  padding: 7px 10px;
+  font-size: 0.82rem;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+}
+.village-social-send {
+  align-self: flex-end;
+  padding: 7px 16px;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.village-social-feed {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px;
+}
+.village-social-empty {
+  text-align: center;
+  opacity: 0.55;
+  padding: 2rem 0;
+}
+.village-social-more {
+  display: block;
+  margin: 8px auto;
+  padding: 6px 18px;
+  font-size: 0.78rem;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.village-social-post {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.18));
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 9px;
+}
+.village-social-post-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+  flex-wrap: wrap;
+}
+.village-social-post-author {
+  font-size: 0.83rem;
+}
+.village-social-post-kind {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: rgba(128, 128, 128, 0.15);
+  border-radius: 5px;
+  padding: 1px 6px;
+  opacity: 0.8;
+}
+.village-social-post-community {
+  font-size: 0.72rem;
+  opacity: 0.6;
+}
+.village-social-post-time {
+  font-size: 0.7rem;
+  opacity: 0.55;
+}
+.village-social-post-del {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.75rem;
+  opacity: 0.5;
+  padding: 0 4px;
+}
+.village-social-post-body {
+  white-space: pre-wrap;
+  line-height: 1.45;
+  font-size: 0.85rem;
 }
 
 /* Village journal — the happening feed as a dedicated page. */
@@ -4031,6 +4367,241 @@ a.node-card:hover {
 }
 .countdown-status {
   opacity: 0.6;
+}
+
+/* Price tiers — 3-across plan cards. Config-driven overrides
+   (backgroundColor, paddingY) stay inline in the section renderer. */
+.price-tiers-section {
+  padding: 80px 20px;
+  max-width: 1200px;
+  margin: 0 auto;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+}
+.price-tiers-title {
+  text-align: center;
+  font-size: 2.5rem;
+  font-weight: 800;
+  color: var(--color-textDark);
+  margin: 0 0 12px 0;
+  letter-spacing: -0.5px;
+}
+.price-tiers-subtitle {
+  text-align: center;
+  font-size: 1.15rem;
+  color: var(--color-textLight);
+  margin: 0 auto 40px auto;
+  max-width: 600px;
+  line-height: 1.5;
+}
+.price-tiers-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 32px;
+  width: 100%;
+  box-sizing: border-box;
+}
+.price-tier-card {
+  flex: 1 1 calc(33.333% - 32px);
+  min-width: 300px;
+  max-width: 360px;
+  padding: 40px 32px;
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  position: relative;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+.price-tier-card.highlighted {
+  border: 2px solid var(--color-primary);
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.25);
+}
+.price-tier-badge {
+  position: absolute;
+  top: -14px;
+  left: 50%;
+  transform: translateX(-50%);
+  background-color: var(--color-primary);
+  color: var(--color-background);
+  padding: 6px 16px;
+  border-radius: 30px;
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 1px;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.3);
+}
+.price-tier-name {
+  margin: 0 0 8px 0;
+  font-size: 1.5rem;
+  font-weight: 700;
+  color: var(--color-textDark);
+}
+.price-tier-desc {
+  margin: 0 0 28px 0;
+  color: var(--color-textLight);
+  font-size: 0.95rem;
+  line-height: 1.4;
+  min-height: 42px;
+}
+.price-tier-price {
+  margin: 0 0 32px 0;
+  display: flex;
+  align-items: baseline;
+}
+.price-tier-price-val {
+  font-size: 2.6rem;
+  font-weight: 800;
+  color: var(--color-textDark);
+  letter-spacing: -1px;
+}
+.price-tier-price-period {
+  color: var(--color-textLight);
+  margin-left: 6px;
+  font-size: 1rem;
+  font-weight: 500;
+}
+.price-tier-features {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 40px 0;
+  flex-grow: 1;
+}
+.price-tier-feature {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-textDark);
+  font-size: 0.95rem;
+  display: flex;
+  align-items: center;
+}
+.price-tier-check {
+  color: var(--color-primary);
+  margin-right: 12px;
+  font-weight: 700;
+  font-size: 1.1rem;
+}
+.price-tier-feature-text {
+  line-height: 1.2;
+}
+.price-tier-cta {
+  display: block;
+  width: 100%;
+  padding: 15px 0;
+  text-align: center;
+  background-color: var(--color-secondary);
+  color: var(--color-textDark);
+  text-decoration: none;
+  border-radius: 10px;
+  font-weight: 600;
+  font-size: 1rem;
+  box-sizing: border-box;
+  box-shadow: none;
+  transition: all 0.2s ease;
+}
+.price-tier-card.highlighted .price-tier-cta {
+  background-color: var(--color-primary);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.3);
+}
+
+/* Showcase galleries — image cards in a responsive grid. Column count
+   stays inline (config-driven); theme/hover are modifier classes. */
+.showcase-galleries-dark {
+  background-color: var(--color-background);
+  color: var(--color-textDark);
+}
+.showcase-galleries-light {
+  background-color: var(--color-surface);
+  color: var(--color-textDark);
+}
+.showcase-title {
+  text-align: center;
+  margin-bottom: 40px;
+  font-size: 2rem;
+}
+.showcase-grid {
+  display: grid;
+  gap: 30px;
+  padding: 40px;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+.showcase-item {
+  position: relative;
+  overflow: hidden;
+  border-radius: 8px;
+  box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+  transition: transform 0.3s ease, box-shadow 0.3s ease;
+}
+.showcase-item--hoverable:hover {
+  transform: translateY(-10px);
+  box-shadow: 0 8px 12px rgba(0, 0, 0, 0.2);
+}
+.showcase-item-media {
+  position: relative;
+  padding-top: 56.25%; /* 16:9 aspect ratio */
+  background-color: var(--color-border);
+}
+.showcase-item-img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.showcase-item-content {
+  padding: 20px;
+}
+.showcase-item-name {
+  margin: 0 0 10px 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+.showcase-item-desc {
+  margin: 0 0 15px 0;
+  font-size: 0.95rem;
+  line-height: 1.5;
+  color: var(--color-textLight);
+}
+.showcase-item-cta {
+  display: inline-block;
+  padding: 10px 20px;
+  background-color: var(--color-primary);
+  color: var(--color-background);
+  text-decoration: none;
+  border-radius: 4px;
+  font-weight: 500;
+  transition: background-color 0.2s ease;
+}
+.showcase-item-cta:hover {
+  background-color: var(--color-accent);
+}
+
+/* Animated hero — full-bleed canvas under a pointer-transparent
+   content layer. min-height is the default; styles.minHeight
+   overrides it inline. */
+.animated-hero-section {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  min-height: 550px;
+}
+.animated-hero-section > canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+}
+.hero-content-overlay {
+  position: relative;
+  z-index: 2;
+  pointer-events: none;
 }
 
 /* Sortable template lists ([data-sortable] > [data-sort-item]) */
