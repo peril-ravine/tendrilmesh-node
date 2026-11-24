@@ -38,6 +38,7 @@ use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
+use Trellis\Node\Api\StudioApi;
 use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TenancyApi;
@@ -143,6 +144,8 @@ final class Bootstrap
 
     public PencraftApi $pencraft;
 
+    public StudioApi $studio;
+
     public VideoApi $video;
 
     public TenancyApi $tenancy;
@@ -224,6 +227,7 @@ final class Bootstrap
         $this->library = new LibraryApi($this->content, $this->config->storagePath);
         $this->qr = new QrApi($this->content);
         $this->pencraft = new PencraftApi($this->content);
+        $this->studio = new StudioApi($this->content);
         $this->video = new VideoApi($this->content, $realtime, $this->config);
         $this->tenancy = new TenancyApi($this->content, $this->sites);
         $this->credentials = new CredentialsApi($this->content);
@@ -281,6 +285,7 @@ final class Bootstrap
             $this->library,
             $this->qr,
             $this->pencraft,
+            $this->studio,
             $this->video,
         );
     }

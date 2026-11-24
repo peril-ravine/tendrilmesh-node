@@ -35,6 +35,7 @@ use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
+use Trellis\Node\Api\StudioApi;
 use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TemplatesApi;
 use Trellis\Node\Api\TenancyApi;
@@ -113,6 +114,7 @@ final class Kernel
         private readonly ?LibraryApi $library = null,
         private readonly ?QrApi $qr = null,
         private readonly ?PencraftApi $pencraft = null,
+        private readonly ?StudioApi $studio = null,
         private readonly ?VideoApi $video = null,
     ) {}
 
@@ -765,6 +767,12 @@ final class Kernel
 
         // Pencraft editorial board: /api/pencraft/*
         if (($r = $this->dispatchSimple($this->pencraft, ['/api/pencraft'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
+        }
+
+        // Studio work surfaces: /api/studio/* (notes, tasks)
+        if (($r = $this->dispatchSimple($this->studio, ['/api/studio'],
             $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
             return $r;
         }

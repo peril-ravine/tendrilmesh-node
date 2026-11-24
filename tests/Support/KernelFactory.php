@@ -37,6 +37,7 @@ use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
+use Trellis\Node\Api\StudioApi;
 use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TenancyApi;
 use Trellis\Node\Api\TimelineApi;
@@ -145,6 +146,7 @@ final class KernelFactory
             new LibraryApi($store, $storage),
             new QrApi($store),
             new PencraftApi($store),
+            new StudioApi($store),
             new VideoApi($store),
         );
 

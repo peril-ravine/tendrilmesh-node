@@ -124,6 +124,7 @@ class CompiledApp {
         return 2;
       },
       _32: (o, p, r) => o.replaceAll(p, () => r),
+      _33: (o, p, r) => o.replace(p, () => r),
       _34: Function.prototype.call.bind(String.prototype.toLowerCase),
       _35: s => s.toUpperCase(),
       _36: s => s.trim(),
@@ -136,6 +137,8 @@ class CompiledApp {
       _48: (o, c) => o instanceof c,
       _103: () => new Array(),
       _104: x0 => new Array(x0),
+      _106: x0 => x0.length,
+      _108: (x0,x1) => x0[x1],
       _109: (x0,x1,x2) => { x0[x1] = x2 },
       _113: (x0,x1,x2) => new DataView(x0,x1,x2),
       _115: x0 => new Int8Array(x0),
@@ -176,6 +179,7 @@ class CompiledApp {
           return String(e);
         }
       },
+      _181: (x0,x1) => x0.exec(x1),
       _182: (x0,x1) => x0.test(x1),
       _185: o => o === undefined,
       _187: o => typeof o === 'function' && o[jsWrappedDartFunctionSymbol] === true,
@@ -259,7 +263,13 @@ class CompiledApp {
         }
       },
       _232: x0 => new ArrayBuffer(x0),
+      _235: x0 => x0.index,
       _237: x0 => x0.flags,
+      _238: x0 => x0.multiline,
+      _239: x0 => x0.ignoreCase,
+      _240: x0 => x0.unicode,
+      _241: x0 => x0.dotAll,
+      _242: (x0,x1) => { x0.lastIndex = x1 },
       _244: (o, p) => o[p],
       _245: (o, p, v) => o[p] = v,
       _247: () => new XMLHttpRequest(),
@@ -434,6 +444,7 @@ class CompiledApp {
       _1550: (x0,x1) => { x0.muted = x1 },
       _1824: (x0,x1) => { x0.htmlFor = x1 },
       _1843: x0 => x0.checked,
+      _1844: (x0,x1) => { x0.checked = x1 },
       _1878: (x0,x1) => { x0.name = x1 },
       _1882: (x0,x1) => { x0.placeholder = x1 },
       _1886: (x0,x1) => { x0.required = x1 },
