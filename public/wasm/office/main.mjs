@@ -514,7 +514,6 @@ class CompiledApp {
       _9701: (x0,x1) => { x0.cssText = x1 },
       _9765: (x0,x1) => { x0.backgroundColor = x1 },
       _10007: (x0,x1) => { x0.color = x1 },
-      _10088: x0 => x0.display,
       _10089: (x0,x1) => { x0.display = x1 },
       _10253: (x0,x1) => { x0.height = x1 },
       _10339: (x0,x1) => { x0.margin = x1 },
