@@ -513,3 +513,85 @@ test('events never appear in the public content API', function () {
     $pub = stJson($kernel->handle('GET', '/api/content/studio_events', '', 'st.test'));
     expect($pub['items'] ?? [])->toBe([]);
 });
+
+test('projects: CRUD, series, lifecycle, owner scoping', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'alice@proj.test', 'Alice');
+    $bob = stUser($kernel, 'bob@proj.test', 'Bob');
+
+    // Validation
+    expect($kernel->handle('POST', '/api/studio/projects', '{"title":""}', 'st.test', [], null, $alice)->status)->toBe(422)
+        ->and($kernel->handle('POST', '/api/studio/projects', '{"title":"X","stage":"bogus"}', 'st.test', [], null, $alice)->status)->toBe(422)
+        ->and($kernel->handle('POST', '/api/studio/projects', '{"title":"X","due_date":"next week"}', 'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Create with series + due date
+    $p = stJson($kernel->handle('POST', '/api/studio/projects',
+        json_encode(['title' => 'Zine layout', 'body' => '<p>work</p>', 'series' => 'Issue 12', 'due_date' => '2026-12-01', 'links' => []]),
+        'st.test', [], null, $alice));
+    $slug = $p['project']['slug'];
+    expect($p['project']['stage'])->toBe('active')
+        ->and($p['project']['series'])->toBe('Issue 12')
+        ->and($p['project']['due_date'])->toBe('2026-12-01');
+
+    // Bob can't see or touch it (404, not 403)
+    expect($kernel->handle('GET', "/api/studio/projects/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404)
+        ->and($kernel->handle('PUT', "/api/studio/projects/{$slug}", '{"title":"hijack"}', 'st.test', [], null, $bob)->status)->toBe(404)
+        ->and($kernel->handle('DELETE', "/api/studio/projects/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404);
+
+    // Alice updates stage → done; scope filters
+    $done = stJson($kernel->handle('PUT', "/api/studio/projects/{$slug}",
+        '{"stage":"done"}', 'st.test', [], null, $alice));
+    expect($done['project']['stage'])->toBe('done');
+
+    $active = stJson($kernel->handle('GET', '/api/studio/projects', '', 'st.test', ['scope' => 'active'], null, $alice));
+    expect($active['items'])->toHaveCount(0);
+    $all = stJson($kernel->handle('GET', '/api/studio/projects', '', 'st.test', ['scope' => 'all'], null, $alice));
+    expect($all['items'])->toHaveCount(1);
+});
+
+test('projects resolve linked studio items server-side', function () {
+    $kernel = stKernel();
+    stUser($kernel, 'root@projlink.test', 'Root'); // first user → admin, keeps Alice non-admin
+    $alice = stUser($kernel, 'alice@projlink.test', 'Alice');
+    $bob = stUser($kernel, 'bob@projlink.test', 'Bob');
+
+    // Invalid link type rejects the write
+    expect($kernel->handle('POST', '/api/studio/projects',
+        '{"title":"X","links":[{"type":"bogus","slug":"y"}]}',
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Alice's task + note; Bob's task must not resolve inside Alice's project
+    $task = stJson($kernel->handle('POST', '/api/studio/tasks',
+        '{"text":"Order envelopes"}', 'st.test', [], null, $alice));
+    $note = stJson($kernel->handle('POST', '/api/studio/notes',
+        '{"title":"Ideas","body":"x"}', 'st.test', [], null, $alice));
+    $bobTask = stJson($kernel->handle('POST', '/api/studio/tasks',
+        '{"text":"Bob secret task"}', 'st.test', [], null, $bob));
+
+    $links = [
+        ['type' => 'task', 'slug' => $task['task']['slug']],
+        ['type' => 'note', 'slug' => $note['note']['slug']],
+        ['type' => 'task', 'slug' => $bobTask['task']['slug']],
+        ['type' => 'task', 'slug' => 'task-missing-xyz'],
+    ];
+    $p = stJson($kernel->handle('POST', '/api/studio/projects',
+        json_encode(['title' => 'Spring tour', 'links' => $links]),
+        'st.test', [], null, $alice));
+    $slug = $p['project']['slug'];
+    expect($p['project']['links'])->toHaveCount(4);
+
+    $detail = stJson($kernel->handle('GET', "/api/studio/projects/{$slug}", '', 'st.test', [], null, $alice));
+    $items = $detail['project']['items'];
+    // Only Alice's two items resolve — Bob's task and the missing slug are skipped
+    expect($items)->toHaveCount(2)
+        ->and(collect($items)->pluck('title')->all())
+        ->toEqualCanonicalizing(['Order envelopes', 'Ideas']);
+
+    // PUT links replaces the set
+    $upd = stJson($kernel->handle('PUT', "/api/studio/projects/{$slug}",
+        json_encode(['links' => [['type' => 'note', 'slug' => $note['note']['slug']]]]),
+        'st.test', [], null, $alice));
+    expect($upd['project']['links'])->toHaveCount(1);
+    $detail2 = stJson($kernel->handle('GET', "/api/studio/projects/{$slug}", '', 'st.test', [], null, $alice));
+    expect($detail2['project']['items'])->toHaveCount(1);
+});

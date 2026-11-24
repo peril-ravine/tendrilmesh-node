@@ -75,6 +75,11 @@ use Trellis\Node\Content\ContentStore;
  *   GET    /api/studio/events/{slug}
  *   PUT    /api/studio/events/{slug}        (any member)
  *   DELETE /api/studio/events/{slug}        (creator or admin)
+ *   GET    /api/studio/projects?scope=active|all
+ *   POST   /api/studio/projects             {title, body?, stage?, series?, due_date?, links?}
+ *   GET    /api/studio/projects/{slug}      project + resolved link items
+ *   PUT    /api/studio/projects/{slug}      (owner or admin; links replaces the set)
+ *   DELETE /api/studio/projects/{slug}      (owner or admin)
  */
 final class StudioApi
 {
@@ -91,6 +96,14 @@ final class StudioApi
     private const SHIPMENTS = 'studio_shipments';
 
     private const EVENTS = 'studio_events';
+
+    private const PROJECTS = 'studio_projects';
+
+    private const DOCS = 'pencraft_docs';
+
+    private const PROJECT_STAGES = ['active', 'paused', 'done', 'archived'];
+
+    private const LINK_TYPES = ['task', 'note', 'meeting', 'event', 'doc'];
 
     private const EVENT_STATUSES = ['planning', 'confirmed', 'done', 'cancelled'];
 
@@ -143,6 +156,9 @@ final class StudioApi
             $rest === 'events' => $this->events($method, $query, $input, $actor),
             str_starts_with($rest, 'events/') => $this->eventItem(
                 $method, substr($rest, 7), $input, $actor),
+            $rest === 'projects' => $this->projects($method, $query, $input, $actor),
+            str_starts_with($rest, 'projects/') => $this->projectItem(
+                $method, substr($rest, 9), $input, $actor),
             default => $this->error('Unknown studio resource', 404),
         };
     }
@@ -1624,6 +1640,233 @@ final class StudioApi
             'expected_cents' => $item->expected_cents ?? null,
             'created_by' => (int) ($item->created_by ?? 0),
             'created_by_name' => (string) ($item->created_by_name ?? ''),
+            'updated_at' => (string) ($item->updated_at ?? ''),
+            'created_at' => (string) ($item->created_at ?? ''),
+        ];
+    }
+
+    // ------------------------------------------------ projects
+
+    /**
+     * Owner-scoped project containers — "my projects and series".
+     * Links point at studio items (task/note/meeting/event) and
+     * pencraft docs; the detail endpoint resolves them server-side so
+     * the client doesn't need every dataset loaded.
+     */
+    private function projects(string $method, array $query, array $input, array $actor): array
+    {
+        if ($method === 'GET') {
+            $scope = (string) ($query['scope'] ?? 'active');
+            $items = array_values(array_filter(
+                $this->visible(self::PROJECTS, $actor),
+                static fn ($p) => $scope === 'all'
+                    || (string) ($p->stage ?? 'active') === $scope,
+            ));
+            usort($items, static fn ($a, $b) => strcmp(
+                (string) ($b->updated_at ?? ''), (string) ($a->updated_at ?? '')));
+
+            return $this->ok(['items' => array_map(
+                static fn ($i) => self::projectOut($i), $items)]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $clean = $this->projectValidate($input);
+        if (isset($clean['error'])) {
+            return $this->error($clean['error'], 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $item = $clean['data'] + [
+            'owner' => $uid,
+            'status' => self::STATUS,
+        ];
+        $slug = $this->slugFor('proj', $uid);
+        $this->store->upsert(self::PROJECTS, $item, $slug);
+
+        return ['status' => 201, 'body' => ['project' => self::projectOut(
+            $this->fetchItem(self::PROJECTS, $slug))]];
+    }
+
+    private function projectItem(string $method, string $slug, array $input, array $actor): array
+    {
+        $item = $this->owned(self::PROJECTS, $slug, $actor);
+        if ($item === null) {
+            return $this->error('Not found', 404);
+        }
+
+        if ($method === 'GET') {
+            $out = self::projectOut($item);
+            $out['items'] = $this->resolveLinks(
+                (array) ($item->links ?? []), $actor);
+
+            return $this->ok(['project' => $out]);
+        }
+        if ($method === 'DELETE') {
+            $this->store->delete(self::PROJECTS, $slug);
+
+            return $this->ok(['deleted' => true]);
+        }
+        if ($method !== 'PUT') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $clean = $this->projectValidate($input, $item);
+        if (isset($clean['error'])) {
+            return $this->error($clean['error'], 422);
+        }
+        $data = get_object_vars($item);
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data = array_merge($data, $clean['data']);
+        $data['status'] = self::STATUS;
+        $this->store->upsert(self::PROJECTS, $data, $slug);
+
+        return $this->ok(['project' => self::projectOut(
+            $this->fetchItem(self::PROJECTS, $slug))]);
+    }
+
+    /**
+     * Validate project fields. On update, absent keys keep existing
+     * values; `links` replaces the whole set when present.
+     *
+     * @return array{error?: string, data?: array<string, mixed>}
+     */
+    private function projectValidate(array $input, ?object $existing = null): array
+    {
+        $out = [];
+
+        if ($existing === null || array_key_exists('title', $input)) {
+            $title = trim((string) ($input['title'] ?? ''));
+            if ($title === '') {
+                return ['error' => 'title is required'];
+            }
+            $out['title'] = mb_substr($title, 0, 200);
+        }
+        if ($existing === null || array_key_exists('body', $input)) {
+            $out['body'] = mb_substr((string) ($input['body'] ?? ''), 0, 50000);
+        }
+        if ($existing === null || array_key_exists('stage', $input)) {
+            $stage = (string) ($input['stage'] ?? 'active');
+            if (! in_array($stage, self::PROJECT_STAGES, true)) {
+                return ['error' => 'stage must be one of: '.implode(', ', self::PROJECT_STAGES)];
+            }
+            $out['stage'] = $stage;
+        }
+        if ($existing === null || array_key_exists('series', $input)) {
+            $out['series'] = mb_substr(trim((string) ($input['series'] ?? '')), 0, 80);
+        }
+        if ($existing === null || array_key_exists('due_date', $input)) {
+            $due = trim((string) ($input['due_date'] ?? ''));
+            if ($due !== '' && ! preg_match('/^\d{4}-\d{2}-\d{2}$/', $due)) {
+                return ['error' => 'due_date must be YYYY-MM-DD or empty'];
+            }
+            $out['due_date'] = $due === '' ? null : $due;
+        }
+        if (array_key_exists('links', $input)) {
+            $links = [];
+            $seen = [];
+            foreach ((array) $input['links'] as $l) {
+                if (! is_array($l)) {
+                    continue;
+                }
+                $type = (string) ($l['type'] ?? '');
+                $slug = trim((string) ($l['slug'] ?? ''));
+                if (! in_array($type, self::LINK_TYPES, true) || $slug === '') {
+                    return ['error' => 'links must be {type: task|note|meeting|event|doc, slug}'];
+                }
+                $key = "$type:$slug";
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = true;
+                $links[] = ['type' => $type, 'slug' => $slug];
+                if (count($links) > 50) {
+                    return ['error' => 'too many links (max 50)'];
+                }
+            }
+            $out['links'] = $links;
+        }
+
+        return ['data' => $out];
+    }
+
+    /**
+     * Resolve stored {type, slug} links into display items. Private
+     * collections (task/note) only resolve the owner's own items;
+     * communal ones (meeting/event/doc) resolve for any member.
+     *
+     * @param  array<int, array{type: string, slug: string}>  $links
+     * @return array<int, array<string, mixed>>
+     */
+    private function resolveLinks(array $links, array $actor): array
+    {
+        $uid = (int) $actor['user_id'];
+        $admin = $this->isAdmin($actor);
+        $collections = [
+            'task' => self::TASKS,
+            'note' => self::NOTES,
+            'meeting' => self::MEETINGS,
+            'event' => self::EVENTS,
+            'doc' => self::DOCS,
+        ];
+
+        $out = [];
+        foreach ($links as $l) {
+            $l = (array) $l; // stored links decode as stdClass
+            $type = (string) ($l['type'] ?? '');
+            $slug = (string) ($l['slug'] ?? '');
+            $collection = $collections[$type] ?? null;
+            if ($collection === null || $slug === '') {
+                continue;
+            }
+            $item = $this->fetchItem($collection, $slug);
+            if ($item === null) {
+                continue;
+            }
+            // Private collections: don't leak someone else's item title.
+            if (in_array($type, ['task', 'note'], true)
+                && ! $admin && (int) ($item->owner ?? 0) !== $uid) {
+                continue;
+            }
+            $out[] = [
+                'type' => $type,
+                'slug' => $slug,
+                'title' => (string) ($item->title ?? $item->text ?? '(untitled)'),
+                'sub' => $this->linkSub($type, $item),
+            ];
+        }
+
+        return $out;
+    }
+
+    private function linkSub(string $type, object $item): string
+    {
+        return match ($type) {
+            'task' => ! empty($item->done) ? 'done' : 'open',
+            'meeting' => (string) ($item->stage ?? 'planning')
+                .(isset($item->scheduled_start) && $item->scheduled_start
+                    ? ' · '.(string) $item->scheduled_start : ''),
+            'event' => (string) ($item->event_date ?? '')
+                .' · '.(string) ($item->stage ?? 'planning'),
+            'doc' => (string) ($item->kind ?? 'doc')
+                .' · '.(string) ($item->status ?? ''),
+            default => 'note',
+        };
+    }
+
+    /** @return array<string, mixed> */
+    private static function projectOut(object $item): array
+    {
+        return [
+            'slug' => (string) ($item->slug ?? ''),
+            'title' => (string) ($item->title ?? ''),
+            'body' => (string) ($item->body ?? ''),
+            'stage' => (string) ($item->stage ?? 'active'),
+            'series' => (string) ($item->series ?? ''),
+            'due_date' => $item->due_date ?? null,
+            'links' => array_values((array) ($item->links ?? [])),
+            'owner' => (int) ($item->owner ?? 0),
             'updated_at' => (string) ($item->updated_at ?? ''),
             'created_at' => (string) ($item->created_at ?? ''),
         ];
