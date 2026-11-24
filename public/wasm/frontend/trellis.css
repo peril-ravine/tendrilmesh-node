@@ -4719,7 +4719,7 @@ a.node-card:hover {
 .office-shell {
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
   background: #f5efe3;   /* warm paper */
-  color: #33291f;        /* warm ink */
+  color: #2b2118;        /* warm ink — high contrast for readability */
 }
 .office-shell h1,
 .office-shell h2,
@@ -4739,7 +4739,7 @@ a.node-card:hover {
   font: inherit;
   padding: 0.4rem 0.85rem;
   border-radius: 8px;
-  border: 1px solid rgba(96, 74, 52, 0.4);
+  border: 1px solid rgba(80, 60, 40, 0.55);
   background: rgba(255, 252, 244, 0.75);
   color: inherit;
   cursor: pointer;
@@ -4747,7 +4747,7 @@ a.node-card:hover {
 }
 .office-shell .trellis-btn:hover {
   background: rgba(166, 124, 82, 0.16);
-  border-color: rgba(96, 74, 52, 0.6);
+  border-color: rgba(80, 60, 40, 0.75);
 }
 .office-shell .trellis-btn-sm {
   padding: 0.22rem 0.6rem;
