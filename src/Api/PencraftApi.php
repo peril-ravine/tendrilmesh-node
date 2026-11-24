@@ -35,7 +35,16 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/pencraft/issues                    {title, release_date?, edition?, notes?}
  *   GET    /api/pencraft/issues/{slug}             issue + resolved items
  *   PUT    /api/pencraft/issues/{slug}             {title?, release_date?, edition?, notes?, items?: [slugs], status?}
+ *   GET    /api/pencraft/issues/{slug}/flatplan    page-layout document (or default)
+ *   PUT    /api/pencraft/issues/{slug}/flatplan    replace flatplan {size, pages:[{id, frames:[…]}]}
  *   DELETE /api/pencraft/issues/{slug}             (admin)
+ *
+ * Flatplan frames reference content, never duplicate it:
+ *   {type:"doc", ref:"<doc-slug>"}   pencraft document (article, artwork, ad…)
+ *   {type:"asset", ref:"/media/…"}   raw media URL
+ *   {type:"text", text:"…", caption?}  free text block
+ * Geometry is percentages of the page (x,y,w,h ∈ 0–100) so layouts are
+ * resolution-independent; renderers map them to px at any size.
  */
 final class PencraftApi
 {
@@ -94,6 +103,8 @@ final class PencraftApi
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateIssue($m[1], $input),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items$#', $rest, $m) === 1 && $method === 'POST' => $this->issueItemAdd($m[1], $input),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->issueItemRemove($m[1], $m[2]),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/flatplan$#', $rest, $m) === 1 && $method === 'GET' => $this->flatplan($m[1]),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/flatplan$#', $rest, $m) === 1 && $method === 'PUT' => $this->saveFlatplan($m[1], $input),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteIssue($m[1], $actor),
             default => null,
         };
@@ -410,6 +421,128 @@ final class PencraftApi
         $this->store->upsert(self::ISSUES, $data, $slug);
 
         return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)]);
+    }
+
+    /** Default shape for an issue that has no flatplan yet. */
+    private const FLATPLAN_DEFAULT = ['size' => 'letter', 'pages' => []];
+
+    private const FLATPLAN_FRAME_TYPES = ['doc', 'asset', 'text'];
+
+    private function flatplan(string $slug): array
+    {
+        $issue = $this->store->find(self::ISSUES, $slug);
+        if ($issue === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        return $this->ok(['flatplan' => $this->flatplanData($issue)]);
+    }
+
+    private function saveFlatplan(string $slug, array $input): array
+    {
+        $issue = $this->store->find(self::ISSUES, $slug);
+        if ($issue === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $clean = $this->flatplanValidate($input);
+        if (isset($clean['error'])) {
+            return $this->err($clean['error'], 422);
+        }
+
+        $data = json_decode(json_encode($issue), true);
+        $data['flatplan'] = $clean['data'];
+        $this->store->upsert(self::ISSUES, $data, $slug);
+
+        return $this->ok(['flatplan' => $clean['data']]);
+    }
+
+    /** @return array<string, mixed> */
+    private function flatplanData(object $issue): array
+    {
+        $fp = json_decode(json_encode($issue->flatplan ?? null), true);
+
+        return is_array($fp) ? $fp : self::FLATPLAN_DEFAULT;
+    }
+
+    /**
+     * Validate + normalize a flatplan document. Frames are whitelisted
+     * to {id,type,ref,x,y,w,h,caption,text}; geometry is page-percent.
+     *
+     * @return array{error?: string, data?: array<string, mixed>}
+     */
+    private function flatplanValidate(array $input): array
+    {
+        $size = mb_substr(trim((string) ($input['size'] ?? 'letter')), 0, 20);
+        if ($size === '') {
+            $size = 'letter';
+        }
+
+        $pagesIn = (array) ($input['pages'] ?? []);
+        if (count($pagesIn) > 100) {
+            return ['error' => 'too many pages (max 100)'];
+        }
+
+        $pages = [];
+        foreach ($pagesIn as $pi => $p) {
+            if (! is_array($p)) {
+                continue;
+            }
+            $framesIn = (array) ($p['frames'] ?? []);
+            if (count($framesIn) > 100) {
+                return ['error' => 'too many frames on a page (max 100)'];
+            }
+            $frames = [];
+            foreach ($framesIn as $fi => $f) {
+                if (! is_array($f)) {
+                    continue;
+                }
+                $type = (string) ($f['type'] ?? 'doc');
+                if (! in_array($type, self::FLATPLAN_FRAME_TYPES, true)) {
+                    return ['error' => 'frame type must be one of: '.implode(', ', self::FLATPLAN_FRAME_TYPES)];
+                }
+                $geo = [];
+                foreach (['x', 'y', 'w', 'h'] as $k) {
+                    $v = $f[$k] ?? null;
+                    if (! is_numeric($v)) {
+                        return ['error' => "frame $k must be a number (page percent)"];
+                    }
+                    $geo[$k] = (float) $v;
+                }
+                if ($geo['x'] < 0 || $geo['y'] < 0 || $geo['x'] > 100 || $geo['y'] > 100
+                    || $geo['w'] <= 0 || $geo['h'] <= 0 || $geo['w'] > 100 || $geo['h'] > 100) {
+                    return ['error' => 'frame geometry must be percentages within 0–100'];
+                }
+                $frame = [
+                    'id' => mb_substr(trim((string) ($f['id'] ?? '')), 0, 40) ?: 'f'.($fi + 1),
+                    'type' => $type,
+                    'x' => $geo['x'],
+                    'y' => $geo['y'],
+                    'w' => $geo['w'],
+                    'h' => $geo['h'],
+                ];
+                if ($type !== 'text') {
+                    $ref = trim((string) ($f['ref'] ?? ''));
+                    if ($ref === '' || mb_strlen($ref) > 500) {
+                        return ['error' => 'doc/asset frames require a ref (≤500 chars)'];
+                    }
+                    $frame['ref'] = $ref;
+                }
+                foreach (['caption', 'text'] as $k) {
+                    $v = trim((string) ($f[$k] ?? ''));
+                    if ($v !== '') {
+                        $frame[$k] = mb_substr($v, 0, 4000);
+                    }
+                }
+                $frames[] = $frame;
+            }
+            $pages[] = [
+                'id' => mb_substr(trim((string) ($p['id'] ?? '')), 0, 40) ?: 'p'.($pi + 1),
+                'frames' => $frames,
+            ];
+        }
+
+        return ['data' => ['size' => $size, 'pages' => $pages]];
     }
 
     private function updateIssue(string $slug, array $input): array

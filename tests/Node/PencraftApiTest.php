@@ -226,3 +226,53 @@ test('available picker lists approved+published docs not in the issue', function
 
     expect($slugs)->toContain($approved)->not->toContain($draft);
 });
+
+test('flatplan round-trips on an issue and validates frames', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'adminfp@pc.test');
+
+    $doc = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Layout Piece']), 'pc.test', [], null, $admin))['doc']['slug'];
+    $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue FP']), 'pc.test', [], null, $admin))['issue']['slug'];
+
+    // Default before any save
+    $empty = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}/flatplan", '', 'pc.test', [], null, $admin));
+    expect($empty['flatplan']['size'])->toBe('letter')
+        ->and($empty['flatplan']['pages'])->toBe([]);
+
+    $plan = [
+        'size' => 'tabloid',
+        'pages' => [[
+            'id' => 'p1',
+            'frames' => [
+                ['type' => 'doc', 'ref' => $doc, 'x' => 0, 'y' => 0, 'w' => 55, 'h' => 100, 'caption' => 'main'],
+                ['type' => 'asset', 'ref' => '/media/photo.jpg', 'x' => 55, 'y' => 0, 'w' => 45, 'h' => 40],
+                ['type' => 'text', 'text' => 'Continued on page 2', 'x' => 55, 'y' => 80, 'w' => 45, 'h' => 20],
+            ],
+        ]],
+    ];
+    $saved = pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode($plan), 'pc.test', [], null, $admin));
+    expect($saved['flatplan']['pages'])->toHaveCount(1)
+        ->and($saved['flatplan']['pages'][0]['frames'])->toHaveCount(3);
+
+    $got = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}/flatplan", '', 'pc.test', [], null, $admin));
+    expect($got['flatplan']['size'])->toBe('tabloid')
+        ->and($got['flatplan']['pages'][0]['frames'][0]['ref'])->toBe($doc);
+
+    // Issue detail carries the flatplan too
+    $detail = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));
+    expect($detail['issue']['flatplan']['pages'])->toHaveCount(1);
+
+    // Validation: bogus type, missing ref, bad geometry
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['pages' => [['frames' => [['type' => 'video', 'x' => 0, 'y' => 0, 'w' => 10, 'h' => 10]]]]]),
+        'pc.test', [], null, $admin)->status)->toBe(422);
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['pages' => [['frames' => [['type' => 'doc', 'x' => 0, 'y' => 0, 'w' => 10, 'h' => 10]]]]]),
+        'pc.test', [], null, $admin)->status)->toBe(422);
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['pages' => [['frames' => [['type' => 'text', 'x' => -5, 'y' => 0, 'w' => 10, 'h' => 10]]]]]),
+        'pc.test', [], null, $admin)->status)->toBe(422);
+});
