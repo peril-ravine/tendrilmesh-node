@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 36;
+    private const SCHEMA_VERSION = 37;
 
     public function __construct(
         string $dbPath,
