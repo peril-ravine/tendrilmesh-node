@@ -4801,3 +4801,15 @@ a.node-card:hover {
     break-after: auto;
   }
 }
+
+/* Flatplan doc frames — typeset article flow inside positioned cells. */
+.fp-doc-body { min-height: 0; }
+.fp-doc-body p { margin: 0 0 0.45em; }
+.fp-doc-body h1, .fp-doc-body h2, .fp-doc-body h3,
+.fp-doc-body h4, .fp-doc-body h5, .fp-doc-body h6 {
+  font-size: 1em;
+  margin: 0.5em 0 0.3em;
+}
+.fp-doc-body ul, .fp-doc-body ol { margin: 0 0 0.45em; padding-left: 1.2em; }
+.fp-doc-body img { max-width: 100%; height: auto; }
+.fp-doc-body a { color: inherit; }

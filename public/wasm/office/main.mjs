@@ -478,6 +478,7 @@ class CompiledApp {
       _1850: x0 => x0.checked,
       _1851: (x0,x1) => { x0.checked = x1 },
       _1857: x0 => x0.files,
+      _1875: (x0,x1) => { x0.max = x1 },
       _1879: (x0,x1) => { x0.min = x1 },
       _1885: (x0,x1) => { x0.name = x1 },
       _1889: (x0,x1) => { x0.placeholder = x1 },

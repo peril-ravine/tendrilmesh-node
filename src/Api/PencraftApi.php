@@ -534,6 +534,10 @@ final class PencraftApi
                         $frame[$k] = mb_substr($v, 0, 4000);
                     }
                 }
+                // Optional column count for doc frames (text flow).
+                if (isset($f['columns']) && is_numeric($f['columns'])) {
+                    $frame['columns'] = max(1, min(6, (int) $f['columns']));
+                }
                 $frames[] = $frame;
             }
             $pages[] = [
