@@ -992,7 +992,6 @@ class CompiledApp {
       _10364: (x0,x1) => { x0.marginTop = x1 },
       _10428: (x0,x1) => { x0.maxWidth = x1 },
       _10432: (x0,x1) => { x0.minHeight = x1 },
-      _10438: (x0,x1) => { x0.minWidth = x1 },
       _10450: (x0,x1) => { x0.objectFit = x1 },
       _10474: (x0,x1) => { x0.outline = x1 },
       _10484: (x0,x1) => { x0.overflow = x1 },
