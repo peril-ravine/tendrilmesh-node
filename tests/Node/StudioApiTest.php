@@ -257,3 +257,93 @@ test('meetings never appear in the public content API', function () {
     $pub = stJson($kernel->handle('GET', '/api/content/studio_meetings', '', 'st.test'));
     expect($pub['items'] ?? [])->toBe([]);
 });
+
+test('ledger: entries, summary math, inventory stock, permissions', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'la@st.test', 'Alice');
+    $bob = stUser($kernel, 'lb@st.test', 'Bob');
+
+    // Income: subscription payments
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'category' => 'subscriptions',
+            'amount_cents' => 1500, 'note' => 'Dec subs', 'entry_date' => '2026-12-01']),
+        'st.test', [], null, $alice);
+    // Expense: printing
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'expense', 'category' => 'printing',
+            'amount_cents' => 4200, 'note' => 'Printer invoice']),
+        'st.test', [], null, $bob);
+    // Contribution: member investment
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'contribution', 'category' => 'investments',
+            'amount_cents' => 10000, 'note' => 'Alice seed money']),
+        'st.test', [], null, $alice);
+    // Inventory: restock envelopes (cost + qty), then consume
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'inventory_in', 'item' => 'Envelopes',
+            'qty' => 100, 'unit' => 'count', 'amount_cents' => 2400,
+            'category' => 'envelopes', 'note' => 'Uline order']),
+        'st.test', [], null, $bob);
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'inventory_out', 'item' => 'Envelopes',
+            'qty' => 30, 'unit' => 'count', 'note' => 'Issue 12 stuffing']),
+        'st.test', [], null, $alice);
+    // Adjustment: found leftover stamps
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'inventory_adjust', 'item' => 'Stamps',
+            'qty' => -5, 'unit' => 'count', 'note' => 'Miscount fix']),
+        'st.test', [], null, $bob);
+
+    // Summary: income 1500, expense 4200+2400=6600, contribution 10000
+    // net = 1500 + 10000 - 6600 = 4900
+    $sum = stJson($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $alice));
+    expect($sum['income_cents'])->toBe(1500)
+        ->and($sum['expense_cents'])->toBe(6600)
+        ->and($sum['contribution_cents'])->toBe(10000)
+        ->and($sum['net_cents'])->toBe(4900)
+        ->and($sum['inventory']['Envelopes']['on_hand'])->toBe(70)
+        ->and($sum['inventory']['Stamps']['on_hand'])->toBe(-5);
+
+    // by_category: subscriptions income 1500; printing expense 4200;
+    // envelopes expense 2400 (inventory_in cost counts as expense)
+    expect($sum['by_category']['subscriptions']['income'])->toBe(1500)
+        ->and($sum['by_category']['printing']['expense'])->toBe(4200)
+        ->and($sum['by_category']['envelopes']['expense'])->toBe(2400);
+
+    // Validation
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'bogus', 'amount_cents' => 100]),
+        'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'amount_cents' => 0]),
+        'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'inventory_out', 'qty' => 5]),
+        'st.test', [], null, $alice)->status)->toBe(422); // missing item
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'expense', 'amount_cents' => 100, 'entry_date' => 'Dec 1']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Permissions: Bob can't edit/delete Alice's entry; Alice can.
+    // Find Alice's income entry slug
+    $entries = stJson($kernel->handle('GET', '/api/studio/ledger/entries',
+        '', 'st.test', ['kind' => 'income'], null, $bob));
+    $slug = $entries['items'][0]['slug'];
+    expect($kernel->handle('DELETE', "/api/studio/ledger/entries/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404)
+        ->and(stJson($kernel->handle('DELETE', "/api/studio/ledger/entries/{$slug}", '', 'st.test', [], null, $alice))['deleted'])->toBeTrue();
+
+    // Everyone reads everything (communal)
+    $all = stJson($kernel->handle('GET', '/api/studio/ledger/entries', '', 'st.test', [], null, $bob));
+    expect(count($all['items']))->toBe(5); // 6 created - 1 deleted
+});
+
+test('ledger entries never appear in the public content API', function () {
+    $kernel = stKernel();
+    $u = stUser($kernel, 'lx@st.test');
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'amount_cents' => 500, 'category' => 'test']),
+        'st.test', [], null, $u);
+
+    $pub = stJson($kernel->handle('GET', '/api/content/studio_ledger', '', 'st.test'));
+    expect($pub['items'] ?? [])->toBe([]);
+});

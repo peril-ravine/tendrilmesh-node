@@ -20,6 +20,13 @@ use Trellis\Node\Content\ContentStore;
  *           `planning` carries proposed time slots that members answer
  *           yes/no/maybe; once a time is chosen it becomes `scheduled`.
  *           Agenda and minutes are shared documents on the meeting.
+ *   ledger — communal simple books (the collective's replacement for
+ *           spreadsheet tracking). Money kinds: income, expense,
+ *           contribution (member investments). Inventory kinds:
+ *           inventory_in (restock — cost + qty), inventory_out
+ *           (consume — qty only), inventory_adjust (stock correction).
+ *           All members read everything; members edit/delete only
+ *           their own entries, admins can moderate all.
  *
  * Items carry `owner` = user_id inside their data payload and use the
  * `private` status column so /api/content/{collection} (published-only)
@@ -42,6 +49,11 @@ use Trellis\Node\Content\ContentStore;
  *   PUT    /api/studio/meetings/{slug}       {title?, status?, scheduled_start?, agenda?, minutes?}
  *   POST   /api/studio/meetings/{slug}/respond  {slot: int, response: yes|no|maybe}
  *   DELETE /api/studio/meetings/{slug}       (creator or admin)
+ *   GET    /api/studio/ledger/entries?kind=&from=&to=
+ *   POST   /api/studio/ledger/entries        {kind, category?, amount_cents?, qty?, item?, unit?, note?, entry_date?}
+ *   PUT    /api/studio/ledger/entries/{slug} (creator or admin)
+ *   DELETE /api/studio/ledger/entries/{slug} (creator or admin)
+ *   GET    /api/studio/ledger/summary        totals + inventory stock levels
  */
 final class StudioApi
 {
@@ -52,6 +64,13 @@ final class StudioApi
     private const TASKS = 'studio_tasks';
 
     private const MEETINGS = 'studio_meetings';
+
+    private const LEDGER = 'studio_ledger';
+
+    private const LEDGER_KINDS = [
+        'income', 'expense', 'contribution',
+        'inventory_in', 'inventory_out', 'inventory_adjust',
+    ];
 
     /** Private status keeps items out of the public content API. */
     private const STATUS = 'private';
@@ -87,6 +106,10 @@ final class StudioApi
             $rest === 'meetings' => $this->meetings($method, $query, $input, $actor),
             str_starts_with($rest, 'meetings/') => $this->meetingRoute(
                 $method, substr($rest, 9), $input, $actor),
+            $rest === 'ledger/entries' => $this->ledgerEntries($method, $query, $input, $actor),
+            str_starts_with($rest, 'ledger/entries/') => $this->ledgerEntryItem(
+                $method, substr($rest, 15), $input, $actor),
+            $rest === 'ledger/summary' => $this->ledgerSummary($method),
             default => $this->error('Unknown studio resource', 404),
         };
     }
@@ -656,6 +679,287 @@ final class StudioApi
             'scheduled_start' => $item->scheduled_start ?? null,
             'agenda' => (string) ($item->agenda ?? ''),
             'minutes' => (string) ($item->minutes ?? ''),
+            'updated_at' => (string) ($item->updated_at ?? ''),
+            'created_at' => (string) ($item->created_at ?? ''),
+        ];
+    }
+
+    // ------------------------------------------------ ledger
+
+    private const MONEY_KINDS = ['income', 'expense', 'contribution'];
+
+    private function ledgerEntries(string $method, array $query, array $input, array $actor): array
+    {
+        if ($method === 'GET') {
+            $kind = (string) ($query['kind'] ?? '');
+            $from = (string) ($query['from'] ?? '');
+            $to = (string) ($query['to'] ?? '');
+            $items = array_values(array_filter(
+                $this->store->all(self::LEDGER),
+                static function ($e) use ($kind, $from, $to) {
+                    if ($kind !== '' && (string) ($e->kind ?? '') !== $kind) {
+                        return false;
+                    }
+                    $date = (string) ($e->entry_date ?? '');
+                    if ($from !== '' && $date !== '' && $date < $from) {
+                        return false;
+                    }
+                    if ($to !== '' && $date !== '' && $date > $to) {
+                        return false;
+                    }
+
+                    return true;
+                },
+            ));
+            usort($items, static function ($a, $b) {
+                $ad = (string) ($a->entry_date ?? '');
+                $bd = (string) ($b->entry_date ?? '');
+                if ($ad !== $bd) {
+                    return strcmp($bd, $ad); // newest date first
+                }
+
+                return strcmp((string) ($b->created_at ?? ''), (string) ($a->created_at ?? ''));
+            });
+
+            return $this->ok(['items' => array_map(
+                static fn ($i) => self::ledgerOut($i), $items)]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $clean = $this->ledgerValidate($input);
+        if (isset($clean['error'])) {
+            return $this->error($clean['error'], 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $item = $clean['data'] + [
+            'created_by' => $uid,
+            'created_by_name' => (string) ($actor['name'] ?? ''),
+            'status' => self::STATUS,
+        ];
+        $slug = $this->slugFor('led', $uid);
+        $this->store->upsert(self::LEDGER, $item, $slug);
+
+        return ['status' => 201, 'body' => ['entry' => self::ledgerOut(
+            $this->fetchItem(self::LEDGER, $slug))]];
+    }
+
+    private function ledgerEntryItem(string $method, string $slug, array $input, array $actor): array
+    {
+        $item = $this->fetchItem(self::LEDGER, $slug);
+        if ($item === null) {
+            return $this->error('Not found', 404);
+        }
+        $isOwner = (int) ($item->created_by ?? 0) === (int) $actor['user_id'];
+
+        if ($method === 'GET') {
+            return $this->ok(['entry' => self::ledgerOut($item)]);
+        }
+        if ($method === 'DELETE') {
+            if (! $this->isAdmin($actor) && ! $isOwner) {
+                return $this->error('Not found', 404);
+            }
+            $this->store->delete(self::LEDGER, $slug);
+
+            return $this->ok(['deleted' => true]);
+        }
+        if ($method !== 'PUT') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->isAdmin($actor) && ! $isOwner) {
+            return $this->error('Not found', 404);
+        }
+
+        $clean = $this->ledgerValidate($input, $item);
+        if (isset($clean['error'])) {
+            return $this->error($clean['error'], 422);
+        }
+        $data = get_object_vars($item);
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data = array_merge($data, $clean['data']);
+        $data['status'] = self::STATUS;
+        $this->store->upsert(self::LEDGER, $data, $slug);
+
+        return $this->ok(['entry' => self::ledgerOut(
+            $this->fetchItem(self::LEDGER, $slug))]);
+    }
+
+    /**
+     * Validate + normalize a ledger entry payload. On success returns
+     * ['data' => [...]]; on failure ['error' => msg]. Partial updates
+     * merge over the existing item when $existing is given.
+     *
+     * @return array{data?: array<string, mixed>, error?: string}
+     */
+    private function ledgerValidate(array $input, ?object $existing = null): array
+    {
+        $kind = array_key_exists('kind', $input)
+            ? (string) $input['kind']
+            : (string) ($existing->kind ?? '');
+        if (! in_array($kind, self::LEDGER_KINDS, true)) {
+            return ['error' => 'kind must be one of: '.implode(', ', self::LEDGER_KINDS)];
+        }
+        $isMoney = in_array($kind, self::MONEY_KINDS, true);
+        $isInv = str_starts_with($kind, 'inventory_');
+
+        // Amount (money kinds + inventory_in carries a cost)
+        $amount = array_key_exists('amount_cents', $input)
+            ? $input['amount_cents']
+            : ($existing->amount_cents ?? 0);
+        $amountOk = is_int($amount)
+            || (is_float($amount) && floor($amount) === $amount)
+            || (is_string($amount) && ctype_digit($amount));
+        if (! $amountOk) {
+            return ['error' => 'amount_cents must be a non-negative integer'];
+        }
+        $amount = (int) $amount;
+        if ($amount < 0 || $amount > 999999999) {
+            return ['error' => 'amount_cents out of range'];
+        }
+        if ($isMoney && $amount === 0) {
+            return ['error' => 'amount_cents must be greater than zero'];
+        }
+
+        // Quantity (inventory kinds)
+        $qty = array_key_exists('qty', $input)
+            ? $input['qty']
+            : ($existing->qty ?? null);
+        if ($isInv) {
+            if ($qty === null || ! is_numeric($qty)) {
+                return ['error' => 'qty is required for inventory entries'];
+            }
+            $qty = (float) $qty;
+            if ($kind === 'inventory_adjust' ? $qty == 0.0 : $qty <= 0.0) {
+                return ['error' => 'qty must be positive (nonzero for adjustments)'];
+            }
+        } else {
+            $qty = null;
+        }
+
+        // Item name (inventory kinds)
+        $itemName = trim((string) (array_key_exists('item', $input)
+            ? $input['item']
+            : ($existing->item ?? '')));
+        if ($isInv && $itemName === '') {
+            return ['error' => 'item is required for inventory entries'];
+        }
+        $itemName = mb_substr($itemName, 0, 100);
+
+        $unit = mb_substr(trim((string) (array_key_exists('unit', $input)
+            ? $input['unit']
+            : ($existing->unit ?? ''))), 0, 20);
+
+        $category = mb_substr(trim((string) (array_key_exists('category', $input)
+            ? $input['category']
+            : ($existing->category ?? ''))), 0, 60);
+
+        $note = mb_substr((string) (array_key_exists('note', $input)
+            ? $input['note']
+            : ($existing->note ?? '')), 0, 500);
+
+        $date = array_key_exists('entry_date', $input)
+            ? (string) $input['entry_date']
+            : (string) ($existing->entry_date ?? '');
+        if ($date === '') {
+            $date = date('Y-m-d');
+        }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) !== 1) {
+            return ['error' => 'entry_date must be YYYY-MM-DD'];
+        }
+
+        return ['data' => [
+            'kind' => $kind,
+            'category' => $category,
+            'amount_cents' => $amount,
+            'qty' => $qty,
+            'item' => $itemName,
+            'unit' => $unit,
+            'note' => $note,
+            'entry_date' => $date,
+        ]];
+    }
+
+    /** Totals + per-category breakdown + inventory stock levels. */
+    private function ledgerSummary(string $method): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $income = $expense = $contrib = 0;
+        $byCat = [];
+        $stock = [];
+        foreach ($this->store->all(self::LEDGER) as $e) {
+            $kind = (string) ($e->kind ?? '');
+            $cat = (string) ($e->category ?? '') ?: 'uncategorized';
+            $amount = (int) ($e->amount_cents ?? 0);
+            $byCat[$cat] ??= ['income' => 0, 'expense' => 0];
+            if ($kind === 'income') {
+                $income += $amount;
+                $byCat[$cat]['income'] += $amount;
+            } elseif ($kind === 'expense') {
+                $expense += $amount;
+                $byCat[$cat]['expense'] += $amount;
+            } elseif ($kind === 'contribution') {
+                $contrib += $amount;
+                $byCat[$cat]['income'] += $amount; // counts toward funds in
+            } elseif (str_starts_with($kind, 'inventory_')) {
+                // inventory_in also counts as money out (restock cost)
+                if ($kind === 'inventory_in' && $amount > 0) {
+                    $expense += $amount;
+                    $byCat[$cat]['expense'] += $amount;
+                }
+                $item = (string) ($e->item ?? '');
+                if ($item !== '') {
+                    $qty = (float) ($e->qty ?? 0);
+                    $stock[$item] ??= ['on_hand' => 0.0, 'unit' => (string) ($e->unit ?? '')];
+                    $stock[$item]['on_hand'] += match ($kind) {
+                        'inventory_in' => $qty,
+                        'inventory_out' => -$qty,
+                        default => $qty, // adjust carries signed delta
+                    };
+                    if (($e->unit ?? '') !== '') {
+                        $stock[$item]['unit'] = (string) $e->unit;
+                    }
+                }
+            }
+        }
+
+        return $this->ok([
+            'income_cents' => $income,
+            'expense_cents' => $expense,
+            'contribution_cents' => $contrib,
+            'net_cents' => $income + $contrib - $expense,
+            'by_category' => $byCat,
+            'inventory' => array_map(
+                static fn ($s) => [
+                    'on_hand' => $s['on_hand'] == (int) $s['on_hand']
+                        ? (int) $s['on_hand']
+                        : round($s['on_hand'], 2),
+                    'unit' => $s['unit'],
+                ],
+                $stock,
+            ),
+        ]);
+    }
+
+    /** @return array<string, mixed> */
+    private static function ledgerOut(object $item): array
+    {
+        return [
+            'slug' => (string) ($item->slug ?? ''),
+            'kind' => (string) ($item->kind ?? ''),
+            'category' => (string) ($item->category ?? ''),
+            'amount_cents' => (int) ($item->amount_cents ?? 0),
+            'qty' => $item->qty ?? null,
+            'item' => (string) ($item->item ?? ''),
+            'unit' => (string) ($item->unit ?? ''),
+            'note' => (string) ($item->note ?? ''),
+            'entry_date' => (string) ($item->entry_date ?? ''),
+            'created_by' => (int) ($item->created_by ?? 0),
+            'created_by_name' => (string) ($item->created_by_name ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),
             'created_at' => (string) ($item->created_at ?? ''),
         ];
