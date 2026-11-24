@@ -432,3 +432,84 @@ test('shipments: fulfillment flow posts inventory usage to ledger', function () 
     // Bob cannot delete Alice's shipment; Alice can
     expect($kernel->handle('DELETE', "/api/studio/shipments/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404);
 });
+
+test('events: CRUD, scopes, lifecycle, permissions', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'ea@st.test', 'Alice');
+    $bob = stUser($kernel, 'eb@st.test', 'Bob');
+
+    $today = date('Y-m-d');
+    $nextWeek = date('Y-m-d', strtotime('+7 days'));
+    $lastWeek = date('Y-m-d', strtotime('-7 days'));
+
+    // Create a fundraising concert
+    $created = stJson($kernel->handle('POST', '/api/studio/events',
+        json_encode([
+            'title' => 'Winter benefit concert',
+            'event_date' => $nextWeek,
+            'start_time' => '19:00',
+            'end_time' => '22:00',
+            'location' => 'VFW Hall, Black Mountain',
+            'expected_cents' => 50000,
+            'notes' => '<p>Green Sky string band</p>',
+        ]), 'st.test', [], null, $alice));
+    $ev = $created['event'];
+    expect($ev['status'])->toBe('planning')
+        ->and($ev['event_date'])->toBe($nextWeek)
+        ->and($ev['expected_cents'])->toBe(50000);
+    $slug = $ev['slug'];
+
+    // A past event + a done event
+    $kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'Old gig', 'event_date' => $lastWeek, 'status' => 'done']),
+        'st.test', [], null, $bob);
+    $kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'Today thing', 'event_date' => $today]),
+        'st.test', [], null, $bob);
+
+    // Scopes: upcoming has concert + today thing (not past)
+    $up = stJson($kernel->handle('GET', '/api/studio/events', '', 'st.test', ['scope' => 'upcoming'], null, $bob));
+    $upTitles = array_column($up['items'], 'title');
+    expect($upTitles)->toContain('Winter benefit concert')
+        ->and($upTitles)->toContain('Today thing')
+        ->and($upTitles)->not->toContain('Old gig');
+
+    $past = stJson($kernel->handle('GET', '/api/studio/events', '', 'st.test', ['scope' => 'past'], null, $bob));
+    expect(array_column($past['items'], 'title'))->toContain('Old gig');
+
+    // Communal edit: Bob confirms Alice's event
+    $conf = stJson($kernel->handle('PUT', "/api/studio/events/{$slug}",
+        json_encode(['status' => 'confirmed', 'location' => 'VFW Hall — confirmed']),
+        'st.test', [], null, $bob));
+    expect($conf['event']['status'])->toBe('confirmed')
+        ->and($conf['event']['location'])->toBe('VFW Hall — confirmed')
+        ->and($conf['event']['title'])->toBe('Winter benefit concert'); // untouched preserved
+
+    // Validation
+    expect($kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'No date']), 'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'Bad date', 'event_date' => 'next friday']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'Bad status', 'event_date' => $today, 'status' => 'maybe']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'Bad time', 'event_date' => $today, 'start_time' => '7pm']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Delete: Bob can't delete Alice's; Alice can
+    expect($kernel->handle('DELETE', "/api/studio/events/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404)
+        ->and(stJson($kernel->handle('DELETE', "/api/studio/events/{$slug}", '', 'st.test', [], null, $alice))['deleted'])->toBeTrue();
+});
+
+test('events never appear in the public content API', function () {
+    $kernel = stKernel();
+    $u = stUser($kernel, 'ex@st.test');
+    $kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'secret gig', 'event_date' => '2026-12-25']),
+        'st.test', [], null, $u);
+
+    $pub = stJson($kernel->handle('GET', '/api/content/studio_events', '', 'st.test'));
+    expect($pub['items'] ?? [])->toBe([]);
+});

@@ -31,6 +31,10 @@ use Trellis\Node\Content\ContentStore;
  *           order labels and a consumables list (e.g. 1 envelope +
  *           1 stamp per package); packing an order automatically posts
  *           inventory_out entries to the ledger so stock stays true.
+ *   events — communal event planning (concerts, speaking gigs, book
+ *           fairs). Fixed date/time/location, lifecycle
+ *           planning → confirmed → done (or cancelled), rich-text
+ *           notes, optional expected income for fundraising events.
  *
  * Items carry `owner` = user_id inside their data payload and use the
  * `private` status column so /api/content/{collection} (published-only)
@@ -66,6 +70,11 @@ use Trellis\Node\Content\ContentStore;
  *   DELETE /api/studio/shipments/{slug}/orders/{oid}
  *   POST   /api/studio/shipments/{slug}/orders/{oid}/transition  {to: pending|packed|shipped}
  *   DELETE /api/studio/shipments/{slug}      (creator or admin)
+ *   GET    /api/studio/events?scope=upcoming|past|all
+ *   POST   /api/studio/events               {title, event_date, start_time?, end_time?, location?, status?, notes?, expected_cents?}
+ *   GET    /api/studio/events/{slug}
+ *   PUT    /api/studio/events/{slug}        (any member)
+ *   DELETE /api/studio/events/{slug}        (creator or admin)
  */
 final class StudioApi
 {
@@ -80,6 +89,10 @@ final class StudioApi
     private const LEDGER = 'studio_ledger';
 
     private const SHIPMENTS = 'studio_shipments';
+
+    private const EVENTS = 'studio_events';
+
+    private const EVENT_STATUSES = ['planning', 'confirmed', 'done', 'cancelled'];
 
     private const LEDGER_KINDS = [
         'income', 'expense', 'contribution',
@@ -127,6 +140,9 @@ final class StudioApi
             $rest === 'shipments' => $this->shipments($method, $query, $input, $actor),
             str_starts_with($rest, 'shipments/') => $this->shipmentRoute(
                 $method, substr($rest, 10), $input, $actor),
+            $rest === 'events' => $this->events($method, $query, $input, $actor),
+            str_starts_with($rest, 'events/') => $this->eventItem(
+                $method, substr($rest, 7), $input, $actor),
             default => $this->error('Unknown studio resource', 404),
         };
     }
@@ -1426,6 +1442,186 @@ final class StudioApi
                 'packed' => $packed,
                 'shipped' => $shipped,
             ],
+            'created_by' => (int) ($item->created_by ?? 0),
+            'created_by_name' => (string) ($item->created_by_name ?? ''),
+            'updated_at' => (string) ($item->updated_at ?? ''),
+            'created_at' => (string) ($item->created_at ?? ''),
+        ];
+    }
+
+    // ------------------------------------------------ events
+
+    private function events(string $method, array $query, array $input, array $actor): array
+    {
+        if ($method === 'GET') {
+            $scope = (string) ($query['scope'] ?? 'upcoming');
+            $today = date('Y-m-d');
+            $items = array_values(array_filter(
+                $this->store->all(self::EVENTS),
+                static function ($e) use ($scope, $today) {
+                    $status = (string) ($e->stage ?? 'planning');
+                    if ($status === 'cancelled' && $scope !== 'all') {
+                        return false;
+                    }
+                    $date = (string) ($e->event_date ?? '');
+                    $past = $date !== '' && $date < $today;
+
+                    return match ($scope) {
+                        'past' => $past || $status === 'done',
+                        'all' => true,
+                        default => ! $past && $status !== 'done',
+                    };
+                },
+            ));
+            usort($items, static fn ($a, $b) => strcmp((string) ($a->event_date ?? ''), (string) ($b->event_date ?? ''))
+                ?: strcmp((string) ($a->start_time ?? ''), (string) ($b->start_time ?? '')));
+
+            return $this->ok(['items' => array_map(
+                static fn ($i) => self::eventOut($i), $items)]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $clean = $this->eventValidate($input);
+        if (isset($clean['error'])) {
+            return $this->error($clean['error'], 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $item = $clean['data'] + [
+            'created_by' => $uid,
+            'created_by_name' => (string) ($actor['name'] ?? ''),
+            'status' => self::STATUS,
+        ];
+        $slug = $this->slugFor('evt', $uid);
+        $this->store->upsert(self::EVENTS, $item, $slug);
+
+        return ['status' => 201, 'body' => ['event' => self::eventOut(
+            $this->fetchItem(self::EVENTS, $slug))]];
+    }
+
+    private function eventItem(string $method, string $slug, array $input, array $actor): array
+    {
+        $item = $this->fetchItem(self::EVENTS, $slug);
+        if ($item === null) {
+            return $this->error('Not found', 404);
+        }
+        if ($method === 'GET') {
+            return $this->ok(['event' => self::eventOut($item)]);
+        }
+        if ($method === 'DELETE') {
+            if (! $this->isAdmin($actor)
+                && (int) ($item->created_by ?? 0) !== (int) $actor['user_id']) {
+                return $this->error('Not found', 404);
+            }
+            $this->store->delete(self::EVENTS, $slug);
+
+            return $this->ok(['deleted' => true]);
+        }
+        if ($method !== 'PUT') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $clean = $this->eventValidate($input, $item);
+        if (isset($clean['error'])) {
+            return $this->error($clean['error'], 422);
+        }
+        $data = get_object_vars($item);
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data = array_merge($data, $clean['data']);
+        $data['status'] = self::STATUS;
+        $this->store->upsert(self::EVENTS, $data, $slug);
+
+        return $this->ok(['event' => self::eventOut(
+            $this->fetchItem(self::EVENTS, $slug))]);
+    }
+
+    /**
+     * @return array{data?: array<string, mixed>, error?: string}
+     */
+    private function eventValidate(array $input, ?object $existing = null): array
+    {
+        $title = array_key_exists('title', $input)
+            ? trim((string) $input['title'])
+            : trim((string) ($existing->title ?? ''));
+        if ($title === '') {
+            return ['error' => 'title is required'];
+        }
+
+        $date = array_key_exists('event_date', $input)
+            ? (string) $input['event_date']
+            : (string) ($existing->event_date ?? '');
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) !== 1) {
+            return ['error' => 'event_date must be YYYY-MM-DD'];
+        }
+
+        $status = array_key_exists('status', $input)
+            ? (string) $input['status']
+            : (string) ($existing->stage ?? 'planning');
+        // Accept 'status' as the lifecycle key name in the payload; it
+        // maps to 'stage' internally (status column is the store flag).
+        if (array_key_exists('stage', $input)) {
+            $status = (string) $input['stage'];
+        }
+        if (! in_array($status, self::EVENT_STATUSES, true)) {
+            return ['error' => 'status must be planning|confirmed|done|cancelled'];
+        }
+
+        foreach (['start_time', 'end_time'] as $t) {
+            $v = array_key_exists($t, $input)
+                ? (string) $input[$t]
+                : (string) ($existing->{$t} ?? '');
+            if ($v !== '' && preg_match('/^\d{2}:\d{2}(:\d{2})?$/', $v) !== 1) {
+                return ['error' => "{$t} must be HH:MM"];
+            }
+        }
+
+        $expected = array_key_exists('expected_cents', $input)
+            ? $input['expected_cents']
+            : ($existing->expected_cents ?? null);
+        if ($expected === null || $expected === '') {
+            $expected = null;
+        } elseif (! is_int($expected)
+            && ! (is_float($expected) && floor($expected) === $expected)
+            && ! (is_string($expected) && ctype_digit($expected))) {
+            return ['error' => 'expected_cents must be a non-negative integer or null'];
+        } else {
+            $expected = (int) $expected;
+            if ($expected < 0) {
+                return ['error' => 'expected_cents out of range'];
+            }
+        }
+
+        return ['data' => [
+            'title' => mb_substr($title, 0, 200),
+            'event_date' => $date,
+            'start_time' => mb_substr((string) (array_key_exists('start_time', $input)
+                ? $input['start_time'] : ($existing->start_time ?? '')), 0, 8),
+            'end_time' => mb_substr((string) (array_key_exists('end_time', $input)
+                ? $input['end_time'] : ($existing->end_time ?? '')), 0, 8),
+            'location' => mb_substr((string) (array_key_exists('location', $input)
+                ? $input['location'] : ($existing->location ?? '')), 0, 200),
+            'stage' => $status,
+            'notes' => mb_substr((string) (array_key_exists('notes', $input)
+                ? $input['notes'] : ($existing->notes ?? '')), 0, 50000),
+            'expected_cents' => $expected,
+        ]];
+    }
+
+    /** @return array<string, mixed> */
+    private static function eventOut(object $item): array
+    {
+        return [
+            'slug' => (string) ($item->slug ?? ''),
+            'title' => (string) ($item->title ?? ''),
+            'event_date' => (string) ($item->event_date ?? ''),
+            'start_time' => (string) ($item->start_time ?? ''),
+            'end_time' => (string) ($item->end_time ?? ''),
+            'location' => (string) ($item->location ?? ''),
+            'status' => (string) ($item->stage ?? 'planning'),
+            'notes' => (string) ($item->notes ?? ''),
+            'expected_cents' => $item->expected_cents ?? null,
             'created_by' => (int) ($item->created_by ?? 0),
             'created_by_name' => (string) ($item->created_by_name ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),
