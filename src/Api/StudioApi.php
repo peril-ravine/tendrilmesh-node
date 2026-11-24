@@ -15,6 +15,11 @@ use Trellis\Node\Content\ContentStore;
  *           pinned flag); never published, never leaves the owner.
  *   tasks — daily + persistent to-do items (text, done flag, optional
  *           YYYY-MM-DD due date, optional list name).
+ *   meetings — shared scheduling + minutes. Unlike notes/tasks these
+ *           are communal: every member sees all meetings. A meeting in
+ *           `planning` carries proposed time slots that members answer
+ *           yes/no/maybe; once a time is chosen it becomes `scheduled`.
+ *           Agenda and minutes are shared documents on the meeting.
  *
  * Items carry `owner` = user_id inside their data payload and use the
  * `private` status column so /api/content/{collection} (published-only)
@@ -31,6 +36,12 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/studio/tasks                 {text, due?, list?, done?}
  *   PUT    /api/studio/tasks/{slug}          {text?, done?, due?, list?}
  *   DELETE /api/studio/tasks/{slug}
+ *   GET    /api/studio/meetings?scope=active|past|all
+ *   POST   /api/studio/meetings              {title, slots?: [iso…], scheduled_start?}
+ *   GET    /api/studio/meetings/{slug}
+ *   PUT    /api/studio/meetings/{slug}       {title?, status?, scheduled_start?, agenda?, minutes?}
+ *   POST   /api/studio/meetings/{slug}/respond  {slot: int, response: yes|no|maybe}
+ *   DELETE /api/studio/meetings/{slug}       (creator or admin)
  */
 final class StudioApi
 {
@@ -39,6 +50,8 @@ final class StudioApi
     private const NOTES = 'studio_notes';
 
     private const TASKS = 'studio_tasks';
+
+    private const MEETINGS = 'studio_meetings';
 
     /** Private status keeps items out of the public content API. */
     private const STATUS = 'private';
@@ -71,6 +84,9 @@ final class StudioApi
             $rest === 'tasks' => $this->tasks($method, $query, $input, $actor),
             str_starts_with($rest, 'tasks/') => $this->taskItem(
                 $method, substr($rest, 6), $input, $actor),
+            $rest === 'meetings' => $this->meetings($method, $query, $input, $actor),
+            str_starts_with($rest, 'meetings/') => $this->meetingRoute(
+                $method, substr($rest, 9), $input, $actor),
             default => $this->error('Unknown studio resource', 404),
         };
     }
@@ -367,6 +383,279 @@ final class StudioApi
             'due' => $item->due ?? null,
             'list' => (string) ($item->list ?? ''),
             'owner' => (int) ($item->owner ?? 0),
+            'updated_at' => (string) ($item->updated_at ?? ''),
+            'created_at' => (string) ($item->created_at ?? ''),
+        ];
+    }
+
+    // ------------------------------------------------ meetings
+
+    /** Meetings are communal — every member sees all of them. */
+    private function meetings(string $method, array $query, array $input, array $actor): array
+    {
+        if ($method === 'GET') {
+            $scope = (string) ($query['scope'] ?? 'active');
+            $now = time();
+            $items = array_values(array_filter(
+                $this->store->all(self::MEETINGS),
+                static function ($m) use ($scope, $now) {
+                    $status = (string) ($m->stage ?? 'planning');
+                    if ($status === 'cancelled' && $scope !== 'all') {
+                        return false;
+                    }
+                    $when = strtotime((string) ($m->scheduled_start ?? ''));
+
+                    return match ($scope) {
+                        'past' => $status === 'held'
+                            || ($when !== false && $when < $now),
+                        'all' => true,
+                        default => $status !== 'held'
+                            && ($when === false || $when >= $now),
+                    };
+                },
+            ));
+            usort($items, static function ($a, $b) {
+                // Soonest scheduled first; planning (no time yet) last.
+                $aw = strtotime((string) ($a->scheduled_start ?? ''));
+                $bw = strtotime((string) ($b->scheduled_start ?? ''));
+                if (($aw === false) !== ($bw === false)) {
+                    return $aw === false ? 1 : -1;
+                }
+                if ($aw !== false && $aw !== $bw) {
+                    return $aw <=> $bw;
+                }
+
+                return strcmp((string) ($a->created_at ?? ''), (string) ($b->created_at ?? ''));
+            });
+
+            return $this->ok(['items' => array_map(
+                static fn ($i) => self::meetingOut($i), $items)]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $title = trim((string) ($input['title'] ?? ''));
+        if ($title === '') {
+            return $this->error('title is required', 422);
+        }
+        $slots = self::normalizeSlots($input['slots'] ?? []);
+        if ($slots === null) {
+            return $this->error('slots must be a list of date/time strings', 422);
+        }
+        $scheduled = self::normalizeTime($input['scheduled_start'] ?? null);
+        if ($scheduled === false) {
+            return $this->error('scheduled_start must be a date/time string or null', 422);
+        }
+        if ($slots === [] && $scheduled === null) {
+            return $this->error('provide slots to poll or scheduled_start for a fixed time', 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $item = [
+            'title' => mb_substr($title, 0, 200),
+            'status' => self::STATUS,
+            'stage' => $scheduled !== null && $slots === [] ? 'scheduled' : 'planning',
+            'created_by' => $uid,
+            'created_by_name' => (string) ($actor['name'] ?? ''),
+            'slots' => $slots,
+            'scheduled_start' => $scheduled,
+            'agenda' => '',
+            'minutes' => '',
+        ];
+        $slug = $this->slugFor('meet', $uid);
+        $this->store->upsert(self::MEETINGS, $item, $slug);
+
+        return ['status' => 201, 'body' => ['meeting' => self::meetingOut(
+            $this->fetchItem(self::MEETINGS, $slug))]];
+    }
+
+    private function meetingRoute(string $method, string $rest, array $input, array $actor): array
+    {
+        if (str_ends_with($rest, '/respond')) {
+            $slug = substr($rest, 0, -8);
+
+            return $this->meetingRespond($method, $slug, $input, $actor);
+        }
+
+        return $this->meetingItem($method, $rest, $input, $actor);
+    }
+
+    private function meetingItem(string $method, string $slug, array $input, array $actor): array
+    {
+        $item = $this->fetchItem(self::MEETINGS, $slug);
+        if ($item === null) {
+            return $this->error('Not found', 404);
+        }
+
+        if ($method === 'GET') {
+            return $this->ok(['meeting' => self::meetingOut($item)]);
+        }
+        if ($method === 'DELETE') {
+            // Creator or admin only.
+            if (! $this->isAdmin($actor)
+                && (int) ($item->created_by ?? 0) !== (int) $actor['user_id']) {
+                return $this->error('Not found', 404);
+            }
+            $this->store->delete(self::MEETINGS, $slug);
+
+            return $this->ok(['deleted' => true]);
+        }
+        if ($method !== 'PUT') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $data = get_object_vars($item);
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data['status'] = self::STATUS;
+
+        if (array_key_exists('title', $input)) {
+            $title = trim((string) $input['title']);
+            if ($title === '') {
+                return $this->error('title cannot be empty', 422);
+            }
+            $data['title'] = mb_substr($title, 0, 200);
+        }
+        if (array_key_exists('status', $input)) {
+            $status = (string) $input['status'];
+            if (! in_array($status, ['planning', 'scheduled', 'held', 'cancelled'], true)) {
+                return $this->error('status must be planning|scheduled|held|cancelled', 422);
+            }
+            $data['stage'] = $status;
+        }
+        if (array_key_exists('scheduled_start', $input)) {
+            $scheduled = self::normalizeTime($input['scheduled_start']);
+            if ($scheduled === false) {
+                return $this->error('scheduled_start must be a date/time string or null', 422);
+            }
+            $data['scheduled_start'] = $scheduled;
+        }
+        if (array_key_exists('agenda', $input)) {
+            $data['agenda'] = mb_substr((string) $input['agenda'], 0, 20000);
+        }
+        if (array_key_exists('minutes', $input)) {
+            $data['minutes'] = mb_substr((string) $input['minutes'], 0, 20000);
+        }
+        $this->store->upsert(self::MEETINGS, $data, $slug);
+
+        return $this->ok(['meeting' => self::meetingOut(
+            $this->fetchItem(self::MEETINGS, $slug))]);
+    }
+
+    private function meetingRespond(string $method, string $slug, array $input, array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $item = $this->fetchItem(self::MEETINGS, $slug);
+        if ($item === null) {
+            return $this->error('Not found', 404);
+        }
+        if ((string) ($item->stage ?? '') === 'cancelled') {
+            return $this->error('Meeting is cancelled', 422);
+        }
+
+        $slot = $input['slot'] ?? null;
+        if (! is_int($slot) && ! (is_string($slot) && ctype_digit($slot))) {
+            return $this->error('slot (index) is required', 422);
+        }
+        $slot = (int) $slot;
+        $slots = $item->slots ?? [];
+        if (! is_array($slots) || ! isset($slots[$slot]) || ! is_object($slots[$slot])) {
+            return $this->error('No such slot', 422);
+        }
+
+        $response = $input['response'] ?? null;
+        if (! in_array($response, ['yes', 'no', 'maybe'], true)) {
+            return $this->error('response must be yes|no|maybe', 422);
+        }
+
+        $data = get_object_vars($item);
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data['status'] = self::STATUS;
+
+        // Responses are objects after JSON decode; normalize to arrays.
+        $responses = [];
+        foreach ((array) ($slots[$slot]->responses ?? []) as $uid => $r) {
+            $responses[(string) $uid] = is_object($r) ? get_object_vars($r) : (array) $r;
+        }
+        $myId = (string) (int) $actor['user_id'];
+        // Toggle: answering the same value again clears the response.
+        if (($responses[$myId]['r'] ?? null) === $response) {
+            unset($responses[$myId]);
+        } else {
+            $responses[$myId] = [
+                'name' => (string) ($actor['name'] ?? ''),
+                'r' => $response,
+            ];
+        }
+        $data['slots'][$slot]->responses = (object) $responses;
+        $this->store->upsert(self::MEETINGS, $data, $slug);
+
+        return $this->ok(['meeting' => self::meetingOut(
+            $this->fetchItem(self::MEETINGS, $slug))]);
+    }
+
+    /** @return list<array{start: string, responses: object}>|null */
+    private static function normalizeSlots(mixed $slots): ?array
+    {
+        if (! is_array($slots)) {
+            return null;
+        }
+        $out = [];
+        foreach ($slots as $slot) {
+            if (! is_string($slot) || trim($slot) === '' || strlen($slot) > 40) {
+                return null;
+            }
+            $out[] = ['start' => trim($slot), 'responses' => new \stdClass];
+        }
+
+        return $out;
+    }
+
+    private static function normalizeTime(mixed $value): string|null|false
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        $value = (string) $value;
+        if (strlen($value) > 40 || strtotime($value) === false) {
+            return false;
+        }
+
+        return $value;
+    }
+
+    /** @return array<string, mixed> */
+    private static function meetingOut(object $item): array
+    {
+        $slots = [];
+        foreach ((array) ($item->slots ?? []) as $slot) {
+            if (! is_object($slot)) {
+                continue;
+            }
+            $responses = [];
+            foreach ((array) ($slot->responses ?? []) as $uid => $r) {
+                $responses[(string) $uid] = is_object($r)
+                    ? get_object_vars($r)
+                    : (array) $r;
+            }
+            $slots[] = [
+                'start' => (string) ($slot->start ?? ''),
+                'responses' => (object) $responses,
+            ];
+        }
+
+        return [
+            'slug' => (string) ($item->slug ?? ''),
+            'title' => (string) ($item->title ?? ''),
+            'status' => (string) ($item->stage ?? 'planning'),
+            'created_by' => (int) ($item->created_by ?? 0),
+            'created_by_name' => (string) ($item->created_by_name ?? ''),
+            'slots' => $slots,
+            'scheduled_start' => $item->scheduled_start ?? null,
+            'agenda' => (string) ($item->agenda ?? ''),
+            'minutes' => (string) ($item->minutes ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),
             'created_at' => (string) ($item->created_at ?? ''),
         ];

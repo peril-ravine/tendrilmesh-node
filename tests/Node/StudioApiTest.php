@@ -150,3 +150,110 @@ test('studio items never appear in the public content API', function () {
         expect($pub['items'] ?? [])->toBe([]);
     }
 });
+
+test('meetings: create with poll slots, respond, schedule, minutes', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'ma@st.test', 'Alice');
+    $bob = stUser($kernel, 'mb@st.test', 'Bob');
+
+    // Create a meeting with three proposed slots
+    $created = stJson($kernel->handle('POST', '/api/studio/meetings',
+        json_encode([
+            'title' => 'Weekly sync',
+            'slots' => ['2026-12-01T18:00', '2026-12-02T18:00', '2026-12-03T18:00'],
+        ]), 'st.test', [], null, $alice));
+    $m = $created['meeting'];
+    expect($m['status'])->toBe('planning')
+        ->and($m['title'])->toBe('Weekly sync')
+        ->and($m['slots'])->toHaveCount(3)
+        ->and($m['created_by_name'])->toBe('Alice');
+    $slug = $m['slug'];
+
+    // Both members see it (communal, not owner-scoped)
+    $list = stJson($kernel->handle('GET', '/api/studio/meetings', '', 'st.test', [], null, $bob));
+    expect(array_column($list['items'], 'slug'))->toContain($slug);
+
+    // Alice yes on slot 0, Bob maybe on slot 0, Bob yes on slot 1
+    $r1 = stJson($kernel->handle('POST', "/api/studio/meetings/{$slug}/respond",
+        json_encode(['slot' => 0, 'response' => 'yes']), 'st.test', [], null, $alice));
+    expect($r1['meeting']['slots'][0]['responses']['1']['r'] ?? null)->not->toBeNull();
+
+    $kernel->handle('POST', "/api/studio/meetings/{$slug}/respond",
+        json_encode(['slot' => 0, 'response' => 'maybe']), 'st.test', [], null, $bob);
+    $kernel->handle('POST', "/api/studio/meetings/{$slug}/respond",
+        json_encode(['slot' => 1, 'response' => 'yes']), 'st.test', [], null, $bob);
+
+    $detail = stJson($kernel->handle('GET', "/api/studio/meetings/{$slug}", '', 'st.test', [], null, $bob));
+    $slot0 = $detail['meeting']['slots'][0]['responses'];
+    $slot1 = $detail['meeting']['slots'][1]['responses'];
+    expect(count((array) $slot0))->toBe(2)
+        ->and(count((array) $slot1))->toBe(1);
+
+    // Toggle: Alice answers yes again on slot 0 → clears her response
+    $kernel->handle('POST', "/api/studio/meetings/{$slug}/respond",
+        json_encode(['slot' => 0, 'response' => 'maybe']), 'st.test', [], null, $alice);
+    // wait — she answered 'yes' originally then nothing; send 'yes' toggles off? No:
+    // her stored response is 'yes'; sending 'yes' again clears. Sending 'maybe' changes.
+    $after = stJson($kernel->handle('GET', "/api/studio/meetings/{$slug}", '', 'st.test', [], null, $alice));
+    expect($after['meeting']['slots'][0]['responses']['1']['r'] ?? 'missing')->toBe('maybe');
+
+    // Schedule it + add agenda/minutes
+    $upd = stJson($kernel->handle('PUT', "/api/studio/meetings/{$slug}",
+        json_encode([
+            'status' => 'scheduled',
+            'scheduled_start' => '2026-12-02T18:00',
+            'agenda' => 'Budget, next issue, envelopes',
+        ]), 'st.test', [], null, $bob)); // communal edit — Bob can update
+    expect($upd['meeting']['status'])->toBe('scheduled')
+        ->and($upd['meeting']['scheduled_start'])->toBe('2026-12-02T18:00')
+        ->and($upd['meeting']['agenda'])->toBe('Budget, next issue, envelopes');
+
+    $held = stJson($kernel->handle('PUT', "/api/studio/meetings/{$slug}",
+        json_encode(['status' => 'held', 'minutes' => 'Decided: print run Thursday.']),
+        'st.test', [], null, $alice));
+    expect($held['meeting']['minutes'])->toBe('Decided: print run Thursday.');
+
+    // Past scope now includes it; active doesn't
+    $past = stJson($kernel->handle('GET', '/api/studio/meetings', '', 'st.test', ['scope' => 'past'], null, $alice));
+    expect(array_column($past['items'], 'slug'))->toContain($slug);
+    $active = stJson($kernel->handle('GET', '/api/studio/meetings', '', 'st.test', ['scope' => 'active'], null, $alice));
+    expect(array_column($active['items'], 'slug'))->not->toContain($slug);
+});
+
+test('meetings: fixed-time create, validation, delete permissions', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'ma2@st.test', 'Alice');
+    $bob = stUser($kernel, 'mb2@st.test', 'Bob');
+
+    // Fixed time, no poll
+    $fixed = stJson($kernel->handle('POST', '/api/studio/meetings',
+        json_encode(['title' => 'Standup', 'scheduled_start' => '2026-12-05T09:00']),
+        'st.test', [], null, $alice));
+    expect($fixed['meeting']['status'])->toBe('scheduled');
+
+    // Validation: no slots AND no time
+    expect($kernel->handle('POST', '/api/studio/meetings',
+        json_encode(['title' => 'Bad']), 'st.test', [], null, $alice)->status)->toBe(422);
+    // Bad slot shape
+    expect($kernel->handle('POST', '/api/studio/meetings',
+        json_encode(['title' => 'Bad', 'slots' => 'tomorrow']), 'st.test', [], null, $alice)->status)->toBe(422);
+    // Bad respond
+    $slug = $fixed['meeting']['slug'];
+    expect($kernel->handle('POST', "/api/studio/meetings/{$slug}/respond",
+        json_encode(['slot' => 0, 'response' => 'yes']), 'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Bob cannot delete Alice's meeting; Alice can
+    expect($kernel->handle('DELETE', "/api/studio/meetings/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404)
+        ->and(stJson($kernel->handle('DELETE', "/api/studio/meetings/{$slug}", '', 'st.test', [], null, $alice))['deleted'])->toBeTrue();
+});
+
+test('meetings never appear in the public content API', function () {
+    $kernel = stKernel();
+    $u = stUser($kernel, 'mp@st.test');
+    $kernel->handle('POST', '/api/studio/meetings',
+        json_encode(['title' => 'secret sync', 'slots' => ['2026-12-01T10:00']]),
+        'st.test', [], null, $u);
+
+    $pub = stJson($kernel->handle('GET', '/api/content/studio_meetings', '', 'st.test'));
+    expect($pub['items'] ?? [])->toBe([]);
+});
