@@ -4775,3 +4775,29 @@ a.node-card:hover {
 .office-shell input,
 .office-shell textarea,
 .office-shell select { color: inherit; }
+
+/* ---- Office flatplan print/PDF export ----
+   The office app injects a .flatplan-print area at body level when the
+   user prints; hidden on screen, revealed only under @media print.
+   Same visibility technique as .client-intake above. */
+.flatplan-print { display: none; }
+@media print {
+  body * { visibility: hidden; }
+  .flatplan-print, .flatplan-print * { visibility: visible; }
+  .flatplan-print {
+    display: block !important;
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+  }
+  .flatplan-print .fp-sheet {
+    page-break-after: always;
+    break-after: page;
+    margin: 0 auto 0.25in;
+    box-shadow: none !important;
+  }
+  .flatplan-print .fp-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}
