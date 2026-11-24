@@ -185,6 +185,7 @@ final class PencraftApi
             'word_count' => str_word_count(strip_tags($body)),
             'status' => 'draft',
             'assigned_to' => trim((string) ($input['assigned_to'] ?? '')),
+            'tags' => self::cleanTags($input['tags'] ?? []),
             'revision_notes' => [],
             'by' => (int) ($actor['user_id'] ?? 0),
             'by_name' => (string) ($actor['name'] ?? ''),
@@ -219,12 +220,37 @@ final class PencraftApi
         if (array_key_exists('body', $input)) {
             $data['word_count'] = str_word_count(strip_tags((string) $data['body']));
         }
+        if (array_key_exists('tags', $input)) {
+            $data['tags'] = self::cleanTags($input['tags']);
+        }
         // Status is workflow-owned — edits never move a document.
         $data['status'] = $doc->status ?? 'draft';
 
         $newSlug = $this->store->upsert(self::DOCS, $data, $slug);
 
         return $this->ok(['doc' => $this->store->find(self::DOCS, $newSlug)]);
+    }
+
+    // / Normalize tags from either a comma-separated string or an array:
+    // / trimmed, deduped, capped at 12 × 40 chars.
+    private static function cleanTags(mixed $raw): array
+    {
+        $list = is_string($raw) ? explode(',', $raw) : (is_array($raw) ? $raw : []);
+        $out = [];
+        foreach ($list as $t) {
+            $t = trim((string) $t);
+            if ($t === '' || mb_strlen($t) > 40) {
+                continue;
+            }
+            if (! in_array($t, $out, true)) {
+                $out[] = $t;
+            }
+            if (count($out) >= 12) {
+                break;
+            }
+        }
+
+        return $out;
     }
 
     private function deleteDoc(string $slug, array $actor): array

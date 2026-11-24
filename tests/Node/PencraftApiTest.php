@@ -276,3 +276,26 @@ test('flatplan round-trips on an issue and validates frames', function () {
         json_encode(['pages' => [['frames' => [['type' => 'text', 'x' => -5, 'y' => 0, 'w' => 10, 'h' => 10]]]]]),
         'pc.test', [], null, $admin)->status)->toBe(422);
 });
+
+test('document tags normalize from strings or arrays and round-trip', function () {
+    $kernel = pcKernel();
+    $author = pcUser($kernel, 'tagger@pc.test', 'Tagger');
+
+    // Comma-separated string on create → array, trimmed, deduped, capped
+    $created = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Song One', 'kind' => 'column',
+            'tags' => 'song, folk , song,  ', 'body' => 'La la la']),
+        'pc.test', [], null, $author));
+    $slug = $created['doc']['slug'];
+    expect($created['doc']['tags'])->toBe(['song', 'folk']);
+
+    // Array form on update, junk entries dropped
+    $updated = pcJson($kernel->handle('PUT', "/api/pencraft/docs/{$slug}",
+        json_encode(['tags' => ['recipe', '', str_repeat('x', 50), 'recipe', 'poem']]),
+        'pc.test', [], null, $author));
+    expect($updated['doc']['tags'])->toBe(['recipe', 'poem']);
+
+    // Detail returns them too
+    $doc = pcJson($kernel->handle('GET', "/api/pencraft/docs/{$slug}", '', 'pc.test', [], null, $author));
+    expect($doc['doc']['tags'])->toBe(['recipe', 'poem']);
+});
