@@ -512,6 +512,7 @@ class CompiledApp {
       _6073: x0 => x0.shiftKey,
       _8493: (x0,x1) => { x0.enabled = x1 },
       _9701: (x0,x1) => { x0.cssText = x1 },
+      _9765: (x0,x1) => { x0.backgroundColor = x1 },
       _10007: (x0,x1) => { x0.color = x1 },
       _10088: x0 => x0.display,
       _10089: (x0,x1) => { x0.display = x1 },

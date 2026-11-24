@@ -4711,3 +4711,67 @@ a.node-card:hover {
 }
 .opa-rich-body ul { padding-left: 20px; }
 .opa-rich-body a { text-decoration: underline; }
+
+/* ==========================================================================
+   Office studio theme — warm paper-and-ink work surface.
+   Scoped to .office-shell so public/frontend/dashboard apps are untouched.
+   ========================================================================== */
+.office-shell {
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  background: #f5efe3;   /* warm paper */
+  color: #33291f;        /* warm ink */
+}
+.office-shell h1,
+.office-shell h2,
+.office-shell h3 {
+  font-family: Georgia, 'Iowan Old Style', 'Times New Roman', serif;
+  letter-spacing: 0.01em;
+}
+.office-shell header strong {
+  font-family: Georgia, 'Iowan Old Style', 'Times New Roman', serif;
+  font-size: 1.15rem !important;
+  letter-spacing: 0.02em;
+}
+.office-shell ::selection { background: rgba(163, 74, 36, 0.25); }
+
+/* trellis-btn has no base stylesheet — office defines its own chrome. */
+.office-shell .trellis-btn {
+  font: inherit;
+  padding: 0.4rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid rgba(96, 74, 52, 0.4);
+  background: rgba(255, 252, 244, 0.75);
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.office-shell .trellis-btn:hover {
+  background: rgba(166, 124, 82, 0.16);
+  border-color: rgba(96, 74, 52, 0.6);
+}
+.office-shell .trellis-btn-sm {
+  padding: 0.22rem 0.6rem;
+  border-radius: 7px;
+}
+.office-shell .trellis-btn-primary {
+  background: #7a4a21;
+  border-color: #7a4a21;
+  color: #fdf8ef;
+}
+.office-shell .trellis-btn-primary:hover {
+  background: #8f5829;
+  border-color: #8f5829;
+}
+.office-shell .trellis-btn:disabled { opacity: 0.5; cursor: default; }
+
+/* Active view tab — warm accent underline. */
+.office-shell .office-tab-active {
+  box-shadow: inset 0 -2px 0 #a34a24;
+  font-weight: 600;
+  opacity: 1;
+}
+
+/* Warm the shared rgba-gray chrome inside office panes. */
+.office-shell input,
+.office-shell textarea,
+.office-shell select { color: inherit; }
