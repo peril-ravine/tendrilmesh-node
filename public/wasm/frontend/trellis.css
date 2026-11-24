@@ -4663,3 +4663,51 @@ a.node-card:hover {
 
 [data-sort-item][draggable] { cursor: grab; }
 [data-sort-item][draggable]:active { cursor: grabbing; }
+
+/* OPA rich editor chrome — theme-inheriting base rules. Apps that load
+   dashboard.css (the OPA dashboard) get the dark-themed overrides from
+   that file, which loads later; lightweight shells like Office get
+   these neutral rules. */
+.opa-field { display: flex; flex-direction: column; gap: 5px; }
+.opa-field-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  opacity: 0.65;
+}
+.opa-rich-editor {
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.opa-rich-toolbar {
+  display: flex;
+  gap: 2px;
+  padding: 6px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+}
+.opa-rich-toolbar button {
+  padding: 5px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+.opa-rich-toolbar button:hover { background: rgba(128, 128, 128, 0.15); }
+.opa-rich-body {
+  padding: 12px;
+  color: inherit;
+  font-size: 0.88rem;
+  line-height: 1.6;
+  outline: none;
+  overflow-y: auto;
+}
+.opa-rich-body h2 { font-size: 1.1rem; margin: 10px 0 6px; }
+.opa-rich-body blockquote {
+  border-left: 3px solid currentColor;
+  padding-left: 12px;
+  opacity: 0.75;
+}
+.opa-rich-body ul { padding-left: 20px; }
+.opa-rich-body a { text-decoration: underline; }
