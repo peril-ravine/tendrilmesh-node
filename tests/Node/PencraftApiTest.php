@@ -383,3 +383,39 @@ test('flatplan templates save, list, update, and delete', function () {
     expect($kernel->handle('DELETE', "/api/pencraft/flatplan-templates/{$slug}", '', 'pc.test', [], null, $admin)->status)->toBe(200);
     expect($kernel->handle('GET', "/api/pencraft/flatplan-templates/{$slug}", '', 'pc.test', [], null, $admin)->status)->toBe(404);
 });
+
+test('flatplan frame styling fields validate and round-trip', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'adminstyle@pc.test');
+    $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue Style']), 'pc.test', [], null, $admin))['issue']['slug'];
+
+    $plan = ['pages' => [['id' => 'p1', 'frames' => [
+        ['type' => 'text', 'text' => 'Masthead', 'x' => 5, 'y' => 5, 'w' => 90, 'h' => 10,
+            'color' => '#1a1a1a', 'bg' => 'rgb(250, 245, 235)', 'font' => 'Georgia, serif',
+            'size' => 18, 'align' => 'center'],
+        ['type' => 'doc', 'ref' => 'some-doc', 'x' => 5, 'y' => 20, 'w' => 45, 'h' => 60,
+            'size' => 9.5, 'font' => 'Arial, sans-serif'],
+    ]]]];
+    $saved = pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode($plan), 'pc.test', [], null, $admin));
+    $frames = $saved['flatplan']['pages'][0]['frames'];
+    expect($frames[0]['color'])->toBe('#1a1a1a')
+        ->and($frames[0]['bg'])->toBe('rgb(250, 245, 235)')
+        ->and($frames[0]['font'])->toBe('Georgia, serif')
+        ->and($frames[0]['size'])->toEqual(18)
+        ->and($frames[0]['align'])->toBe('center')
+        ->and($frames[1]['size'])->toBe(9.5);
+
+    // bogus color and bogus align rejected
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['pages' => [['frames' => [
+            ['type' => 'text', 'text' => 'x', 'x' => 0, 'y' => 0, 'w' => 10, 'h' => 10,
+                'color' => 'url(javascript:alert(1))'],
+        ]]]]), 'pc.test', [], null, $admin)->status)->toBe(422);
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['pages' => [['frames' => [
+            ['type' => 'text', 'text' => 'x', 'x' => 0, 'y' => 0, 'w' => 10, 'h' => 10,
+                'align' => 'middle'],
+        ]]]]), 'pc.test', [], null, $admin)->status)->toBe(422);
+});

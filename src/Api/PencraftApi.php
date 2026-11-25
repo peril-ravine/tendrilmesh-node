@@ -640,7 +640,7 @@ final class PencraftApi
 
     /**
      * Validate + normalize a flatplan document. Frames are whitelisted
-     * to {id,type,ref,x,y,w,h,caption,text}; geometry is page-percent.
+     * to {id,type,ref,x,y,w,h,caption,text,columns,from,to,color,bg,font,size,align}; geometry is page-percent.
      *
      * @return array{error?: string, data?: array<string, mixed>}
      */
@@ -743,6 +743,31 @@ final class PencraftApi
                     if (isset($f[$k]) && is_numeric($f[$k])) {
                         $frame[$k] = max(0, (int) $f[$k]);
                     }
+                }
+                // Optional styling — bg tints the cell; color/font/size/
+                // align style text content (doc titles + bodies too).
+                foreach (['color', 'bg', 'font'] as $k) {
+                    $v = trim((string) ($f[$k] ?? ''));
+                    if ($v === '') {
+                        continue;
+                    }
+                    if (mb_strlen($v) > 80) {
+                        return ['error' => "frame $k too long (max 80)"];
+                    }
+                    if (in_array($k, ['color', 'bg'], true)
+                        && preg_match('/^#[0-9a-fA-F]{3,8}$|^[a-zA-Z]{3,20}$|^(rgb|hsl)a?\([^)]{1,60}\)$/', $v) !== 1) {
+                        return ['error' => "frame $k must be a CSS color"];
+                    }
+                    $frame[$k] = $v;
+                }
+                if (isset($f['size']) && is_numeric($f['size'])) {
+                    $frame['size'] = max(4.0, min(200.0, (float) $f['size']));
+                }
+                if (isset($f['align'])) {
+                    if (! in_array($f['align'], ['left', 'center', 'right', 'justify'], true)) {
+                        return ['error' => 'frame align must be left, center, right or justify'];
+                    }
+                    $frame['align'] = $f['align'];
                 }
                 $frames[] = $frame;
             }
