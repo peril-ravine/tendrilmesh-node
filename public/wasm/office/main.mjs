@@ -506,6 +506,7 @@ class CompiledApp {
       _1992: x0 => x0.options,
       _1997: (x0,x1) => { x0.selectedIndex = x1 },
       _1998: x0 => x0.value,
+      _1999: (x0,x1) => { x0.value = x1 },
       _2017: (x0,x1) => { x0.selected = x1 },
       _2019: (x0,x1) => { x0.value = x1 },
       _2021: (x0,x1) => { x0.text = x1 },
