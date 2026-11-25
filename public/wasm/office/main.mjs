@@ -536,6 +536,7 @@ class CompiledApp {
       _5244: () => globalThis.document,
       _5301: x0 => x0.documentElement,
       _5322: x0 => x0.body,
+      _5324: x0 => x0.head,
       _5646: x0 => x0.tagName,
       _5648: (x0,x1) => { x0.id = x1 },
       _5650: (x0,x1) => { x0.className = x1 },

@@ -238,7 +238,8 @@ test('flatplan round-trips on an issue and validates frames', function () {
 
     // Default before any save
     $empty = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}/flatplan", '', 'pc.test', [], null, $admin));
-    expect($empty['flatplan']['size'])->toBe('letter')
+    expect($empty['flatplan']['size'])->toBe('bmh_fold')
+        ->and($empty['flatplan']['sheet']['w'])->toBe(17)
         ->and($empty['flatplan']['pages'])->toBe([]);
 
     $plan = [
@@ -260,6 +261,17 @@ test('flatplan round-trips on an issue and validates frames', function () {
     $got = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}/flatplan", '', 'pc.test', [], null, $admin));
     expect($got['flatplan']['size'])->toBe('tabloid')
         ->and($got['flatplan']['pages'][0]['frames'][0]['ref'])->toBe($doc);
+
+    // Sheet descriptor round-trips; bogus sheet rejected
+    $withSheet = pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['size' => 'custom',
+            'sheet' => ['w' => 420, 'h' => 594, 'unit' => 'mm', 'label' => 'A2-ish'],
+            'pages' => [['id' => 'p1', 'frames' => []]]]), 'pc.test', [], null, $admin));
+    expect($withSheet['flatplan']['sheet']['unit'])->toBe('mm')
+        ->and($withSheet['flatplan']['sheet']['label'])->toBe('A2-ish');
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['sheet' => ['w' => -1, 'h' => 5], 'pages' => []]),
+        'pc.test', [], null, $admin)->status)->toBe(422);
 
     // Issue detail carries the flatplan too
     $detail = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));

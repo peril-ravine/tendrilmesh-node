@@ -449,8 +449,13 @@ final class PencraftApi
         return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)]);
     }
 
-    /** Default shape for an issue that has no flatplan yet. */
-    private const FLATPLAN_DEFAULT = ['size' => 'letter', 'pages' => []];
+    /** Default shape for an issue that has no flatplan yet — BMH's
+     *  17″×23″ fold sheet (two 8.5×11 pages per side). */
+    private const FLATPLAN_DEFAULT = [
+        'size' => 'bmh_fold',
+        'sheet' => ['w' => 17.0, 'h' => 23.0, 'unit' => 'in', 'label' => 'BMH fold'],
+        'pages' => [],
+    ];
 
     private const FLATPLAN_FRAME_TYPES = ['doc', 'asset', 'text'];
 
@@ -499,9 +504,35 @@ final class PencraftApi
      */
     private function flatplanValidate(array $input): array
     {
-        $size = mb_substr(trim((string) ($input['size'] ?? 'letter')), 0, 20);
+        $size = mb_substr(trim((string) ($input['size'] ?? 'bmh_fold')), 0, 20);
         if ($size === '') {
-            $size = 'letter';
+            $size = 'bmh_fold';
+        }
+
+        // Optional physical sheet descriptor — {w,h,unit,label} in any
+        // supported unit; renderers convert to inches/px as needed.
+        $sheet = null;
+        if (isset($input['sheet'])) {
+            if (! is_array($input['sheet'])) {
+                return ['error' => 'sheet must be an object {w,h,unit,label}'];
+            }
+            $w = $input['sheet']['w'] ?? null;
+            $h = $input['sheet']['h'] ?? null;
+            if (! is_numeric($w) || ! is_numeric($h)
+                || (float) $w <= 0 || (float) $h <= 0
+                || (float) $w > 2000 || (float) $h > 2000) {
+                return ['error' => 'sheet w/h must be numbers in 0–2000'];
+            }
+            $unit = (string) ($input['sheet']['unit'] ?? 'in');
+            if (! in_array($unit, ['in', 'mm', 'cm', 'pt', 'px'], true)) {
+                $unit = 'in';
+            }
+            $sheet = [
+                'w' => (float) $w,
+                'h' => (float) $h,
+                'unit' => $unit,
+                'label' => mb_substr(trim((string) ($input['sheet']['label'] ?? '')), 0, 60),
+            ];
         }
 
         $pagesIn = (array) ($input['pages'] ?? []);
@@ -572,7 +603,12 @@ final class PencraftApi
             ];
         }
 
-        return ['data' => ['size' => $size, 'pages' => $pages]];
+        $data = ['size' => $size, 'pages' => $pages];
+        if ($sheet !== null) {
+            $data['sheet'] = $sheet;
+        }
+
+        return ['data' => $data];
     }
 
     private function updateIssue(string $slug, array $input): array
