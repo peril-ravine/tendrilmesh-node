@@ -225,6 +225,12 @@ test('available picker lists approved+published docs not in the issue', function
     $slugs = array_map(fn ($d) => $d->slug ?? $d['slug'] ?? '', $avail);
 
     expect($slugs)->toContain($approved)->not->toContain($draft);
+
+    // Single-issue detail must expose the same picker list — the
+    // Office assembly tab reads this endpoint.
+    $detail = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));
+    $dSlugs = array_map(fn ($d) => $d->slug ?? $d['slug'] ?? '', $detail['issue']['available']);
+    expect($dSlugs)->toContain($approved)->not->toContain($draft);
 });
 
 test('flatplan round-trips on an issue and validates frames', function () {

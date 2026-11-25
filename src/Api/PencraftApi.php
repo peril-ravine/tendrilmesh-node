@@ -407,8 +407,27 @@ final class PencraftApi
 
         $data = json_decode(json_encode($issue), true);
         $data['resolved'] = $this->resolveItems($data, $slug);
+        $data['available'] = $this->availableDocs($data);
 
         return $this->ok(['issue' => (object) $data]);
+    }
+
+    /**
+     * Approved+published docs not already in the issue's items —
+     * the assembly picker's candidate list.
+     *
+     * @param  array<string, mixed>  $issueData
+     * @return array<int, object>
+     */
+    private function availableDocs(array $issueData): array
+    {
+        $candidates = $this->docsFiltered(['status' => 'approved,published']);
+        $inIssue = array_map('strval', (array) ($issueData['items'] ?? []));
+
+        return array_values(array_map(
+            fn ($d) => (object) ['slug' => $d->slug ?? '', 'title' => $d->title ?? '', 'kind' => $d->kind ?? 'other'],
+            array_filter($candidates, fn ($d) => ! in_array((string) ($d->slug ?? ''), $inIssue, true))
+        ));
     }
 
     private function issueItemAdd(string $slug, array $input): array
