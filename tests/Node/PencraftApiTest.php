@@ -317,3 +317,29 @@ test('document tags normalize from strings or arrays and round-trip', function (
     $doc = pcJson($kernel->handle('GET', "/api/pencraft/docs/{$slug}", '', 'pc.test', [], null, $author));
     expect($doc['doc']['tags'])->toBe(['recipe', 'poem']);
 });
+
+test('document media list normalizes and round-trips', function () {
+    $kernel = pcKernel();
+    $author = pcUser($kernel, 'media@pc.test', 'Media');
+
+    $created = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Photo Essay', 'kind' => 'article',
+            'media' => ['/wasm/user-assets/u1-a.png', ' /wasm/user-assets/u1-a.png ', ''],
+            'body' => 'Words']),
+        'pc.test', [], null, $author));
+    $slug = $created['doc']['slug'];
+    expect($created['doc']['media'])->toBe(['/wasm/user-assets/u1-a.png']);
+
+    // Update replaces the list
+    $updated = pcJson($kernel->handle('PUT', "/api/pencraft/docs/{$slug}",
+        json_encode(['media' => ['/wasm/user-assets/u1-b.jpg']]),
+        'pc.test', [], null, $author));
+    expect($updated['doc']['media'])->toBe(['/wasm/user-assets/u1-b.jpg']);
+
+    // Over-cap list truncates at 20
+    $many = array_map(fn ($i) => "/wasm/u{$i}.png", range(1, 25));
+    $capped = pcJson($kernel->handle('PUT', "/api/pencraft/docs/{$slug}",
+        json_encode(['media' => $many]),
+        'pc.test', [], null, $author));
+    expect($capped['doc']['media'])->toHaveCount(20);
+});

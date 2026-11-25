@@ -186,6 +186,7 @@ final class PencraftApi
             'status' => 'draft',
             'assigned_to' => trim((string) ($input['assigned_to'] ?? '')),
             'tags' => self::cleanTags($input['tags'] ?? []),
+            'media' => self::cleanStringList($input['media'] ?? [], 20, 500),
             'revision_notes' => [],
             'by' => (int) ($actor['user_id'] ?? 0),
             'by_name' => (string) ($actor['name'] ?? ''),
@@ -223,12 +224,37 @@ final class PencraftApi
         if (array_key_exists('tags', $input)) {
             $data['tags'] = self::cleanTags($input['tags']);
         }
+        if (array_key_exists('media', $input)) {
+            $data['media'] = self::cleanStringList($input['media'], 20, 500);
+        }
         // Status is workflow-owned — edits never move a document.
         $data['status'] = $doc->status ?? 'draft';
 
         $newSlug = $this->store->upsert(self::DOCS, $data, $slug);
 
         return $this->ok(['doc' => $this->store->find(self::DOCS, $newSlug)]);
+    }
+
+    // Normalize a list of strings (media URLs etc): trimmed, deduped,
+    // capped by count and length. Accepts array or comma string.
+    private static function cleanStringList(mixed $raw, int $maxItems, int $maxLen): array
+    {
+        $list = is_string($raw) ? explode(',', $raw) : (is_array($raw) ? $raw : []);
+        $out = [];
+        foreach ($list as $t) {
+            $t = trim((string) $t);
+            if ($t === '' || mb_strlen($t) > $maxLen) {
+                continue;
+            }
+            if (! in_array($t, $out, true)) {
+                $out[] = $t;
+            }
+            if (count($out) >= $maxItems) {
+                break;
+            }
+        }
+
+        return $out;
     }
 
     // / Normalize tags from either a comma-separated string or an array:
