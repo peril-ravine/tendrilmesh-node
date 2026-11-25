@@ -640,6 +640,13 @@ final class PencraftApi
                 if (isset($f['columns']) && is_numeric($f['columns'])) {
                     $frame['columns'] = max(1, min(6, (int) $f['columns']));
                 }
+                // Optional top-level block range for doc frames —
+                // manual text continuation across frames.
+                foreach (['from', 'to'] as $k) {
+                    if (isset($f[$k]) && is_numeric($f[$k])) {
+                        $frame[$k] = max(0, (int) $f[$k]);
+                    }
+                }
                 $frames[] = $frame;
             }
             $pages[] = [
