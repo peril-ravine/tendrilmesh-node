@@ -690,3 +690,56 @@ test('meetings: absent members round-trip via PUT', function () {
         'st.test', [], null, $alice));
     expect($clr['meeting']['absent'])->toBe([]);
 });
+
+test('calendar: aggregates task dues + meetings; feed URLs validated', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'cal@st.test', 'Cal');
+
+    // Task with a due date + one without
+    $kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'File the report', 'due' => '2026-12-15']),
+        'st.test', [], null, $alice);
+    $kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'Someday']),
+        'st.test', [], null, $alice);
+    // Done task with due — excluded
+    $kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'Old chore', 'due' => '2026-12-01', 'done' => true]),
+        'st.test', [], null, $alice);
+
+    // Scheduled meeting
+    $kernel->handle('POST', '/api/studio/meetings',
+        json_encode(['title' => 'Weekly sync', 'scheduled_start' => '2026-12-10T18:00:00Z']),
+        'st.test', [], null, $alice);
+
+    $res = stJson($kernel->handle('GET', '/api/studio/calendar', '', 'st.test', [], null, $alice));
+    $events = $res['events'];
+    expect($res['feeds'])->toBe([]);
+
+    $taskEv = array_values(array_filter($events, fn ($e) => $e['kind'] === 'task'));
+    $meetEv = array_values(array_filter($events, fn ($e) => $e['kind'] === 'meeting'));
+    expect(count($taskEv))->toBe(1)
+        ->and($taskEv[0]['title'])->toBe('File the report')
+        ->and($taskEv[0]['start'])->toBe('2026-12-15')
+        ->and($taskEv[0]['all_day'])->toBeTrue()
+        ->and(count($meetEv))->toBe(1)
+        ->and($meetEv[0]['title'])->toBe('Weekly sync')
+        ->and($meetEv[0]['all_day'])->toBeFalse();
+
+    // Feed URL validation — non-http schemes and junk rejected
+    expect($kernel->handle('PUT', '/api/studio/calendar/feeds',
+        json_encode(['add' => 'javascript:alert(1)']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('PUT', '/api/studio/calendar/feeds',
+        json_encode(['add' => 'ftp://example.com/cal.ics']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('PUT', '/api/studio/calendar/feeds',
+        json_encode(['add' => 'not a url']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // feeds list round-trips (remove path works without network)
+    $put = stJson($kernel->handle('PUT', '/api/studio/calendar/feeds',
+        json_encode(['feeds' => []]),
+        'st.test', [], null, $alice));
+    expect($put['feeds'])->toBe([]);
+});

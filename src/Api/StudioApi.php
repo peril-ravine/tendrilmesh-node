@@ -57,6 +57,8 @@ use Trellis\Node\Content\ContentStore;
  *   PUT    /api/studio/meetings/{slug}       {title?, status?, scheduled_start?, agenda?, minutes?, absent?: [{id,name}]}
  *   POST   /api/studio/meetings/{slug}/respond  {slot: int, response: yes|no|maybe}
  *   DELETE /api/studio/meetings/{slug}       (creator or admin)
+ *   GET    /api/studio/calendar               tasks-due + meetings + subscribed iCal feeds
+ *   PUT    /api/studio/calendar/feeds          {add?: url, remove?: url} — per-user iCal subscriptions
  *   GET    /api/studio/ledger/entries?kind=&from=&to=
  *   POST   /api/studio/ledger/entries        {kind, category?, amount_cents?, qty?, item?, unit?, note?, entry_date?}
  *   PUT    /api/studio/ledger/entries/{slug} (creator or admin)
@@ -152,6 +154,8 @@ final class StudioApi
             $rest === 'meetings' => $this->meetings($method, $query, $input, $actor),
             str_starts_with($rest, 'meetings/') => $this->meetingRoute(
                 $method, substr($rest, 9), $input, $actor),
+            $rest === 'calendar' => $this->calendar($method, $actor),
+            $rest === 'calendar/feeds' => $this->calendarFeeds($method, $input, $actor),
             $rest === 'ledger/entries' => $this->ledgerEntries($method, $query, $input, $actor),
             str_starts_with($rest, 'ledger/entries/') => $this->ledgerEntryItem(
                 $method, substr($rest, 15), $input, $actor),
@@ -763,6 +767,280 @@ final class StudioApi
             'updated_at' => (string) ($item->updated_at ?? ''),
             'created_at' => (string) ($item->created_at ?? ''),
         ];
+    }
+
+    // ------------------------------------------------ calendar
+
+    /**
+     * Unified calendar feed: open tasks with due dates, scheduled
+     * meetings, and events parsed from the user's subscribed iCal
+     * feeds (stored in user preferences.calendar_feeds).
+     */
+    private function calendar(string $method, array $actor): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $events = [];
+
+        // Tasks with a due date (open only).
+        foreach ($this->visible(self::TASKS, $actor) as $t) {
+            $due = trim((string) ($t->due ?? ''));
+            if ($due === '' || (bool) ($t->done ?? false)) {
+                continue;
+            }
+            $events[] = [
+                'kind' => 'task',
+                'slug' => (string) ($t->slug ?? ''),
+                'title' => (string) ($t->text ?? ''),
+                'start' => $due,
+                'all_day' => true,
+            ];
+        }
+
+        // Scheduled meetings (not held/cancelled).
+        foreach ($this->store->all(self::MEETINGS) as $m) {
+            $stage = (string) ($m->stage ?? 'planning');
+            if (in_array($stage, ['held', 'cancelled'], true)) {
+                continue;
+            }
+            $when = trim((string) ($m->scheduled_start ?? ''));
+            if ($when === '') {
+                continue;
+            }
+            $events[] = [
+                'kind' => 'meeting',
+                'slug' => (string) ($m->slug ?? ''),
+                'title' => (string) ($m->title ?? 'Meeting'),
+                'start' => $when,
+                'all_day' => false,
+            ];
+        }
+
+        // Subscribed iCal feeds.
+        $feeds = $this->calendarFeedUrls($actor);
+        foreach ($feeds as $url) {
+            foreach ($this->icsEvents($url) as $ev) {
+                $events[] = $ev + ['kind' => 'feed', 'feed' => $url];
+            }
+        }
+
+        return $this->ok(['events' => $events, 'feeds' => $feeds]);
+    }
+
+    /**
+     * Manage the user's iCal subscriptions (Google/Apple/other
+     * published calendars). Stored under user preferences so no new
+     * collection is needed.
+     */
+    private function calendarFeeds(string $method, array $input, array $actor): array
+    {
+        if ($method !== 'PUT') {
+            return $this->error('Method not allowed', 405);
+        }
+        $feeds = $this->calendarFeedUrls($actor);
+
+        if (isset($input['add']) && is_string($input['add'])) {
+            $url = trim($input['add']);
+            if (! $this->validFeedUrl($url)) {
+                return $this->error('feed must be an http(s) URL', 422);
+            }
+            if (count($feeds) >= 20) {
+                return $this->error('too many feeds (max 20)', 422);
+            }
+            if (! in_array($url, $feeds, true)) {
+                $feeds[] = $url;
+            }
+        }
+        if (isset($input['remove']) && is_string($input['remove'])) {
+            $feeds = array_values(array_filter(
+                $feeds, static fn ($f) => $f !== trim($input['remove'])));
+        }
+        // Full replace is also accepted for clients that manage the list.
+        if (isset($input['feeds']) && is_array($input['feeds'])) {
+            $feeds = [];
+            foreach (array_slice($input['feeds'], 0, 20) as $f) {
+                $f = trim((string) $f);
+                if ($this->validFeedUrl($f)) {
+                    $feeds[] = $f;
+                }
+            }
+            $feeds = array_values(array_unique($feeds));
+        }
+
+        $this->saveCalendarFeeds($actor, $feeds);
+
+        return $this->ok(['feeds' => $feeds]);
+    }
+
+    /** @return list<string> */
+    private function calendarFeedUrls(array $actor): array
+    {
+        $userId = (int) ($actor['user_id'] ?? 0);
+        if ($userId <= 0) {
+            return [];
+        }
+        $user = $this->store->findUser($userId);
+        $prefs = is_array($user['preferences'] ?? null) ? $user['preferences'] : [];
+        $feeds = $prefs['calendar_feeds'] ?? [];
+
+        return is_array($feeds)
+            ? array_values(array_filter(array_map('strval', $feeds),
+                fn ($u) => $this->validFeedUrl($u)))
+            : [];
+    }
+
+    private function saveCalendarFeeds(array $actor, array $feeds): void
+    {
+        $userId = (int) ($actor['user_id'] ?? 0);
+        if ($userId <= 0) {
+            return;
+        }
+        $user = $this->store->findUser($userId);
+        $prefs = is_array($user['preferences'] ?? null) ? $user['preferences'] : [];
+        $prefs['calendar_feeds'] = array_values($feeds);
+        $this->store->updateUser($userId, ['preferences' => json_encode($prefs)]);
+    }
+
+    private function validFeedUrl(string $url): bool
+    {
+        if (strlen($url) > 500) {
+            return false;
+        }
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        if (! in_array($scheme, ['http', 'https'], true)) {
+            return false;
+        }
+        $host = (string) parse_url($url, PHP_URL_HOST);
+        if ($host === '') {
+            return false;
+        }
+        // SSRF guard: resolve and reject loopback/private/link-local.
+        $ip = gethostbyname($host);
+        if ($ip === $host) {
+            return false; // unresolvable
+        }
+
+        return filter_var(
+            $ip, FILTER_VALIDATE_IP,
+            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    }
+
+    /**
+     * Fetch + parse VEVENTs from an iCal feed. Returns normalized
+     * events: {title, start (ISO-8601 UTC), end?, all_day}.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function icsEvents(string $url): array
+    {
+        $ctx = stream_context_create(['http' => [
+            'timeout' => 8,
+            'user_agent' => 'TrellisCalendar/1.0',
+            'follow_location' => 1,
+            'max_redirects' => 3,
+        ]]);
+        $raw = @file_get_contents($url, false, $ctx, 0, 2_000_000);
+        if ($raw === false || $raw === '') {
+            return [];
+        }
+
+        // Unfold folded lines (continuation starts with space/tab).
+        $ics = preg_replace('/\r\n[ \t]/', '', $raw);
+        $ics = preg_replace('/\r[ \t]/', '', (string) $ics);
+        $ics = preg_replace('/\n[ \t]/', '', (string) $ics);
+
+        preg_match_all('/BEGIN:VEVENT(.*?)END:VEVENT/s', (string) $ics, $blocks);
+        $events = [];
+        foreach (array_slice($blocks[1] ?? [], 0, 200) as $block) {
+            $props = [];
+            foreach (preg_split('/\r\n|\r|\n/', trim($block)) ?: [] as $line) {
+                $pos = strpos($line, ':');
+                if ($pos === false) {
+                    continue;
+                }
+                $left = substr($line, 0, $pos);
+                $value = substr($line, $pos + 1);
+                $semi = strpos($left, ';');
+                $name = strtoupper($semi === false ? $left : substr($left, 0, $semi));
+                $params = $semi === false ? '' : substr($left, $semi + 1);
+                $props[$name] = ['value' => $value, 'params' => $params];
+            }
+
+            $dtStart = $props['DTSTART']['value'] ?? null;
+            if ($dtStart === null) {
+                continue;
+            }
+            $tzid = '';
+            if (preg_match('/TZID=([^;:]+)/i', (string) ($props['DTSTART']['params'] ?? ''), $tm) === 1) {
+                $tzid = trim($tm[1], '"');
+            }
+            $parsed = self::icsDateTime((string) $dtStart, $tzid);
+            if ($parsed === null) {
+                continue;
+            }
+            [$startIso, $allDay] = $parsed;
+
+            $dtEnd = isset($props['DTEND'])
+                ? self::icsDateTime((string) $props['DTEND']['value'], $tzid)
+                : null;
+
+            $title = self::icsUnescape((string) ($props['SUMMARY']['value'] ?? ''));
+            if ($title === '') {
+                $title = self::icsUnescape((string) ($props['UID']['value'] ?? 'Event'));
+            }
+
+            $events[] = array_filter([
+                'title' => mb_substr($title, 0, 200),
+                'start' => $startIso,
+                'end' => $dtEnd[0] ?? null,
+                'all_day' => $allDay,
+            ], static fn ($v) => $v !== null);
+        }
+
+        return $events;
+    }
+
+    /**
+     * Parse an iCal DATE or DATE-TIME into [ISO-8601 UTC, allDay].
+     * TZID values convert via the PHP tz database; floating times and
+     * Z times are treated as UTC (floating is ambiguous by spec).
+     *
+     * @return array{0: string, 1: bool}|null
+     */
+    private static function icsDateTime(string $value, string $tzid): ?array
+    {
+        $value = trim($value);
+        // DATE: YYYYMMDD
+        if (preg_match('/^(\d{4})(\d{2})(\d{2})$/', $value, $m) === 1) {
+            return [sprintf('%s-%s-%s', $m[1], $m[2], $m[3]), true];
+        }
+        // DATE-TIME: YYYYMMDDTHHMMSS[Z]
+        if (preg_match('/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})/', $value, $m) !== 1) {
+            return null;
+        }
+        $iso = sprintf('%s-%s-%sT%s:%s:%s', $m[1], $m[2], $m[3], $m[4], $m[5], $m[6]);
+        try {
+            if ($tzid !== '' && in_array($tzid, \DateTimeZone::listIdentifiers(), true)) {
+                $dt = new \DateTimeImmutable($iso, new \DateTimeZone($tzid));
+            } else {
+                // Z or floating — treat as UTC.
+                $dt = new \DateTimeImmutable($iso.'Z', new \DateTimeZone('UTC'));
+            }
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return [$dt->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s\Z'), false];
+    }
+
+    private static function icsUnescape(string $v): string
+    {
+        $v = str_replace(['\\n', '\\N'], "\n", $v);
+        $v = str_replace(['\\,', '\\;'], [',', ';'], $v);
+
+        return trim(str_replace('\\\\', '\\', $v));
     }
 
     // ------------------------------------------------ ledger

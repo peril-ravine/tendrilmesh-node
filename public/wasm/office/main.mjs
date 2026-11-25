@@ -386,8 +386,10 @@ class CompiledApp {
       _721: o => o instanceof Array,
       _724: (a, l) => a.length = l,
       _727: (a, s) => a.join(s),
+      _730: (a, b) => a == b ? 0 : (a > b ? 1 : -1),
       _731: a => a.length,
       _733: (a, i) => a[i],
+      _734: (a, i, v) => a[i] = v,
       _736: o => {
         if (o === null || o === undefined) return 0;
         if (o instanceof ArrayBuffer) return 1;
