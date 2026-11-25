@@ -559,6 +559,7 @@ class CompiledApp {
       _5980: x0 => x0.clientX,
       _5981: x0 => x0.clientY,
       _5982: x0 => x0.ctrlKey,
+      _5983: x0 => x0.shiftKey,
       _5985: x0 => x0.metaKey,
       _5986: x0 => x0.button,
       _6047: x0 => x0.deltaY,
