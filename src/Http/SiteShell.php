@@ -51,6 +51,15 @@ final class SiteShell
     }
 
     /**
+     * Flatplan viewer — read-only proof sheets and press-order print
+     * for issue layouts authored in Office. Auth-gated client-side.
+     */
+    public static function design(array $siteConfig, string $schemeHost, string $storagePath): string
+    {
+        return self::render('design', $siteConfig, $schemeHost, 'Trellis Design', $storagePath);
+    }
+
+    /**
      * @param  array<string, mixed>  $siteConfig
      */
     private static function render(string $app, array $siteConfig, string $schemeHost, string $fallbackTitle, string $storagePath): string

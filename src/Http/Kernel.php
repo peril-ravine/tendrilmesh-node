@@ -1396,6 +1396,9 @@ final class Kernel
             if (str_starts_with($path, '/office')) {
                 return Response::html(SiteShell::office($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);
             }
+            if (str_starts_with($path, '/design')) {
+                return Response::html(SiteShell::design($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);
+            }
 
             return Response::html(SiteShell::frontend($config, $schemeHost, $this->config->storagePath), 200, $headOnly, $shellHeaders);
         }
