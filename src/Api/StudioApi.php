@@ -110,6 +110,10 @@ final class StudioApi
 
     private const SUBSCRIBERS = 'studio_subscribers';
 
+    private const CAL_FEED_CACHE = 'studio_calendar_cache';
+
+    private const CAL_FEED_TTL = 900; // seconds
+
     private const DOCS = 'pencraft_docs';
 
     private const PROJECT_STAGES = ['active', 'paused', 'done', 'archived'];
@@ -830,10 +834,11 @@ final class StudioApi
             ];
         }
 
-        // Subscribed iCal feeds.
+        // Subscribed iCal feeds — cached 15 min per URL so a slow/dead
+        // feed doesn't stall every calendar load.
         $feeds = $this->calendarFeedUrls($actor);
         foreach ($feeds as $url) {
-            foreach ($this->icsEvents($url) as $ev) {
+            foreach ($this->cachedFeedEvents($url) as $ev) {
                 $events[] = $ev + ['kind' => 'feed', 'feed' => $url];
             }
         }
@@ -937,6 +942,35 @@ final class StudioApi
         return filter_var(
             $ip, FILTER_VALIDATE_IP,
             FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    }
+
+    /**
+     * Feed events with a 15-minute server-side cache — repeated
+     * calendar loads (tab switches, month nav) don't refetch remote
+     * ICS feeds. Cache lives in a studio collection keyed by URL hash.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function cachedFeedEvents(string $url): array
+    {
+        $slug = 'feed-'.md5($url);
+        $cached = $this->store->find(self::CAL_FEED_CACHE, $slug);
+        if ($cached !== null) {
+            $data = json_decode(json_encode($cached), true);
+            $fetched = strtotime((string) ($data['fetched_at'] ?? ''));
+            if ($fetched !== false && time() - $fetched < self::CAL_FEED_TTL) {
+                return (array) ($data['events'] ?? []);
+            }
+        }
+
+        $events = $this->icsEvents($url);
+        $this->store->upsert(self::CAL_FEED_CACHE, [
+            'url' => $url,
+            'fetched_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            'events' => $events,
+        ], $slug);
+
+        return $events;
     }
 
     /**
