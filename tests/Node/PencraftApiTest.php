@@ -396,6 +396,8 @@ test('flatplan frame styling fields validate and round-trip', function () {
             'size' => 18, 'align' => 'center'],
         ['type' => 'doc', 'ref' => 'some-doc', 'x' => 5, 'y' => 20, 'w' => 45, 'h' => 60,
             'size' => 9.5, 'font' => 'Arial, sans-serif'],
+        ['type' => 'shape', 'shape' => 'ellipse', 'text' => 'Events', 'x' => 60, 'y' => 5, 'w' => 30, 'h' => 12,
+            'bg' => '#ffcc00', 'color' => '#222222'],
     ]]]];
     $saved = pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
         json_encode($plan), 'pc.test', [], null, $admin));
@@ -405,7 +407,15 @@ test('flatplan frame styling fields validate and round-trip', function () {
         ->and($frames[0]['font'])->toBe('Georgia, serif')
         ->and($frames[0]['size'])->toEqual(18)
         ->and($frames[0]['align'])->toBe('center')
-        ->and($frames[1]['size'])->toBe(9.5);
+        ->and($frames[1]['size'])->toBe(9.5)
+        ->and($frames[2]['shape'])->toBe('ellipse')
+        ->and($frames[2]['bg'])->toBe('#ffcc00');
+
+    // bogus shape kind rejected; shape needs no ref
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['pages' => [['frames' => [
+            ['type' => 'shape', 'shape' => 'star', 'x' => 0, 'y' => 0, 'w' => 10, 'h' => 10],
+        ]]]]), 'pc.test', [], null, $admin)->status)->toBe(422);
 
     // bogus color and bogus align rejected
     expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",

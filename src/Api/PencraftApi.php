@@ -526,7 +526,7 @@ final class PencraftApi
         'pages' => [],
     ];
 
-    private const FLATPLAN_FRAME_TYPES = ['doc', 'asset', 'text'];
+    private const FLATPLAN_FRAME_TYPES = ['doc', 'asset', 'text', 'shape'];
 
     private function flatplan(string $slug): array
     {
@@ -852,7 +852,14 @@ final class PencraftApi
                     'w' => $geo['w'],
                     'h' => $geo['h'],
                 ];
-                if ($type !== 'text') {
+                if ($type === 'shape') {
+                    $kind = (string) ($f['shape'] ?? 'rect');
+                    if (! in_array($kind, ['rect', 'ellipse'], true)) {
+                        return ['error' => 'shape must be rect or ellipse'];
+                    }
+                    $frame['shape'] = $kind;
+                }
+                if (! in_array($type, ['text', 'shape'], true)) {
                     $ref = trim((string) ($f['ref'] ?? ''));
                     if ($ref === '' || mb_strlen($ref) > 500) {
                         return ['error' => 'doc/asset frames require a ref (≤500 chars)'];
