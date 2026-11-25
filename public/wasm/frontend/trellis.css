@@ -4813,3 +4813,20 @@ a.node-card:hover {
 .fp-doc-body ul, .fp-doc-body ol { margin: 0 0 0.45em; padding-left: 1.2em; }
 .fp-doc-body img { max-width: 100%; height: auto; }
 .fp-doc-body a { color: inherit; }
+
+/* Office responsive — on narrow screens the list/detail split stacks
+   vertically so studio modules stay usable on phones. */
+@media (max-width: 760px) {
+  .office-shell .office-split {
+    flex-direction: column !important;
+  }
+  .office-shell .office-list-col {
+    width: 100% !important;
+    max-height: 38vh;
+    flex-shrink: 0;
+    border-right: none !important;
+    border-bottom: 1px solid rgba(112,86,60,0.2);
+  }
+}
+.office-tabs { overflow-x: auto; flex-wrap: nowrap; }
+.office-tabs > * { flex-shrink: 0; }
