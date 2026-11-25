@@ -2611,6 +2611,19 @@ final class ContentStore
             ->execute(['user_id' => $userId]);
     }
 
+    /**
+     * Revoke only session tokens (access + refresh) for a user — used on
+     * password change so other sessions die while magic-link and
+     * capability tokens survive.
+     */
+    public function revokeUserAuthTokens(int $userId): void
+    {
+        $this->db->prepare(
+            "DELETE FROM api_tokens WHERE user_id = :user_id
+             AND kind IN ('access', 'refresh')"
+        )->execute(['user_id' => $userId]);
+    }
+
     public function userCount(): int
     {
         return (int) $this->db->query('SELECT COUNT(*) FROM users')->fetchColumn();

@@ -251,6 +251,7 @@ final class AuthService
         }
 
         $updates = [];
+        $passwordChanged = false;
         if (isset($input['name']) && trim((string) $input['name']) !== '') {
             $updates['name'] = trim((string) $input['name']);
         }
@@ -270,6 +271,7 @@ final class AuthService
                 return $this->error('Password must be at least 8 characters.');
             }
             $updates['password_hash'] = password_hash((string) $input['password'], PASSWORD_DEFAULT);
+            $passwordChanged = true;
         }
         if (isset($input['preferences']) && is_array($input['preferences'])) {
             // Merge over the stored preferences so partial updates don't
@@ -283,6 +285,12 @@ final class AuthService
 
         if ($updates !== []) {
             $this->store->updateUser((int) $userId, $updates);
+        }
+        if ($passwordChanged) {
+            // A new password invalidates every existing session — the
+            // caller re-authenticates with the new credentials. Scoped
+            // to access/refresh kinds so capability tokens survive.
+            $this->store->revokeUserAuthTokens((int) $userId);
         }
 
         $user = $this->store->findUser((int) $userId);
