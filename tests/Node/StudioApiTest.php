@@ -368,6 +368,40 @@ test('ledger: batch import validates per-row and reports errors', function () {
     expect(count($all['items']))->toBe(2);
 });
 
+test('ledger: reconciliation flags validate and round-trip', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'lf@st.test', 'Flag');
+
+    // Valid flag on a money entry
+    $res = stJson($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'amount_cents' => 999,
+            'note' => 'failed payout', 'flag' => 'failed']),
+        'st.test', [], null, $alice));
+    expect($res['entry']['flag'])->toBe('failed');
+
+    // Invalid flag value rejected
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'amount_cents' => 100, 'flag' => 'bogus']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Flags rejected on non-money kinds
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'inventory_out', 'item' => 'Stamps',
+            'qty' => 2, 'flag' => 'refunded']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // PUT can set/clear the flag
+    $slug = $res['entry']['slug'];
+    $upd = stJson($kernel->handle('PUT', "/api/studio/ledger/entries/{$slug}",
+        json_encode(['flag' => 'refunded']),
+        'st.test', [], null, $alice));
+    expect($upd['entry']['flag'])->toBe('refunded');
+    $clr = stJson($kernel->handle('PUT', "/api/studio/ledger/entries/{$slug}",
+        json_encode(['flag' => '']),
+        'st.test', [], null, $alice));
+    expect($clr['entry']['flag'])->toBe('');
+});
+
 test('ledger entries never appear in the public content API', function () {
     $kernel = stKernel();
     $u = stUser($kernel, 'lx@st.test');

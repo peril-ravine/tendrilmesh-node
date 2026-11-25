@@ -113,6 +113,11 @@ final class StudioApi
         'inventory_in', 'inventory_out', 'inventory_adjust',
     ];
 
+    /** Reconciliation flags — money entries can be marked failed,
+     *  refunded, or disputed so the books can be tied back to the
+     *  payment stream. */
+    private const LEDGER_FLAGS = ['failed', 'refunded', 'disputed'];
+
     /** Private status keeps items out of the public content API. */
     private const STATUS = 'private';
 
@@ -920,6 +925,17 @@ final class StudioApi
             return ['error' => 'entry_date must be YYYY-MM-DD'];
         }
 
+        $flag = mb_substr(trim((string) (array_key_exists('flag', $input)
+            ? $input['flag']
+            : ($existing->flag ?? ''))), 0, 20);
+        if ($flag !== '' && ! in_array($flag, self::LEDGER_FLAGS, true)) {
+            return ['error' => 'flag must be one of: '.implode(', ', self::LEDGER_FLAGS)];
+        }
+        // Flags only make sense on money movement.
+        if ($flag !== '' && ! $isMoney) {
+            return ['error' => 'flag is only valid on money entries'];
+        }
+
         return ['data' => [
             'kind' => $kind,
             'category' => $category,
@@ -929,6 +945,7 @@ final class StudioApi
             'unit' => $unit,
             'note' => $note,
             'entry_date' => $date,
+            'flag' => $flag,
         ]];
     }
 
@@ -1053,6 +1070,7 @@ final class StudioApi
             'unit' => (string) ($item->unit ?? ''),
             'note' => (string) ($item->note ?? ''),
             'entry_date' => (string) ($item->entry_date ?? ''),
+            'flag' => (string) ($item->flag ?? ''),
             'created_by' => (int) ($item->created_by ?? 0),
             'created_by_name' => (string) ($item->created_by_name ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),
