@@ -419,3 +419,42 @@ test('flatplan frame styling fields validate and round-trip', function () {
                 'align' => 'middle'],
         ]]]]), 'pc.test', [], null, $admin)->status)->toBe(422);
 });
+
+test('brand kits CRUD with style validation', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'adminkit@pc.test');
+    $editor = pcUser($kernel, 'kiteditor@pc.test', 'Editor');
+
+    expect($kernel->handle('GET', '/api/pencraft/brand-kits', '', 'pc.test')->status)->toBe(401);
+
+    $bad = $kernel->handle('POST', '/api/pencraft/brand-kits',
+        json_encode(['name' => 'Bad', 'style' => ['color' => 'not-a-color!']]),
+        'pc.test', [], null, $admin);
+    expect($bad->status)->toBe(422);
+
+    $created = pcJson($kernel->handle('POST', '/api/pencraft/brand-kits',
+        json_encode(['name' => 'Newsprint', 'style' => [
+            'color' => '#111111', 'bg' => '#f7f2e7', 'font' => 'Georgia, serif',
+            'size' => 11, 'align' => 'left',
+        ]]), 'pc.test', [], null, $admin));
+    expect($created['brand_kit']['name'])->toBe('Newsprint')
+        ->and($created['brand_kit']['style']['font'])->toBe('Georgia, serif')
+        ->and($created['brand_kit']['style']['align'])->toBe('left');
+    $slug = $created['brand_kit']['slug'];
+
+    // empty style round-trips as an empty object on the wire
+    $plain = pcJson($kernel->handle('POST', '/api/pencraft/brand-kits',
+        json_encode(['name' => 'Plain']), 'pc.test', [], null, $admin));
+    expect($plain['brand_kit']['style'])->toBe([]);
+
+    $list = pcJson($kernel->handle('GET', '/api/pencraft/brand-kits', '', 'pc.test', [], null, $admin));
+    expect($list['brand_kits'])->toHaveCount(2);
+
+    $upd = pcJson($kernel->handle('PUT', "/api/pencraft/brand-kits/{$slug}",
+        json_encode(['style' => ['color' => '#222222']]), 'pc.test', [], null, $admin));
+    expect($upd['brand_kit']['style']['color'])->toBe('#222222')
+        ->and($upd['brand_kit']['name'])->toBe('Newsprint');
+
+    expect($kernel->handle('DELETE', "/api/pencraft/brand-kits/{$slug}", '', 'pc.test', [], null, $editor)->status)->toBe(403);
+    expect($kernel->handle('DELETE', "/api/pencraft/brand-kits/{$slug}", '', 'pc.test', [], null, $admin)->status)->toBe(200);
+});

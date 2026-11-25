@@ -42,6 +42,11 @@ use Trellis\Node\Content\ContentStore;
  *   GET    /api/pencraft/flatplan-templates/{slug} template detail
  *   PUT    /api/pencraft/flatplan-templates/{slug} {name?, flatplan?}
  *   DELETE /api/pencraft/flatplan-templates/{slug}
+ *   GET    /api/pencraft/brand-kits                named style presets
+ *   POST   /api/pencraft/brand-kits                {name, color?, bg?, font?, size?, align?}
+ *   GET    /api/pencraft/brand-kits/{slug}
+ *   PUT    /api/pencraft/brand-kits/{slug}         update fields
+ *   DELETE /api/pencraft/brand-kits/{slug}         (admin)
  *   DELETE /api/pencraft/issues/{slug}             (admin)
  *
  * Flatplan frames reference content, never duplicate it:
@@ -67,6 +72,8 @@ final class PencraftApi
     private const ISSUES = 'pencraft_issues';
 
     private const TEMPLATES = 'pencraft_flatplan_templates';
+
+    private const BRAND_KITS = 'pencraft_brand_kits';
 
     private const TRANSITIONS = [
         'submit' => ['from' => 'draft', 'to' => 'in_review', 'roles' => ['author', 'admin']],
@@ -117,6 +124,11 @@ final class PencraftApi
             preg_match('#^/flatplan-templates/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->flatplanTemplate($m[1]),
             preg_match('#^/flatplan-templates/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateFlatplanTemplate($m[1], $input),
             preg_match('#^/flatplan-templates/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteFlatplanTemplate($m[1], $actor),
+            $rest === '/brand-kits' && $method === 'GET' => $this->brandKits(),
+            $rest === '/brand-kits' && $method === 'POST' => $this->createBrandKit($input),
+            preg_match('#^/brand-kits/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->brandKit($m[1]),
+            preg_match('#^/brand-kits/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateBrandKit($m[1], $input),
+            preg_match('#^/brand-kits/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteBrandKit($m[1], $actor),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteIssue($m[1], $actor),
             default => null,
         };
@@ -632,6 +644,126 @@ final class PencraftApi
             return $this->err('Admin only.', 403);
         }
         if (! $this->store->delete(self::TEMPLATES, $slug)) {
+            return $this->err('Not found.', 404);
+        }
+
+        return $this->ok(['deleted' => true]);
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function brandKits(): array
+    {
+        $out = [];
+        foreach ($this->store->all(self::BRAND_KITS) as $k) {
+            $out[] = [
+                'slug' => (string) ($k->slug ?? ''),
+                'name' => (string) ($k->name ?? ''),
+                'style' => is_array($k->style ?? null) ? $k->style : new \stdClass,
+                'updated_at' => $k->updated_at ?? null,
+            ];
+        }
+
+        return $this->ok(['brand_kits' => $out]);
+    }
+
+    private function brandKit(string $slug): array
+    {
+        $k = $this->store->find(self::BRAND_KITS, $slug);
+        if ($k === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        return $this->ok(['brand_kit' => $k]);
+    }
+
+    /**
+     * Brand-kit style fields mirror the flatplan frame style keys.
+     *
+     * @return array{error?: string, style?: array<string, mixed>}
+     */
+    private function brandKitStyle(array $input): array
+    {
+        $style = [];
+        foreach (['color', 'bg', 'font'] as $k) {
+            $v = trim((string) ($input[$k] ?? ''));
+            if ($v === '') {
+                continue;
+            }
+            if (mb_strlen($v) > 80) {
+                return ['error' => "style.$k too long (max 80)"];
+            }
+            if (in_array($k, ['color', 'bg'], true)
+                && preg_match('/^#[0-9a-fA-F]{3,8}$|^[a-zA-Z]{3,20}$|^(rgb|hsl)a?\([^)]{1,60}\)$/', $v) !== 1) {
+                return ['error' => "style.$k must be a CSS color"];
+            }
+            $style[$k] = $v;
+        }
+        if (isset($input['size']) && is_numeric($input['size'])) {
+            $style['size'] = max(4.0, min(200.0, (float) $input['size']));
+        }
+        if (isset($input['align'])) {
+            if (! in_array($input['align'], ['left', 'center', 'right', 'justify'], true)) {
+                return ['error' => 'style.align must be left, center, right or justify'];
+            }
+            $style['align'] = $input['align'];
+        }
+
+        return ['style' => $style];
+    }
+
+    private function createBrandKit(array $input): array
+    {
+        $name = mb_substr(trim((string) ($input['name'] ?? '')), 0, 80);
+        if ($name === '') {
+            return $this->err('name is required.');
+        }
+        $clean = $this->brandKitStyle((array) ($input['style'] ?? []));
+        if (isset($clean['error'])) {
+            return $this->err($clean['error'], 422);
+        }
+
+        $slug = $this->store->upsert(self::BRAND_KITS, [
+            'name' => $name,
+            'style' => (object) $clean['style'],
+        ]);
+
+        return $this->ok(['brand_kit' => $this->store->find(self::BRAND_KITS, $slug)], 201);
+    }
+
+    private function updateBrandKit(string $slug, array $input): array
+    {
+        $k = $this->store->find(self::BRAND_KITS, $slug);
+        if ($k === null) {
+            return $this->err('Not found.', 404);
+        }
+        $data = json_decode(json_encode($k), true);
+
+        if (isset($input['name'])) {
+            $name = mb_substr(trim((string) $input['name']), 0, 80);
+            if ($name === '') {
+                return $this->err('name cannot be empty.');
+            }
+            $data['name'] = $name;
+        }
+        if (isset($input['style'])) {
+            $clean = $this->brandKitStyle((array) $input['style']);
+            if (isset($clean['error'])) {
+                return $this->err($clean['error'], 422);
+            }
+            $data['style'] = (object) $clean['style'];
+        }
+
+        $this->store->upsert(self::BRAND_KITS, $data, $slug);
+
+        return $this->ok(['brand_kit' => $this->store->find(self::BRAND_KITS, $slug)]);
+    }
+
+    private function deleteBrandKit(string $slug, array $actor): array
+    {
+        if (($actor['role'] ?? '') !== 'admin') {
+            return $this->err('Admin only.', 403);
+        }
+        if (! $this->store->delete(self::BRAND_KITS, $slug)) {
             return $this->err('Not found.', 404);
         }
 
