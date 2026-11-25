@@ -555,6 +555,7 @@ class CompiledApp {
       _5231: x0 => x0.nodeType,
       _5236: x0 => x0.parentNode,
       _5238: x0 => x0.childNodes,
+      _5239: x0 => x0.firstChild,
       _5243: x0 => x0.nodeValue,
       _5245: x0 => x0.textContent,
       _5246: (x0,x1) => { x0.textContent = x1 },

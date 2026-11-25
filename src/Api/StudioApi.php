@@ -69,10 +69,16 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/studio/shipments            {title, orders?: [label…], consumables?: [{item, qty, unit}]}
  *   GET    /api/studio/shipments/{slug}
  *   PUT    /api/studio/shipments/{slug}     {title?, status?}
- *   POST   /api/studio/shipments/{slug}/orders          {label}
+ *   POST   /api/studio/shipments/{slug}/orders          {label} or {labels: [label…]}
  *   DELETE /api/studio/shipments/{slug}/orders/{oid}
  *   POST   /api/studio/shipments/{slug}/orders/{oid}/transition  {to: pending|packed|shipped}
  *   DELETE /api/studio/shipments/{slug}      (creator or admin)
+ *   GET    /api/studio/subscribers?status=active|lapsed|''
+ *   POST   /api/studio/subscribers            {name, email?, addr1?, addr2?, city?, state?, zip?, sub_status?, since?, note?}
+ *   GET    /api/studio/subscribers/{slug}
+ *   PUT    /api/studio/subscribers/{slug}     (any member)
+ *   DELETE /api/studio/subscribers/{slug}     (creator or admin)
+ *   POST   /api/studio/subscribers/import    {entries: […same fields…]}  (max 1000)
  *   GET    /api/studio/events?scope=upcoming|past|all
  *   POST   /api/studio/events               {title, event_date, start_time?, end_time?, location?, status?, notes?, expected_cents?}
  *   GET    /api/studio/events/{slug}
@@ -101,6 +107,8 @@ final class StudioApi
     private const EVENTS = 'studio_events';
 
     private const PROJECTS = 'studio_projects';
+
+    private const SUBSCRIBERS = 'studio_subscribers';
 
     private const DOCS = 'pencraft_docs';
 
@@ -161,6 +169,10 @@ final class StudioApi
                 $method, substr($rest, 15), $input, $actor),
             $rest === 'ledger/summary' => $this->ledgerSummary($method),
             $rest === 'ledger/import' => $this->ledgerImport($method, $input, $actor),
+            $rest === 'subscribers' => $this->subscribers($method, $query, $input, $actor),
+            $rest === 'subscribers/import' => $this->subscriberImport($method, $input, $actor),
+            str_starts_with($rest, 'subscribers/') => $this->subscriberItem(
+                $method, substr($rest, 12), $input, $actor),
             $rest === 'shipments' => $this->shipments($method, $query, $input, $actor),
             str_starts_with($rest, 'shipments/') => $this->shipmentRoute(
                 $method, substr($rest, 10), $input, $actor),
@@ -1381,6 +1393,192 @@ final class StudioApi
         ];
     }
 
+    // ------------------------------------------------ subscribers (mailing list)
+
+    private const SUBSCRIBER_STATUSES = ['active', 'lapsed'];
+
+    private function subscribers(string $method, array $query, array $input, array $actor): array
+    {
+        if ($method === 'GET') {
+            $status = (string) ($query['status'] ?? '');
+            $items = array_values(array_filter(
+                $this->store->all(self::SUBSCRIBERS),
+                static fn ($s) => $status === ''
+                    || (string) ($s->sub_status ?? 'active') === $status,
+            ));
+            usort($items, static fn ($a, $b) => strcasecmp(
+                (string) ($a->name ?? ''), (string) ($b->name ?? '')));
+
+            return $this->ok(['items' => array_map(
+                static fn ($i) => self::subscriberOut($i), $items)]);
+        }
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $clean = $this->subscriberValidate($input);
+        if (isset($clean['error'])) {
+            return $this->error($clean['error'], 422);
+        }
+        $item = $clean['data'] + [
+            'created_by' => $uid,
+            'created_by_name' => (string) ($actor['name'] ?? ''),
+            'status' => self::STATUS,
+        ];
+        $slug = $this->slugFor('sub', $uid);
+        $this->store->upsert(self::SUBSCRIBERS, $item, $slug);
+
+        return ['status' => 201, 'body' => ['subscriber' => self::subscriberOut(
+            $this->fetchItem(self::SUBSCRIBERS, $slug))]];
+    }
+
+    private function subscriberItem(string $method, string $slug, array $input, array $actor): array
+    {
+        $item = $this->fetchItem(self::SUBSCRIBERS, $slug);
+        if ($item === null) {
+            return $this->error('Not found', 404);
+        }
+        if ($method === 'GET') {
+            return $this->ok(['subscriber' => self::subscriberOut($item)]);
+        }
+        if ($method === 'PUT') {
+            $clean = $this->subscriberValidate($input, $item);
+            if (isset($clean['error'])) {
+                return $this->error($clean['error'], 422);
+            }
+            $data = get_object_vars($item);
+            unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+            $data = array_merge($data, $clean['data']);
+            $data['status'] = self::STATUS;
+            $this->store->upsert(self::SUBSCRIBERS, $data, $slug);
+
+            return $this->ok(['subscriber' => self::subscriberOut(
+                $this->fetchItem(self::SUBSCRIBERS, $slug))]);
+        }
+        if ($method === 'DELETE') {
+            // Packed records matter less here, but deletes stay creator/admin.
+            if (! $this->isAdmin($actor)
+                && (int) ($item->created_by ?? 0) !== (int) $actor['user_id']) {
+                return $this->error('Forbidden', 403);
+            }
+            $this->store->delete(self::SUBSCRIBERS, $slug);
+
+            return $this->ok(['ok' => true]);
+        }
+
+        return $this->error('Method not allowed', 405);
+    }
+
+    private function subscriberImport(string $method, array $input, array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $entries = $input['entries'] ?? null;
+        if (! is_array($entries) || $entries === []) {
+            return $this->error('entries must be a non-empty array', 422);
+        }
+        if (count($entries) > 1000) {
+            return $this->error('too many entries — max 1000 per import', 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $created = 0;
+        $errors = [];
+        foreach (array_values($entries) as $i => $raw) {
+            if (! is_array($raw)) {
+                $errors[] = ['index' => $i, 'error' => 'entry must be an object'];
+                continue;
+            }
+            $clean = $this->subscriberValidate($raw);
+            if (isset($clean['error'])) {
+                $errors[] = ['index' => $i, 'error' => $clean['error']];
+                continue;
+            }
+            $item = $clean['data'] + [
+                'created_by' => $uid,
+                'created_by_name' => (string) ($actor['name'] ?? ''),
+                'status' => self::STATUS,
+            ];
+            $this->store->upsert(self::SUBSCRIBERS, $item, $this->slugFor('sub', $uid));
+            $created++;
+        }
+
+        return $this->ok(['created' => $created, 'errors' => $errors]);
+    }
+
+    /** @return array<string, mixed> */
+    private function subscriberValidate(array $input, ?object $existing = null): array
+    {
+        $name = mb_substr(trim((string) (array_key_exists('name', $input)
+            ? $input['name']
+            : ($existing->name ?? ''))), 0, 120);
+        if ($name === '') {
+            return ['error' => 'name is required'];
+        }
+
+        $status = array_key_exists('sub_status', $input)
+            ? (string) $input['sub_status']
+            : (string) ($existing->sub_status ?? 'active');
+        // 'status' collides with the row lifecycle field — subscribers use 'sub_status'.
+        if (! in_array($status, self::SUBSCRIBER_STATUSES, true)) {
+            return ['error' => 'sub_status must be active or lapsed'];
+        }
+
+        $email = mb_substr(trim((string) (array_key_exists('email', $input)
+            ? $input['email']
+            : ($existing->email ?? ''))), 0, 160);
+        if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            return ['error' => 'email is not valid'];
+        }
+
+        $text = static function (string $key, int $max) use ($input, $existing): string {
+            return mb_substr(trim((string) (array_key_exists($key, $input)
+                ? $input[$key]
+                : ($existing->{$key} ?? ''))), 0, $max);
+        };
+        $since = $text('since', 10);
+        if ($since !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $since) !== 1) {
+            return ['error' => 'since must be YYYY-MM-DD'];
+        }
+
+        return ['data' => [
+            'name' => $name,
+            'email' => $email,
+            'addr1' => $text('addr1', 160),
+            'addr2' => $text('addr2', 160),
+            'city' => $text('city', 80),
+            'state' => $text('state', 40),
+            'zip' => $text('zip', 20),
+            'sub_status' => $status,
+            'since' => $since,
+            'note' => $text('note', 300),
+        ]];
+    }
+
+    /** @return array<string, mixed> */
+    private static function subscriberOut(object $item): array
+    {
+        return [
+            'slug' => (string) ($item->slug ?? ''),
+            'name' => (string) ($item->name ?? ''),
+            'email' => (string) ($item->email ?? ''),
+            'addr1' => (string) ($item->addr1 ?? ''),
+            'addr2' => (string) ($item->addr2 ?? ''),
+            'city' => (string) ($item->city ?? ''),
+            'state' => (string) ($item->state ?? ''),
+            'zip' => (string) ($item->zip ?? ''),
+            'sub_status' => (string) ($item->sub_status ?? 'active'),
+            'since' => (string) ($item->since ?? ''),
+            'note' => (string) ($item->note ?? ''),
+            'created_by' => (int) ($item->created_by ?? 0),
+            'created_by_name' => (string) ($item->created_by_name ?? ''),
+            'updated_at' => (string) ($item->updated_at ?? ''),
+            'created_at' => (string) ($item->created_at ?? ''),
+        ];
+    }
+
     // ------------------------------------------------ shipments (fulfillment)
 
     private function shipments(string $method, array $query, array $input, array $actor): array
@@ -1552,26 +1750,47 @@ final class StudioApi
         if ($data === null) {
             return $this->error('Not found', 404);
         }
-        $label = trim((string) ($input['label'] ?? ''));
-        if ($label === '' || strlen($label) > 300) {
+        // Accept {label} or {labels: […]} for bulk adds (e.g. subscriber fill).
+        $labels = [];
+        if (isset($input['labels']) && is_array($input['labels'])) {
+            $labels = $input['labels'];
+        } elseif (isset($input['label'])) {
+            $labels = [$input['label']];
+        } else {
             return $this->error('label is required (max 300 chars)', 422);
         }
         $orders = $data['orders'] ?? [];
-        if (count($orders) >= 500) {
-            return $this->error('shipment is full (500 orders)', 422);
+        $before = count($orders);
+        foreach ($labels as $raw) {
+            if (! is_string($raw)) {
+                return $this->error('labels must be strings', 422);
+            }
+            $label = trim($raw);
+            if ($label === '') {
+                continue;
+            }
+            if (strlen($label) > 300) {
+                return $this->error('label exceeds 300 chars', 422);
+            }
+            if (count($orders) >= 500) {
+                return $this->error('shipment is full (500 orders)', 422);
+            }
+            $orders[] = [
+                'id' => 'o-'.bin2hex(random_bytes(3)),
+                'label' => $label,
+                'status' => 'pending',
+                'packed_by' => null,
+                'packed_by_name' => null,
+                'packed_at' => null,
+                'shipped_by' => null,
+                'shipped_by_name' => null,
+                'shipped_at' => null,
+                'consumables_posted' => false,
+            ];
         }
-        $orders[] = [
-            'id' => 'o-'.bin2hex(random_bytes(3)),
-            'label' => $label,
-            'status' => 'pending',
-            'packed_by' => null,
-            'packed_by_name' => null,
-            'packed_at' => null,
-            'shipped_by' => null,
-            'shipped_by_name' => null,
-            'shipped_at' => null,
-            'consumables_posted' => false,
-        ];
+        if (count($orders) === $before) {
+            return $this->error('label is required (max 300 chars)', 422);
+        }
         $data['orders'] = $orders;
         // A new pending order reopens a finished batch.
         if (($data['shipment_status'] ?? 'open') === 'done') {

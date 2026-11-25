@@ -743,3 +743,76 @@ test('calendar: aggregates task dues + meetings; feed URLs validated', function 
         'st.test', [], null, $alice));
     expect($put['feeds'])->toBe([]);
 });
+
+test('subscribers: CRUD, status filter, import, bulk shipment labels', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'suba@st.test', 'Alice');
+    $bob = stUser($kernel, 'subb@st.test', 'Bob');
+
+    // Validation: name required, bad email/sub_status rejected
+    expect($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => '']), 'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'X', 'email' => 'nope']), 'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'X', 'sub_status' => 'bogus']), 'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Create — communal visibility (Bob sees Alice's subscriber)
+    $created = stJson($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode([
+            'name' => 'Jane Doe', 'email' => 'jane@example.com',
+            'addr1' => '12 Pine St', 'city' => 'Bozeman', 'state' => 'MT', 'zip' => '59715',
+        ]), 'st.test', [], null, $alice));
+    $slug = $created['subscriber']['slug'];
+    expect($created['subscriber']['sub_status'])->toBe('active')
+        ->and($created['subscriber']['name'])->toBe('Jane Doe');
+
+    $bobList = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test', [], null, $bob));
+    expect($bobList['items'])->toHaveCount(1);
+
+    // Status filter
+    $kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Lapsed Larry', 'sub_status' => 'lapsed']), 'st.test', [], null, $alice);
+    $active = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test',
+        ['status' => 'active'], null, $bob));
+    expect($active['items'])->toHaveCount(1)
+        ->and($active['items'][0]['name'])->toBe('Jane Doe');
+
+    // PUT by any member; DELETE creator-or-admin only
+    $updated = stJson($kernel->handle('PUT', "/api/studio/subscribers/{$slug}",
+        json_encode(['zip' => '59716', 'sub_status' => 'lapsed']), 'st.test', [], null, $bob));
+    expect($updated['subscriber']['zip'])->toBe('59716')
+        ->and($updated['subscriber']['sub_status'])->toBe('lapsed')
+        ->and($updated['subscriber']['name'])->toBe('Jane Doe'); // untouched fields survive
+    expect($kernel->handle('DELETE', "/api/studio/subscribers/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(403);
+    expect($kernel->handle('DELETE', "/api/studio/subscribers/{$slug}", '', 'st.test', [], null, $alice)->status)->toBe(200);
+
+    // Import — per-row validation with indexed errors
+    $imp = stJson($kernel->handle('POST', '/api/studio/subscribers/import',
+        json_encode(['entries' => [
+            ['name' => 'Import One', 'addr1' => '1 Main', 'city' => 'Helena', 'state' => 'MT', 'zip' => '59601'],
+            ['name' => ''],
+            ['name' => 'Import Two', 'email' => 'two@example.com'],
+        ]]), 'st.test', [], null, $alice));
+    expect($imp['created'])->toBe(2)
+        ->and($imp['errors'])->toHaveCount(1)
+        ->and($imp['errors'][0]['index'])->toBe(1);
+
+    // Bulk labels on a shipment order
+    $ship = stJson($kernel->handle('POST', '/api/studio/shipments',
+        json_encode(['title' => 'Issue 13']), 'st.test', [], null, $alice));
+    $shipSlug = $ship['shipment']['slug'];
+    $bulk = stJson($kernel->handle('POST', "/api/studio/shipments/{$shipSlug}/orders",
+        json_encode(['labels' => [
+            "Import One\n1 Main\nHelena, MT 59601",
+            "Import Two\n(no address on file)",
+        ]]), 'st.test', [], null, $alice));
+    expect($bulk['shipment']['progress']['total'])->toBe(2);
+
+    // Single-label path still works; empty labels rejected
+    $single = stJson($kernel->handle('POST', "/api/studio/shipments/{$shipSlug}/orders",
+        json_encode(['label' => 'Walk-in — 5 Elm']), 'st.test', [], null, $alice));
+    expect($single['shipment']['progress']['total'])->toBe(3);
+    expect($kernel->handle('POST', "/api/studio/shipments/{$shipSlug}/orders",
+        json_encode(['labels' => ['  ']]), 'st.test', [], null, $alice)->status)->toBe(422);
+});
