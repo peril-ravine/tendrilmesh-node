@@ -1,0 +1,865 @@
+openapi: 3.0.3
+info:
+  title: Trellis Node API — Studio & Auth
+  version: 1.0.0
+  description: |
+    Auth and Studio (Office work surfaces) endpoints served by the
+    Trellis node (`src/Api/StudioApi.php`, `src/Auth/AuthService.php`,
+    routed in `src/Http/Kernel.php`). All requests/responses are JSON.
+
+    Studio items live in `content_items` under `private` status and are
+    never exposed via the public `/api/content/{collection}` routes.
+
+    Auth: `Authorization: Bearer <access token>` on every `/api/studio/*`
+    route. Tokens come from `/api/auth/login`, `/api/auth/register`, or
+    `/api/auth/magic-login`. Access tokens expire after 24h; use
+    `/api/auth/refresh` with the refresh token to rotate.
+
+    Moderation rules: notes/tasks/meetings/projects are owner-scoped
+    (admins moderate all); ledger entries and subscribers are communal —
+    any member reads and edits, delete is creator-or-admin; events and
+    subscriber records allow any member to edit.
+servers:
+  - url: http://localhost:3600
+    description: Local dev node
+paths:
+  # ------------------------------------------------------------- auth
+  /api/auth/register:
+    post:
+      summary: Register a new user
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8 }
+      responses:
+        '201': { description: User + token pair, content: { application/json: { schema: { $ref: '#/components/schemas/TokenResponse' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/auth/login:
+    post:
+      summary: Log in with email + password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200': { description: User + token pair, content: { application/json: { schema: { $ref: '#/components/schemas/TokenResponse' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/auth/magic-link:
+    post:
+      summary: Request a magic sign-in link (passwordless)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: |
+            `{sent, expires_in: 900, delivered}`. When mail can't be
+            delivered the response also carries `dev_url` (dev/test).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sent: { type: boolean }
+                  expires_in: { type: integer }
+                  delivered: { type: boolean }
+                  dev_url: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+  /api/auth/magic-login:
+    post:
+      summary: Exchange a magic-link token for a session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200': { description: User + token pair, content: { application/json: { schema: { $ref: '#/components/schemas/TokenResponse' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/auth/refresh:
+    post:
+      summary: Rotate tokens (refresh token as bearer)
+      requestBody:
+        content:
+          application/json: { schema: { type: object } }
+      responses:
+        '200': { description: New user + token pair, content: { application/json: { schema: { $ref: '#/components/schemas/TokenResponse' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/auth/logout:
+    post:
+      summary: Revoke the bearer token
+      responses:
+        '200': { description: Logged out }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/auth/me:
+    get:
+      summary: Current user
+      responses:
+        '200': { description: User object }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/auth/profile:
+    put:
+      summary: Update profile (name, email, password, preferences)
+      description: Changing the password revokes all access/refresh sessions.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8 }
+                preferences: { type: object, description: 'Merged into user preferences (e.g. calendar_feeds)' }
+      responses:
+        '200': { description: Updated user }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------ notes
+  /api/studio/notes:
+    get:
+      summary: List own notes
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '{items: [note…]}' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Create a note
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                body: { type: string, description: Markdown-ish }
+                pinned: { type: boolean }
+      responses:
+        '201': { description: Created note }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/notes/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      summary: Get a note
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Note }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      summary: Update a note (owner)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                body: { type: string }
+                pinned: { type: boolean }
+      responses:
+        '200': { description: Updated note }
+        '403': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a note (owner)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------ tasks
+  /api/studio/tasks:
+    get:
+      summary: List tasks
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: scope
+          in: query
+          schema: { type: string, enum: [all, today, upcoming, done], default: all }
+      responses:
+        '200': { description: '{items: [task…]}' }
+    post:
+      summary: Create a task
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string }
+                due: { type: string, description: 'YYYY-MM-DD' }
+                list: { type: string }
+                done: { type: boolean }
+      responses:
+        '201': { description: Created task }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/tasks/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    put:
+      summary: Update a task (owner)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string }
+                done: { type: boolean }
+                due: { type: string }
+                list: { type: string }
+      responses:
+        '200': { description: Updated task }
+        '403': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a task (owner)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+
+  # ---------------------------------------------------------- meetings
+  /api/studio/meetings:
+    get:
+      summary: List meetings (communal)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: scope
+          in: query
+          schema: { type: string, enum: [active, past, all], default: active }
+      responses:
+        '200': { description: '{items: [meeting…]}' }
+    post:
+      summary: Create a meeting
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string }
+                slots: { type: array, items: { type: string, format: date-time }, description: Proposed times while planning }
+                scheduled_start: { type: string, format: date-time }
+      responses:
+        '201': { description: Created meeting }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/meetings/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      summary: Get a meeting
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Meeting with responses, agenda, minutes, absent }
+    put:
+      summary: Update a meeting
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                status: { type: string, enum: [planning, scheduled, done, cancelled] }
+                scheduled_start: { type: string, format: date-time }
+                agenda: { type: string }
+                minutes: { type: string }
+                absent:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id: { type: integer }
+                      name: { type: string }
+      responses:
+        '200': { description: Updated meeting }
+        '403': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a meeting (creator or admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/studio/meetings/{slug}/respond:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    post:
+      summary: Answer a proposed time slot (toggle semantics)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slot, response]
+              properties:
+                slot: { type: integer, description: Index into proposed slots }
+                response: { type: string, enum: [yes, no, maybe] }
+      responses:
+        '200': { description: Updated meeting }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/calendar:
+    get:
+      summary: Aggregated calendar — task due dates + meetings + subscribed iCal feeds
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: '{events: [{date, kind, title, …}]}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        date: { type: string }
+                        kind: { type: string, enum: [task, meeting, feed] }
+                        title: { type: string }
+                        time: { type: string, nullable: true }
+                        url: { type: string, nullable: true }
+  /api/studio/calendar/feeds:
+    put:
+      summary: Manage subscribed iCal feeds (per-user)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                add: { type: string, description: 'Feed URL (http(s) or webcal://)' }
+                remove: { type: string, description: 'Feed URL to unsubscribe' }
+      responses:
+        '200': { description: '{feeds: [url…]}' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------- ledger
+  /api/studio/ledger/entries:
+    get:
+      summary: List ledger entries
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [income, expense, contribution, inventory_in, inventory_out, inventory_adjust]
+        - name: from
+          in: query
+          schema: { type: string, description: 'YYYY-MM-DD' }
+        - name: to
+          in: query
+          schema: { type: string, description: 'YYYY-MM-DD' }
+      responses:
+        '200': { description: '{items: [entry…]}' }
+    post:
+      summary: Record a ledger entry
+      description: |
+        Money kinds: income, expense, contribution. Inventory kinds:
+        inventory_in (restock, cost+qty), inventory_out (consume, qty),
+        inventory_adjust (stock correction, qty may be negative).
+        `subscriber` links money entries to a subscriber record and
+        updates their sub_status/last_payment.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind:
+                  type: string
+                  enum: [income, expense, contribution, inventory_in, inventory_out, inventory_adjust]
+                category: { type: string }
+                amount_cents: { type: integer, description: Required > 0 for money kinds }
+                qty: { type: number }
+                item: { type: string }
+                unit: { type: string }
+                note: { type: string }
+                entry_date: { type: string, description: 'YYYY-MM-DD' }
+                flag: { type: string, enum: [failed, refunded, disputed], description: Money kinds only }
+                subscriber: { type: string, description: Subscriber slug; money kinds only }
+      responses:
+        '201': { description: Created entry }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/ledger/entries/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    put:
+      summary: Update a ledger entry (creator or admin)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LedgerEntryInput' }
+      responses:
+        '200': { description: Updated entry }
+        '403': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a ledger entry (creator or admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/studio/ledger/summary:
+    get:
+      summary: Ledger totals + inventory stock levels + category rollups
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '{totals, by_category, stock, …}' }
+  /api/studio/ledger/import:
+    post:
+      summary: Bulk-import ledger entries (CSV migration path)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entries]
+              properties:
+                entries:
+                  type: array
+                  maxItems: 500
+                  items: { $ref: '#/components/schemas/LedgerEntryInput' }
+      responses:
+        '200':
+          description: '{imported, rejected: [{index, error}]}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  imported: { type: integer }
+                  rejected:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: { type: integer }
+                        error: { type: string }
+        '422': { $ref: '#/components/responses/Error' }
+
+  # ---------------------------------------------------------- shipments
+  /api/studio/shipments:
+    get:
+      summary: List shipments
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [open, done, all], default: open }
+      responses:
+        '200': { description: '{items: [shipment…]}' }
+    post:
+      summary: Create a shipment batch
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string }
+                orders: { type: array, items: { type: string }, description: Order labels }
+                consumables:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      item: { type: string }
+                      qty: { type: number }
+                      unit: { type: string, default: count }
+                include_subscribers:
+                  type: boolean
+                  description: Enroll every active subscriber as an order
+      responses:
+        '201': { description: Created shipment }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/shipments/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      summary: Get a shipment with orders
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Shipment }
+    put:
+      summary: Update a shipment
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                status: { type: string, enum: [open, done] }
+      responses:
+        '200': { description: Updated shipment }
+    delete:
+      summary: Delete a shipment (creator or admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/studio/shipments/{slug}/orders:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    post:
+      summary: Add orders to a shipment
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label: { type: string, description: Single order label }
+                labels:
+                  type: array
+                  items: { type: string }
+                  description: Bulk add (mutually exclusive with label)
+      responses:
+        '200': { description: Updated shipment }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/shipments/{slug}/orders/{oid}:
+    parameters:
+      - { $ref: '#/components/parameters/Slug' }
+      - name: oid
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      summary: Remove an order
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Updated shipment }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/studio/shipments/{slug}/orders/{oid}/transition:
+    parameters:
+      - { $ref: '#/components/parameters/Slug' }
+      - name: oid
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Transition an order (pending → packed → shipped)
+      description: Packing posts consumables to the ledger automatically.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to]
+              properties:
+                to: { type: string, enum: [pending, packed, shipped] }
+      responses:
+        '200': { description: Updated shipment }
+        '422': { $ref: '#/components/responses/Error' }
+
+  # -------------------------------------------------------- subscribers
+  /api/studio/subscribers:
+    get:
+      summary: List subscribers (communal mailing list)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, lapsed], description: Omit for all }
+      responses:
+        '200': { description: '{items: [subscriber…]}' }
+    post:
+      summary: Create a subscriber
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubscriberInput' }
+      responses:
+        '201': { description: Created subscriber }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/subscribers/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      summary: Get a subscriber
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Subscriber }
+    put:
+      summary: Update a subscriber (any member)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubscriberInput' }
+      responses:
+        '200': { description: Updated subscriber }
+    delete:
+      summary: Delete a subscriber (creator or admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/studio/subscribers/import:
+    post:
+      summary: Bulk-import subscribers (CSV migration path)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entries]
+              properties:
+                entries:
+                  type: array
+                  maxItems: 1000
+                  items: { $ref: '#/components/schemas/SubscriberInput' }
+      responses:
+        '200':
+          description: '{imported, rejected: [{index, error}]}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  imported: { type: integer }
+                  rejected:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: { type: integer }
+                        error: { type: string }
+        '422': { $ref: '#/components/responses/Error' }
+
+  # ------------------------------------------------------------- events
+  /api/studio/events:
+    get:
+      summary: List events (communal)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: scope
+          in: query
+          schema: { type: string, enum: [upcoming, past, all], default: upcoming }
+      responses:
+        '200': { description: '{items: [event…]}' }
+    post:
+      summary: Create an event
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventInput' }
+      responses:
+        '201': { description: Created event }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/events/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      summary: Get an event
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Event }
+    put:
+      summary: Update an event (any member)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventInput' }
+      responses:
+        '200': { description: Updated event }
+    delete:
+      summary: Delete an event (creator or admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+
+  # ----------------------------------------------------------- projects
+  /api/studio/projects:
+    get:
+      summary: List projects
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: scope
+          in: query
+          schema: { type: string, enum: [active, all], default: active }
+      responses:
+        '200': { description: '{items: [project…]}' }
+    post:
+      summary: Create a project
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '201': { description: Created project }
+        '422': { $ref: '#/components/responses/Error' }
+  /api/studio/projects/{slug}:
+    parameters: [{ $ref: '#/components/parameters/Slug' }]
+    get:
+      summary: Get a project + resolved link items
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Project }
+    put:
+      summary: Update a project (owner or admin; links replaces the set)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '200': { description: Updated project }
+        '403': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a project (owner or admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Deleted }
+        '403': { $ref: '#/components/responses/Error' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    Slug:
+      name: slug
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+  schemas:
+    TokenResponse:
+      type: object
+      properties:
+        user:
+          type: object
+          properties:
+            id: { type: integer }
+            name: { type: string }
+            email: { type: string }
+            role: { type: string }
+        token: { type: string, description: Access token (24h) }
+        refresh_token: { type: string, description: Refresh token (30d) }
+    LedgerEntryInput:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [income, expense, contribution, inventory_in, inventory_out, inventory_adjust]
+        category: { type: string }
+        amount_cents: { type: integer }
+        qty: { type: number }
+        item: { type: string }
+        unit: { type: string }
+        note: { type: string }
+        entry_date: { type: string }
+        flag: { type: string, enum: [failed, refunded, disputed] }
+        subscriber: { type: string }
+    SubscriberInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        email: { type: string, format: email }
+        addr1: { type: string }
+        addr2: { type: string }
+        city: { type: string }
+        state: { type: string }
+        zip: { type: string }
+        sub_status: { type: string, enum: [active, lapsed], default: active }
+        since: { type: string, description: 'YYYY-MM-DD' }
+        note: { type: string }
+    EventInput:
+      type: object
+      required: [title, event_date]
+      properties:
+        title: { type: string }
+        event_date: { type: string, description: 'YYYY-MM-DD' }
+        start_time: { type: string }
+        end_time: { type: string }
+        location: { type: string }
+        status: { type: string, enum: [planning, confirmed, done, cancelled] }
+        notes: { type: string }
+        expected_cents: { type: integer }
+    ProjectInput:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string }
+        body: { type: string }
+        stage: { type: string }
+        series: { type: string }
+        due_date: { type: string }
+        links:
+          type: array
+          items:
+            type: object
+            properties:
+              collection: { type: string }
+              slug: { type: string }
