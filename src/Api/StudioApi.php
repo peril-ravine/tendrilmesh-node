@@ -54,7 +54,7 @@ use Trellis\Node\Content\ContentStore;
  *   GET    /api/studio/meetings?scope=active|past|all
  *   POST   /api/studio/meetings              {title, slots?: [iso…], scheduled_start?}
  *   GET    /api/studio/meetings/{slug}
- *   PUT    /api/studio/meetings/{slug}       {title?, status?, scheduled_start?, agenda?, minutes?}
+ *   PUT    /api/studio/meetings/{slug}       {title?, status?, scheduled_start?, agenda?, minutes?, absent?: [{id,name}]}
  *   POST   /api/studio/meetings/{slug}/respond  {slot: int, response: yes|no|maybe}
  *   DELETE /api/studio/meetings/{slug}       (creator or admin)
  *   GET    /api/studio/ledger/entries?kind=&from=&to=
@@ -615,6 +615,25 @@ final class StudioApi
         if (array_key_exists('minutes', $input)) {
             $data['minutes'] = mb_substr((string) $input['minutes'], 0, 20000);
         }
+        if (array_key_exists('absent', $input)) {
+            // Absent members — minutes are tracked for people who
+            // couldn't attend. [{id, name}] up to 200 entries.
+            $absent = [];
+            $raw = $input['absent'];
+            if (is_array($raw)) {
+                foreach (array_slice($raw, 0, 200) as $a) {
+                    if (! is_array($a)) {
+                        continue;
+                    }
+                    $id = (int) ($a['id'] ?? 0);
+                    $name = mb_substr(trim((string) ($a['name'] ?? '')), 0, 80);
+                    if ($id > 0) {
+                        $absent[] = ['id' => $id, 'name' => $name];
+                    }
+                }
+            }
+            $data['absent'] = $absent;
+        }
         $this->store->upsert(self::MEETINGS, $data, $slug);
 
         return $this->ok(['meeting' => self::meetingOut(
@@ -735,6 +754,12 @@ final class StudioApi
             'scheduled_start' => $item->scheduled_start ?? null,
             'agenda' => (string) ($item->agenda ?? ''),
             'minutes' => (string) ($item->minutes ?? ''),
+            'absent' => array_values(array_map(
+                static fn ($a) => is_object($a)
+                    ? ['id' => (int) ($a->id ?? 0), 'name' => (string) ($a->name ?? '')]
+                    : ['id' => (int) ($a['id'] ?? 0), 'name' => (string) ($a['name'] ?? '')],
+                (array) ($item->absent ?? []),
+            )),
             'updated_at' => (string) ($item->updated_at ?? ''),
             'created_at' => (string) ($item->created_at ?? ''),
         ];

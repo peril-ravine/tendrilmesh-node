@@ -660,3 +660,33 @@ test('projects resolve linked studio items server-side', function () {
     $detail2 = stJson($kernel->handle('GET', "/api/studio/projects/{$slug}", '', 'st.test', [], null, $alice));
     expect($detail2['project']['items'])->toHaveCount(1);
 });
+
+test('meetings: absent members round-trip via PUT', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'ma@st.test', 'Mia');
+
+    $created = stJson($kernel->handle('POST', '/api/studio/meetings',
+        json_encode(['title' => 'Weekly sync',
+            'slots' => ['2026-12-10T18:00:00Z']]),
+        'st.test', [], null, $alice));
+    $slug = $created['meeting']['slug'];
+    expect($created['meeting']['absent'])->toBe([]);
+
+    $upd = stJson($kernel->handle('PUT', "/api/studio/meetings/{$slug}",
+        json_encode(['absent' => [
+            ['id' => 7, 'name' => 'Sam'],
+            ['id' => 9, 'name' => 'Rae'],
+            ['name' => 'no-id-skipped'],
+        ]]),
+        'st.test', [], null, $alice));
+    expect($upd['meeting']['absent'])->toBe([
+        ['id' => 7, 'name' => 'Sam'],
+        ['id' => 9, 'name' => 'Rae'],
+    ]);
+
+    // Clear
+    $clr = stJson($kernel->handle('PUT', "/api/studio/meetings/{$slug}",
+        json_encode(['absent' => []]),
+        'st.test', [], null, $alice));
+    expect($clr['meeting']['absent'])->toBe([]);
+});
