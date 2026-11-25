@@ -60,13 +60,13 @@ use Trellis\Node\Content\ContentStore;
  *   GET    /api/studio/calendar               tasks-due + meetings + subscribed iCal feeds
  *   PUT    /api/studio/calendar/feeds          {add?: url, remove?: url} — per-user iCal subscriptions
  *   GET    /api/studio/ledger/entries?kind=&from=&to=
- *   POST   /api/studio/ledger/entries        {kind, category?, amount_cents?, qty?, item?, unit?, note?, entry_date?}
+ *   POST   /api/studio/ledger/entries        {kind, category?, amount_cents?, qty?, item?, unit?, note?, entry_date?, flag?, subscriber?}
  *   PUT    /api/studio/ledger/entries/{slug} (creator or admin)
  *   DELETE /api/studio/ledger/entries/{slug} (creator or admin)
  *   GET    /api/studio/ledger/summary        totals + inventory stock levels
  *   POST   /api/studio/ledger/import         {entries:[{kind,category?,amount_cents?,qty?,item?,unit?,note?,entry_date?}]}  (max 500)
  *   GET    /api/studio/shipments?status=open|done|all
- *   POST   /api/studio/shipments            {title, orders?: [label…], consumables?: [{item, qty, unit}]}
+ *   POST   /api/studio/shipments            {title, orders?: [label…], consumables?: [{item, qty, unit}], include_subscribers?: bool}
  *   GET    /api/studio/shipments/{slug}
  *   PUT    /api/studio/shipments/{slug}     {title?, status?}
  *   POST   /api/studio/shipments/{slug}/orders          {label} or {labels: [label…]}
@@ -1146,6 +1146,7 @@ final class StudioApi
         ];
         $slug = $this->slugFor('led', $uid);
         $this->store->upsert(self::LEDGER, $item, $slug);
+        $this->touchSubscriberFromEntry($item);
 
         return ['status' => 201, 'body' => ['entry' => self::ledgerOut(
             $this->fetchItem(self::LEDGER, $slug))]];
@@ -1186,6 +1187,7 @@ final class StudioApi
         $data = array_merge($data, $clean['data']);
         $data['status'] = self::STATUS;
         $this->store->upsert(self::LEDGER, $data, $slug);
+        $this->touchSubscriberFromEntry($data);
 
         return $this->ok(['entry' => self::ledgerOut(
             $this->fetchItem(self::LEDGER, $slug))]);
@@ -1285,6 +1287,19 @@ final class StudioApi
             return ['error' => 'flag is only valid on money entries'];
         }
 
+        // Optional subscriber link — money entries only; the slug must
+        // reference a real subscriber record.
+        $subscriber = mb_substr(trim((string) (array_key_exists('subscriber', $input)
+            ? $input['subscriber']
+            : ($existing->subscriber ?? ''))), 0, 80);
+        if ($subscriber !== '' && ! $isMoney) {
+            return ['error' => 'subscriber is only valid on money entries'];
+        }
+        if ($subscriber !== ''
+            && $this->store->find(self::SUBSCRIBERS, $subscriber) === null) {
+            return ['error' => 'subscriber not found'];
+        }
+
         return ['data' => [
             'kind' => $kind,
             'category' => $category,
@@ -1295,7 +1310,44 @@ final class StudioApi
             'note' => $note,
             'entry_date' => $date,
             'flag' => $flag,
+            'subscriber' => $subscriber,
         ]];
+    }
+
+    /**
+     * After a money entry links a subscriber, reflect the payment on
+     * their record: clean income/contribution marks them active with
+     * last_payment set; expenses and failed/refunded flags mark lapsed.
+     *
+     * @param  array<string, mixed>  $entry
+     */
+    private function touchSubscriberFromEntry(array $entry): void
+    {
+        $subSlug = trim((string) ($entry['subscriber'] ?? ''));
+        if ($subSlug === '') {
+            return;
+        }
+        $sub = $this->store->find(self::SUBSCRIBERS, $subSlug);
+        if ($sub === null) {
+            return;
+        }
+        $data = json_decode(json_encode($sub), true);
+        if (! is_array($data)) {
+            return;
+        }
+        $kind = (string) ($entry['kind'] ?? '');
+        $flag = (string) ($entry['flag'] ?? '');
+        $paid = in_array($kind, ['income', 'contribution'], true)
+            && ! in_array($flag, ['failed', 'refunded'], true);
+        if ($paid) {
+            $data['sub_status'] = 'active';
+            $data['last_payment'] = (string) ($entry['entry_date'] ?? '');
+        } else {
+            $data['sub_status'] = 'lapsed';
+        }
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data['status'] = self::STATUS;
+        $this->store->upsert(self::SUBSCRIBERS, $data, $subSlug);
     }
 
     /**
@@ -1420,6 +1472,7 @@ final class StudioApi
             'note' => (string) ($item->note ?? ''),
             'entry_date' => (string) ($item->entry_date ?? ''),
             'flag' => (string) ($item->flag ?? ''),
+            'subscriber' => (string) ($item->subscriber ?? ''),
             'created_by' => (int) ($item->created_by ?? 0),
             'created_by_name' => (string) ($item->created_by_name ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),
@@ -1605,6 +1658,7 @@ final class StudioApi
             'zip' => (string) ($item->zip ?? ''),
             'sub_status' => (string) ($item->sub_status ?? 'active'),
             'since' => (string) ($item->since ?? ''),
+            'last_payment' => (string) ($item->last_payment ?? ''),
             'note' => (string) ($item->note ?? ''),
             'created_by' => (int) ($item->created_by ?? 0),
             'created_by_name' => (string) ($item->created_by_name ?? ''),
@@ -1640,6 +1694,19 @@ final class StudioApi
         $orders = self::normalizeOrderLabels($input['orders'] ?? []);
         if ($orders === null) {
             return $this->error('orders must be a list of label strings', 422);
+        }
+        // Auto-enroll: include every active subscriber as an order.
+        if (! empty($input['include_subscribers'])) {
+            foreach ($this->store->all(self::SUBSCRIBERS) as $sub) {
+                if ((string) ($sub->sub_status ?? 'active') === 'lapsed') {
+                    continue;
+                }
+                $label = self::subscriberShippingLabel(
+                    json_decode(json_encode($sub), true) ?: []);
+                if ($label !== '' && count($orders) < 500) {
+                    $orders[] = $label;
+                }
+            }
         }
         $consumables = self::normalizeConsumables($input['consumables'] ?? []);
         if ($consumables === null) {
@@ -1976,6 +2043,40 @@ final class StudioApi
     }
 
     /** @return list<string>|null */
+    /**
+     * Multi-line shipping label for a subscriber record — mirrors the
+     * office app's _subShippingLabel so auto-enroll and manual fill
+     * produce identical order labels.
+     *
+     * @param  array<string, mixed>  $s
+     */
+    private static function subscriberShippingLabel(array $s): string
+    {
+        $lines = [trim((string) ($s['name'] ?? ''))];
+        foreach (['addr1', 'addr2'] as $k) {
+            $v = trim((string) ($s[$k] ?? ''));
+            if ($v !== '') {
+                $lines[] = $v;
+            }
+        }
+        $cityLine = trim(implode(', ', array_filter([
+            trim((string) ($s['city'] ?? '')),
+            trim(implode(' ', array_filter([
+                trim((string) ($s['state'] ?? '')),
+                trim((string) ($s['zip'] ?? '')),
+            ]))),
+        ])));
+        if ($cityLine !== '') {
+            $lines[] = $cityLine;
+        }
+        if (count($lines) === 1) {
+            $email = trim((string) ($s['email'] ?? ''));
+            $lines[] = $email !== '' ? $email : '(no address on file)';
+        }
+
+        return implode("\n", array_filter($lines, 'strlen'));
+    }
+
     private static function normalizeOrderLabels(mixed $orders): ?array
     {
         if (! is_array($orders)) {

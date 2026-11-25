@@ -816,3 +816,69 @@ test('subscribers: CRUD, status filter, import, bulk shipment labels', function 
     expect($kernel->handle('POST', "/api/studio/shipments/{$shipSlug}/orders",
         json_encode(['labels' => ['  ']]), 'st.test', [], null, $alice)->status)->toBe(422);
 });
+
+test('ledger entries linked to subscribers update sub status + last_payment', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'paya@st.test', 'Alice');
+
+    $sub = stJson($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Paying Pam',
+            'addr1' => '3 Elm', 'city' => 'Bozeman', 'state' => 'MT', 'zip' => '59715',
+            'sub_status' => 'lapsed']), 'st.test', [], null, $alice));
+    $slug = $sub['subscriber']['slug'];
+
+    // Clean subscription income → active + last_payment
+    $entry = stJson($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'category' => 'subscriptions',
+            'amount_cents' => 12000, 'entry_date' => '2026-11-01',
+            'subscriber' => $slug]), 'st.test', [], null, $alice));
+    expect($entry['entry']['subscriber'])->toBe($slug);
+
+    $after = stJson($kernel->handle('GET', "/api/studio/subscribers/{$slug}", '', 'st.test', [], null, $alice));
+    expect($after['subscriber']['sub_status'])->toBe('active')
+        ->and($after['subscriber']['last_payment'])->toBe('2026-11-01');
+
+    // Refunded flag → lapsed, last_payment kept
+    $kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'category' => 'subscriptions',
+            'amount_cents' => 12000, 'entry_date' => '2026-12-01',
+            'flag' => 'refunded', 'subscriber' => $slug]), 'st.test', [], null, $alice);
+    $after = stJson($kernel->handle('GET', "/api/studio/subscribers/{$slug}", '', 'st.test', [], null, $alice));
+    expect($after['subscriber']['sub_status'])->toBe('lapsed')
+        ->and($after['subscriber']['last_payment'])->toBe('2026-11-01');
+
+    // Validation: subscriber on non-money kind + bogus slug rejected
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'expense', 'item' => 'x', 'qty' => 1,
+            'subscriber' => $slug]), 'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'amount_cents' => 100,
+            'subscriber' => 'sub-nope']), 'st.test', [], null, $alice)->status)->toBe(422);
+});
+
+test('shipment include_subscribers auto-enrolls active subscribers', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'enha@st.test', 'Alice');
+
+    $kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Active Amy', 'addr1' => '1 Main',
+            'city' => 'Helena', 'state' => 'MT', 'zip' => '59601']),
+        'st.test', [], null, $alice);
+    $kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Lapsed Lou', 'sub_status' => 'lapsed',
+            'email' => 'lou@example.com']),
+        'st.test', [], null, $alice);
+
+    $ship = stJson($kernel->handle('POST', '/api/studio/shipments',
+        json_encode(['title' => 'Auto issue', 'include_subscribers' => true]),
+        'st.test', [], null, $alice));
+    $orders = $ship['shipment']['orders'];
+    expect(count($orders))->toBe(1)
+        ->and($orders[0]['label'])->toContain('Active Amy')
+        ->and($orders[0]['label'])->toContain('Helena, MT 59601');
+
+    // Without the flag, no auto-enroll
+    $plain = stJson($kernel->handle('POST', '/api/studio/shipments',
+        json_encode(['title' => 'Manual issue']), 'st.test', [], null, $alice));
+    expect($plain['shipment']['orders'])->toBe([]);
+});
