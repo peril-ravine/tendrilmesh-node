@@ -4830,3 +4830,83 @@ a.node-card:hover {
 }
 .office-tabs { overflow-x: auto; flex-wrap: nowrap; }
 .office-tabs > * { flex-shrink: 0; }
+
+/* OpaImagePicker — media library modal (upload + pick). Used by the
+   Office flatplan asset frames; vars remapped to the warm palette. */
+.opa-picker {
+  --surface: #fffdf8;
+  --border: rgba(112, 86, 60, 0.35);
+  --text: #2b2118;
+  --text-muted: rgba(43, 33, 24, 0.6);
+  --color-muted: rgba(43, 33, 24, 0.55);
+  --accent: #7a4a21;
+  --background: #f5efe3;
+  --danger-text: #8c2f2f;
+}
+.opa-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 8px 16px; border-radius: 7px; font-size: 0.82rem; font-weight: 600;
+  border: 1px solid var(--border, rgba(112,86,60,0.35));
+  background: rgba(255, 252, 244, 0.75); color: var(--text, #2b2118);
+  cursor: pointer; transition: border-color .15s, background .15s;
+}
+.opa-btn:hover { border-color: var(--accent, #7a4a21); }
+.opa-btn:disabled { opacity: .5; cursor: not-allowed; }
+.opa-btn-primary { background: var(--accent, #7a4a21); border-color: var(--accent, #7a4a21); color: #fff8ee; }
+.opa-btn-primary:hover { filter: brightness(1.1); }
+.opa-btn-sm { padding: 4px 10px; font-size: 0.75rem; }
+.opa-input {
+  width: 100%; padding: 9px 12px; border-radius: 7px; font-size: 0.85rem;
+  border: 1px solid var(--border, rgba(112,86,60,0.35));
+  background: rgba(255, 252, 244, 0.75); color: var(--text, #2b2118);
+  box-sizing: border-box;
+}
+.opa-input:focus { outline: none; border-color: var(--accent, #7a4a21); }
+.opa-input--invalid { border-color: var(--danger-text) !important; }
+.opa-picker-backdrop {
+  position: fixed; inset: 0; z-index: 10001;
+  background: rgba(30, 22, 14, 0.55); display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+}
+.opa-picker {
+  width: 100%; max-width: 720px; max-height: 85vh; display: flex; flex-direction: column;
+  background: var(--surface, #fffdf8); border: 1px solid var(--border, rgba(112,86,60,0.35));
+  border-radius: 12px; box-shadow: 0 16px 48px rgba(30,22,14,0.35);
+  padding: 16px 18px; gap: 12px; overflow: hidden;
+}
+.opa-picker-header { display: flex; justify-content: space-between; align-items: center; }
+.opa-picker-header h3 { margin: 0; font-size: 1rem; color: var(--text, #2b2118); }
+.opa-picker-upload { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.opa-picker-upload .opa-input { flex: 1; min-width: 200px; }
+.opa-picker-status { font-size: 0.75rem; color: var(--text-muted, rgba(43,33,24,0.6)); }
+.opa-picker-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 10px; overflow-y: auto; padding: 4px;
+}
+.opa-picker-tile {
+  padding: 4px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--border, rgba(112,86,60,0.35)); background: transparent;
+  transition: border-color .15s;
+}
+.opa-picker-tile:hover { border-color: var(--accent, #7a4a21); }
+.opa-picker-tile img { width: 100%; height: 84px; object-fit: cover; border-radius: 5px; display: block; }
+.opa-picker-tile-empty {
+  width: 100%; height: 84px; border-radius: 5px; background: var(--background, #f5efe3);
+}
+.opa-picker-tile-file {
+  width: 100%; height: 84px; border-radius: 5px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 6px;
+  background: var(--background, #f5efe3);
+}
+.opa-picker-tile-type {
+  font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; color: var(--accent, #7a4a21);
+}
+.opa-picker-tile-name {
+  font-size: 0.7rem; color: var(--color-muted, rgba(43,33,24,0.55));
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.opa-modal-close {
+  background: transparent; border: none; color: var(--text-muted, rgba(43,33,24,0.6));
+  font-size: 1.4rem; cursor: pointer; line-height: 1;
+}
+.opa-modal-close:hover { color: var(--text, #2b2118); }
