@@ -37,6 +37,11 @@ use Trellis\Node\Content\ContentStore;
  *   PUT    /api/pencraft/issues/{slug}             {title?, release_date?, edition?, notes?, items?: [slugs], status?}
  *   GET    /api/pencraft/issues/{slug}/flatplan    page-layout document (or default)
  *   PUT    /api/pencraft/issues/{slug}/flatplan    replace flatplan {size, pages:[{id, frames:[…]}]}
+ *   GET    /api/pencraft/flatplan-templates        saved layout templates
+ *   POST   /api/pencraft/flatplan-templates        {name, flatplan} → save a template
+ *   GET    /api/pencraft/flatplan-templates/{slug} template detail
+ *   PUT    /api/pencraft/flatplan-templates/{slug} {name?, flatplan?}
+ *   DELETE /api/pencraft/flatplan-templates/{slug}
  *   DELETE /api/pencraft/issues/{slug}             (admin)
  *
  * Flatplan frames reference content, never duplicate it:
@@ -60,6 +65,8 @@ final class PencraftApi
     private const DOCS = 'pencraft_docs';
 
     private const ISSUES = 'pencraft_issues';
+
+    private const TEMPLATES = 'pencraft_flatplan_templates';
 
     private const TRANSITIONS = [
         'submit' => ['from' => 'draft', 'to' => 'in_review', 'roles' => ['author', 'admin']],
@@ -105,6 +112,11 @@ final class PencraftApi
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->issueItemRemove($m[1], $m[2]),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/flatplan$#', $rest, $m) === 1 && $method === 'GET' => $this->flatplan($m[1]),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/flatplan$#', $rest, $m) === 1 && $method === 'PUT' => $this->saveFlatplan($m[1], $input),
+            $rest === '/flatplan-templates' && $method === 'GET' => $this->flatplanTemplates(),
+            $rest === '/flatplan-templates' && $method === 'POST' => $this->createFlatplanTemplate($input),
+            preg_match('#^/flatplan-templates/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->flatplanTemplate($m[1]),
+            preg_match('#^/flatplan-templates/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateFlatplanTemplate($m[1], $input),
+            preg_match('#^/flatplan-templates/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteFlatplanTemplate($m[1], $actor),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteIssue($m[1], $actor),
             default => null,
         };
@@ -539,6 +551,91 @@ final class PencraftApi
         $fp = json_decode(json_encode($issue->flatplan ?? null), true);
 
         return is_array($fp) ? $fp : self::FLATPLAN_DEFAULT;
+    }
+
+    /** @return array{status: int, body: mixed} */
+    private function flatplanTemplates(): array
+    {
+        $out = [];
+        foreach ($this->store->all(self::TEMPLATES) as $t) {
+            $out[] = [
+                'slug' => (string) ($t->slug ?? ''),
+                'name' => (string) ($t->name ?? ''),
+                'flatplan' => is_array($t->flatplan ?? null) ? $t->flatplan : null,
+                'updated_at' => $t->updated_at ?? null,
+            ];
+        }
+
+        return $this->ok(['templates' => $out]);
+    }
+
+    private function flatplanTemplate(string $slug): array
+    {
+        $t = $this->store->find(self::TEMPLATES, $slug);
+        if ($t === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        return $this->ok(['template' => $t]);
+    }
+
+    private function createFlatplanTemplate(array $input): array
+    {
+        $name = mb_substr(trim((string) ($input['name'] ?? '')), 0, 80);
+        if ($name === '') {
+            return $this->err('name is required.');
+        }
+        $clean = $this->flatplanValidate((array) ($input['flatplan'] ?? []));
+        if (isset($clean['error'])) {
+            return $this->err($clean['error'], 422);
+        }
+
+        $slug = $this->store->upsert(self::TEMPLATES, [
+            'name' => $name,
+            'flatplan' => $clean['data'],
+        ]);
+
+        return $this->ok(['template' => $this->store->find(self::TEMPLATES, $slug)], 201);
+    }
+
+    private function updateFlatplanTemplate(string $slug, array $input): array
+    {
+        $t = $this->store->find(self::TEMPLATES, $slug);
+        if ($t === null) {
+            return $this->err('Not found.', 404);
+        }
+        $data = json_decode(json_encode($t), true);
+
+        if (isset($input['name'])) {
+            $name = mb_substr(trim((string) $input['name']), 0, 80);
+            if ($name === '') {
+                return $this->err('name cannot be empty.');
+            }
+            $data['name'] = $name;
+        }
+        if (isset($input['flatplan'])) {
+            $clean = $this->flatplanValidate((array) $input['flatplan']);
+            if (isset($clean['error'])) {
+                return $this->err($clean['error'], 422);
+            }
+            $data['flatplan'] = $clean['data'];
+        }
+
+        $this->store->upsert(self::TEMPLATES, $data, $slug);
+
+        return $this->ok(['template' => $this->store->find(self::TEMPLATES, $slug)]);
+    }
+
+    private function deleteFlatplanTemplate(string $slug, array $actor): array
+    {
+        if (($actor['role'] ?? '') !== 'admin') {
+            return $this->err('Admin only.', 403);
+        }
+        if (! $this->store->delete(self::TEMPLATES, $slug)) {
+            return $this->err('Not found.', 404);
+        }
+
+        return $this->ok(['deleted' => true]);
     }
 
     /**

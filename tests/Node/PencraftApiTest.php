@@ -343,3 +343,43 @@ test('document media list normalizes and round-trips', function () {
         'pc.test', [], null, $author));
     expect($capped['doc']['media'])->toHaveCount(20);
 });
+
+test('flatplan templates save, list, update, and delete', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admintpl@pc.test');
+    $editor = pcUser($kernel, 'tpleditor@pc.test', 'Editor');
+
+    expect($kernel->handle('GET', '/api/pencraft/flatplan-templates', '', 'pc.test')->status)->toBe(401);
+
+    $plan = ['size' => 'bmh_fold', 'pages' => [['id' => 'p1', 'frames' => [
+        ['type' => 'text', 'text' => 'Template frame', 'x' => 10, 'y' => 10, 'w' => 80, 'h' => 20],
+    ]]]];
+
+    // name required; flatplan validated like an issue save
+    expect($kernel->handle('POST', '/api/pencraft/flatplan-templates',
+        json_encode(['flatplan' => $plan]), 'pc.test', [], null, $admin)->status)->toBe(400);
+    expect($kernel->handle('POST', '/api/pencraft/flatplan-templates',
+        json_encode(['name' => 'Bad', 'flatplan' => ['pages' => [['frames' => [
+            ['type' => 'nope', 'x' => 0, 'y' => 0, 'w' => 1, 'h' => 1],
+        ]]]]]), 'pc.test', [], null, $admin)->status)->toBe(422);
+
+    $created = pcJson($kernel->handle('POST', '/api/pencraft/flatplan-templates',
+        json_encode(['name' => 'News Digest', 'flatplan' => $plan]), 'pc.test', [], null, $admin));
+    expect($created['template']['name'])->toBe('News Digest')
+        ->and($created['template']['flatplan']['pages'])->toHaveCount(1);
+    $slug = $created['template']['slug'];
+
+    $list = pcJson($kernel->handle('GET', '/api/pencraft/flatplan-templates', '', 'pc.test', [], null, $admin));
+    expect($list['templates'])->toHaveCount(1)
+        ->and($list['templates'][0]['slug'])->toBe($slug);
+
+    $upd = pcJson($kernel->handle('PUT', "/api/pencraft/flatplan-templates/{$slug}",
+        json_encode(['name' => 'Digest v2']), 'pc.test', [], null, $admin));
+    expect($upd['template']['name'])->toBe('Digest v2')
+        ->and($upd['template']['flatplan']['pages'])->toHaveCount(1);
+
+    // delete is admin-only
+    expect($kernel->handle('DELETE', "/api/pencraft/flatplan-templates/{$slug}", '', 'pc.test', [], null, $editor)->status)->toBe(403);
+    expect($kernel->handle('DELETE', "/api/pencraft/flatplan-templates/{$slug}", '', 'pc.test', [], null, $admin)->status)->toBe(200);
+    expect($kernel->handle('GET', "/api/pencraft/flatplan-templates/{$slug}", '', 'pc.test', [], null, $admin)->status)->toBe(404);
+});
