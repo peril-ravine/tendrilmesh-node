@@ -337,6 +337,37 @@ test('ledger: entries, summary math, inventory stock, permissions', function () 
     expect(count($all['items']))->toBe(5); // 6 created - 1 deleted
 });
 
+test('ledger: batch import validates per-row and reports errors', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'li@st.test', 'Ivy');
+
+    $res = stJson($kernel->handle('POST', '/api/studio/ledger/import',
+        json_encode(['entries' => [
+            ['kind' => 'income', 'amount_cents' => 2500, 'note' => 'Stripe payout', 'entry_date' => '2026-12-05'],
+            ['kind' => 'expense', 'amount_cents' => 800, 'category' => 'supplies', 'entry_date' => '2026-12-06'],
+            ['kind' => 'bogus', 'amount_cents' => 100],           // rejected
+            ['kind' => 'income', 'amount_cents' => 0],           // rejected
+            'not-an-object',                                     // rejected
+        ]]),
+        'st.test', [], null, $alice));
+
+    expect($res['created'])->toBe(2)
+        ->and(count($res['errors']))->toBe(3)
+        ->and($res['errors'][0]['index'])->toBe(2);
+
+    // Empty / oversized payloads rejected
+    expect($kernel->handle('POST', '/api/studio/ledger/import',
+        json_encode(['entries' => []]),
+        'st.test', [], null, $alice)->status)->toBe(422);
+    expect($kernel->handle('POST', '/api/studio/ledger/import',
+        json_encode(['entries' => array_fill(0, 501, ['kind' => 'income', 'amount_cents' => 1])]),
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Imported entries behave like normal ones
+    $all = stJson($kernel->handle('GET', '/api/studio/ledger/entries', '', 'st.test', [], null, $alice));
+    expect(count($all['items']))->toBe(2);
+});
+
 test('ledger entries never appear in the public content API', function () {
     $kernel = stKernel();
     $u = stUser($kernel, 'lx@st.test');

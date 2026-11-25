@@ -62,6 +62,7 @@ use Trellis\Node\Content\ContentStore;
  *   PUT    /api/studio/ledger/entries/{slug} (creator or admin)
  *   DELETE /api/studio/ledger/entries/{slug} (creator or admin)
  *   GET    /api/studio/ledger/summary        totals + inventory stock levels
+ *   POST   /api/studio/ledger/import         {entries:[{kind,category?,amount_cents?,qty?,item?,unit?,note?,entry_date?}]}  (max 500)
  *   GET    /api/studio/shipments?status=open|done|all
  *   POST   /api/studio/shipments            {title, orders?: [label…], consumables?: [{item, qty, unit}]}
  *   GET    /api/studio/shipments/{slug}
@@ -150,6 +151,7 @@ final class StudioApi
             str_starts_with($rest, 'ledger/entries/') => $this->ledgerEntryItem(
                 $method, substr($rest, 15), $input, $actor),
             $rest === 'ledger/summary' => $this->ledgerSummary($method),
+            $rest === 'ledger/import' => $this->ledgerImport($method, $input, $actor),
             $rest === 'shipments' => $this->shipments($method, $query, $input, $actor),
             str_starts_with($rest, 'shipments/') => $this->shipmentRoute(
                 $method, substr($rest, 10), $input, $actor),
@@ -928,6 +930,50 @@ final class StudioApi
             'note' => $note,
             'entry_date' => $date,
         ]];
+    }
+
+    /**
+     * Batch import (CSV migration path). Each entry goes through the
+     * same ledgerValidate as single creates; valid rows import, invalid
+     * rows are reported by index. Capped at 500 per call.
+     */
+    private function ledgerImport(string $method, array $input, array $actor): array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $entries = $input['entries'] ?? null;
+        if (! is_array($entries) || $entries === []) {
+            return $this->error('entries must be a non-empty array', 422);
+        }
+        if (count($entries) > 500) {
+            return $this->error('too many entries — max 500 per import', 422);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $created = 0;
+        $errors = [];
+        foreach (array_values($entries) as $i => $raw) {
+            if (! is_array($raw)) {
+                $errors[] = ['index' => $i, 'error' => 'entry must be an object'];
+                continue;
+            }
+            $clean = $this->ledgerValidate($raw);
+            if (isset($clean['error'])) {
+                $errors[] = ['index' => $i, 'error' => $clean['error']];
+                continue;
+            }
+            $item = $clean['data'] + [
+                'created_by' => $uid,
+                'created_by_name' => (string) ($actor['name'] ?? ''),
+                'status' => self::STATUS,
+            ];
+            $slug = $this->slugFor('led', $uid);
+            $this->store->upsert(self::LEDGER, $item, $slug);
+            $created++;
+        }
+
+        return $this->ok(['created' => $created, 'errors' => $errors]);
     }
 
     /** Totals + per-category breakdown + inventory stock levels. */
