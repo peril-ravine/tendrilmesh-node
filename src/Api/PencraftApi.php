@@ -902,6 +902,11 @@ final class PencraftApi
                 if (isset($f['size']) && is_numeric($f['size'])) {
                     $frame['size'] = max(4.0, min(200.0, (float) $f['size']));
                 }
+                // Optional group id — frames sharing it move together.
+                $grp = trim((string) ($f['group'] ?? ''));
+                if ($grp !== '') {
+                    $frame['group'] = mb_substr($grp, 0, 40);
+                }
                 if (isset($f['align'])) {
                     if (! in_array($f['align'], ['left', 'center', 'right', 'justify'], true)) {
                         return ['error' => 'frame align must be left, center, right or justify'];
