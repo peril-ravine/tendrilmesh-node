@@ -112,6 +112,29 @@ test('docs placed on the flatplan publish when the issue locks', function () {
     expect($doc['doc']['status'])->toBe('published');
 });
 
+test('unapprove returns an approved doc to draft with an optional note', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin-un@pc.test');
+    $author = pcUser($kernel, 'w-un@pc.test', 'Writer');
+    $other = pcUser($kernel, 'other-un@pc.test', 'Other');
+
+    $slug = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Approved Piece']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/submit", '{}', 'pc.test', [], null, $author);
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve", '{}', 'pc.test', [], null, $admin);
+
+    // Unrelated non-admin cannot send it back
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/unapprove",
+        '{}', 'pc.test', [], null, $other)->status)->toBe(403);
+
+    // Author can — editors do make mistakes
+    $back = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/unapprove",
+        json_encode(['note' => 'Approved the wrong piece']), 'pc.test', [], null, $author));
+    expect($back['doc']['status'])->toBe('draft')
+        ->and($back['doc']['revision_notes'][0]['kind'])->toBe('changes')
+        ->and($back['doc']['revision_notes'][0]['note'])->toBe('Approved the wrong piece');
+});
+
 test('retraction is a valid document kind', function () {
     $kernel = pcKernel();
     $author = pcUser($kernel, 'w-retract@pc.test');

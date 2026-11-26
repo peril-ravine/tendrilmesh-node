@@ -34,6 +34,7 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/pencraft/docs/{slug}/approve       in_review → approved (admin)
  *   POST   /api/pencraft/docs/{slug}/publish       approved → published (admin; issue must be locked)
  *   POST   /api/pencraft/docs/{slug}/request-changes  → draft + revision note (admin)
+ *   POST   /api/pencraft/docs/{slug}/unapprove        approved → draft, optional note (author|admin)
  *   POST   /api/pencraft/docs/{slug}/notes            {note} → review comment (author|admin)
  *   GET    /api/pencraft/issues
  *   POST   /api/pencraft/issues                    {title, release_date?, submissions_due?, edition?, notes?}
@@ -84,6 +85,7 @@ final class PencraftApi
         'approve' => ['from' => 'in_review', 'to' => 'approved', 'roles' => ['admin']],
         'publish' => ['from' => 'approved', 'to' => 'published', 'roles' => ['admin']],
         'request-changes' => ['from' => 'in_review', 'to' => 'draft', 'roles' => ['admin']],
+        'unapprove' => ['from' => 'approved', 'to' => 'draft', 'roles' => ['author', 'admin']],
     ];
 
     public function __construct(
@@ -116,7 +118,7 @@ final class PencraftApi
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->doc($m[1]),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateDoc($m[1], $input, $actor),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteDoc($m[1], $actor),
-            preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/(submit|approve|publish|request-changes)$#', $rest, $m) === 1 && $method === 'POST' => $this->transition($m[1], $m[2], $input, $actor),
+            preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/(submit|approve|publish|request-changes|unapprove)$#', $rest, $m) === 1 && $method === 'POST' => $this->transition($m[1], $m[2], $input, $actor),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/notes$#', $rest, $m) === 1 && $method === 'POST' => $this->addNote($m[1], $input, $actor),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->issue($m[1]),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateIssue($m[1], $input),
@@ -391,16 +393,22 @@ final class PencraftApi
             $data['reviewed_by'] = (string) ($actor['name'] ?? '');
             $data['reviewed_at'] = gmdate('c');
         }
-        if ($action === 'request-changes') {
+        if ($action === 'request-changes' || $action === 'unapprove') {
             $note = trim((string) ($input['note'] ?? ''));
-            $notes = is_array($data['revision_notes'] ?? null) ? $data['revision_notes'] : [];
-            $notes[] = [
-                'at' => gmdate('c'),
-                'by' => (string) ($actor['name'] ?? ''),
-                'kind' => 'changes',
-                'note' => $note !== '' ? $note : 'Changes requested',
-            ];
-            $data['revision_notes'] = $notes;
+            // request-changes always records a note; unapprove only when
+            // the caller explains why it went back.
+            if ($note !== '' || $action === 'request-changes') {
+                $notes = is_array($data['revision_notes'] ?? null) ? $data['revision_notes'] : [];
+                $notes[] = [
+                    'at' => gmdate('c'),
+                    'by' => (string) ($actor['name'] ?? ''),
+                    'kind' => 'changes',
+                    'note' => $note !== ''
+                        ? $note
+                        : ($action === 'unapprove' ? 'Returned to draft' : 'Changes requested'),
+                ];
+                $data['revision_notes'] = $notes;
+            }
         }
 
         $this->store->upsert(self::DOCS, $data, $slug);
