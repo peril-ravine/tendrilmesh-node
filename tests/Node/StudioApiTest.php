@@ -884,3 +884,34 @@ test('shipment include_subscribers auto-enrolls active subscribers', function ()
         json_encode(['title' => 'Manual issue']), 'st.test', [], null, $alice));
     expect($plain['shipment']['orders'])->toBe([]);
 });
+
+test('list endpoints honor limit/offset and report total+truncated', function () {
+    $kernel = stKernel();
+    $u = stUser($kernel, 'page@st.test', 'Page');
+
+    foreach (['one', 'two', 'three'] as $t) {
+        $kernel->handle('POST', '/api/studio/tasks',
+            json_encode(['text' => $t]), 'st.test', [], null, $u);
+    }
+
+    // Default page: everything, total reported, not truncated
+    $all = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', [], null, $u));
+    expect($all['items'])->toHaveCount(3)
+        ->and($all['total'])->toBe(3)
+        ->and($all['truncated'])->toBeFalse();
+
+    // limit=2 → first page, truncated flag
+    $p1 = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', ['limit' => 2], null, $u));
+    expect($p1['items'])->toHaveCount(2)
+        ->and($p1['total'])->toBe(3)
+        ->and($p1['truncated'])->toBeTrue();
+
+    // offset=2&limit=2 → remainder
+    $p2 = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', ['limit' => 2, 'offset' => 2], null, $u));
+    expect($p2['items'])->toHaveCount(1)
+        ->and($p2['truncated'])->toBeFalse();
+
+    // limit above max clamps to 1000 (still fine at this scale)
+    $big = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', ['limit' => 5000], null, $u));
+    expect($big['items'])->toHaveCount(3);
+});

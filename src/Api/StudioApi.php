@@ -157,7 +157,7 @@ final class StudioApi
         $rest = substr($path, strlen('/api/studio/'));
 
         return match (true) {
-            $rest === 'notes' => $this->notes($method, $input, $actor),
+            $rest === 'notes' => $this->notes($method, $query, $input, $actor),
             str_starts_with($rest, 'notes/') => $this->noteItem(
                 $method, substr($rest, 6), $input, $actor),
             $rest === 'tasks' => $this->tasks($method, $query, $input, $actor),
@@ -239,16 +239,39 @@ final class StudioApi
         return $prefix.'-'.$uid.'-'.bin2hex(random_bytes(4));
     }
 
+    /**
+     * Bound a list response: ?limit (default 500, max 1000) & ?offset.
+     * Returns [sliced items, {total, truncated}] so callers merge the
+     * meta into their payload without changing the items shape.
+     *
+     * @param  array<int, object>  $items
+     * @param  array<string, mixed>  $query
+     * @return array{0: array<int, object>, 1: array{total: int, truncated: bool}}
+     */
+    private static function capList(array $items, array $query): array
+    {
+        $total = count($items);
+        $limit = (int) ($query['limit'] ?? 500);
+        $limit = $limit < 1 ? 500 : min($limit, 1000);
+        $offset = max(0, (int) ($query['offset'] ?? 0));
+
+        return [
+            array_slice($items, $offset, $limit),
+            ['total' => $total, 'truncated' => $offset + $limit < $total],
+        ];
+    }
+
     // ------------------------------------------------ notes
 
-    private function notes(string $method, array $input, array $actor): array
+    private function notes(string $method, array $query, array $input, array $actor): array
     {
         if ($method === 'GET') {
             $items = $this->visible(self::NOTES, $actor);
             usort($items, static fn ($a, $b) => strcmp((string) ($b->updated_at ?? ''), (string) ($a->updated_at ?? '')));
+            [$page, $meta] = self::capList($items, $query);
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::noteOut($i), $items)]);
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::noteOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -375,8 +398,10 @@ final class StudioApi
                 return strcmp((string) ($a->created_at ?? ''), (string) ($b->created_at ?? ''));
             });
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::taskOut($i), $items)]);
+            [$page, $meta] = self::capList($items, $query);
+
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::taskOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -527,8 +552,10 @@ final class StudioApi
                 return strcmp((string) ($a->created_at ?? ''), (string) ($b->created_at ?? ''));
             });
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::meetingOut($i), $items)]);
+            [$page, $meta] = self::capList($items, $query);
+
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::meetingOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -1125,8 +1152,10 @@ final class StudioApi
                 return strcmp((string) ($b->created_at ?? ''), (string) ($a->created_at ?? ''));
             });
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::ledgerOut($i), $items)]);
+            [$page, $meta] = self::capList($items, $query);
+
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::ledgerOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -1495,8 +1524,10 @@ final class StudioApi
             usort($items, static fn ($a, $b) => strcasecmp(
                 (string) ($a->name ?? ''), (string) ($b->name ?? '')));
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::subscriberOut($i), $items)]);
+            [$page, $meta] = self::capList($items, $query);
+
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::subscriberOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -1679,8 +1710,10 @@ final class StudioApi
             ));
             usort($items, static fn ($a, $b) => strcmp((string) ($b->created_at ?? ''), (string) ($a->created_at ?? '')));
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::shipmentOut($i), $items)]);
+            [$page, $meta] = self::capList($items, $query);
+
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::shipmentOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -2212,8 +2245,10 @@ final class StudioApi
             usort($items, static fn ($a, $b) => strcmp((string) ($a->event_date ?? ''), (string) ($b->event_date ?? ''))
                 ?: strcmp((string) ($a->start_time ?? ''), (string) ($b->start_time ?? '')));
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::eventOut($i), $items)]);
+            [$page, $meta] = self::capList($items, $query);
+
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::eventOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -2385,8 +2420,10 @@ final class StudioApi
             usort($items, static fn ($a, $b) => strcmp(
                 (string) ($b->updated_at ?? ''), (string) ($a->updated_at ?? '')));
 
-            return $this->ok(['items' => array_map(
-                static fn ($i) => self::projectOut($i), $items)]);
+            [$page, $meta] = self::capList($items, $query);
+
+            return $this->ok($meta + ['items' => array_map(
+                static fn ($i) => self::projectOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
