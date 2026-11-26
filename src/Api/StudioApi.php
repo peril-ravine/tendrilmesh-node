@@ -57,7 +57,7 @@ use Trellis\Node\Content\ContentStore;
  *   PUT    /api/studio/meetings/{slug}       {title?, status?, scheduled_start?, agenda?, minutes?, absent?: [{id,name}]}
  *   POST   /api/studio/meetings/{slug}/respond  {slot: int, response: yes|no|maybe}
  *   DELETE /api/studio/meetings/{slug}       (creator or admin)
- *   GET    /api/studio/calendar               tasks-due + meetings + subscribed iCal feeds
+ *   GET    /api/studio/calendar               tasks-due + meetings + issue dates + subscribed iCal feeds
  *   PUT    /api/studio/calendar/feeds          {add?: url, remove?: url} — per-user iCal subscriptions
  *   GET    /api/studio/ledger/entries?kind=&from=&to=
  *   POST   /api/studio/ledger/entries        {kind, category?, amount_cents?, qty?, item?, unit?, note?, entry_date?, flag?, subscriber?}
@@ -858,6 +858,36 @@ final class StudioApi
                 'start' => $when,
                 'all_day' => false,
             ];
+        }
+
+        // Issues — publish date + submissions deadline land on the
+        // same calendar so editorial dates are visible everywhere.
+        foreach ($this->store->all('pencraft_issues') as $i) {
+            $title = (string) ($i->title ?? 'Issue');
+            $status = (string) ($i->status ?? 'planning');
+            if ($status === 'released') {
+                continue;
+            }
+            $due = trim((string) ($i->submissions_due ?? ''));
+            if ($due !== '') {
+                $events[] = [
+                    'kind' => 'issue-due',
+                    'slug' => (string) ($i->slug ?? ''),
+                    'title' => "$title — submissions due",
+                    'start' => $due,
+                    'all_day' => true,
+                ];
+            }
+            $rel = trim((string) ($i->release_date ?? ''));
+            if ($rel !== '') {
+                $events[] = [
+                    'kind' => 'issue-release',
+                    'slug' => (string) ($i->slug ?? ''),
+                    'title' => "$title — publish",
+                    'start' => $rel,
+                    'all_day' => true,
+                ];
+            }
         }
 
         // Subscribed iCal feeds — cached 15 min per URL so a slow/dead

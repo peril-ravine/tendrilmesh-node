@@ -342,7 +342,7 @@ paths:
         '422': { $ref: '#/components/responses/Error' }
   /api/studio/calendar:
     get:
-      summary: Aggregated calendar — task due dates + meetings + subscribed iCal feeds
+      summary: Aggregated calendar — task dues + meetings + issue dates + subscribed iCal feeds
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -357,11 +357,14 @@ paths:
                     items:
                       type: object
                       properties:
-                        date: { type: string }
-                        kind: { type: string, enum: [task, meeting, feed] }
+                        kind:
+                          type: string
+                          enum: [task, meeting, feed, issue-due, issue-release]
+                        slug: { type: string }
                         title: { type: string }
-                        time: { type: string, nullable: true }
-                        url: { type: string, nullable: true }
+                        start: { type: string, description: ISO date or datetime }
+                        all_day: { type: boolean }
+                        feed: { type: string, description: Source feed URL (kind=feed only) }
   /api/studio/calendar/feeds:
     put:
       summary: Manage subscribed iCal feeds (per-user)

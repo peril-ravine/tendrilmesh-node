@@ -32,9 +32,9 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/pencraft/docs/{slug}/publish       approved → published (admin)
  *   POST   /api/pencraft/docs/{slug}/request-changes  → draft + revision note (admin)
  *   GET    /api/pencraft/issues
- *   POST   /api/pencraft/issues                    {title, release_date?, edition?, notes?}
+ *   POST   /api/pencraft/issues                    {title, release_date?, submissions_due?, edition?, notes?}
  *   GET    /api/pencraft/issues/{slug}             issue + resolved items
- *   PUT    /api/pencraft/issues/{slug}             {title?, release_date?, edition?, notes?, items?: [slugs], status?}
+ *   PUT    /api/pencraft/issues/{slug}             {title?, release_date?, submissions_due?, edition?, notes?, items?: [slugs], status?}
  *   GET    /api/pencraft/issues/{slug}/flatplan    page-layout document (or default)
  *   PUT    /api/pencraft/issues/{slug}/flatplan    replace flatplan {size, pages:[{id, frames:[…]}]}
  *   GET    /api/pencraft/flatplan-templates        saved layout templates
@@ -387,6 +387,7 @@ final class PencraftApi
         $item = [
             'title' => $title,
             'release_date' => trim((string) ($input['release_date'] ?? '')),
+            'submissions_due' => trim((string) ($input['submissions_due'] ?? '')),
             'edition' => trim((string) ($input['edition'] ?? '')),
             'notes' => trim((string) ($input['notes'] ?? '')),
             'items' => [],
@@ -941,7 +942,7 @@ final class PencraftApi
             return $this->err('Corrupt issue.', 500);
         }
 
-        foreach (['title', 'release_date', 'edition', 'notes'] as $field) {
+        foreach (['title', 'release_date', 'submissions_due', 'edition', 'notes'] as $field) {
             if (array_key_exists($field, $input)) {
                 $data[$field] = is_string($input[$field]) ? trim($input[$field]) : $input[$field];
             }
