@@ -273,6 +273,9 @@ final class AuthService
             $updates['password_hash'] = password_hash((string) $input['password'], PASSWORD_DEFAULT);
             $passwordChanged = true;
         }
+        if (isset($input['bio'])) {
+            $updates['bio'] = mb_substr(trim((string) $input['bio']), 0, 500);
+        }
         if (isset($input['preferences']) && is_array($input['preferences'])) {
             // Merge over the stored preferences so partial updates don't
             // clobber keys owned by other features.
