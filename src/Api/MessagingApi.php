@@ -38,6 +38,9 @@ final class MessagingApi
 
     private const MESSAGE_TYPES = ['text', 'audio', 'video', 'system', 'image', 'poll'];
 
+    /** Quick-react emoji set — the only values the react endpoint accepts. */
+    private const REACTION_EMOJIS = ['👍', '❤️', '😂', '🎉', '😮', '🙏'];
+
     /** Seconds of last_activity that count as "online". */
     private const ONLINE_WINDOW = 120;
 
@@ -76,6 +79,7 @@ final class MessagingApi
             $method === 'GET' && preg_match('#^/api/conversations/(\d+)$#', $path, $m) === 1 => $this->conversationDetail((int) $m[1], $userId),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages$#', $path, $m) === 1 => $this->messageCreate((int) $m[1], $input, $userId, $path),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages/(\d+)/vote$#', $path, $m) === 1 => $this->pollVote((int) $m[1], (int) $m[2], $input, $userId),
+            $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages/(\d+)/react$#', $path, $m) === 1 => $this->reactionToggle((int) $m[1], (int) $m[2], $input, $userId),
             $method === 'POST' && $path === '/api/presence/ping' => $this->presencePing($userId),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/read$#', $path, $m) === 1 => $this->conversationRead((int) $m[1], $userId),
             $method === 'GET' && $path === '/api/notifications' => $this->notificationList($userId, $query),
@@ -258,7 +262,7 @@ final class MessagingApi
         $this->notifyParticipants($conversationId, $userId, $body);
         $this->broadcastMessage($conversationId);
 
-        return $this->ok(['ok' => true, 'message' => $this->publicMessage($message, $userId)], 201);
+        return $this->ok(['ok' => true, 'message' => $this->publicMessage($message, $userId, [])], 201);
     }
 
     /**
@@ -293,6 +297,40 @@ final class MessagingApi
         return $this->ok([
             'ok' => true,
             'poll' => $this->publicPoll($messageId, $userId),
+        ]);
+    }
+
+    /**
+     * Emoji reaction toggle: {emoji} adds it, repeating removes it.
+     * One user may hold several different emoji on the same message.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function reactionToggle(int $conversationId, int $messageId, array $input, int $userId): array
+    {
+        $conversation = $this->store->findConversation($conversationId);
+        if ($conversation === null || ! $this->store->isParticipant($conversationId, $userId)) {
+            return $this->error('Conversation not found', 404);
+        }
+        $message = $this->store->findConversationMessage($messageId);
+        if ($message === null || (int) $message['conversation_id'] !== $conversationId) {
+            return $this->error('Message not found', 404);
+        }
+
+        $emoji = trim((string) ($input['emoji'] ?? ''));
+        if (! in_array($emoji, self::REACTION_EMOJIS, true)) {
+            return $this->error('emoji must be one of: '.implode(' ', self::REACTION_EMOJIS), 422);
+        }
+
+        $added = $this->store->toggleReaction($messageId, $userId, $emoji);
+        $this->broadcastMessage($conversationId);
+
+        $rows = $this->store->reactionsForMessages([$messageId])[$messageId] ?? [];
+
+        return $this->ok([
+            'ok' => true,
+            'reacted' => $added,
+            'message' => $this->publicMessage($message, $userId, $rows),
         ]);
     }
 
@@ -498,9 +536,15 @@ final class MessagingApi
             ],
             $this->store->conversationParticipants($id)
         );
+        $messages = $this->store->messagesForConversation($id);
+        $reactionMap = $this->store->reactionsForMessages(
+            array_map(fn (array $m) => (int) $m['id'], $messages)
+        );
         $detail['messages'] = array_map(
-            fn (array $m) => $this->publicMessage($m, $userId),
-            $this->store->messagesForConversation($id)
+            fn (array $m) => $this->publicMessage(
+                $m, $userId, $reactionMap[(int) $m['id']] ?? []
+            ),
+            $messages
         );
 
         return $detail;
@@ -554,8 +598,42 @@ final class MessagingApi
         return ['options' => $options];
     }
 
-    /** @param array<string, mixed> $m */
-    private function publicMessage(array $m, ?int $userId = null): array
+    /**
+     * Reaction summary for one message: one entry per emoji present,
+     * in the quick-react display order, with per-user flags.
+     *
+     * @param  array<int, array{user_id: int, emoji: string}>  $rows
+     * @return array<int, array{emoji: string, count: int, reacted_by_me: bool}>
+     */
+    private function publicReactions(array $rows, int $userId): array
+    {
+        $byEmoji = [];
+        foreach ($rows as $r) {
+            $byEmoji[$r['emoji']][] = $r;
+        }
+        $out = [];
+        foreach (self::REACTION_EMOJIS as $emoji) {
+            $list = $byEmoji[$emoji] ?? null;
+            if ($list === null) {
+                continue;
+            }
+            $out[] = [
+                'emoji' => $emoji,
+                'count' => count($list),
+                'reacted_by_me' => $userId > 0 && array_any(
+                    $list, fn (array $r) => (int) $r['user_id'] === $userId
+                ),
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param  array<int, array{user_id: int, emoji: string}>|null  $reactionRows
+     *        null = reactions not loaded (omitted); [] = loaded, none.
+     */
+    private function publicMessage(array $m, ?int $userId = null, ?array $reactionRows = null): array
     {
         $out = [
             'id' => (int) $m['id'],
@@ -588,6 +666,10 @@ final class MessagingApi
 
         if (($m['message_type'] ?? '') === 'poll') {
             $out['poll'] = $this->publicPoll((int) $m['id'], $userId ?? 0);
+        }
+
+        if ($reactionRows !== null) {
+            $out['reactions'] = $this->publicReactions($reactionRows, $userId ?? 0);
         }
 
         return $out;

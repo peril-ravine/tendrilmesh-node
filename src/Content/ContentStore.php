@@ -1005,6 +1005,17 @@ final class ContentStore
         SQL);
 
         $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS message_reactions (
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                emoji TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (message_id, user_id, emoji)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_msg_reactions_msg ON message_reactions (message_id)');
+
+        $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS conversation_participants (
                 conversation_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -5583,6 +5594,61 @@ final class ContentStore
                 'DELETE FROM message_poll_votes WHERE message_id = :mid AND user_id = :uid'
             )->execute(['mid' => $messageId, 'uid' => $userId]);
         }
+
+        return true;
+    }
+
+    /**
+     * Reactions for a set of messages.
+     *
+     * @param  array<int, int>  $messageIds
+     * @return array<int, array<int, array{user_id: int, emoji: string}>>
+     *                                                              message_id => rows
+     */
+    public function reactionsForMessages(array $messageIds): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $messageIds)));
+        if ($ids === []) {
+            return [];
+        }
+        $in = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->prepare(
+            "SELECT message_id, user_id, emoji FROM message_reactions
+             WHERE message_id IN ({$in}) ORDER BY created_at"
+        );
+        $stmt->execute($ids);
+
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $out[(int) $r['message_id']][] = [
+                'user_id' => (int) $r['user_id'],
+                'emoji' => (string) $r['emoji'],
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Toggle one emoji reaction. Returns true when the reaction was
+     * added, false when it was removed.
+     */
+    public function toggleReaction(int $messageId, int $userId, string $emoji): bool
+    {
+        $check = $this->db->prepare(
+            'SELECT 1 FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
+        );
+        $check->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
+        if ($check->fetchColumn() !== false) {
+            $this->db->prepare(
+                'DELETE FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
+            )->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
+
+            return false;
+        }
+        $this->db->prepare(
+            'INSERT INTO message_reactions (message_id, user_id, emoji) VALUES (:mid, :uid, :emoji)'
+        )->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
 
         return true;
     }
