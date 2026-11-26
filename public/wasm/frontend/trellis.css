@@ -4721,14 +4721,13 @@ a.node-card:hover {
 .opa-rich-body ul { padding-left: 20px; }
 .opa-rich-body a { text-decoration: underline; }
 
-/* ==========================================================================
-   Office studio theme — warm paper-and-ink work surface.
+/* ==========================================================================   Office studio theme — neutral greyscale work surface.
    Scoped to .office-shell so public/frontend/dashboard apps are untouched.
    ========================================================================== */
 .office-shell {
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
-  background: #f5efe3;   /* warm paper */
-  color: #2b2118;        /* warm ink — high contrast for readability */
+  background: #f4f4f2;   /* paper */
+  color: #262626;        /* ink — high contrast for readability */
 }
 .office-shell h1,
 .office-shell h2,
@@ -4741,46 +4740,46 @@ a.node-card:hover {
   font-size: 1.15rem !important;
   letter-spacing: 0.02em;
 }
-.office-shell ::selection { background: rgba(163, 74, 36, 0.25); }
+.office-shell ::selection { background: rgba(0, 0, 0, 0.18); }
 
 /* trellis-btn has no base stylesheet — office defines its own chrome. */
 .office-shell .trellis-btn {
   font: inherit;
   padding: 0.4rem 0.85rem;
   border-radius: 8px;
-  border: 1px solid rgba(80, 60, 40, 0.55);
-  background: rgba(255, 252, 244, 0.75);
+  border: 1px solid rgba(0, 0, 0, 0.40);
+  background: rgba(255, 255, 255, 0.80);
   color: inherit;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 .office-shell .trellis-btn:hover {
-  background: rgba(166, 124, 82, 0.16);
-  border-color: rgba(80, 60, 40, 0.75);
+  background: rgba(0, 0, 0, 0.06);
+  border-color: rgba(0, 0, 0, 0.60);
 }
 .office-shell .trellis-btn-sm {
   padding: 0.22rem 0.6rem;
   border-radius: 7px;
 }
 .office-shell .trellis-btn-primary {
-  background: #7a4a21;
-  border-color: #7a4a21;
-  color: #fdf8ef;
+  background: #3f3f46;
+  border-color: #3f3f46;
+  color: #fafafa;
 }
 .office-shell .trellis-btn-primary:hover {
-  background: #8f5829;
-  border-color: #8f5829;
+  background: #52525b;
+  border-color: #52525b;
 }
 .office-shell .trellis-btn:disabled { opacity: 0.5; cursor: default; }
 
-/* Active view tab — warm accent underline. */
+/* Active view tab — accent underline. */
 .office-shell .office-tab-active {
-  box-shadow: inset 0 -2px 0 #a34a24;
+  box-shadow: inset 0 -2px 0 #3f3f46;
   font-weight: 600;
   opacity: 1;
 }
 
-/* Warm the shared rgba-gray chrome inside office panes. */
+/* Neutral chrome inside office panes. */
 .office-shell input,
 .office-shell textarea,
 .office-shell select { color: inherit; }
@@ -4834,7 +4833,7 @@ a.node-card:hover {
     max-height: 38vh;
     flex-shrink: 0;
     border-right: none !important;
-    border-bottom: 1px solid rgba(112,86,60,0.2);
+    border-bottom: 1px solid rgba(0,0,0,0.12);
   }
 }
 .office-tabs { overflow-x: auto; flex-wrap: nowrap; }
@@ -4843,82 +4842,82 @@ a.node-card:hover {
 /* OpaImagePicker — media library modal (upload + pick). Used by the
    Office flatplan asset frames; vars remapped to the warm palette. */
 .opa-picker {
-  --surface: #fffdf8;
-  --border: rgba(112, 86, 60, 0.35);
-  --text: #2b2118;
-  --text-muted: rgba(43, 33, 24, 0.6);
-  --color-muted: rgba(43, 33, 24, 0.55);
-  --accent: #7a4a21;
-  --background: #f5efe3;
+  --surface: #ffffff;
+  --border: rgba(0, 0, 0, 0.18);
+  --text: #262626;
+  --text-muted: rgba(0, 0, 0, 0.55);
+  --color-muted: rgba(0, 0, 0, 0.50);
+  --accent: #3f3f46;
+  --background: #f4f4f2;
   --danger-text: #8c2f2f;
 }
 .opa-btn {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 8px 16px; border-radius: 7px; font-size: 0.82rem; font-weight: 600;
-  border: 1px solid var(--border, rgba(112,86,60,0.35));
-  background: rgba(255, 252, 244, 0.75); color: var(--text, #2b2118);
+  border: 1px solid var(--border, rgba(0,0,0,0.18));
+  background: rgba(255, 255, 255, 0.80); color: var(--text, #262626);
   cursor: pointer; transition: border-color .15s, background .15s;
 }
-.opa-btn:hover { border-color: var(--accent, #7a4a21); }
+.opa-btn:hover { border-color: var(--accent, #3f3f46); }
 .opa-btn:disabled { opacity: .5; cursor: not-allowed; }
-.opa-btn-primary { background: var(--accent, #7a4a21); border-color: var(--accent, #7a4a21); color: #fff8ee; }
+.opa-btn-primary { background: var(--accent, #3f3f46); border-color: var(--accent, #3f3f46); color: #fafafa; }
 .opa-btn-primary:hover { filter: brightness(1.1); }
 .opa-btn-sm { padding: 4px 10px; font-size: 0.75rem; }
 .opa-input {
   width: 100%; padding: 9px 12px; border-radius: 7px; font-size: 0.85rem;
-  border: 1px solid var(--border, rgba(112,86,60,0.35));
-  background: rgba(255, 252, 244, 0.75); color: var(--text, #2b2118);
+  border: 1px solid var(--border, rgba(0,0,0,0.18));
+  background: rgba(255, 255, 255, 0.80); color: var(--text, #262626);
   box-sizing: border-box;
 }
-.opa-input:focus { outline: none; border-color: var(--accent, #7a4a21); }
+.opa-input:focus { outline: none; border-color: var(--accent, #3f3f46); }
 .opa-input--invalid { border-color: var(--danger-text) !important; }
 .opa-picker-backdrop {
   position: fixed; inset: 0; z-index: 10001;
-  background: rgba(30, 22, 14, 0.55); display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center;
   padding: 20px;
 }
 .opa-picker {
   width: 100%; max-width: 720px; max-height: 85vh; display: flex; flex-direction: column;
-  background: var(--surface, #fffdf8); border: 1px solid var(--border, rgba(112,86,60,0.35));
-  border-radius: 12px; box-shadow: 0 16px 48px rgba(30,22,14,0.35);
+  background: var(--surface, #ffffff); border: 1px solid var(--border, rgba(0,0,0,0.18));
+  border-radius: 12px; box-shadow: 0 16px 48px rgba(0,0,0,0.35);
   padding: 16px 18px; gap: 12px; overflow: hidden;
 }
 .opa-picker-header { display: flex; justify-content: space-between; align-items: center; }
-.opa-picker-header h3 { margin: 0; font-size: 1rem; color: var(--text, #2b2118); }
+.opa-picker-header h3 { margin: 0; font-size: 1rem; color: var(--text, #262626); }
 .opa-picker-upload { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .opa-picker-upload .opa-input { flex: 1; min-width: 200px; }
-.opa-picker-status { font-size: 0.75rem; color: var(--text-muted, rgba(43,33,24,0.6)); }
+.opa-picker-status { font-size: 0.75rem; color: var(--text-muted, rgba(0,0,0,0.55)); }
 .opa-picker-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
   gap: 10px; overflow-y: auto; padding: 4px;
 }
 .opa-picker-tile {
   padding: 4px; border-radius: 8px; cursor: pointer;
-  border: 1px solid var(--border, rgba(112,86,60,0.35)); background: transparent;
+  border: 1px solid var(--border, rgba(0,0,0,0.18)); background: transparent;
   transition: border-color .15s;
 }
-.opa-picker-tile:hover { border-color: var(--accent, #7a4a21); }
+.opa-picker-tile:hover { border-color: var(--accent, #3f3f46); }
 .opa-picker-tile img { width: 100%; height: 84px; object-fit: cover; border-radius: 5px; display: block; }
 .opa-picker-tile-empty {
-  width: 100%; height: 84px; border-radius: 5px; background: var(--background, #f5efe3);
+  width: 100%; height: 84px; border-radius: 5px; background: var(--background, #f4f4f2);
 }
 .opa-picker-tile-file {
   width: 100%; height: 84px; border-radius: 5px;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 6px;
-  background: var(--background, #f5efe3);
+  background: var(--background, #f4f4f2);
 }
 .opa-picker-tile-type {
-  font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; color: var(--accent, #7a4a21);
+  font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; color: var(--accent, #3f3f46);
 }
 .opa-picker-tile-name {
-  font-size: 0.7rem; color: var(--color-muted, rgba(43,33,24,0.55));
+  font-size: 0.7rem; color: var(--color-muted, rgba(0,0,0,0.50));
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .opa-modal-close {
-  background: transparent; border: none; color: var(--text-muted, rgba(43,33,24,0.6));
+  background: transparent; border: none; color: var(--text-muted, rgba(0,0,0,0.55));
   font-size: 1.4rem; cursor: pointer; line-height: 1;
 }
-.opa-modal-close:hover { color: var(--text, #2b2118); }
+.opa-modal-close:hover { color: var(--text, #262626); }
 
 /* ==========================================================================
    Office accessibility pass (I.8) — visible focus, keyboard affordances,
@@ -4926,20 +4925,20 @@ a.node-card:hover {
    get the same focus ring.
    ========================================================================== */
 .office-shell :focus-visible {
-  outline: 2px solid #a34a24;
+  outline: 2px solid #3f3f46;
   outline-offset: 2px;
 }
 .office-shell .trellis-btn:focus-visible { outline-offset: 1px; }
-.office-shell .office-conv-row:hover { background: rgba(112, 86, 60, 0.08); }
-.office-shell .office-conv-row-active:hover { background: rgba(112, 86, 60, 0.15); }
+.office-shell .office-conv-row:hover { background: rgba(0, 0, 0, 0.05); }
+.office-shell .office-conv-row-active:hover { background: rgba(0, 0, 0, 0.08); }
 
 /* Inputs that suppress the default ring still need a visible one. */
 .opa-input:focus-visible {
-  outline: 2px solid var(--accent, #7a4a21);
+  outline: 2px solid var(--accent, #3f3f46);
   outline-offset: 1px;
 }
 .opa-picker :focus-visible {
-  outline: 2px solid var(--accent, #7a4a21);
+  outline: 2px solid var(--accent, #3f3f46);
   outline-offset: 1px;
 }
 .login-modal-body input:focus-visible {
