@@ -1,19 +1,21 @@
 openapi: 3.0.3
 info:
-  title: Trellis Node API — Studio & Auth
-  version: 1.0.0
+  title: Trellis Node API — Studio, Messaging & Auth
+  version: 1.1.0
   description: |
-    Auth and Studio (Office work surfaces) endpoints served by the
-    Trellis node (`src/Api/StudioApi.php`, `src/Auth/AuthService.php`,
-    routed in `src/Http/Kernel.php`). All requests/responses are JSON.
+    Auth, Studio (Office work surfaces), and Messaging (chat)
+    endpoints served by the Trellis node (`src/Api/StudioApi.php`,
+    `src/Api/MessagingApi.php`, `src/Auth/AuthService.php`, routed in
+    `src/Http/Kernel.php`). All requests/responses are JSON.
 
     Studio items live in `content_items` under `private` status and are
     never exposed via the public `/api/content/{collection}` routes.
 
     Auth: `Authorization: Bearer <access token>` on every `/api/studio/*`
-    route. Tokens come from `/api/auth/login`, `/api/auth/register`, or
-    `/api/auth/magic-login`. Access tokens expire after 24h; use
-    `/api/auth/refresh` with the refresh token to rotate.
+    and `/api/conversations|/api/notifications` route. Tokens come from
+    `/api/auth/login`, `/api/auth/register`, or `/api/auth/magic-login`.
+    Access tokens expire after 24h; use `/api/auth/refresh` with the
+    refresh token to rotate.
 
     Moderation rules: notes/tasks/meetings/projects are owner-scoped
     (admins moderate all); ledger entries and subscribers are communal —
@@ -776,6 +778,266 @@ paths:
         '200': { description: Deleted }
         '403': { $ref: '#/components/responses/Error' }
 
+  # ---------------------------------------------------------- messaging
+  /api/conversations:
+    get:
+      summary: List my conversations
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, all], default: active }
+      responses:
+        '200':
+          description: '{data: [Conversation], …}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Conversation' }
+    post:
+      summary: Create a conversation (caller is added automatically)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [participant_ids]
+              properties:
+                type: { type: string, enum: [direct, group, support], default: direct }
+                subject: { type: string, nullable: true }
+                participant_ids:
+                  type: array
+                  items: { type: integer }
+                  description: Other member ids (caller excluded automatically; required unless type=support)
+      responses:
+        '201':
+          description: '{ok, conversation: ConversationDetail}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: '#/components/schemas/ConversationDetail' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/conversations/{id}:
+    get:
+      summary: Conversation detail with participants and messages
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: ConversationDetail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConversationDetail' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /api/conversations/{id}/messages:
+    post:
+      summary: Send a message (text, media attachment, or poll)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                body:
+                  type: string
+                  maxLength: 10000
+                  description: Required except for image/video (caption optional) and system
+                message_type:
+                  type: string
+                  enum: [text, audio, video, system, image, poll]
+                  default: text
+                attachment_url:
+                  type: string
+                  description: Must be an uploaded user asset path (/wasm/user-assets/…); required for image/video
+                media_id: { type: integer, nullable: true }
+                reply_to_id:
+                  type: integer
+                  nullable: true
+                  description: Must reference a message in this conversation
+                poll_options:
+                  type: array
+                  items: { type: string }
+                  description: 2–10 unique labels; required when message_type=poll
+      responses:
+        '201':
+          description: '{ok, message: Message}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { $ref: '#/components/schemas/Message' }
+        '422': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /api/conversations/{id}/messages/{mid}/react:
+    post:
+      summary: Toggle an emoji reaction — one per user per message
+      description: |
+        Tapback semantics: picking a different emoji replaces the
+        caller's previous reaction on that message; picking the same
+        emoji removes it. Other members' reactions are unaffected.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+        - name: mid
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [emoji]
+              properties:
+                emoji:
+                  type: string
+                  enum: ['👍', '❤️', '😂', '🎉', '😮', '🙏']
+      responses:
+        '200':
+          description: '{ok, reacted: bool, message: Message}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reacted: { type: boolean }
+                  message: { $ref: '#/components/schemas/Message' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/conversations/{id}/messages/{mid}/vote:
+    post:
+      summary: Cast or change a poll vote
+      description: '{option_id} votes/changes; {option_id: null} retracts. One vote per member.'
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+        - name: mid
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                option_id: { type: integer, nullable: true }
+      responses:
+        '200':
+          description: '{ok, poll: Poll}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  poll: { $ref: '#/components/schemas/Poll' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /api/conversations/{id}/read:
+    post:
+      summary: Mark a conversation read for the caller
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: '{ok: true}' }
+
+  /api/notifications:
+    get:
+      summary: List my notifications
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: unread
+          in: query
+          schema: { type: integer, enum: [0, 1] }
+      responses:
+        '200':
+          description: '{data: [Notification]}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Notification' }
+
+  /api/notifications/unread-count:
+    get:
+      summary: Unread notification count
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: '{unread: int}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unread: { type: integer }
+
+  /api/notifications/{id}/read:
+    post:
+      summary: Mark one notification read
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: '{ok: true}' }
+
+  /api/notifications/read-all:
+    post:
+      summary: Mark all notifications read
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: '{marked: int}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  marked: { type: integer }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -867,3 +1129,92 @@ components:
             properties:
               collection: { type: string }
               slug: { type: string }
+    # ------------------------------------------------ messaging schemas
+    Conversation:
+      type: object
+      properties:
+        id: { type: integer }
+        subject: { type: string, nullable: true }
+        type: { type: string, enum: [direct, support, group] }
+        status: { type: string }
+        created_by: { type: integer }
+        last_message: { type: string, nullable: true }
+        last_message_at: { type: string, nullable: true }
+        unread_count: { type: integer, nullable: true }
+        participant_count: { type: integer, nullable: true }
+        created_at: { type: string }
+    Participant:
+      type: object
+      properties:
+        user_id: { type: integer }
+        name: { type: string, description: 'Display name (chat_name preference wins)' }
+        real_name: { type: string }
+        avatar_url: { type: string, nullable: true }
+        is_online: { type: boolean }
+        last_seen: { type: string, nullable: true }
+        joined_at: { type: string }
+        last_read_at: { type: string, nullable: true }
+    ConversationDetail:
+      allOf:
+        - $ref: '#/components/schemas/Conversation'
+        - type: object
+          properties:
+            participants:
+              type: array
+              items: { $ref: '#/components/schemas/Participant' }
+            messages:
+              type: array
+              items: { $ref: '#/components/schemas/Message' }
+    Reaction:
+      type: object
+      properties:
+        emoji: { type: string }
+        count: { type: integer }
+        reacted_by_me: { type: boolean }
+    PollOption:
+      type: object
+      properties:
+        id: { type: integer }
+        label: { type: string }
+        votes: { type: integer }
+        voted_by_me: { type: boolean }
+    Poll:
+      type: object
+      properties:
+        options:
+          type: array
+          items: { $ref: '#/components/schemas/PollOption' }
+    ReplyRef:
+      type: object
+      properties:
+        id: { type: integer }
+        sender_name: { type: string }
+        body: { type: string, description: 'Truncated to 140 chars' }
+    Message:
+      type: object
+      properties:
+        id: { type: integer }
+        conversation_id: { type: integer }
+        sender_id: { type: integer }
+        sender_name: { type: string }
+        sender_avatar: { type: string, nullable: true }
+        body: { type: string, nullable: true }
+        message_type: { type: string, enum: [text, audio, video, system, image, poll] }
+        media_id: { type: integer, nullable: true }
+        attachment_url: { type: string, nullable: true }
+        attachment_type: { type: string, nullable: true, enum: [image, video] }
+        reply_to: { $ref: '#/components/schemas/ReplyRef' }
+        poll: { $ref: '#/components/schemas/Poll' }
+        reactions:
+          type: array
+          items: { $ref: '#/components/schemas/Reaction' }
+          description: Present on detail payloads and after react toggles; omitted on send
+        created_at: { type: string }
+    Notification:
+      type: object
+      properties:
+        id: { type: integer }
+        type: { type: string }
+        data: { type: object, nullable: true }
+        read_at: { type: string, nullable: true }
+        created_at: { type: string }
