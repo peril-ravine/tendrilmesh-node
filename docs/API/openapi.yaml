@@ -19,6 +19,10 @@ info:
     (admins moderate all); ledger entries and subscribers are communal —
     any member reads and edits, delete is creator-or-admin; events and
     subscriber records allow any member to edit.
+
+    List endpoints accept `?limit` (default 500, max 1000) and `?offset`
+    query params; responses include `total` and `truncated` alongside
+    `items` so clients can detect partial pages.
 servers:
   - url: http://localhost:3600
     description: Local dev node
