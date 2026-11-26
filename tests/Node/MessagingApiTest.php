@@ -325,30 +325,40 @@ test('emoji reactions toggle and serialize per message', function () {
     expect(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$msg['id']}/react",
         '{"emoji":"👍"}', $outsider['token'])->status)->toBe(404);
 
-    // Alice adds two different emoji; Bob adds 👍 too
+    // Alice adds 👍 then 🎉 — one reaction per user, so 🎉 replaces 👍;
+    // Bob adds 👍 too
     $r1 = json_decode(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$msg['id']}/react",
         '{"emoji":"👍"}', $alice['token'])->body, true);
     expect($r1['reacted'])->toBeTrue();
-    msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$msg['id']}/react",
-        '{"emoji":"🎉"}', $alice['token']);
+    $r2 = json_decode(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$msg['id']}/react",
+        '{"emoji":"🎉"}', $alice['token'])->body, true);
+    expect($r2['reacted'])->toBeTrue()
+        ->and(collect($r2['message']['reactions'])->keyBy('emoji')->keys()->all())->toBe(['👍', '🎉']);
     msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$msg['id']}/react",
         '{"emoji":"👍"}', $bob['token']);
 
-    // Carol's view: 👍 count 3 (carol+alice+bob) and it's hers;
-    // 🎉 count 1 (alice), not hers.
+    // Carol's view: 👍 count 2 (carol+bob — alice moved to 🎉),
+    // 🎉 count 1 (alice), neither hers beyond 👍.
     $detail = json_decode(msgCall($kernel, 'GET', "/api/conversations/{$conv['id']}", null, $carol['token'])->body, true);
     $m = collect($detail['messages'])->firstWhere('id', $msg['id']);
     $rx = collect($m['reactions'])->keyBy('emoji');
-    expect($rx['👍']['count'])->toBe(3)
+    expect($rx['👍']['count'])->toBe(2)
         ->and($rx['👍']['reacted_by_me'])->toBeTrue()
         ->and($rx['🎉']['count'])->toBe(1)
         ->and($rx['🎉']['reacted_by_me'])->toBeFalse();
 
-    // Alice toggles 👍 off → reacted false, count drops
+    // Alice's own view confirms she holds only 🎉 now
+    $aliceDetail = json_decode(msgCall($kernel, 'GET', "/api/conversations/{$conv['id']}", null, $alice['token'])->body, true);
+    $aliceRx = collect(collect($aliceDetail['messages'])->firstWhere('id', $msg['id'])['reactions'])->keyBy('emoji');
+    expect($aliceRx['🎉']['reacted_by_me'])->toBeTrue()
+        ->and($aliceRx->has('👍') ? $aliceRx['👍']['reacted_by_me'] : false)->toBeFalse();
+
+    // Alice toggles 🎉 off → reacted false, 🎉 row gone
     $off = json_decode(msgCall($kernel, 'POST', "/api/conversations/{$conv['id']}/messages/{$msg['id']}/react",
-        '{"emoji":"👍"}', $alice['token'])->body, true);
+        '{"emoji":"🎉"}', $alice['token'])->body, true);
     expect($off['reacted'])->toBeFalse()
-        ->and(collect($off['message']['reactions'])->firstWhere('emoji', '👍')['count'])->toBe(2);
+        ->and(collect($off['message']['reactions'])->firstWhere('emoji', '👍')['count'])->toBe(2)
+        ->and(collect($off['message']['reactions'])->firstWhere('emoji', '🎉'))->toBeNull();
 
     // Reactions don't leak across conversations — message id from another conv 404s
     $other = json_decode(msgCall($kernel, 'POST', '/api/conversations',

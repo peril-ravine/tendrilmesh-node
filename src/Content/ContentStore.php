@@ -5630,27 +5630,41 @@ final class ContentStore
     }
 
     /**
-     * Toggle one emoji reaction. Returns true when the reaction was
-     * added, false when it was removed.
+     * Toggle one emoji reaction — one reaction per user per message
+     * (tapback semantics): picking a different emoji replaces the
+     * previous one, picking the same emoji removes it. Returns true
+     * when a reaction is present afterwards, false when removed.
      */
     public function toggleReaction(int $messageId, int $userId, string $emoji): bool
     {
-        $check = $this->db->prepare(
-            'SELECT 1 FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
-        );
-        $check->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
-        if ($check->fetchColumn() !== false) {
+        $this->db->beginTransaction();
+        try {
+            $check = $this->db->prepare(
+                'SELECT 1 FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
+            );
+            $check->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
+            if ($check->fetchColumn() !== false) {
+                $this->db->prepare(
+                    'DELETE FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
+                )->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
+                $this->db->commit();
+
+                return false;
+            }
+            // Replace any other emoji this user holds on the message.
             $this->db->prepare(
-                'DELETE FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
+                'DELETE FROM message_reactions WHERE message_id = :mid AND user_id = :uid'
+            )->execute(['mid' => $messageId, 'uid' => $userId]);
+            $this->db->prepare(
+                'INSERT INTO message_reactions (message_id, user_id, emoji) VALUES (:mid, :uid, :emoji)'
             )->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
+            $this->db->commit();
 
-            return false;
+            return true;
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
         }
-        $this->db->prepare(
-            'INSERT INTO message_reactions (message_id, user_id, emoji) VALUES (:mid, :uid, :emoji)'
-        )->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
-
-        return true;
     }
 
     /** Presence heartbeat — bumps users.last_activity. */
