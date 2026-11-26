@@ -74,7 +74,7 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/studio/shipments/{slug}/orders/{oid}/transition  {to: pending|packed|shipped}
  *   DELETE /api/studio/shipments/{slug}      (creator or admin)
  *   GET    /api/studio/subscribers?status=active|lapsed|''
- *   POST   /api/studio/subscribers            {name, email?, addr1?, addr2?, city?, state?, zip?, sub_status?, since?, note?}
+ *   POST   /api/studio/subscribers            {name, email?, addr1?, addr2?, city?, state?, zip?, sub_status?, since?, expires?, note?}
  *   GET    /api/studio/subscribers/{slug}
  *   PUT    /api/studio/subscribers/{slug}     (any member)
  *   DELETE /api/studio/subscribers/{slug}     (creator or admin)
@@ -1549,7 +1549,7 @@ final class StudioApi
             $items = array_values(array_filter(
                 $this->store->all(self::SUBSCRIBERS),
                 static fn ($s) => $status === ''
-                    || (string) ($s->sub_status ?? 'active') === $status,
+                    || self::subscriberEffectiveStatus($s) === $status,
             ));
             usort($items, static fn ($a, $b) => strcasecmp(
                 (string) ($a->name ?? ''), (string) ($b->name ?? '')));
@@ -1689,6 +1689,10 @@ final class StudioApi
         if ($since !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $since) !== 1) {
             return ['error' => 'since must be YYYY-MM-DD'];
         }
+        $expires = $text('expires', 10);
+        if ($expires !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $expires) !== 1) {
+            return ['error' => 'expires must be YYYY-MM-DD'];
+        }
 
         return ['data' => [
             'name' => $name,
@@ -1700,8 +1704,27 @@ final class StudioApi
             'zip' => $text('zip', 20),
             'sub_status' => $status,
             'since' => $since,
+            'expires' => $expires,
             'note' => $text('note', 300),
         ]];
+    }
+
+    /**
+     * A subscriber whose expires date has passed counts as lapsed
+     * everywhere, without rewriting the stored sub_status.
+     */
+    private static function subscriberExpired(object $item): bool
+    {
+        $expires = trim((string) ($item->expires ?? ''));
+
+        return $expires !== '' && $expires < date('Y-m-d');
+    }
+
+    private static function subscriberEffectiveStatus(object $item): string
+    {
+        return self::subscriberExpired($item)
+            ? 'lapsed'
+            : (string) ($item->sub_status ?? 'active');
     }
 
     /** @return array<string, mixed> */
@@ -1718,6 +1741,8 @@ final class StudioApi
             'zip' => (string) ($item->zip ?? ''),
             'sub_status' => (string) ($item->sub_status ?? 'active'),
             'since' => (string) ($item->since ?? ''),
+            'expires' => (string) ($item->expires ?? ''),
+            'expired' => self::subscriberExpired($item),
             'last_payment' => (string) ($item->last_payment ?? ''),
             'note' => (string) ($item->note ?? ''),
             'created_by' => (int) ($item->created_by ?? 0),
@@ -1760,7 +1785,7 @@ final class StudioApi
         // Auto-enroll: include every active subscriber as an order.
         if (! empty($input['include_subscribers'])) {
             foreach ($this->store->all(self::SUBSCRIBERS) as $sub) {
-                if ((string) ($sub->sub_status ?? 'active') === 'lapsed') {
+                if (self::subscriberEffectiveStatus($sub) === 'lapsed') {
                     continue;
                 }
                 $label = self::subscriberShippingLabel(

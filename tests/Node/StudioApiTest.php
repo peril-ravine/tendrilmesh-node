@@ -819,6 +819,60 @@ test('subscribers: CRUD, status filter, import, bulk shipment labels', function 
         json_encode(['labels' => ['  ']]), 'st.test', [], null, $alice)->status)->toBe(422);
 });
 
+test('subscribers: expires date auto-lapses, term edge cases', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'subexp@st.test', 'Alice');
+
+    // Bad expires rejected; good ones accepted
+    expect($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'X', 'expires' => 'next tuesday']), 'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Expired yesterday → counts as lapsed everywhere, stored status untouched
+    $expired = stJson($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Expired Ed',
+            'since' => '2020-01-01',
+            'expires' => date('Y-m-d', strtotime('-1 day'))]), 'st.test', [], null, $alice));
+    expect($expired['subscriber']['sub_status'])->toBe('active')
+        ->and($expired['subscriber']['expired'])->toBeTrue();
+
+    // Expires today → still active through the end date
+    $today = stJson($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Ends Today', 'expires' => date('Y-m-d')]), 'st.test', [], null, $alice));
+    expect($today['subscriber']['expired'])->toBeFalse();
+
+    // Far-future term (5-year sub) stays active
+    $fiveYr = stJson($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Five Year Fran',
+            'since' => date('Y-m-d'),
+            'expires' => date('Y-m-d', strtotime('+5 years'))]), 'st.test', [], null, $alice));
+    expect($fiveYr['subscriber']['expired'])->toBeFalse()
+        ->and($fiveYr['subscriber']['expires'])->toBe(date('Y-m-d', strtotime('+5 years')));
+
+    // No expires = ongoing/lifetime, never expires
+    $lifetime = stJson($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Lifetime Lou']), 'st.test', [], null, $alice));
+    expect($lifetime['subscriber']['expires'])->toBe('')
+        ->and($lifetime['subscriber']['expired'])->toBeFalse();
+
+    // Status filter uses effective status: expired Ed lands under lapsed
+    $active = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test',
+        ['status' => 'active'], null, $alice));
+    $names = array_column($active['items'], 'name');
+    expect($names)->toContain('Ends Today')
+        ->toContain('Five Year Fran')
+        ->toContain('Lifetime Lou')
+        ->not->toContain('Expired Ed');
+    $lapsed = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test',
+        ['status' => 'lapsed'], null, $alice));
+    expect(array_column($lapsed['items'], 'name'))->toContain('Expired Ed');
+
+    // Auto-enroll skips expired subs
+    $ship = stJson($kernel->handle('POST', '/api/studio/shipments',
+        json_encode(['title' => 'Term Issue', 'include_subscribers' => true]), 'st.test', [], null, $alice));
+    $labels = array_column($ship['shipment']['orders'] ?? [], 'label');
+    expect($labels)->not->toContain('Expired Ed');
+});
+
 test('ledger entries linked to subscribers update sub status + last_payment', function () {
     $kernel = stKernel();
     $alice = stUser($kernel, 'paya@st.test', 'Alice');

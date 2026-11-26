@@ -620,7 +620,7 @@ paths:
       parameters:
         - name: status
           in: query
-          schema: { type: string, enum: [active, lapsed], description: Omit for all }
+          schema: { type: string, enum: [active, lapsed], description: 'Omit for all. Effective status — subscribers past their expires date count as lapsed.' }
       responses:
         '200': { description: '{items: [subscriber…]}' }
     post:
@@ -1103,6 +1103,9 @@ components:
         zip: { type: string }
         sub_status: { type: string, enum: [active, lapsed], default: active }
         since: { type: string, description: 'YYYY-MM-DD' }
+        expires:
+          type: string
+          description: 'Optional subscription end date (YYYY-MM-DD). Blank = ongoing. Past dates count the subscriber as lapsed in lists, filters, and shipment auto-enroll.'
         note: { type: string }
     EventInput:
       type: object
