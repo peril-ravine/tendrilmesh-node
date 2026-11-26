@@ -34,6 +34,7 @@ use Trellis\Node\Content\ContentStore;
  *   POST   /api/pencraft/docs/{slug}/approve       in_review → approved (admin)
  *   POST   /api/pencraft/docs/{slug}/publish       approved → published (admin; issue must be locked)
  *   POST   /api/pencraft/docs/{slug}/request-changes  → draft + revision note (admin)
+ *   POST   /api/pencraft/docs/{slug}/notes            {note} → review comment (author|admin)
  *   GET    /api/pencraft/issues
  *   POST   /api/pencraft/issues                    {title, release_date?, submissions_due?, edition?, notes?}
  *   GET    /api/pencraft/issues/{slug}             issue + resolved items
@@ -116,6 +117,7 @@ final class PencraftApi
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateDoc($m[1], $input, $actor),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->deleteDoc($m[1], $actor),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/(submit|approve|publish|request-changes)$#', $rest, $m) === 1 && $method === 'POST' => $this->transition($m[1], $m[2], $input, $actor),
+            preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/notes$#', $rest, $m) === 1 && $method === 'POST' => $this->addNote($m[1], $input, $actor),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->issue($m[1]),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateIssue($m[1], $input),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items$#', $rest, $m) === 1 && $method === 'POST' => $this->issueItemAdd($m[1], $input),
@@ -395,6 +397,7 @@ final class PencraftApi
             $notes[] = [
                 'at' => gmdate('c'),
                 'by' => (string) ($actor['name'] ?? ''),
+                'kind' => 'changes',
                 'note' => $note !== '' ? $note : 'Changes requested',
             ];
             $data['revision_notes'] = $notes;
@@ -403,6 +406,46 @@ final class PencraftApi
         $this->store->upsert(self::DOCS, $data, $slug);
 
         return $this->ok(['doc' => $this->store->find(self::DOCS, $slug)]);
+    }
+
+    /// Standalone review comment — doesn't move the doc through the
+    /// pipeline. Author or admin; notes accumulate on revision_notes.
+    private function addNote(string $slug, array $input, array $actor): array
+    {
+        $doc = $this->store->find(self::DOCS, $slug);
+        if ($doc === null) {
+            return $this->err('Not found.', 404);
+        }
+
+        $isAuthor = (int) ($doc->by ?? 0) === (int) ($actor['user_id'] ?? 0);
+        if (! $isAuthor && ! $this->isAdmin($actor)) {
+            return $this->err('Not permitted for your role.', 403);
+        }
+
+        $note = trim((string) ($input['note'] ?? ''));
+        if ($note === '') {
+            return $this->err('note is required.');
+        }
+        if (mb_strlen($note) > 2000) {
+            return $this->err('note is too long (2000 chars max).');
+        }
+
+        $data = json_decode(json_encode($doc), true);
+        if (! is_array($data)) {
+            return $this->err('Corrupt document.', 500);
+        }
+        $notes = is_array($data['revision_notes'] ?? null) ? $data['revision_notes'] : [];
+        $notes[] = [
+            'at' => gmdate('c'),
+            'by' => (string) ($actor['name'] ?? ''),
+            'kind' => 'comment',
+            'note' => $note,
+        ];
+        $data['revision_notes'] = $notes;
+
+        $this->store->upsert(self::DOCS, $data, $slug);
+
+        return $this->ok(['doc' => $this->store->find(self::DOCS, $slug)], 201);
     }
 
     private function createIssue(array $input): array

@@ -113,6 +113,44 @@ test('request-changes returns doc to draft with a revision note', function () {
         ->and($back['doc']['revision_notes'][0]['note'])->toBe('Tighten the ending');
 });
 
+test('review notes: comments accumulate without moving the pipeline', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin-notes@pc.test');
+    $author = pcUser($kernel, 'w-notes@pc.test', 'Writer');
+    $other = pcUser($kernel, 'other-notes@pc.test', 'Other');
+
+    $slug = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Discussed Piece']), 'pc.test', [], null, $author))['doc']['slug'];
+
+    // Neither author nor a random editor... wait — author CAN comment.
+    $c1 = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/notes",
+        json_encode(['note' => 'Love the lede']), 'pc.test', [], null, $admin));
+    expect($c1['doc']['revision_notes'][0]['kind'])->toBe('comment')
+        ->and($c1['doc']['revision_notes'][0]['note'])->toBe('Love the lede')
+        ->and($c1['doc']['status'])->toBe('draft');
+
+    // Author can reply — discussion goes both ways
+    $c2 = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/notes",
+        json_encode(['note' => 'Thanks! Working on graf 2']), 'pc.test', [], null, $author));
+    expect($c2['doc']['revision_notes'])->toHaveCount(2)
+        ->and($c2['doc']['revision_notes'][1]['by'])->toBe('Writer');
+
+    // Unrelated non-admin user cannot comment
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/notes",
+        json_encode(['note' => 'hi']), 'pc.test', [], null, $other)->status)->toBe(403);
+
+    // Empty note rejected
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/notes",
+        json_encode(['note' => '  ']), 'pc.test', [], null, $admin)->status)->toBe(400);
+
+    // request-changes still appends, tagged as 'changes'
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/submit", '{}', 'pc.test', [], null, $author);
+    $back = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/request-changes",
+        json_encode(['note' => 'Fix graf 3']), 'pc.test', [], null, $admin));
+    expect($back['doc']['revision_notes'])->toHaveCount(3)
+        ->and($back['doc']['revision_notes'][2]['kind'])->toBe('changes');
+});
+
 test('edits never change workflow status', function () {
     $kernel = pcKernel();
     $admin = pcAdmin($kernel, 'admin3@pc.test');
