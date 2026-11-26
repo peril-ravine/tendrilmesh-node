@@ -392,6 +392,8 @@ class CompiledApp {
       _1303: (x0,x1) => { x0.href = x1 },
       _1350: (x0,x1) => { x0.src = x1 },
       _1831: (x0,x1) => { x0.htmlFor = x1 },
+      _1850: x0 => x0.checked,
+      _1851: (x0,x1) => { x0.checked = x1 },
       _1857: x0 => x0.files,
       _1875: (x0,x1) => { x0.max = x1 },
       _1879: (x0,x1) => { x0.min = x1 },
