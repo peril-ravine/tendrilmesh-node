@@ -4919,3 +4919,39 @@ a.node-card:hover {
   font-size: 1.4rem; cursor: pointer; line-height: 1;
 }
 .opa-modal-close:hover { color: var(--text, #2b2118); }
+
+/* ==========================================================================
+   Office accessibility pass (I.8) — visible focus, keyboard affordances,
+   reduced motion. Scoped to .office-shell; .opa-picker portaled modals
+   get the same focus ring.
+   ========================================================================== */
+.office-shell :focus-visible {
+  outline: 2px solid #a34a24;
+  outline-offset: 2px;
+}
+.office-shell .trellis-btn:focus-visible { outline-offset: 1px; }
+.office-shell .office-conv-row:hover { background: rgba(112, 86, 60, 0.08); }
+.office-shell .office-conv-row-active:hover { background: rgba(112, 86, 60, 0.15); }
+
+/* Inputs that suppress the default ring still need a visible one. */
+.opa-input:focus-visible {
+  outline: 2px solid var(--accent, #7a4a21);
+  outline-offset: 1px;
+}
+.opa-picker :focus-visible {
+  outline: 2px solid var(--accent, #7a4a21);
+  outline-offset: 1px;
+}
+.login-modal-body input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .office-shell *,
+  .office-shell *::before,
+  .office-shell *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
