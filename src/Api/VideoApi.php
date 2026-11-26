@@ -182,6 +182,7 @@ final class VideoApi
             'status' => $room->status ?? 'open',
             'channel' => $this->channel($slug),
             'members' => $this->membersOf($room),
+            'signal_seq' => (int) ($room->signal_seq ?? 0),
             'ref' => $room->ref ?? null,
             'created_by' => $room->created_by ?? '',
             'created_at' => $room->created_at ?? '',
@@ -293,6 +294,7 @@ final class VideoApi
         $this->store->upsert(self::ROOMS, $roomData, $slug);
 
         $this->realtime?->broadcast('video-signal', [$this->channel($slug)], [
+            'seq' => $seq,
             'from' => ['user_id' => $userId, 'name' => (string) ($actor['name'] ?? '')],
             'to' => $to,
             'type' => $type,
