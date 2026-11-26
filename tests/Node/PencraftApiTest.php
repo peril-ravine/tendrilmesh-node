@@ -86,6 +86,32 @@ test('document workflow: draft → review → approved, publish gated on issue l
         json_encode(['title' => 'Changed']), 'pc.test', [], null, $author)->status)->toBe(409);
 });
 
+test('docs placed on the flatplan publish when the issue locks', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin-fp@pc.test');
+    $author = pcUser($kernel, 'w-fp@pc.test', 'Writer');
+
+    $slug = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Flatplan Piece']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/submit", '{}', 'pc.test', [], null, $author);
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve", '{}', 'pc.test', [], null, $admin);
+
+    // Issue with NO items — the doc only exists as a flatplan frame
+    $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'FP Issue']), 'pc.test', [], null, $admin))['issue']['slug'];
+    pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
+        json_encode(['pages' => [['frames' => [
+            ['type' => 'doc', 'ref' => $slug, 'x' => 10, 'y' => 10, 'w' => 50, 'h' => 30],
+        ]]]]), 'pc.test', [], null, $admin));
+
+    // Locking publishes it even though it was never in items
+    pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}",
+        json_encode(['status' => 'locked']), 'pc.test', [], null, $admin));
+
+    $doc = pcJson($kernel->handle('GET', "/api/pencraft/docs/{$slug}", '', 'pc.test', [], null, $author));
+    expect($doc['doc']['status'])->toBe('published');
+});
+
 test('retraction is a valid document kind', function () {
     $kernel = pcKernel();
     $author = pcUser($kernel, 'w-retract@pc.test');

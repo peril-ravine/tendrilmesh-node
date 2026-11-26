@@ -375,7 +375,7 @@ final class PencraftApi
             if (! in_array($istatus, ['locked', 'released'], true)) {
                 return $this->err(
                     'Documents publish when their issue is locked — '
-                    .'add this piece to an issue and lock it first.',
+                    .'slot it into the issue or place it on the flatplan, then lock.',
                     409
                 );
             }
@@ -1032,10 +1032,11 @@ final class PencraftApi
         }
 
         // Locking an issue is the print moment: every approved document
-        // slotted into it goes live as 'published' in one pass.
+        // in it — slotted into items or placed on the flatplan — goes
+        // live as 'published' in one pass.
         $wasLocked = ($issue->status ?? '') === 'locked';
         if (isset($input['status']) && $data['status'] === 'locked' && ! $wasLocked) {
-            foreach ((array) ($data['items'] ?? []) as $docSlug) {
+            foreach ($this->issueDocSlugs($issue, (array) ($data['items'] ?? [])) as $docSlug) {
                 $docItem = $this->store->find(self::DOCS, (string) $docSlug);
                 if ($docItem !== null && ($docItem->status ?? '') === 'approved') {
                     $dd = json_decode(json_encode($docItem), true);
@@ -1052,18 +1053,47 @@ final class PencraftApi
         return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)]);
     }
 
-    /** First issue whose items list contains the doc slug, if any. */
+    /** First issue containing the doc — via items or a flatplan doc frame. */
     private function issueContaining(string $docSlug): ?object
     {
         foreach ($this->store->all(self::ISSUES) as $issue) {
-            foreach ((array) ($issue->items ?? []) as $s) {
-                if ((string) $s === $docSlug) {
-                    return $issue;
-                }
+            if (in_array(
+                $docSlug,
+                $this->issueDocSlugs($issue, (array) ($issue->items ?? [])),
+                true
+            )) {
+                return $issue;
             }
         }
 
         return null;
+    }
+
+    /**
+     * Doc slugs an issue publishes: the ordered items list plus every
+     * doc frame placed on its flatplan.
+     *
+     * @return list<string>
+     */
+    private function issueDocSlugs(object $issue, array $items): array
+    {
+        $slugs = array_map('strval', $items);
+        $fp = json_decode(json_encode($issue->flatplan ?? null), true);
+        foreach ((array) ($fp['pages'] ?? []) as $page) {
+            foreach ((array) ($page['frames'] ?? []) as $f) {
+                if (! is_array($f)) {
+                    continue;
+                }
+                if (($f['type'] ?? '') === 'doc') {
+                    $ref = trim((string) ($f['ref'] ?? ''));
+                    if ($ref !== '') {
+                        $slugs[] = $ref;
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($slugs));
     }
 
     private function deleteIssue(string $slug, array $actor): array
