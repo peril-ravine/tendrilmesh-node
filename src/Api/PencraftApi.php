@@ -10,7 +10,10 @@ use Trellis\Node\Content\ContentStore;
  * Pencraft — group publishing workflow for editorial boards.
  *
  * Documents live in the `pencraft_docs` collection and move through
- * draft → in_review → approved → published. Issues live in
+ * draft → in_review → approved → published. Publishing is print-gated:
+ * approved docs go live automatically when their issue is locked, and
+ * published docs are immutable (corrections are new retraction pieces).
+ * Issues live in
  * `pencraft_issues` and hold an ordered list of document slugs —
  * the "what goes in this edition" assembly step before layout
  * (e.g. Canva) and print.
@@ -29,7 +32,7 @@ use Trellis\Node\Content\ContentStore;
  *   DELETE /api/pencraft/docs/{slug}               author while draft, admin any
  *   POST   /api/pencraft/docs/{slug}/submit        draft → in_review (author|admin)
  *   POST   /api/pencraft/docs/{slug}/approve       in_review → approved (admin)
- *   POST   /api/pencraft/docs/{slug}/publish       approved → published (admin)
+ *   POST   /api/pencraft/docs/{slug}/publish       approved → published (admin; issue must be locked)
  *   POST   /api/pencraft/docs/{slug}/request-changes  → draft + revision note (admin)
  *   GET    /api/pencraft/issues
  *   POST   /api/pencraft/issues                    {title, release_date?, submissions_due?, edition?, notes?}
@@ -63,7 +66,7 @@ final class PencraftApi
     private const DOC_STATUSES = ['draft', 'in_review', 'approved', 'published'];
 
     private const KINDS = ['article', 'artwork', 'letter', 'photo', 'column',
-        'want_ad', 'crossword', 'doodle', 'other'];
+        'want_ad', 'crossword', 'doodle', 'retraction', 'other'];
 
     private const ISSUE_STATUSES = ['planning', 'assembling', 'locked', 'released'];
 
@@ -229,6 +232,15 @@ final class PencraftApi
             return $this->err('Not found.', 404);
         }
 
+        // Published documents are immutable — corrections go out as a
+        // new retraction article, never an edit to print.
+        if (($doc->status ?? '') === 'published') {
+            return $this->err(
+                'Published documents cannot be edited — file a retraction instead.',
+                409
+            );
+        }
+
         $data = json_decode(json_encode($doc), true);
         if (! is_array($data)) {
             return $this->err('Corrupt document.', 500);
@@ -349,6 +361,22 @@ final class PencraftApi
         }
         if (! $allowed) {
             return $this->err('Not permitted for your role.', 403);
+        }
+
+        // Publish is print-gated: a document only goes live when the
+        // issue containing it is locked (sent to the printer). Locking
+        // the issue auto-publishes its approved docs; this manual path
+        // exists for stragglers added after the lock.
+        if ($action === 'publish') {
+            $issue = $this->issueContaining($slug);
+            $istatus = $issue === null ? '' : (string) ($issue->status ?? '');
+            if (! in_array($istatus, ['locked', 'released'], true)) {
+                return $this->err(
+                    'Documents publish when their issue is locked — '
+                    .'add this piece to an issue and lock it first.',
+                    409
+                );
+            }
         }
 
         $data = json_decode(json_encode($doc), true);
@@ -960,9 +988,39 @@ final class PencraftApi
             ))));
         }
 
+        // Locking an issue is the print moment: every approved document
+        // slotted into it goes live as 'published' in one pass.
+        $wasLocked = ($issue->status ?? '') === 'locked';
+        if (isset($input['status']) && $data['status'] === 'locked' && ! $wasLocked) {
+            foreach ((array) ($data['items'] ?? []) as $docSlug) {
+                $docItem = $this->store->find(self::DOCS, (string) $docSlug);
+                if ($docItem !== null && ($docItem->status ?? '') === 'approved') {
+                    $dd = json_decode(json_encode($docItem), true);
+                    if (is_array($dd)) {
+                        $dd['status'] = 'published';
+                        $this->store->upsert(self::DOCS, $dd, (string) $docSlug);
+                    }
+                }
+            }
+        }
+
         $this->store->upsert(self::ISSUES, $data, $slug);
 
         return $this->ok(['issue' => $this->store->find(self::ISSUES, $slug)]);
+    }
+
+    /** First issue whose items list contains the doc slug, if any. */
+    private function issueContaining(string $docSlug): ?object
+    {
+        foreach ($this->store->all(self::ISSUES) as $issue) {
+            foreach ((array) ($issue->items ?? []) as $s) {
+                if ((string) $s === $docSlug) {
+                    return $issue;
+                }
+            }
+        }
+
+        return null;
     }
 
     private function deleteIssue(string $slug, array $actor): array

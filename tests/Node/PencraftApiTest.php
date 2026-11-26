@@ -40,7 +40,7 @@ test('pencraft requires authentication', function () {
         ->and($kernel->handle('POST', '/api/pencraft/docs', '{}', 'pc.test')->status)->toBe(401);
 });
 
-test('document workflow: draft → review → approved → published', function () {
+test('document workflow: draft → review → approved, publish gated on issue lock', function () {
     $kernel = pcKernel();
     $admin = pcAdmin($kernel, 'admin@pc.test');
     $author = pcUser($kernel, 'writer@pc.test', 'Writer');
@@ -63,13 +63,38 @@ test('document workflow: draft → review → approved → published', function 
     // Non-admin cannot approve
     expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve", '{}', 'pc.test', [], null, $author)->status)->toBe(403);
 
-    // Admin approves then publishes
+    // Admin approves — still not published: no locked issue contains it
     $approved = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve", '{}', 'pc.test', [], null, $admin));
     expect($approved['doc']['status'])->toBe('approved')
         ->and($approved['doc']['reviewed_by'])->not->toBeEmpty();
 
-    $published = pcJson($kernel->handle('POST', "/api/pencraft/docs/{$slug}/publish", '{}', 'pc.test', [], null, $admin));
-    expect($published['doc']['status'])->toBe('published');
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/publish", '{}', 'pc.test', [], null, $admin)->status)->toBe(409);
+
+    // Slot the doc into an issue and lock it — publish happens there
+    $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue One']), 'pc.test', [], null, $admin))['issue']['slug'];
+    pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}",
+        json_encode(['items' => [$slug]]), 'pc.test', [], null, $admin));
+    pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}",
+        json_encode(['status' => 'locked']), 'pc.test', [], null, $admin));
+
+    $doc = pcJson($kernel->handle('GET', "/api/pencraft/docs/{$slug}", '', 'pc.test', [], null, $author));
+    expect($doc['doc']['status'])->toBe('published');
+
+    // Published docs are immutable — corrections are retractions
+    expect($kernel->handle('PUT', "/api/pencraft/docs/{$slug}",
+        json_encode(['title' => 'Changed']), 'pc.test', [], null, $author)->status)->toBe(409);
+});
+
+test('retraction is a valid document kind', function () {
+    $kernel = pcKernel();
+    $author = pcUser($kernel, 'w-retract@pc.test');
+
+    $created = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Correction', 'kind' => 'retraction']),
+        'pc.test', [], null, $author));
+
+    expect($created['doc']['kind'])->toBe('retraction');
 });
 
 test('request-changes returns doc to draft with a revision note', function () {
