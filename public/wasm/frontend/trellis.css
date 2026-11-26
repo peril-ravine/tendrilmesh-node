@@ -3575,6 +3575,15 @@ a.node-card:hover {
 .social-msg-sender { font-size: 0.75rem; opacity: 0.65; display: block; }
 .social-msg-body { margin: 0.1rem 0; white-space: pre-wrap; word-break: break-word; }
 .social-msg-when { font-size: 0.7rem; opacity: 0.55; display: block; text-align: right; }
+.social-msg-foot { display: flex; align-items: center; justify-content: flex-end; gap: 0.35rem; margin-top: 0.15rem; }
+.social-msg-reactions { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.25rem; }
+.social-reaction { font-size: 0.8rem; padding: 0.05rem 0.45rem; border-radius: 999px; border: 1px solid rgba(128, 128, 128, 0.35); background: rgba(128, 128, 128, 0.12); cursor: pointer; }
+.social-reaction-mine { border-color: rgba(90, 140, 200, 0.8); background: rgba(90, 140, 200, 0.25); }
+.social-msg-react { border: none; background: transparent; cursor: pointer; font-size: 0.85rem; opacity: 0.4; padding: 0 0.2rem; line-height: 1; }
+.social-msg:hover .social-msg-react, .social-msg-react:focus { opacity: 0.95; }
+.social-react-bar { display: flex; gap: 0.15rem; margin-top: 0.3rem; padding: 0.2rem; border-radius: 10px; background: rgba(128, 128, 128, 0.15); }
+.social-react-option { border: none; background: transparent; font-size: 1.05rem; cursor: pointer; padding: 0.1rem 0.3rem; border-radius: 6px; }
+.social-react-option:hover { background: rgba(128, 128, 128, 0.3); }
 .social-msg-composer { border-top: 1px solid rgba(128, 128, 128, 0.2); padding: 0.5rem 0.75rem; }
 .social-msg-composer input { flex: 1; }
 
