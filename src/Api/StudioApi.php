@@ -546,9 +546,8 @@ final class StudioApi
         if ($scheduled === false) {
             return $this->error('scheduled_start must be a date/time string or null', 422);
         }
-        if ($slots === [] && $scheduled === null) {
-            return $this->error('provide slots to poll or scheduled_start for a fixed time', 422);
-        }
+        // Neither slots nor a fixed time is allowed — the meeting opens
+        // as a bare planning item and times can be added later.
 
         $uid = (int) $actor['user_id'];
         $item = [

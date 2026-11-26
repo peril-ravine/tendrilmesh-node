@@ -231,9 +231,11 @@ test('meetings: fixed-time create, validation, delete permissions', function () 
         'st.test', [], null, $alice));
     expect($fixed['meeting']['status'])->toBe('scheduled');
 
-    // Validation: no slots AND no time
-    expect($kernel->handle('POST', '/api/studio/meetings',
-        json_encode(['title' => 'Bad']), 'st.test', [], null, $alice)->status)->toBe(422);
+    // Title-only is allowed — opens as a planning meeting with no times
+    $bare = stJson($kernel->handle('POST', '/api/studio/meetings',
+        json_encode(['title' => 'TBD']), 'st.test', [], null, $alice));
+    expect($bare['meeting']['status'])->toBe('planning')
+        ->and($bare['meeting']['slots'])->toBe([]);
     // Bad slot shape
     expect($kernel->handle('POST', '/api/studio/meetings',
         json_encode(['title' => 'Bad', 'slots' => 'tomorrow']), 'st.test', [], null, $alice)->status)->toBe(422);
