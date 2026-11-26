@@ -344,7 +344,6 @@ class CompiledApp {
       _401: x0 => x0.getBoundingClientRect(),
       _414: x0 => new BroadcastChannel(x0),
       _415: (x0,x1) => x0.getElementById(x1),
-      _421: (x0,x1) => x0.prompt(x1),
       _443: (x0,x1) => x0.postMessage(x1),
       _445: (x0,x1) => x0.removeItem(x1),
       _446: () => new FileReader(),
