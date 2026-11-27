@@ -447,6 +447,12 @@ test('shipments: fulfillment flow posts inventory usage to ledger', function () 
     $oid1 = $ship['orders'][0]['id'];
     $oid2 = $ship['orders'][1]['id'];
 
+    // List filters on shipment_status, not the content_items status column
+    $open = stJson($kernel->handle('GET', '/api/studio/shipments', '', 'st.test', ['status' => 'open'], null, $alice));
+    expect(collect($open['items'])->pluck('slug')->all())->toContain($slug);
+    $done = stJson($kernel->handle('GET', '/api/studio/shipments', '', 'st.test', ['status' => 'done'], null, $alice));
+    expect(collect($done['items'])->pluck('slug')->all())->not->toContain($slug);
+
     // Stock unchanged before packing
     $sum = stJson($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $bob));
     expect($sum['inventory']['Envelopes']['on_hand'])->toBe(100);

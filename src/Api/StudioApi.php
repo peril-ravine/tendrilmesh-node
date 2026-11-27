@@ -1790,8 +1790,10 @@ final class StudioApi
             $status = (string) ($query['status'] ?? 'open');
             $items = array_values(array_filter(
                 $this->store->all(self::SHIPMENTS),
+                // Lifecycle lives in shipment_status — ->status is the
+                // content_items column ('private') on every row.
                 static fn ($s) => $status === 'all'
-                    || (string) ($s->status ?? 'open') === $status,
+                    || (string) ($s->shipment_status ?? 'open') === $status,
             ));
             usort($items, static fn ($a, $b) => strcmp((string) ($b->created_at ?? ''), (string) ($a->created_at ?? '')));
 
