@@ -183,6 +183,9 @@ final class StudioApi
             $rest === 'events' => $this->events($method, $query, $input, $actor),
             str_starts_with($rest, 'events/') => $this->eventItem(
                 $method, substr($rest, 7), $input, $actor),
+            $rest === 'venues' => $this->venues($method, $input, $actor),
+            str_starts_with($rest, 'venues/') => $this->venueRoute(
+                $method, substr($rest, 7), $input, $actor),
             $rest === 'projects' => $this->projects($method, $query, $input, $actor),
             str_starts_with($rest, 'projects/') => $this->projectItem(
                 $method, substr($rest, 9), $input, $actor),
@@ -1445,11 +1448,13 @@ final class StudioApi
         foreach (array_values($entries) as $i => $raw) {
             if (! is_array($raw)) {
                 $errors[] = ['index' => $i, 'error' => 'entry must be an object'];
+
                 continue;
             }
             $clean = $this->ledgerValidate($raw);
             if (isset($clean['error'])) {
                 $errors[] = ['index' => $i, 'error' => $clean['error']];
+
                 continue;
             }
             $item = $clean['data'] + [
@@ -1649,11 +1654,13 @@ final class StudioApi
         foreach (array_values($entries) as $i => $raw) {
             if (! is_array($raw)) {
                 $errors[] = ['index' => $i, 'error' => 'entry must be an object'];
+
                 continue;
             }
             $clean = $this->subscriberValidate($raw);
             if (isset($clean['error'])) {
                 $errors[] = ['index' => $i, 'error' => $clean['error']];
+
                 continue;
             }
             $item = $clean['data'] + [
@@ -2316,7 +2323,7 @@ final class StudioApi
             [$page, $meta] = self::capList($items, $query);
 
             return $this->ok($meta + ['items' => array_map(
-                static fn ($i) => self::eventOut($i), $page)]);
+                fn ($i) => $this->eventOut($i), $page)]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -2336,7 +2343,7 @@ final class StudioApi
         $slug = $this->slugFor('evt', $uid);
         $this->store->upsert(self::EVENTS, $item, $slug);
 
-        return ['status' => 201, 'body' => ['event' => self::eventOut(
+        return ['status' => 201, 'body' => ['event' => $this->eventOut(
             $this->fetchItem(self::EVENTS, $slug))]];
     }
 
@@ -2347,7 +2354,7 @@ final class StudioApi
             return $this->error('Not found', 404);
         }
         if ($method === 'GET') {
-            return $this->ok(['event' => self::eventOut($item)]);
+            return $this->ok(['event' => $this->eventOut($item)]);
         }
         if ($method === 'DELETE') {
             if (! $this->isAdmin($actor)
@@ -2372,7 +2379,7 @@ final class StudioApi
         $data['status'] = self::STATUS;
         $this->store->upsert(self::EVENTS, $data, $slug);
 
-        return $this->ok(['event' => self::eventOut(
+        return $this->ok(['event' => $this->eventOut(
             $this->fetchItem(self::EVENTS, $slug))]);
     }
 
@@ -2432,6 +2439,16 @@ final class StudioApi
             }
         }
 
+        $venueSlug = array_key_exists('venue_slug', $input)
+            ? trim((string) $input['venue_slug'])
+            : trim((string) ($existing->venue_slug ?? ''));
+        if ($venueSlug !== '') {
+            $v = $this->store->findVenueBySlug($venueSlug);
+            if ($v === null || ($v['status'] ?? '') === 'archived') {
+                return ['error' => 'venue_slug must name an existing venue'];
+            }
+        }
+
         return ['data' => [
             'title' => mb_substr($title, 0, 200),
             'event_date' => $date,
@@ -2441,6 +2458,7 @@ final class StudioApi
                 ? $input['end_time'] : ($existing->end_time ?? '')), 0, 8),
             'location' => mb_substr((string) (array_key_exists('location', $input)
                 ? $input['location'] : ($existing->location ?? '')), 0, 200),
+            'venue_slug' => mb_substr($venueSlug, 0, 120),
             'stage' => $status,
             'notes' => mb_substr((string) (array_key_exists('notes', $input)
                 ? $input['notes'] : ($existing->notes ?? '')), 0, 50000),
@@ -2449,8 +2467,10 @@ final class StudioApi
     }
 
     /** @return array<string, mixed> */
-    private static function eventOut(object $item): array
+    private function eventOut(object $item): array
     {
+        $venueSlug = (string) ($item->venue_slug ?? '');
+
         return [
             'slug' => (string) ($item->slug ?? ''),
             'title' => (string) ($item->title ?? ''),
@@ -2458,6 +2478,8 @@ final class StudioApi
             'start_time' => (string) ($item->start_time ?? ''),
             'end_time' => (string) ($item->end_time ?? ''),
             'location' => (string) ($item->location ?? ''),
+            'venue_slug' => $venueSlug,
+            'venue' => $this->venueSummary($venueSlug),
             'status' => (string) ($item->stage ?? 'planning'),
             'notes' => (string) ($item->notes ?? ''),
             'expected_cents' => $item->expected_cents ?? null,
@@ -2465,6 +2487,136 @@ final class StudioApi
             'created_by_name' => (string) ($item->created_by_name ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),
             'created_at' => (string) ($item->created_at ?? ''),
+        ];
+    }
+
+    // ------------------------------------------------ venues
+
+    /** Active venues with community rating stats — feeds the office
+     *  event venue picker and the Venues tab. */
+    private function venues(string $method, array $input, array $actor): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $uid = (int) $actor['user_id'];
+        $page = $this->store->venuesPage(['status' => 'active', 'per_page' => 200]);
+
+        return $this->ok(['items' => array_map(
+            fn (array $v) => $this->venueOut($v, $uid), $page['data'])]);
+    }
+
+    /** GET /venues/{slug} detail, POST /venues/{slug}/rate. */
+    private function venueRoute(string $method, string $rest, array $input, array $actor): array
+    {
+        $isRate = str_ends_with($rest, '/rate');
+        $slug = $isRate ? substr($rest, 0, -5) : $rest;
+        if (preg_match('/^[a-z0-9][a-z0-9-]*$/', $slug) !== 1) {
+            return $this->error('Not found', 404);
+        }
+        $venue = $this->store->findVenueBySlug($slug);
+        if ($venue === null || ($venue['status'] ?? '') === 'archived') {
+            return $this->error('Not found', 404);
+        }
+
+        if ($isRate) {
+            if ($method !== 'POST') {
+                return $this->error('Method not allowed', 405);
+            }
+
+            return $this->rateVenue($venue, $input, $actor);
+        }
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+
+        $uid = (int) $actor['user_id'];
+        $out = $this->venueOut($venue, $uid);
+        $out['ratings'] = array_map(
+            static fn (array $r) => [
+                'user_name' => (string) ($r['user_name'] ?? ''),
+                'rating' => (int) $r['rating'],
+                'note' => (string) ($r['note'] ?? ''),
+                'updated_at' => (string) ($r['updated_at'] ?? ''),
+            ],
+            $this->store->venueRatings((int) $venue['id']));
+
+        return $this->ok(['venue' => $out]);
+    }
+
+    /** @param array<string, mixed> $venue */
+    private function rateVenue(array $venue, array $input, array $actor): array
+    {
+        $rating = $input['rating'] ?? null;
+        if (! is_int($rating) && ! (is_string($rating) && ctype_digit($rating))) {
+            return $this->error('rating must be an integer 1-5', 422);
+        }
+        $rating = (int) $rating;
+        if ($rating < 1 || $rating > 5) {
+            return $this->error('rating must be an integer 1-5', 422);
+        }
+        $note = isset($input['note']) ? mb_substr(trim((string) $input['note']), 0, 500) : null;
+        if ($note === '') {
+            $note = null;
+        }
+
+        $this->store->rateVenue(
+            (int) $venue['id'],
+            (int) $actor['user_id'],
+            (string) ($actor['name'] ?? ''),
+            $rating,
+            $note);
+
+        $stats = $this->store->venueRatingStats((int) $venue['id'], (int) $actor['user_id']);
+
+        return $this->ok(['venue' => $this->venueOut($venue, (int) $actor['user_id'])] + $stats);
+    }
+
+    /**
+     * @param  array<string, mixed>  $venue
+     * @return array<string, mixed>
+     */
+    private function venueOut(array $venue, int $userId): array
+    {
+        $stats = $this->store->venueRatingStats((int) $venue['id'], $userId);
+
+        return [
+            'id' => (int) $venue['id'],
+            'slug' => (string) ($venue['slug'] ?? ''),
+            'name' => (string) ($venue['name'] ?? ''),
+            'location' => (string) ($venue['location'] ?? ''),
+            'address' => (string) ($venue['address'] ?? ''),
+            'notes' => (string) ($venue['notes'] ?? ''),
+            'rating' => $venue['rating'] !== null ? (int) $venue['rating'] : null,
+            'rating_avg' => $stats['avg'],
+            'rating_count' => $stats['count'],
+            'my_rating' => $stats['my_rating'],
+            'setup_notes' => (string) ($venue['setup_notes'] ?? ''),
+            'accessibility_notes' => (string) ($venue['accessibility_notes'] ?? ''),
+            'status' => (string) ($venue['status'] ?? 'active'),
+        ];
+    }
+
+    /** Resolve a venue_slug to a compact summary for embedding in
+     *  event payloads (null when unset or dangling). */
+    private function venueSummary(string $slug): ?array
+    {
+        if ($slug === '') {
+            return null;
+        }
+        $venue = $this->store->findVenueBySlug($slug);
+        if ($venue === null || ($venue['status'] ?? '') === 'archived') {
+            return null;
+        }
+        $stats = $this->store->venueRatingStats((int) $venue['id']);
+
+        return [
+            'slug' => (string) $venue['slug'],
+            'name' => (string) $venue['name'],
+            'location' => (string) ($venue['location'] ?? ''),
+            'address' => (string) ($venue['address'] ?? ''),
+            'rating_avg' => $stats['avg'],
+            'rating_count' => $stats['count'],
         ];
     }
 

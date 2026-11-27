@@ -187,6 +187,8 @@ final class EventsApi
     /** @param array<string, mixed> $venue */
     private function publicVenue(array $venue): array
     {
+        $stats = $this->store->venueRatingStats((int) $venue['id']);
+
         return [
             'id' => (int) $venue['id'],
             'slug' => $venue['slug'],
@@ -195,6 +197,8 @@ final class EventsApi
             'address' => $venue['address'],
             'notes' => $venue['notes'],
             'rating' => $venue['rating'] !== null ? (int) $venue['rating'] : null,
+            'rating_avg' => $stats['avg'],
+            'rating_count' => $stats['count'],
             'setup_notes' => $venue['setup_notes'],
             'accessibility_notes' => $venue['accessibility_notes'],
             'status' => $venue['status'],

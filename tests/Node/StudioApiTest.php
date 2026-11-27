@@ -1003,3 +1003,66 @@ test('notes and tasks are personal for everyone — admins included', function (
     expect($bobAll['items'])->toHaveCount(1)
         ->and($bobAll['items'][0]['title'])->toBe('Bob note');
 });
+
+test('venues: members rate venues; events link via venue_slug', function () {
+    $kernel = stKernel();
+    $root = stUser($kernel, 'root-venues@st.test', 'Root'); // first user → admin
+    $alice = stUser($kernel, 'va@st.test', 'Alice');
+    $bob = stUser($kernel, 'vb@st.test', 'Bob');
+
+    // Admin creates a venue through the existing admin CRUD.
+    $v = stJson($kernel->handle('POST', '/api/admin/venues',
+        json_encode(['name' => 'The Rusty Nail', 'location' => 'Black Mountain',
+            'address' => '1 Main St']),
+        'st.test', [], null, $root));
+    $venueSlug = (string) ($v['venue']['slug'] ?? '');
+    expect($venueSlug)->not->toBe('');
+
+    // Members see it in the picker list.
+    $list = stJson($kernel->handle('GET', '/api/studio/venues', '', 'st.test', [], null, $alice));
+    expect(array_column($list['items'], 'slug'))->toContain($venueSlug);
+
+    // An event links to the venue; the payload resolves it server-side.
+    $ev = stJson($kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'Gala', 'event_date' => '2026-06-01',
+            'venue_slug' => $venueSlug]),
+        'st.test', [], null, $alice));
+    expect($ev['event']['venue_slug'])->toBe($venueSlug)
+        ->and($ev['event']['venue']['name'])->toBe('The Rusty Nail');
+
+    // Unknown venue rejected.
+    expect($kernel->handle('POST', '/api/studio/events',
+        json_encode(['title' => 'X', 'event_date' => '2026-06-01', 'venue_slug' => 'nope']),
+        'st.test', [], null, $alice)->status)->toBe(422);
+
+    // Community ratings: Alice 5, Bob 3 → avg 4.0 across 2 raters.
+    stJson($kernel->handle('POST', "/api/studio/venues/{$venueSlug}/rate",
+        json_encode(['rating' => 5, 'note' => 'great sound']), 'st.test', [], null, $alice));
+    stJson($kernel->handle('POST', "/api/studio/venues/{$venueSlug}/rate",
+        json_encode(['rating' => 3]), 'st.test', [], null, $bob));
+
+    $detail = stJson($kernel->handle('GET', "/api/studio/venues/{$venueSlug}", '', 'st.test', [], null, $alice));
+    expect($detail['venue']['rating_avg'])->toEqual(4.0)
+        ->and($detail['venue']['rating_count'])->toBe(2)
+        ->and($detail['venue']['my_rating'])->toBe(5)
+        ->and($detail['venue']['ratings'])->toHaveCount(2);
+
+    // Re-rating updates in place — still one rating per member.
+    stJson($kernel->handle('POST', "/api/studio/venues/{$venueSlug}/rate",
+        json_encode(['rating' => 4]), 'st.test', [], null, $alice));
+    $detail = stJson($kernel->handle('GET', "/api/studio/venues/{$venueSlug}", '', 'st.test', [], null, $alice));
+    expect($detail['venue']['rating_count'])->toBe(2)
+        ->and($detail['venue']['rating_avg'])->toBe(3.5)
+        ->and($detail['venue']['my_rating'])->toBe(4);
+
+    // Rating validation.
+    expect($kernel->handle('POST', "/api/studio/venues/{$venueSlug}/rate",
+        json_encode(['rating' => 9]), 'st.test', [], null, $alice)->status)->toBe(422)
+        ->and($kernel->handle('POST', "/api/studio/venues/{$venueSlug}/rate",
+            json_encode(['rating' => 'x']), 'st.test', [], null, $alice)->status)->toBe(422);
+
+    // The public venue payload carries the community stats too.
+    $pub = json_decode($kernel->handle('GET', "/api/venues/{$venueSlug}", '', 'st.test', [], null, null)->body, true);
+    expect($pub['venue']['rating_avg'])->toBe(3.5)
+        ->and($pub['venue']['rating_count'])->toBe(2);
+});

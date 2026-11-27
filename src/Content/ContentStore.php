@@ -1861,6 +1861,23 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_venues_name ON venues (name)');
 
+        // Community venue ratings — one rating per member per venue,
+        // the accountability layer for "how was it to work with them".
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS venue_ratings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                venue_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                user_name TEXT,
+                rating INTEGER NOT NULL,
+                note TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(venue_id, user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_venue_ratings_venue ON venue_ratings (venue_id)');
+
         // Timeline entries: portfolio/work-history feed ported from
         // PerilRavine's TimelineEntry + storage/timeline/events.json.
         $this->db->exec(<<<'SQL'
@@ -5603,7 +5620,7 @@ final class ContentStore
      *
      * @param  array<int, int>  $messageIds
      * @return array<int, array<int, array{user_id: int, emoji: string}>>
-     *                                                              message_id => rows
+     *                                                                    message_id => rows
      */
     public function reactionsForMessages(array $messageIds): array
     {
@@ -6533,6 +6550,77 @@ final class ContentStore
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Upsert a member's rating for a venue (one per user per venue).
+     *
+     * @return array<string, mixed> the stored rating row
+     */
+    public function rateVenue(int $venueId, int $userId, string $userName, int $rating, ?string $note): array
+    {
+        $this->db->prepare(
+            'INSERT INTO venue_ratings (venue_id, user_id, user_name, rating, note)
+             VALUES (:venue_id, :user_id, :user_name, :rating, :note)
+             ON CONFLICT(venue_id, user_id) DO UPDATE SET
+                user_name = excluded.user_name,
+                rating = excluded.rating,
+                note = excluded.note,
+                updated_at = datetime(\'now\')'
+        )->execute([
+            'venue_id' => $venueId,
+            'user_id' => $userId,
+            'user_name' => $userName,
+            'rating' => $rating,
+            'note' => $note,
+        ]);
+
+        $stmt = $this->db->prepare(
+            'SELECT * FROM venue_ratings WHERE venue_id = :venue_id AND user_id = :user_id'
+        );
+        $stmt->execute(['venue_id' => $venueId, 'user_id' => $userId]);
+
+        return $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    /** @return array<int, array<string, mixed>> newest first */
+    public function venueRatings(int $venueId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM venue_ratings WHERE venue_id = :venue_id ORDER BY updated_at DESC'
+        );
+        $stmt->execute(['venue_id' => $venueId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * @return array{avg: float|null, count: int, my_rating: int|null}
+     */
+    public function venueRatingStats(int $venueId, ?int $userId = null): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT AVG(rating) AS avg, COUNT(*) AS c FROM venue_ratings WHERE venue_id = :venue_id'
+        );
+        $stmt->execute(['venue_id' => $venueId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $count = (int) ($row['c'] ?? 0);
+
+        $my = null;
+        if ($userId !== null) {
+            $m = $this->db->prepare(
+                'SELECT rating FROM venue_ratings WHERE venue_id = :venue_id AND user_id = :user_id'
+            );
+            $m->execute(['venue_id' => $venueId, 'user_id' => $userId]);
+            $r = $m->fetch(PDO::FETCH_ASSOC);
+            $my = $r === false ? null : (int) $r['rating'];
+        }
+
+        return [
+            'avg' => $count > 0 ? round((float) $row['avg'], 2) : null,
+            'count' => $count,
+            'my_rating' => $my,
+        ];
     }
 
     /** @param array<string, mixed> $query */
