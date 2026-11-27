@@ -612,6 +612,7 @@ class CompiledApp {
       _9782: (x0,x1) => { x0.backgroundColor = x1 },
       _10024: (x0,x1) => { x0.color = x1 },
       _10096: (x0,x1) => { x0.cursor = x1 },
+      _10105: x0 => x0.display,
       _10106: (x0,x1) => { x0.display = x1 },
       _10138: (x0,x1) => { x0.flex = x1 },
       _10148: (x0,x1) => { x0.flexShrink = x1 },
