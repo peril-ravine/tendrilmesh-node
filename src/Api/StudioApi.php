@@ -841,12 +841,18 @@ final class StudioApi
         }
 
         $events = [];
+        $userNames = [];
 
-        // Tasks with a due date (open only).
+        // Tasks with a due date (open only). Admins see everyone's —
+        // carry the owner's name so the calendar can attribute them.
         foreach ($this->visible(self::TASKS, $actor) as $t) {
             $due = trim((string) ($t->due ?? ''));
             if ($due === '' || (bool) ($t->done ?? false)) {
                 continue;
+            }
+            $ownerId = (int) ($t->owner ?? 0);
+            if (! array_key_exists($ownerId, $userNames)) {
+                $userNames[$ownerId] = (string) ($this->store->findUser($ownerId)['name'] ?? '');
             }
             $events[] = [
                 'kind' => 'task',
@@ -854,6 +860,8 @@ final class StudioApi
                 'title' => (string) ($t->text ?? ''),
                 'start' => $due,
                 'all_day' => true,
+                'owner' => $ownerId,
+                'owner_name' => $userNames[$ownerId],
             ];
         }
 
