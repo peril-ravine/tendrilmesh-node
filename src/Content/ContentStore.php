@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 38;
+    private const SCHEMA_VERSION = 39;
 
     public function __construct(
         string $dbPath,
@@ -1860,6 +1860,29 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_venues_name ON venues (name)');
+
+        // Venue detail fields — contact, capacity, amenities, web/media
+        // links. Guarded ALTERs so existing databases pick them up.
+        $venueCols = array_column(
+            $this->db->query('PRAGMA table_info(venues)')
+                ->fetchAll(PDO::FETCH_ASSOC), 'name');
+        foreach ([
+            'contact' => 'TEXT',
+            'capacity' => 'INTEGER',
+            'has_bar' => 'INTEGER',
+            'has_kitchen' => 'INTEGER',
+            'has_stage' => 'INTEGER',
+            'has_pa' => 'INTEGER',
+            'website' => 'TEXT',
+            'social_media' => 'TEXT',
+            'floor_plan' => 'TEXT',
+            'cover_image' => 'TEXT',
+            'interior_images' => 'TEXT',
+        ] as $col => $type) {
+            if (! in_array($col, $venueCols, true)) {
+                $this->db->exec("ALTER TABLE venues ADD COLUMN {$col} {$type}");
+            }
+        }
 
         // Community venue ratings — one rating per member per venue,
         // the accountability layer for "how was it to work with them".
@@ -6506,13 +6529,34 @@ final class ContentStore
         }
 
         $this->db->prepare(
-            'INSERT INTO venues (slug, name, location, address, notes, rating, setup_notes, accessibility_notes, status)
-             VALUES (:slug, :name, :location, :address, :notes, :rating, :setup_notes, :accessibility_notes, :status)'
+            'INSERT INTO venues (slug, name, location, address, contact, capacity,
+                has_bar, has_kitchen, has_stage, has_pa, website, social_media,
+                floor_plan, cover_image, interior_images,
+                notes, rating, setup_notes, accessibility_notes, status)
+             VALUES (:slug, :name, :location, :address, :contact, :capacity,
+                :has_bar, :has_kitchen, :has_stage, :has_pa, :website, :social_media,
+                :floor_plan, :cover_image, :interior_images,
+                :notes, :rating, :setup_notes, :accessibility_notes, :status)'
         )->execute([
             'slug' => $slug,
             'name' => $name,
             'location' => $input['location'] ?? null,
             'address' => $input['address'] ?? null,
+            'contact' => $input['contact'] ?? null,
+            'capacity' => $input['capacity'] ?? null,
+            'has_bar' => ! empty($input['has_bar']) ? 1 : 0,
+            'has_kitchen' => ! empty($input['has_kitchen']) ? 1 : 0,
+            'has_stage' => ! empty($input['has_stage']) ? 1 : 0,
+            'has_pa' => ! empty($input['has_pa']) ? 1 : 0,
+            'website' => $input['website'] ?? null,
+            'social_media' => isset($input['social_media']) && is_array($input['social_media'])
+                ? json_encode(array_values($input['social_media']))
+                : ($input['social_media'] ?? null),
+            'floor_plan' => $input['floor_plan'] ?? null,
+            'cover_image' => $input['cover_image'] ?? null,
+            'interior_images' => isset($input['interior_images']) && is_array($input['interior_images'])
+                ? json_encode(array_values($input['interior_images']))
+                : ($input['interior_images'] ?? null),
             'notes' => $input['notes'] ?? null,
             'rating' => $input['rating'] ?? null,
             'setup_notes' => $input['setup_notes'] ?? null,
@@ -6528,10 +6572,19 @@ final class ContentStore
     {
         $fields = [];
         $params = ['id' => $id];
-        foreach (['name', 'slug', 'location', 'address', 'notes', 'rating', 'setup_notes', 'accessibility_notes', 'status'] as $col) {
+        foreach (['name', 'slug', 'location', 'address', 'contact', 'capacity',
+            'has_bar', 'has_kitchen', 'has_stage', 'has_pa', 'website',
+            'social_media', 'floor_plan', 'cover_image', 'interior_images',
+            'notes', 'rating', 'setup_notes', 'accessibility_notes', 'status'] as $col) {
             if (array_key_exists($col, $input)) {
                 $fields[] = "{$col} = :{$col}";
-                $params[$col] = $input[$col];
+                $params[$col] = match ($col) {
+                    'has_bar', 'has_kitchen', 'has_stage', 'has_pa' => ! empty($input[$col]) ? 1 : 0,
+                    'social_media', 'interior_images' => is_array($input[$col])
+                            ? json_encode(array_values($input[$col]))
+                            : $input[$col],
+                    default => $input[$col],
+                };
             }
         }
         if ($fields === []) {

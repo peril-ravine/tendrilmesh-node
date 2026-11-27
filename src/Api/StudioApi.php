@@ -2598,6 +2598,17 @@ final class StudioApi
             'name' => (string) ($venue['name'] ?? ''),
             'location' => (string) ($venue['location'] ?? ''),
             'address' => (string) ($venue['address'] ?? ''),
+            'contact' => (string) ($venue['contact'] ?? ''),
+            'capacity' => $venue['capacity'] !== null ? (int) $venue['capacity'] : null,
+            'has_bar' => (bool) ($venue['has_bar'] ?? false),
+            'has_kitchen' => (bool) ($venue['has_kitchen'] ?? false),
+            'has_stage' => (bool) ($venue['has_stage'] ?? false),
+            'has_pa' => (bool) ($venue['has_pa'] ?? false),
+            'website' => (string) ($venue['website'] ?? ''),
+            'social_media' => self::jsonStringList($venue['social_media'] ?? null),
+            'floor_plan' => (string) ($venue['floor_plan'] ?? ''),
+            'cover_image' => (string) ($venue['cover_image'] ?? ''),
+            'interior_images' => self::jsonStringList($venue['interior_images'] ?? null),
             'notes' => (string) ($venue['notes'] ?? ''),
             'rating' => $venue['rating'] !== null ? (int) $venue['rating'] : null,
             'rating_avg' => $stats['avg'],
@@ -2607,6 +2618,19 @@ final class StudioApi
             'accessibility_notes' => (string) ($venue['accessibility_notes'] ?? ''),
             'status' => (string) ($venue['status'] ?? 'active'),
         ];
+    }
+
+    /** Decode a JSON-array TEXT column to a string list (empty when unset). */
+    private static function jsonStringList(mixed $raw): array
+    {
+        if (! is_string($raw) || $raw === '') {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded)
+            ? array_values(array_map('strval', $decoded))
+            : [];
     }
 
     /** Resolve a venue_slug to a compact summary for embedding in

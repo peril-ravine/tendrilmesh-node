@@ -195,6 +195,17 @@ final class EventsApi
             'name' => $venue['name'],
             'location' => $venue['location'],
             'address' => $venue['address'],
+            'contact' => $venue['contact'] ?? null,
+            'capacity' => $venue['capacity'] !== null ? (int) $venue['capacity'] : null,
+            'has_bar' => (bool) ($venue['has_bar'] ?? false),
+            'has_kitchen' => (bool) ($venue['has_kitchen'] ?? false),
+            'has_stage' => (bool) ($venue['has_stage'] ?? false),
+            'has_pa' => (bool) ($venue['has_pa'] ?? false),
+            'website' => $venue['website'] ?? null,
+            'social_media' => self::jsonList($venue['social_media'] ?? null),
+            'floor_plan' => $venue['floor_plan'] ?? null,
+            'cover_image' => $venue['cover_image'] ?? null,
+            'interior_images' => self::jsonList($venue['interior_images'] ?? null),
             'notes' => $venue['notes'],
             'rating' => $venue['rating'] !== null ? (int) $venue['rating'] : null,
             'rating_avg' => $stats['avg'],
@@ -203,5 +214,16 @@ final class EventsApi
             'accessibility_notes' => $venue['accessibility_notes'],
             'status' => $venue['status'],
         ];
+    }
+
+    /** Decode a JSON-array TEXT column to a list (empty when unset). */
+    private static function jsonList(mixed $raw): array
+    {
+        if (! is_string($raw) || $raw === '') {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? array_values($decoded) : [];
     }
 }

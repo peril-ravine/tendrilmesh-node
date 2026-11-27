@@ -1016,13 +1016,33 @@ test('venues: members rate venues; events link via venue_slug', function () {
     $alice = stUser($kernel, 'va@st.test', 'Alice');
     $bob = stUser($kernel, 'vb@st.test', 'Bob');
 
-    // Admin creates a venue through the existing admin CRUD.
+    // Admin creates a venue through the existing admin CRUD — full
+    // detail fields round-trip through create → read → update.
     $v = stJson($kernel->handle('POST', '/api/admin/venues',
         json_encode(['name' => 'The Rusty Nail', 'location' => 'Black Mountain',
-            'address' => '1 Main St']),
+            'address' => '1 Main St', 'contact' => '555-0100',
+            'capacity' => 120, 'has_bar' => true, 'has_stage' => true,
+            'has_pa' => false, 'website' => 'https://rustynail.example',
+            'social_media' => ['https://instagram.com/rustynail'],
+            'cover_image' => '/assets/venue-cover.jpg',
+            'interior_images' => ['/a.jpg', '/b.jpg']]),
         'st.test', [], null, $root));
     $venueSlug = (string) ($v['venue']['slug'] ?? '');
-    expect($venueSlug)->not->toBe('');
+    expect($venueSlug)->not->toBe('')
+        ->and($v['venue']['contact'])->toBe('555-0100')
+        ->and($v['venue']['capacity'])->toBe(120)
+        ->and($v['venue']['has_bar'])->toBeTrue()
+        ->and($v['venue']['has_pa'])->toBeFalse()
+        ->and($v['venue']['social_media'])->toBe(['https://instagram.com/rustynail'])
+        ->and($v['venue']['interior_images'])->toBe(['/a.jpg', '/b.jpg']);
+
+    // Update flips an amenity and edits capacity.
+    stJson($kernel->handle('PUT', "/api/admin/venues/{$v['venue']['id']}",
+        json_encode(['has_kitchen' => true, 'capacity' => 150]),
+        'st.test', [], null, $root));
+    $vDetail = stJson($kernel->handle('GET', "/api/studio/venues/{$venueSlug}", '', 'st.test', [], null, $alice));
+    expect($vDetail['venue']['has_kitchen'])->toBeTrue()
+        ->and($vDetail['venue']['capacity'])->toBe(150);
 
     // Members see it in the picker list.
     $list = stJson($kernel->handle('GET', '/api/studio/venues', '', 'st.test', [], null, $alice));
