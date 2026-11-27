@@ -480,9 +480,9 @@ final class PencraftApi
 
     private function issues(): array
     {
-        // Picker candidates: approved/published docs not already slotted
-        // into an issue — computed per issue below.
-        $candidates = $this->docsFiltered(['status' => 'approved,published']);
+        // Picker candidates: approved docs not already slotted into an
+        // issue — published pieces are already live and can't be re-slotted.
+        $candidates = $this->docsFiltered(['status' => 'approved']);
 
         $out = [];
         foreach ($this->store->all(self::ISSUES) as $issue) {
@@ -543,15 +543,16 @@ final class PencraftApi
     }
 
     /**
-     * Approved+published docs not already in the issue's items —
-     * the assembly picker's candidate list.
+     * Approved docs not already in the issue's items — the assembly
+     * picker's candidate list. Published docs are excluded: they're
+     * already live and can't be slotted into a new issue.
      *
      * @param  array<string, mixed>  $issueData
      * @return array<int, object>
      */
     private function availableDocs(array $issueData): array
     {
-        $candidates = $this->docsFiltered(['status' => 'approved,published']);
+        $candidates = $this->docsFiltered(['status' => 'approved']);
         $inIssue = array_map('strval', (array) ($issueData['items'] ?? []));
 
         return array_values(array_map(
@@ -567,8 +568,12 @@ final class PencraftApi
             return $this->err('Not found.', 404);
         }
         $docSlug = trim((string) ($input['doc'] ?? ''));
-        if ($docSlug === '' || $this->store->find(self::DOCS, $docSlug) === null) {
+        $doc = $docSlug === '' ? null : $this->store->find(self::DOCS, $docSlug);
+        if ($doc === null) {
             return $this->err('doc must name an existing pencraft document.', 422);
+        }
+        if (($doc->status ?? '') === 'published') {
+            return $this->err('Published documents cannot be added to an issue.', 409);
         }
 
         $data = json_decode(json_encode($issue), true);
@@ -1037,6 +1042,12 @@ final class PencraftApi
             $data['items'] = array_values(array_unique(array_filter(array_map(
                 fn ($s) => trim((string) $s), $slugs
             ))));
+            foreach ($data['items'] as $itemSlug) {
+                $itemDoc = $this->store->find(self::DOCS, (string) $itemSlug);
+                if ($itemDoc !== null && ($itemDoc->status ?? '') === 'published') {
+                    return $this->err("'{$itemSlug}' is already published and can't be added to an issue.", 409);
+                }
+            }
         }
 
         // Locking an issue is the print moment: every approved document

@@ -316,12 +316,13 @@ test('issue items can be added and removed individually', function () {
     expect($after['issue']['items'])->toBe([$docB]);
 });
 
-test('available picker lists approved+published docs not in the issue', function () {
+test('available picker lists approved docs not in the issue', function () {
     $kernel = pcKernel();
     $admin = pcAdmin($kernel, 'admin10@pc.test');
     $author = pcUser($kernel, 'w10@pc.test');
 
-    // One draft (not a candidate), one approved (candidate)
+    // One draft (not a candidate), one approved (candidate), one
+    // published (already live — not a candidate either)
     $draft = pcJson($kernel->handle('POST', '/api/pencraft/docs',
         json_encode(['title' => 'Still Drafting']), 'pc.test', [], null, $author))['doc']['slug'];
     $approved = pcJson($kernel->handle('POST', '/api/pencraft/docs',
@@ -329,20 +330,64 @@ test('available picker lists approved+published docs not in the issue', function
     $kernel->handle('POST', "/api/pencraft/docs/{$approved}/submit", '{}', 'pc.test', [], null, $author);
     $kernel->handle('POST', "/api/pencraft/docs/{$approved}/approve", '{}', 'pc.test', [], null, $admin);
 
+    $liveIssue = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Live Issue']), 'pc.test', [], null, $admin))['issue']['slug'];
+    $published = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Already Live']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$published}/submit", '{}', 'pc.test', [], null, $author);
+    $kernel->handle('POST', "/api/pencraft/docs/{$published}/approve", '{}', 'pc.test', [], null, $admin);
+    $kernel->handle('POST', "/api/pencraft/issues/{$liveIssue}/items",
+        json_encode(['doc' => $published]), 'pc.test', [], null, $admin);
+    $kernel->handle('PUT', "/api/pencraft/issues/{$liveIssue}",
+        json_encode(['status' => 'locked']), 'pc.test', [], null, $admin);
+    expect(pcJson($kernel->handle('GET', "/api/pencraft/docs/{$published}", '', 'pc.test', [], null, $admin))['doc']['status'])->toBe('published');
+
     $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
         json_encode(['title' => 'Issue Y']), 'pc.test', [], null, $admin))['issue']['slug'];
 
     $list = pcJson($kernel->handle('GET', '/api/pencraft/issues', '', 'pc.test', [], null, $admin));
-    $avail = $list['issues'][0]['available'];
-    $slugs = array_map(fn ($d) => $d->slug ?? $d['slug'] ?? '', $avail);
+    $issueY = collect($list['issues'])->firstWhere('slug', $issueSlug);
+    $slugs = array_map(fn ($d) => $d->slug ?? $d['slug'] ?? '', $issueY['available']);
 
-    expect($slugs)->toContain($approved)->not->toContain($draft);
+    expect($slugs)->toContain($approved)->not->toContain($draft)->not->toContain($published);
 
     // Single-issue detail must expose the same picker list — the
     // Office assembly tab reads this endpoint.
     $detail = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));
     $dSlugs = array_map(fn ($d) => $d->slug ?? $d['slug'] ?? '', $detail['issue']['available']);
-    expect($dSlugs)->toContain($approved)->not->toContain($draft);
+    expect($dSlugs)->toContain($approved)->not->toContain($draft)->not->toContain($published);
+});
+
+test('published docs cannot be added to an issue', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'admin11@pc.test');
+    $author = pcUser($kernel, 'w11@pc.test');
+
+    $liveIssue = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Live Issue']), 'pc.test', [], null, $admin))['issue']['slug'];
+    $published = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Already Live']), 'pc.test', [], null, $author))['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$published}/submit", '{}', 'pc.test', [], null, $author);
+    $kernel->handle('POST', "/api/pencraft/docs/{$published}/approve", '{}', 'pc.test', [], null, $admin);
+    $kernel->handle('POST', "/api/pencraft/issues/{$liveIssue}/items",
+        json_encode(['doc' => $published]), 'pc.test', [], null, $admin);
+    $kernel->handle('PUT', "/api/pencraft/issues/{$liveIssue}",
+        json_encode(['status' => 'locked']), 'pc.test', [], null, $admin);
+
+    $issueSlug = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue Z']), 'pc.test', [], null, $admin))['issue']['slug'];
+
+    // Single-add path
+    expect($kernel->handle('POST', "/api/pencraft/issues/{$issueSlug}/items",
+        json_encode(['doc' => $published]), 'pc.test', [], null, $admin)->status)->toBe(409);
+
+    // Bulk items path (dashboard template / reorder save)
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}",
+        json_encode(['items' => [$published]]), 'pc.test', [], null, $admin)->status)->toBe(409);
+
+    // And the issue is untouched
+    $issue = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}", '', 'pc.test', [], null, $admin));
+    expect($issue['issue']['items'])->toBe([]);
 });
 
 test('flatplan round-trips on an issue and validates frames', function () {
