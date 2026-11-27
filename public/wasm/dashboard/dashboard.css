@@ -2506,6 +2506,11 @@ body.layout-mobile .cockpit-dropdown-drawer {
 .opa-form-row { display: flex; gap: 12px; }
 .opa-form-row .opa-field { flex: 1; }
 .opa-comment-meta { font-size: 0.75rem; color: var(--text-muted, #9aa0a6); margin-bottom: 8px; }
+.opa-log-filters {
+  display: flex; gap: 10px; align-items: center; margin-bottom: 10px;
+}
+.opa-log-filters .opa-input-sm { max-width: 180px; }
+.opa-log-filters input[type="search"] { max-width: 320px; }
 .opa-log-list {
   font-family: monospace; font-size: 0.78rem; line-height: 1.5;
   background: var(--bg-secondary, #14161a); border: 1px solid var(--border, #2a2d33);
