@@ -61,3 +61,29 @@ test('profile update without password keeps the session alive', function () {
     expect($res->status)->toBe(200);
     expect($kernel->handle('GET', '/api/auth/me', '', 'auth.dev', [], null, $token)->status)->toBe(200);
 });
+
+test('site def auth.allow_registration=false closes register and magic-link', function () {
+    [$kernel] = KernelFactory::make('regclosed');
+
+    $defPath = sys_get_temp_dir().'/trellis-node-regclosed-site-'.getmypid()
+        .'/site-definitions/regclosed.test.json';
+    $def = json_decode((string) file_get_contents($defPath), true);
+    $def['auth'] = ['allow_registration' => false];
+    file_put_contents($defPath, json_encode($def));
+
+    $host = 'regclosed.test';
+    $reg = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'New', 'email' => 'new@regclosed.dev', 'password' => 'password123']),
+        $host);
+    expect($reg->status)->toBe(403);
+    expect(asJson($reg)['error'] ?? '')->toContain('Registration is closed');
+
+    $magic = $kernel->handle('POST', '/api/auth/magic-link',
+        json_encode(['email' => 'new@regclosed.dev']), $host);
+    expect($magic->status)->toBe(403);
+
+    // Login is untouched — existing members still get in.
+    $login = $kernel->handle('POST', '/api/auth/login',
+        json_encode(['email' => 'new@regclosed.dev', 'password' => 'password123']), $host);
+    expect($login->status)->not->toBe(403);
+});

@@ -1550,6 +1550,22 @@ final class Kernel
         $input = json_decode($rawBody, true);
         $input = is_array($input) ? $input : [];
 
+        // Site-def opt-out: "auth": {"allow_registration": false} closes
+        // self-serve account creation (register + magic-link) — private
+        // nodes where membership is curated. Default stays open.
+        $accountCreating = in_array($action, ['register', 'magic-link'], true);
+        if ($accountCreating && $host !== null) {
+            try {
+                $cfg = $this->mergedConfig($host);
+                if (($cfg->auth->allow_registration ?? true) === false) {
+                    return Response::json(
+                        ['error' => 'Registration is closed on this node.'], 403);
+                }
+            } catch (\Throwable) {
+                // Config unreadable — don't lock anyone out over it.
+            }
+        }
+
         $result = match (true) {
             $method === 'POST' && $action === 'register' => $this->authService->register($input),
             $method === 'POST' && $action === 'login' => $this->authService->login($input),
