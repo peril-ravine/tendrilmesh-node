@@ -969,3 +969,37 @@ test('list endpoints honor limit/offset and report total+truncated', function ()
     $big = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', ['limit' => 5000], null, $u));
     expect($big['items'])->toHaveCount(3);
 });
+
+test('notes and tasks are personal for everyone — admins included', function () {
+    $kernel = stKernel();
+    $root = stUser($kernel, 'root-personal@st.test', 'Root'); // first → admin
+    $bob = stUser($kernel, 'bob-personal@st.test', 'Bob');
+
+    stJson($kernel->handle('POST', '/api/studio/notes',
+        json_encode(['title' => 'Root note', 'body' => 'mine']), 'st.test', [], null, $root));
+    stJson($kernel->handle('POST', '/api/studio/notes',
+        json_encode(['title' => 'Bob note', 'body' => 'his']), 'st.test', [], null, $bob));
+    stJson($kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'Root task']), 'st.test', [], null, $root));
+    stJson($kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'Bob task']), 'st.test', [], null, $bob));
+
+    // Admin default: own items only — the whole point of the change.
+    $rootNotes = stJson($kernel->handle('GET', '/api/studio/notes', '', 'st.test', [], null, $root));
+    expect($rootNotes['items'])->toHaveCount(1)
+        ->and($rootNotes['items'][0]['title'])->toBe('Root note');
+    $rootTasks = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', [], null, $root));
+    expect($rootTasks['items'])->toHaveCount(1)
+        ->and($rootTasks['items'][0]['text'])->toBe('Root task');
+
+    // ?view=all is the admin escape hatch.
+    $allNotes = stJson($kernel->handle('GET', '/api/studio/notes', '', 'st.test', ['view' => 'all'], null, $root));
+    expect($allNotes['items'])->toHaveCount(2);
+    $allTasks = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', ['view' => 'all'], null, $root));
+    expect($allTasks['items'])->toHaveCount(2);
+
+    // A non-admin asking for view=all still gets only their own.
+    $bobAll = stJson($kernel->handle('GET', '/api/studio/notes', '', 'st.test', ['view' => 'all'], null, $bob));
+    expect($bobAll['items'])->toHaveCount(1)
+        ->and($bobAll['items'][0]['title'])->toBe('Bob note');
+});

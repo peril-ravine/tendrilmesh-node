@@ -195,11 +195,16 @@ final class StudioApi
         return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
     }
 
-    /** Items the actor may see: own items, or everything for admins. */
-    private function visible(string $collection, array $actor): array
+    /**
+     * Items the actor may see: own items always; admins additionally see
+     * everything only when $everyone is set (calendar/projects rely on
+     * that; notes/tasks lists pass it only for ?view=all).
+     */
+    private function visible(string $collection, array $actor,
+        bool $everyone = true): array
     {
         $uid = (int) $actor['user_id'];
-        $admin = $this->isAdmin($actor);
+        $admin = $everyone && $this->isAdmin($actor);
 
         return array_values(array_filter(
             $this->store->all($collection),
@@ -266,7 +271,11 @@ final class StudioApi
     private function notes(string $method, array $query, array $input, array $actor): array
     {
         if ($method === 'GET') {
-            $items = $this->visible(self::NOTES, $actor);
+            // Notes are personal scratch space — even admins see only
+            // their own unless they explicitly ask for everyone's.
+            $everyone = $this->isAdmin($actor)
+                && (string) ($query['view'] ?? '') === 'all';
+            $items = $this->visible(self::NOTES, $actor, $everyone);
             usort($items, static fn ($a, $b) => strcmp((string) ($b->updated_at ?? ''), (string) ($a->updated_at ?? '')));
             [$page, $meta] = self::capList($items, $query);
 
@@ -365,8 +374,12 @@ final class StudioApi
         if ($method === 'GET') {
             $scope = (string) ($query['scope'] ?? 'all');
             $today = date('Y-m-d');
+            // Tasks are personal — admins see only their own unless
+            // they explicitly ask for everyone's.
+            $everyone = $this->isAdmin($actor)
+                && (string) ($query['view'] ?? '') === 'all';
             $items = array_values(array_filter(
-                $this->visible(self::TASKS, $actor),
+                $this->visible(self::TASKS, $actor, $everyone),
                 static function ($t) use ($scope, $today) {
                     $due = (string) ($t->due ?? '');
                     $done = (bool) ($t->done ?? false);
