@@ -442,6 +442,7 @@ class CompiledApp {
       _5188: x0 => x0.length,
       _5190: x0 => x0.length,
       _5230: x0 => x0.parentNode,
+      _5239: x0 => x0.textContent,
       _5240: (x0,x1) => { x0.textContent = x1 },
       _5244: () => globalThis.document,
       _5322: x0 => x0.body,
