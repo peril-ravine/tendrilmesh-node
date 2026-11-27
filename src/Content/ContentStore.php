@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 39;
+    private const SCHEMA_VERSION = 40;
 
     public function __construct(
         string $dbPath,
@@ -1868,6 +1868,9 @@ final class ContentStore
                 ->fetchAll(PDO::FETCH_ASSOC), 'name');
         foreach ([
             'contact' => 'TEXT',
+            'contact_name' => 'TEXT',
+            'contact_email' => 'TEXT',
+            'contact_phone' => 'TEXT',
             'capacity' => 'INTEGER',
             'has_bar' => 'INTEGER',
             'has_kitchen' => 'INTEGER',
@@ -6529,11 +6532,13 @@ final class ContentStore
         }
 
         $this->db->prepare(
-            'INSERT INTO venues (slug, name, location, address, contact, capacity,
+            'INSERT INTO venues (slug, name, location, address, contact,
+                contact_name, contact_email, contact_phone, capacity,
                 has_bar, has_kitchen, has_stage, has_pa, website, social_media,
                 floor_plan, cover_image, interior_images,
                 notes, rating, setup_notes, accessibility_notes, status)
-             VALUES (:slug, :name, :location, :address, :contact, :capacity,
+             VALUES (:slug, :name, :location, :address, :contact,
+                :contact_name, :contact_email, :contact_phone, :capacity,
                 :has_bar, :has_kitchen, :has_stage, :has_pa, :website, :social_media,
                 :floor_plan, :cover_image, :interior_images,
                 :notes, :rating, :setup_notes, :accessibility_notes, :status)'
@@ -6543,6 +6548,9 @@ final class ContentStore
             'location' => $input['location'] ?? null,
             'address' => $input['address'] ?? null,
             'contact' => $input['contact'] ?? null,
+            'contact_name' => $input['contact_name'] ?? null,
+            'contact_email' => $input['contact_email'] ?? null,
+            'contact_phone' => $input['contact_phone'] ?? null,
             'capacity' => $input['capacity'] ?? null,
             'has_bar' => ! empty($input['has_bar']) ? 1 : 0,
             'has_kitchen' => ! empty($input['has_kitchen']) ? 1 : 0,
@@ -6572,7 +6580,8 @@ final class ContentStore
     {
         $fields = [];
         $params = ['id' => $id];
-        foreach (['name', 'slug', 'location', 'address', 'contact', 'capacity',
+        foreach (['name', 'slug', 'location', 'address', 'contact',
+            'contact_name', 'contact_email', 'contact_phone', 'capacity',
             'has_bar', 'has_kitchen', 'has_stage', 'has_pa', 'website',
             'social_media', 'floor_plan', 'cover_image', 'interior_images',
             'notes', 'rating', 'setup_notes', 'accessibility_notes', 'status'] as $col) {

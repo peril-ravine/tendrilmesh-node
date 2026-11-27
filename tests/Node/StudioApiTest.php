@@ -1020,7 +1020,9 @@ test('venues: members rate venues; events link via venue_slug', function () {
     // detail fields round-trip through create → read → update.
     $v = stJson($kernel->handle('POST', '/api/admin/venues',
         json_encode(['name' => 'The Rusty Nail', 'location' => 'Black Mountain',
-            'address' => '1 Main St', 'contact' => '555-0100',
+            'address' => '1 Main St', 'contact_name' => 'Sam Owner',
+            'contact_email' => 'book@rustynail.example',
+            'contact_phone' => '555-0100',
             'capacity' => 120, 'has_bar' => true, 'has_stage' => true,
             'has_pa' => false, 'website' => 'https://rustynail.example',
             'social_media' => ['https://instagram.com/rustynail'],
@@ -1029,7 +1031,9 @@ test('venues: members rate venues; events link via venue_slug', function () {
         'st.test', [], null, $root));
     $venueSlug = (string) ($v['venue']['slug'] ?? '');
     expect($venueSlug)->not->toBe('')
-        ->and($v['venue']['contact'])->toBe('555-0100')
+        ->and($v['venue']['contact_name'])->toBe('Sam Owner')
+        ->and($v['venue']['contact_email'])->toBe('book@rustynail.example')
+        ->and($v['venue']['contact_phone'])->toBe('555-0100')
         ->and($v['venue']['capacity'])->toBe(120)
         ->and($v['venue']['has_bar'])->toBeTrue()
         ->and($v['venue']['has_pa'])->toBeFalse()
