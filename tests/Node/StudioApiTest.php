@@ -26,6 +26,22 @@ function stJson($response): array
     return json_decode($response->body, true) ?? [];
 }
 
+/** Promote a registered user to admin via the dashboard users API. */
+function stPromote(Kernel $kernel, string $adminToken, string $email): void
+{
+    $users = stJson($kernel->handle('GET', '/api/users',
+        '', 'st.test', ['per_page' => 100], null, $adminToken));
+    foreach (($users['data'] ?? []) as $u) {
+        if (($u['email'] ?? '') === $email) {
+            $kernel->handle('PUT', '/api/users/'.((int) $u['id']).'/role',
+                json_encode(['role' => 'admin']), 'st.test', [], null, $adminToken);
+
+            return;
+        }
+    }
+    throw new RuntimeException("User {$email} not found");
+}
+
 test('studio requires authentication', function () {
     $kernel = stKernel();
 
@@ -274,7 +290,7 @@ test('ledger: entries, summary math, inventory stock, permissions', function () 
     $kernel->handle('POST', '/api/studio/ledger/entries',
         json_encode(['kind' => 'expense', 'category' => 'printing',
             'amount_cents' => 4200, 'note' => 'Printer invoice']),
-        'st.test', [], null, $bob);
+        'st.test', [], null, $alice);
     // Contribution: member investment
     $kernel->handle('POST', '/api/studio/ledger/entries',
         json_encode(['kind' => 'contribution', 'category' => 'investments',
@@ -285,7 +301,7 @@ test('ledger: entries, summary math, inventory stock, permissions', function () 
         json_encode(['kind' => 'inventory_in', 'item' => 'Envelopes',
             'qty' => 100, 'unit' => 'count', 'amount_cents' => 2400,
             'category' => 'envelopes', 'note' => 'Uline order']),
-        'st.test', [], null, $bob);
+        'st.test', [], null, $alice);
     $kernel->handle('POST', '/api/studio/ledger/entries',
         json_encode(['kind' => 'inventory_out', 'item' => 'Envelopes',
             'qty' => 30, 'unit' => 'count', 'note' => 'Issue 12 stuffing']),
@@ -294,7 +310,7 @@ test('ledger: entries, summary math, inventory stock, permissions', function () 
     $kernel->handle('POST', '/api/studio/ledger/entries',
         json_encode(['kind' => 'inventory_adjust', 'item' => 'Stamps',
             'qty' => -5, 'unit' => 'count', 'note' => 'Miscount fix']),
-        'st.test', [], null, $bob);
+        'st.test', [], null, $alice);
 
     // Summary: income 1500, expense 4200+2400=6600, contribution 10000
     // net = 1500 + 10000 - 6600 = 4900
@@ -326,16 +342,21 @@ test('ledger: entries, summary math, inventory stock, permissions', function () 
         json_encode(['kind' => 'expense', 'amount_cents' => 100, 'entry_date' => 'Dec 1']),
         'st.test', [], null, $alice)->status)->toBe(422);
 
-    // Permissions: Bob can't edit/delete Alice's entry; Alice can.
-    // Find Alice's income entry slug
-    $entries = stJson($kernel->handle('GET', '/api/studio/ledger/entries',
-        '', 'st.test', ['kind' => 'income'], null, $bob));
-    $slug = $entries['items'][0]['slug'];
-    expect($kernel->handle('DELETE', "/api/studio/ledger/entries/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404)
-        ->and(stJson($kernel->handle('DELETE', "/api/studio/ledger/entries/{$slug}", '', 'st.test', [], null, $alice))['deleted'])->toBeTrue();
+    // Permissions: the ledger is admin-only — members get 403 on every
+    // route, admins read and write everything.
+    expect($kernel->handle('GET', '/api/studio/ledger/entries', '', 'st.test', [], null, $bob)->status)->toBe(403)
+        ->and($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $bob)->status)->toBe(403)
+        ->and($kernel->handle('POST', '/api/studio/ledger/entries',
+            json_encode(['kind' => 'income', 'amount_cents' => 1]),
+            'st.test', [], null, $bob)->status)->toBe(403);
 
-    // Everyone reads everything (communal)
-    $all = stJson($kernel->handle('GET', '/api/studio/ledger/entries', '', 'st.test', [], null, $bob));
+    // Admin deletes an entry
+    $entries = stJson($kernel->handle('GET', '/api/studio/ledger/entries',
+        '', 'st.test', ['kind' => 'income'], null, $alice));
+    $slug = $entries['items'][0]['slug'];
+    expect(stJson($kernel->handle('DELETE', "/api/studio/ledger/entries/{$slug}", '', 'st.test', [], null, $alice))['deleted'])->toBeTrue();
+
+    $all = stJson($kernel->handle('GET', '/api/studio/ledger/entries', '', 'st.test', [], null, $alice));
     expect(count($all['items']))->toBe(5); // 6 created - 1 deleted
 });
 
@@ -419,6 +440,8 @@ test('shipments: fulfillment flow posts inventory usage to ledger', function () 
     $kernel = stKernel();
     $alice = stUser($kernel, 'sa@st.test', 'Alice');
     $bob = stUser($kernel, 'sb@st.test', 'Bob');
+    $carol = stUser($kernel, 'sc@st.test', 'Carol');
+    stPromote($kernel, $alice, 'sb@st.test');
 
     // Stock the envelopes first
     $kernel->handle('POST', '/api/studio/ledger/entries',
@@ -502,8 +525,9 @@ test('shipments: fulfillment flow posts inventory usage to ledger', function () 
     expect($withOrder['shipment']['progress']['total'])->toBe(3)
         ->and($withOrder['shipment']['status'])->toBe('open'); // reopened by new pending order
 
-    // Bob cannot delete Alice's shipment; Alice can
-    expect($kernel->handle('DELETE', "/api/studio/shipments/{$slug}", '', 'st.test', [], null, $bob)->status)->toBe(404);
+    // Members can't touch shipments at all; admins can
+    expect($kernel->handle('DELETE', "/api/studio/shipments/{$slug}", '', 'st.test', [], null, $carol)->status)->toBe(403)
+        ->and($kernel->handle('GET', '/api/studio/shipments', '', 'st.test', [], null, $carol)->status)->toBe(403);
 });
 
 test('events: CRUD, scopes, lifecycle, permissions', function () {
@@ -765,7 +789,8 @@ test('subscribers: CRUD, status filter, import, bulk shipment labels', function 
     expect($kernel->handle('POST', '/api/studio/subscribers',
         json_encode(['name' => 'X', 'sub_status' => 'bogus']), 'st.test', [], null, $alice)->status)->toBe(422);
 
-    // Create — communal visibility (Bob sees Alice's subscriber)
+    // Create — the mailing list is admin-only; members get 403 on
+    // every subscribers route.
     $created = stJson($kernel->handle('POST', '/api/studio/subscribers',
         json_encode([
             'name' => 'Jane Doe', 'email' => 'jane@example.com',
@@ -775,20 +800,26 @@ test('subscribers: CRUD, status filter, import, bulk shipment labels', function 
     expect($created['subscriber']['sub_status'])->toBe('active')
         ->and($created['subscriber']['name'])->toBe('Jane Doe');
 
-    $bobList = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test', [], null, $bob));
-    expect($bobList['items'])->toHaveCount(1);
+    expect($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test', [], null, $bob)->status)->toBe(403)
+        ->and($kernel->handle('POST', '/api/studio/subscribers',
+            json_encode(['name' => 'Nope']), 'st.test', [], null, $bob)->status)->toBe(403)
+        ->and($kernel->handle('PUT', "/api/studio/subscribers/{$slug}",
+            '{}', 'st.test', [], null, $bob)->status)->toBe(403);
 
-    // Status filter
+    // Admin list + status filter
+    $adminList = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test', [], null, $alice));
+    expect($adminList['items'])->toHaveCount(1);
+
     $kernel->handle('POST', '/api/studio/subscribers',
         json_encode(['name' => 'Lapsed Larry', 'sub_status' => 'lapsed']), 'st.test', [], null, $alice);
     $active = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test',
-        ['status' => 'active'], null, $bob));
+        ['status' => 'active'], null, $alice));
     expect($active['items'])->toHaveCount(1)
         ->and($active['items'][0]['name'])->toBe('Jane Doe');
 
-    // PUT by any member; DELETE creator-or-admin only
+    // PUT + DELETE are admin operations
     $updated = stJson($kernel->handle('PUT', "/api/studio/subscribers/{$slug}",
-        json_encode(['zip' => '59716', 'sub_status' => 'lapsed']), 'st.test', [], null, $bob));
+        json_encode(['zip' => '59716', 'sub_status' => 'lapsed']), 'st.test', [], null, $alice));
     expect($updated['subscriber']['zip'])->toBe('59716')
         ->and($updated['subscriber']['sub_status'])->toBe('lapsed')
         ->and($updated['subscriber']['name'])->toBe('Jane Doe'); // untouched fields survive

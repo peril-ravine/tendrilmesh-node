@@ -156,6 +156,14 @@ final class StudioApi
 
         $rest = substr($path, strlen('/api/studio/'));
 
+        // Operational collections — mailing list (PII), shipments, and
+        // the ledger — are admin-only; members keep the workflow
+        // collections (notes/tasks/meetings/events/venues/projects).
+        if (preg_match('#^(ledger|subscribers|shipments)(/|$)#', $rest) === 1
+            && ! $this->isAdmin($actor)) {
+            return $this->error('Admin role required', 403);
+        }
+
         return match (true) {
             $rest === 'notes' => $this->notes($method, $query, $input, $actor),
             str_starts_with($rest, 'notes/') => $this->noteItem(
