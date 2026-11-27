@@ -435,6 +435,7 @@ class CompiledApp {
       _2653: x0 => x0.navigator,
       _2917: x0 => x0.localStorage,
       _2925: (x0,x1) => { x0.href = x1 },
+      _2926: x0 => x0.origin,
       _2935: x0 => x0.pathname,
       _3019: x0 => x0.clipboard,
       _5140: x0 => x0.target,
