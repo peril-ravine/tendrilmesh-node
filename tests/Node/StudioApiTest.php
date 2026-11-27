@@ -1066,3 +1066,14 @@ test('venues: members rate venues; events link via venue_slug', function () {
     expect($pub['venue']['rating_avg'])->toBe(3.5)
         ->and($pub['venue']['rating_count'])->toBe(2);
 });
+
+test('ledger summary emits JSON objects even when empty', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'carol@st.test', 'Carol');
+
+    // No entries at all — by_category/inventory must still be {} not [],
+    // or Dart clients casting to Map crash on an empty ledger.
+    $res = $kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $alice);
+    expect($res->body)->toContain('"by_category":{')
+        ->and($res->body)->toContain('"inventory":{');
+});

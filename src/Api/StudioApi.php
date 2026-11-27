@@ -1529,8 +1529,10 @@ final class StudioApi
             'expense_cents' => $expense,
             'contribution_cents' => $contrib,
             'net_cents' => $income + $contrib - $expense,
-            'by_category' => $byCat,
-            'inventory' => array_map(
+            // (object) casts keep empty maps encoding as {} not [] —
+            // clients cast these to Map and an empty ledger broke them.
+            'by_category' => (object) $byCat,
+            'inventory' => (object) array_map(
                 static fn ($s) => [
                     'on_hand' => $s['on_hand'] == (int) $s['on_hand']
                         ? (int) $s['on_hand']
