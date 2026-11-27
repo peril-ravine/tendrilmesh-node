@@ -486,6 +486,7 @@ class CompiledApp {
       _887: x0 => x0.length,
       _901: (x0,x1) => { x0.title = x1 },
       _932: x0 => x0.style,
+      _1126: x0 => x0.isContentEditable,
       _1129: x0 => x0.dataset,
       _1135: (x0,x1) => { x0.tabIndex = x1 },
       _1136: (x0,x1) => x0[x1],
