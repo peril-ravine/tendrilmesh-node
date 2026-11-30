@@ -952,8 +952,8 @@ final class Kernel
         // capability, not a secret. Empty ws_url means "poll instead".
         if ($method === 'GET' && $path === '/api/realtime') {
             return Response::json([
-                'ws_url' => SiteShell::reverbWsUrl(),
-                'ws_urls' => SiteShell::reverbWsUrls(),
+                'ws_url' => SiteShell::reverbWsUrl($host),
+                'ws_urls' => SiteShell::reverbWsUrls($host),
                 'site_domain' => (string) ($this->config->defaultSite ?? ''),
             ]);
         }

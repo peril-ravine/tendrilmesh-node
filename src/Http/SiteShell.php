@@ -82,10 +82,10 @@ final class SiteShell
         $twitterCard = self::e((string) ($seo['twitterCard'] ?? 'summary_large_image'));
         $robots = self::e((string) ($seo['robots'] ?? 'index, follow'));
         $canonical = self::e((string) ($seo['canonical'] ?? $schemeHost.'/'));
-        $wsUrl = self::e(self::reverbWsUrl());
+        $wsUrl = self::e(self::reverbWsUrl($schemeHost));
         // Ordered failover candidates (primary first) as a JSON array —
         // clients try each until one connects.
-        $wsUrls = self::e((string) json_encode(self::reverbWsUrls()));
+        $wsUrls = self::e((string) json_encode(self::reverbWsUrls($schemeHost)));
         // Site-specific theming is frontend-only — dashboards keep the
         // shared generic look regardless of the site's public face.
         $isFrontend = $app === 'frontend';
@@ -248,7 +248,7 @@ final class SiteShell
      * matching trellis-control's blade templates. Empty when Reverb
      * isn't configured — clients then fall back to REST polling.
      */
-    public static function reverbWsUrl(): string
+    public static function reverbWsUrl(?string $clientHost = null): string
     {
         $env = static fn (string $key, ?string $default = null): ?string => $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key) ?: $default;
 
@@ -258,7 +258,7 @@ final class SiteShell
         }
 
         $scheme = strtolower((string) $env('REVERB_SCHEME', 'http')) === 'https' ? 'wss' : 'ws';
-        $host = (string) $env('REVERB_HOST', 'localhost');
+        $host = self::reverbClientHost((string) $env('REVERB_HOST', 'localhost'), $clientHost);
         $port = (string) $env('REVERB_PORT', '8080');
 
         return "{$scheme}://{$host}:{$port}/app/{$key}?protocol=7&client=js&version=8.4.0-rc2&flash=false";
@@ -272,7 +272,7 @@ final class SiteShell
      *
      * @return array<int, string>
      */
-    public static function reverbWsUrls(): array
+    public static function reverbWsUrls(?string $clientHost = null): array
     {
         $env = static fn (string $key, ?string $default = null): ?string => $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key) ?: $default;
 
@@ -290,7 +290,7 @@ final class SiteShell
         $urls = [];
         $primary = $build(
             strtolower((string) $env('REVERB_SCHEME', 'http')) === 'https' ? 'https' : 'http',
-            (string) $env('REVERB_HOST', 'localhost'),
+            self::reverbClientHost((string) $env('REVERB_HOST', 'localhost'), $clientHost),
             (int) $env('REVERB_PORT', '8080'),
         );
         $urls[] = $primary;
@@ -332,6 +332,33 @@ final class SiteShell
         }
 
         return array_values(array_unique($urls));
+    }
+
+    /**
+     * Client-facing Reverb host. When REVERB_HOST is loopback (dev/LAN
+     * setups bind 0.0.0.0 but advertise 127.0.0.1), substitute the host
+     * the client actually reached us on — a phone on wifi gets the LAN
+     * IP, not an unreachable loopback. Explicit non-loopback
+     * REVERB_HOST values (production domains) always win.
+     */
+    private static function reverbClientHost(string $configured, ?string $clientHost): string
+    {
+        $loopback = ['127.0.0.1', 'localhost', '::1', '0.0.0.0'];
+        if (! in_array($configured, $loopback, true)
+            || $clientHost === null || $clientHost === '') {
+            return $configured;
+        }
+        $h = $clientHost;
+        if (str_contains($h, '://')) {
+            $h = (string) (parse_url($h, PHP_URL_HOST) ?: $h);
+        } else {
+            $h = (string) preg_replace('/:\d+$/', '', $h);
+        }
+        if ($h === '' || in_array($h, $loopback, true)) {
+            return $configured;
+        }
+
+        return $h;
     }
 
     private static function e(string $value): string
