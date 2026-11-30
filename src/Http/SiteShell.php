@@ -111,7 +111,10 @@ final class SiteShell
             ? '<link rel="stylesheet" href="/wasm/'.$app.'/site.css'.$wasmV.'">'
             : '';
 
-        $stylesheets = $app === 'dashboard'
+        // Office hosts widget-backed modules (dashboard.apps) — it needs
+        // the dashboard stylesheet bundle (Phosphor icons + OPA view
+        // styles) on top of the shared trellis.css.
+        $stylesheets = in_array($app, ['dashboard', 'office'], true)
             ? <<<HTML
             <link
               rel="stylesheet"
