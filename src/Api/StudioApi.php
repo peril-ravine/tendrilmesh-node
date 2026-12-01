@@ -397,7 +397,10 @@ final class StudioApi
 
                     return match ($scope) {
                         'done' => $done,
-                        'today' => ! $done && $due === $today,
+                        // Today = due today OR overdue — an overdue open
+                        // task is the most urgent thing on the list and
+                        // must never be invisible outside 'all'.
+                        'today' => ! $done && $due !== '' && $due <= $today,
                         'upcoming' => ! $done && $due !== '' && $due > $today,
                         default => true,
                     };

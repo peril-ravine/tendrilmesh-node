@@ -120,10 +120,13 @@ test('tasks: create, scopes, done toggle, due validation', function () {
         json_encode(['text' => 'tomorrow task', 'due' => $tomorrow]), 'st.test', [], null, $u))['task'];
     $t4 = stJson($kernel->handle('POST', '/api/studio/tasks',
         json_encode(['text' => 'old done', 'due' => $yesterday, 'done' => true]), 'st.test', [], null, $u))['task'];
+    $t5 = stJson($kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'overdue task', 'due' => $yesterday]), 'st.test', [], null, $u))['task'];
 
-    // Scopes
+    // Scopes — 'today' includes overdue (due <= today), not just today.
     $todayScope = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', ['scope' => 'today'], null, $u));
-    expect(array_column($todayScope['items'], 'slug'))->toBe([$t1['slug']]);
+    expect(array_column($todayScope['items'], 'slug'))
+        ->toBe([$t5['slug'], $t1['slug']]);
 
     $upcoming = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', ['scope' => 'upcoming'], null, $u));
     expect(array_column($upcoming['items'], 'slug'))->toBe([$t3['slug']]);
@@ -132,9 +135,9 @@ test('tasks: create, scopes, done toggle, due validation', function () {
     expect(array_column($done['items'], 'slug'))->toBe([$t4['slug']]);
 
     $all = stJson($kernel->handle('GET', '/api/studio/tasks', '', 'st.test', [], null, $u));
-    // open first by due (today < tomorrow < undated), done last
+    // open first by due (yesterday < today < tomorrow < undated), done last
     expect(array_column($all['items'], 'slug'))->toBe([
-        $t1['slug'], $t3['slug'], $t2['slug'], $t4['slug'],
+        $t5['slug'], $t1['slug'], $t3['slug'], $t2['slug'], $t4['slug'],
     ]);
 
     // Toggle done via PUT
