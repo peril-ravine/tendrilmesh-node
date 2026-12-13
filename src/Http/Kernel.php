@@ -14,6 +14,7 @@ use Trellis\Node\Api\CredentialsApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
+use Trellis\Node\Api\DomicileApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
@@ -24,6 +25,7 @@ use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\OrgsApi;
 use Trellis\Node\Api\PencraftApi;
 use Trellis\Node\Api\ProjectsApi;
 use Trellis\Node\Api\QrApi;
@@ -35,6 +37,7 @@ use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
+use Trellis\Node\Api\StripeApi;
 use Trellis\Node\Api\StudioApi;
 use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TemplatesApi;
@@ -116,7 +119,12 @@ final class Kernel
         private readonly ?PencraftApi $pencraft = null,
         private readonly ?StudioApi $studio = null,
         private readonly ?VideoApi $video = null,
-    ) {}
+        private readonly ?StripeApi $stripe = null,
+        private readonly ?DomicileApi $domicile = null,
+        private readonly ?OrgsApi $orgs = null,
+    ) {
+        Response::setCorsOrigins($config->corsOrigins);
+    }
 
     /**
      * @param  array<string, mixed>  $query  Query-string parameters ($_GET)
@@ -394,6 +402,25 @@ final class Kernel
             return Response::json(['ok' => true], 204);
         }
 
+        // Stealth sites (`privacy.stealth` in the site definition): the
+        // public surface shrinks to the sanitized config endpoints, a
+        // whitelisted content read, auth, and the p2p mesh capability
+        // surface. Anonymous callers get default-deny on everything
+        // else; authenticated members are unaffected. Every response
+        // also carries X-Robots-Tag: noindex, nofollow.
+        $stealthSite = $this->stealthSite($host);
+        // Reset every request — php -S reuses the process across
+        // requests, and multi-domain nodes can serve stealth and
+        // public sites from the same process.
+        Response::setRobotsTag($stealthSite ? 'noindex, nofollow' : null);
+        $stealthAnon = $stealthSite
+            && $this->resolveActor($authorization, $proxyActor) === null;
+        if ($stealthAnon
+            && str_starts_with($path, '/api/')
+            && ! $this->stealthApiAllowed($path)) {
+            return Response::json(['error' => 'Authentication required'], 401);
+        }
+
         // Inbound gossip
         if ($method === 'POST' && $path === '/api/p2p/gossip') {
             $message = json_decode($rawBody, true);
@@ -492,7 +519,11 @@ final class Kernel
 
         // Health
         if ($method === 'GET' && $path === '/health') {
-            return Response::json(['status' => 'healthy', 'node' => $this->config->displayName]);
+            // Stealth nodes don't advertise their display name — the
+            // node name is an identifier, not health data.
+            return Response::json($stealthSite
+                ? ['status' => 'healthy']
+                : ['status' => 'healthy', 'node' => $this->config->displayName]);
         }
 
         // Section content CMS: /api/content (list/create) + /api/content/{id}
@@ -516,12 +547,13 @@ final class Kernel
         // GET is public; writes require a bearer token.
         if (preg_match('#^/api/content/([a-z0-9][a-z0-9-]*)(?:/([a-z0-9][a-z0-9-]*))?$#', $path, $m)) {
             return $this->contentResponse(
-                $method, $m[1], $m[2] ?? null, $rawBody, $query, $authorization, $host
+                $method, $m[1], $m[2] ?? null, $rawBody, $query, $authorization, $host,
+                $stealthAnon
             );
         }
 
         // Dashboard API: /api/{profile,users,assets/user}
-        if (preg_match('#^/api/(profile|users|assets/user)(/.*)?$#', $path, $m)) {
+        if (preg_match('#^/api/(profile|users|assets/user|org)(/.*)?$#', $path, $m)) {
             return $this->dashboardResponse(
                 $method, $m[1], $m[2] ?? '', $rawBody, $query, $authorization, $files, $proxyActor
             );
@@ -685,7 +717,14 @@ final class Kernel
                 return Response::json(['error' => 'Not found'], 404);
             }
 
-            return Response::file($file['path'], $file['mime']);
+            // Stored mime is uploader-influenced — force attachment so an
+            // HTML/SVG payload can't render as an active document on the
+            // node origin.
+            $name = preg_replace('/[\r\n"]/', '', (string) ($file['name'] ?? 'download'));
+
+            return Response::file($file['path'], $file['mime'], false, [
+                'Content-Disposition' => 'attachment; filename="'.($name !== '' ? $name : 'download').'"',
+            ]);
         }
 
         // Digital commons API: /api/digital-commons/*
@@ -713,7 +752,9 @@ final class Kernel
             if (isset($result['file']) && is_array($result['file'])) {
                 return Response::file(
                     (string) $result['file']['path'],
-                    (string) ($result['file']['mime'] ?? 'application/octet-stream')
+                    (string) ($result['file']['mime'] ?? 'application/octet-stream'),
+                    false,
+                    ['Content-Disposition' => 'attachment; filename="document"'],
                 );
             }
 
@@ -741,6 +782,12 @@ final class Kernel
 
         // Governance ballots: /api/governance/*
         if (($r = $this->dispatchSimple($this->governance, ['/api/governance'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
+        }
+
+        // Organizations (guilds primitive): /api/orgs/*
+        if (($r = $this->dispatchSimple($this->orgs, ['/api/orgs'],
             $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
             return $r;
         }
@@ -775,6 +822,22 @@ final class Kernel
         if (($r = $this->dispatchSimple($this->studio, ['/api/studio'],
             $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
             return $r;
+        }
+
+        // Domicile member space: /api/domicile/* (bind channel +
+        // session management). Bespoke dispatch — the API needs the
+        // raw authorization (to flag the current session) and the
+        // host (site-def capability checks).
+        if ($this->domicile !== null
+            && ($path === '/api/domicile/bind' || str_starts_with($path, '/api/domicile/'))) {
+            $input = json_decode($rawBody, true);
+            $result = $this->domicile->handle(
+                $method, $path, $query, is_array($input) ? $input : [],
+                $this->resolveActor($authorization, $proxyActor),
+                $authorization, $host
+            );
+
+            return Response::json($result['body'], $result['status']);
         }
 
         // Video room signaling: /api/video/*
@@ -877,6 +940,13 @@ final class Kernel
             return $r;
         }
 
+        // Stripe admin (I.9): /api/admin/stripe/* — key storage,
+        // status, live connection test. Sync jobs land in S2–S4.
+        if (($r = $this->dispatchSimple($this->stripe, ['/api/admin/stripe'],
+            $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
+            return $r;
+        }
+
         // Atomic claims + domain events: /api/claims/*
         if (($r = $this->dispatchSimple($this->claims, ['/api/claims'],
             $method, $path, $query, $rawBody, $authorization, $proxyActor)) !== null) {
@@ -898,21 +968,46 @@ final class Kernel
         }
 
         // Social API: /api/social/* (profiles, friend graph, feed,
-        // topic communities) — the public social face.
+        // topic communities) — the public social face. Opt-in per
+        // site-def (`social: true`, or `village: true` while the
+        // social surface is still part of the village community);
+        // disabled nodes 404 (Workstream J). The bulletin board is a
+        // platform primitive (Workstream O) — `/api/social/bulletin*`
+        // stays reachable on nodes that set `bulletin: true` without
+        // enabling the social graph.
         if ($this->social !== null && str_starts_with($path, '/api/social/')) {
+            $bulletinPath = $path === '/api/social/bulletin'
+                || str_starts_with($path, '/api/social/bulletin/');
+            $enabled = $this->socialApiEnabled($host)
+                || ($bulletinPath && $this->bulletinApiEnabled($host));
+            if (! $enabled) {
+                return Response::json(['error' => 'Not found'], 404);
+            }
             $input = json_decode($rawBody, true);
             $result = $this->social->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
                 $this->auth?->actor($authorization),
-                $proxyActor
+                $proxyActor, $host
             );
             if ($result !== null) {
                 return Response::json($result['body'], $result['status']);
             }
         }
 
-        // The Village API: /api/village/* (community, vouching, presence)
+        // The Village API: /api/village/* (community, vouching,
+        // presence). Opt-in per site-def (`village: true`) or the
+        // admin hosting toggle; disabled nodes 404 everything except
+        // /api/village/info, which answers {hosted:false} so client
+        // dependency probes stay quiet without auto-provisioning a
+        // village (Workstream J).
         if ($this->village !== null && str_starts_with($path, '/api/village/')) {
+            if (! $this->villageApiEnabled($host)) {
+                if ($path === '/api/village/info') {
+                    return Response::json(['hosted' => false], 200);
+                }
+
+                return Response::json(['error' => 'Not found'], 404);
+            }
             $input = json_decode($rawBody, true);
             $result = $this->village->handle(
                 $method, $path, $query, is_array($input) ? $input : [],
@@ -984,7 +1079,11 @@ final class Kernel
             try {
                 $config = $this->mergedConfig($host);
 
-                return Response::json((array) $config);
+                return Response::json(
+                    $stealthAnon
+                        ? $this->stealthSitePayload($config, $host)
+                        : (array) $config
+                );
             } catch (\Throwable $e) {
                 return Response::json(['error' => $e->getMessage()], 404);
             }
@@ -997,11 +1096,19 @@ final class Kernel
             try {
                 $config = $this->mergedConfig($host);
                 $route = $query['route'] ?? $this->pathFromReferer($referer);
+                if ($stealthAnon
+                    && ! in_array($route, $this->stealthPublicRoutes($host), true)) {
+                    return Response::json(['error' => 'Page not found'], 404);
+                }
                 $page = $this->sites->pageObjectForRoute(
                     $config, is_string($route) ? $route : null
                 );
                 if ($page === null) {
                     return Response::json(['error' => 'Page not found'], 404);
+                }
+                if ($stealthAnon) {
+                    $page = unserialize(serialize($page));
+                    $page->title = '';
                 }
 
                 return Response::json([
@@ -1017,6 +1124,25 @@ final class Kernel
             try {
                 $config = $this->mergedConfig($host);
                 $route = $query['route'] ?? $this->pathFromReferer($referer);
+                if ($stealthAnon) {
+                    if (! in_array($route, $this->stealthPublicRoutes($host), true)) {
+                        return Response::json(['error' => 'Page not found'], 404);
+                    }
+                    $payload = $this->stealthSitePayload($config, $host);
+                    $currentPage = $this->sites->pageObjectForRoute(
+                        $config, is_string($route) ? $route : null
+                    );
+                    if ($currentPage !== null) {
+                        $currentPage = unserialize(serialize($currentPage));
+                        $currentPage->title = '';
+                    }
+
+                    return Response::json([
+                        'site' => $payload->site,
+                        'currentPage' => $currentPage,
+                        'pages' => $payload->pages,
+                    ]);
+                }
                 $currentPage = $this->sites->pageObjectForRoute(
                     $config, is_string($route) ? $route : null
                 );
@@ -1307,6 +1433,7 @@ final class Kernel
                 || str_starts_with($path, '/api/notifications')
                 || str_starts_with($path, '/api/notification-preferences')
                 || str_starts_with($path, '/api/members')
+                || str_starts_with($path, '/api/e2ee')
                 || str_starts_with($path, '/api/presence')
                 || str_starts_with($path, '/api/admin/conversations'))) {
             $input = json_decode($rawBody, true);
@@ -1356,7 +1483,31 @@ final class Kernel
             $assetPath = preg_replace('#^/wasm#', '', $path) ?: '/';
             $file = $this->assets->localPath($assetPath);
             if ($file !== null) {
-                return Response::file($file, $this->assets->mimeFor($file), $headOnly);
+                // User uploads (avatars, library items) are untrusted —
+                // an SVG served inline can run script in this origin and
+                // reach same-origin storage. Sandbox the document so
+                // scripts never execute, while <img> embeds still render.
+                $headers = (str_contains($assetPath, 'user-assets/')
+                        || str_contains($assetPath, 'library/'))
+                    ? ['Content-Security-Policy' => "sandbox; default-src 'none'; style-src 'unsafe-inline'"]
+                    : [];
+
+                return Response::file($file, $this->assets->mimeFor($file), $headOnly, $headers);
+            }
+
+            // Stealth sites: robots.txt must disallow everything (the
+            // package default is an empty Disallow — an open invitation),
+            // and favicon files 404 since the shell emits no icon links.
+            // Brand assets stay reachable for authenticated members —
+            // asset requests can't carry credentials, so they can't be
+            // split by caller; they're simply never linked publicly.
+            if ($stealthSite) {
+                if ($path === '/robots.txt') {
+                    return Response::bytes("User-agent: *\nDisallow: /\n", 'text/plain', $headOnly);
+                }
+                if ($path === '/favicon.ico' || str_contains($path, 'favicon')) {
+                    return Response::json(['error' => 'Not found'], 404, $headOnly);
+                }
             }
 
             // Site public assets (brand images, favicon, uploads) — anything
@@ -1407,6 +1558,191 @@ final class Kernel
     }
 
     /**
+     * Whether the site definition for this host opted into stealth mode
+     * (`privacy.stealth: true`). Reads the raw definition — the flag is
+     * static config and doesn't need the content merge.
+     */
+    /**
+     * Village runtime opt-in (Workstream J): site-def `village: true`
+     * for the request host is the sole switch — the admin hosting
+     * toggle only governs the settlement simulation inside an enabled
+     * node, it does not enable the runtime by itself.
+     */
+    private function villageApiEnabled(string $host): bool
+    {
+        $config = $this->sites->objectForDomain($host);
+
+        return ($config->village ?? null) === true;
+    }
+
+    /**
+     * Social surface opt-in: `social: true` on the site-def, or the
+     * village flag while social remains part of the village
+     * community. A future standalone social node sets only
+     * `social: true`.
+     */
+    private function socialApiEnabled(string $host): bool
+    {
+        if ($this->villageApiEnabled($host)) {
+            return true;
+        }
+        $config = $this->sites->objectForDomain($host);
+
+        return ($config->social ?? null) === true;
+    }
+
+    /**
+     * Bulletin board opt-in (Workstream O.2): `bulletin: true` on the
+     * site-def enables `/api/social/bulletin*` independently of the
+     * social surface.
+     */
+    private function bulletinApiEnabled(string $host): bool
+    {
+        try {
+            $config = $this->sites->objectForDomain($host);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        return ($config->bulletin ?? null) === true;
+    }
+
+    private function stealthSite(string $host): bool
+    {
+        try {
+            $config = $this->sites->objectForDomain($host);
+        } catch (\Throwable) {
+            return false;
+        }
+        $privacy = $config->privacy ?? null;
+
+        return is_object($privacy) && ($privacy->stealth ?? null) === true;
+    }
+
+    /**
+     * The `privacy` block as served by the site definition, or null.
+     */
+    private function stealthPrivacy(string $host): ?object
+    {
+        try {
+            $config = $this->sites->objectForDomain($host);
+        } catch (\Throwable) {
+            return null;
+        }
+        $privacy = $config->privacy ?? null;
+
+        return is_object($privacy) ? $privacy : null;
+    }
+
+    /**
+     * Routes anonymous callers may still reach on a stealth site. The
+     * config endpoints sanitize their payloads themselves; content
+     * collections enforce `privacy.public_collections` + field
+     * whitelists inside contentResponse; p2p is the mesh capability
+     * surface (hash-addressed resources, gossip tokens) and auth is
+     * obviously required for members to sign in at all.
+     */
+    private function stealthApiAllowed(string $path): bool
+    {
+        return $path === '/api/site-config'
+            || $path === '/api/page-config'
+            || $path === '/api/rendering-config'
+            || $path === '/api/social/bulletin/federated'
+            || str_starts_with($path, '/api/content/')
+            || str_starts_with($path, '/api/auth/')
+            || str_starts_with($path, '/api/p2p/');
+    }
+
+    /**
+     * Routes the anonymous public may view on a stealth site —
+     * `privacy.public_pages` in the site definition. Anything else
+     * 404s identically to a route that doesn't exist.
+     *
+     * @return list<string>
+     */
+    private function stealthPublicRoutes(string $host): array
+    {
+        $pages = $this->stealthPrivacy($host)->public_pages ?? [];
+        if (! is_array($pages)) {
+            return [];
+        }
+
+        return array_values(array_filter(array_map(
+            static fn ($r) => is_string($r) ? $r : null, $pages
+        )));
+    }
+
+    /**
+     * `privacy.public_collections` — map of collection name to the
+     * item fields anonymous callers may see. A collection absent from
+     * the map is not publicly readable at all.
+     *
+     * @return array<string, list<string>>
+     */
+    private function stealthPublicCollections(string $host): array
+    {
+        $cols = $this->stealthPrivacy($host)->public_collections ?? null;
+        if (! is_object($cols) && ! is_array($cols)) {
+            return [];
+        }
+        $out = [];
+        foreach ((array) $cols as $name => $fields) {
+            if (! is_string($name) || ! is_array($fields)) {
+                continue;
+            }
+            $out[$name] = array_values(array_filter(array_map(
+                static fn ($f) => is_string($f) ? $f : null, $fields
+            )));
+        }
+
+        return $out;
+    }
+
+    /**
+     * Site config stripped to what an anonymous visitor on a stealth
+     * site may see: theme/styling tokens and the public page list.
+     * Title, description, SEO, brand, social, dashboard, and every
+     * member-area block are removed; page titles are blanked since a
+     * page title like the newspaper's name is itself an identifier.
+     */
+    private function stealthSitePayload(object $config, string $host): object
+    {
+        $site = $config->site ?? new \stdClass;
+        $pubSite = new \stdClass;
+        foreach (['theme', 'domain', 'colorScheme', 'designTokens', 'fonts', 'customCss'] as $k) {
+            if (isset($site->$k)) {
+                $pubSite->$k = $site->$k;
+            }
+        }
+        $pubSite->title = '';
+        $pubSite->description = '';
+
+        $publicRoutes = $this->stealthPublicRoutes($host);
+        $pages = [];
+        foreach ((array) ($config->pages ?? []) as $page) {
+            if (! is_object($page)) {
+                continue;
+            }
+            $route = $page->route ?? null;
+            if (! is_string($route) || ! in_array($route, $publicRoutes, true)) {
+                continue;
+            }
+            // Clone before blanking — the merged config tree is shared
+            // with authenticated responses in the same request.
+            $p = unserialize(serialize($page));
+            $p->title = '';
+            $pages[] = $p;
+        }
+
+        $out = new \stdClass;
+        $out->site = $pubSite;
+        $out->pages = $pages;
+        $out->auth = $config->auth ?? new \stdClass;
+
+        return $out;
+    }
+
+    /**
      * Site config with content merged in, on a deep copy so ContentMerger's
      * in-place mutations never leak into the cached definition tree.
      */
@@ -1418,19 +1754,117 @@ final class Kernel
 
         $config = $this->content !== null ? $this->content->merge($config) : $config;
 
-        // Opt-in village: a site definition carrying "village": true, or
-        // a node actually hosting its settlement (the admin host
-        // toggle), gets a default /village page unless it defines its
-        // own route — plus the OPA Village tab on curated dashboards.
-        if (($config->village ?? null) === true
-            || $this->village?->isHosting() === true) {
+        // Opt-in village: a site definition carrying "village": true
+        // gets a default /village page unless it defines its own
+        // route — plus the OPA Village tab on curated dashboards.
+        // (Workstream J: the site-def flag is the sole opt-in; the
+        // admin hosting toggle only controls the settlement
+        // simulation inside an enabled node.)
+        if (($config->village ?? null) === true) {
             if ($this->sites->pageObjectForRoute($config, '/village') === null) {
                 $this->injectDefaultVillagePage($config);
             }
             $this->ensureVillageDashboardTab($config);
         }
 
+        // The member space: every node gets the default set of
+        // member views (Workstream P) unless the site definition
+        // curates its own allowlist — same pattern as the village
+        // injection above.
+        $this->ensureDomicileBlock($config);
+
+        $this->injectTurnIceServers($config);
+
         return $config;
+    }
+
+    /**
+     * TURN relay for calls: when TRELLIS_TURN_URLS +
+     * TRELLIS_TURN_AUTH_SECRET are set, append an iceServers entry with
+     * ephemeral credentials minted per the TURN REST API (coturn
+     * `use-auth-secret` + `static-auth-secret`). Username carries a
+     * 24h expiry; credential is base64(HMAC-SHA1(username, secret)) —
+     * the secret itself never leaves the node env.
+     */
+    private function injectTurnIceServers(object $config): void
+    {
+        $urls = $this->config->turnUrls;
+        $secret = $this->config->turnAuthSecret;
+        if ($urls === null || $urls === [] || $secret === null || $secret === '') {
+            return;
+        }
+
+        $username = (time() + 86400).':trellis';
+        $credential = base64_encode(hash_hmac('sha1', $username, $secret, true));
+
+        $video = $config->video ?? null;
+        if (! $video instanceof \stdClass) {
+            $video = new \stdClass;
+            $config->video = $video;
+        }
+        $servers = $video->iceServers ?? [];
+        if (! is_array($servers)) {
+            $servers = [];
+        }
+        // Drop stale ephemeral entries before appending the fresh one.
+        $servers = array_values(array_filter($servers, static function ($s) {
+            $u = is_object($s) ? ($s->username ?? '') : (is_array($s) ? ($s['username'] ?? '') : '');
+
+            return ! is_string($u) || ! str_ends_with($u, ':trellis');
+        }));
+
+        $entry = new \stdClass;
+        $entry->urls = $urls;
+        $entry->username = $username;
+        $entry->credential = $credential;
+        $servers[] = $entry;
+        $video->iceServers = $servers;
+    }
+
+    /**
+     * Domicile block (the user's space): `home` redirects signed-in
+     * visitors from / to /domicile; `views` is the ordered allowlist
+     * of member views. Context-conditional views carry `requires`
+     * specs (DependencyService shape — endpoints relative to the API
+     * base), so a node without a surface never shows its view. A
+     * site-defined `domicile` block (top level or under site) wins and
+     * is the complete allowlist.
+     */
+    private function ensureDomicileBlock(object $config): void
+    {
+        $existing = $config->domicile
+            ?? (is_object($config->site ?? null) ? ($config->site->domicile ?? null) : null);
+        if (is_object($existing)) {
+            return;
+        }
+
+        $config->domicile = json_decode((string) json_encode([
+            'home' => true,
+            'views' => [
+                'overview',
+                'account',
+                'notifications',
+                'sessions',
+                ['id' => 'messages', 'requires' => [
+                    'endpoint' => '/conversations',
+                ]],
+                ['id' => 'appointments', 'requires' => [
+                    'endpoint' => '/booking/services',
+                    'expect' => 'nonempty',
+                ]],
+                ['id' => 'orders', 'requires' => [
+                    'endpoint' => '/store/catalog',
+                    'path' => 'items',
+                    'expect' => 'nonempty',
+                ]],
+                'site',
+                ['id' => 'village', 'requires' => [
+                    'endpoint' => '/village/info',
+                    'path' => 'hosted',
+                    'expect' => true,
+                ]],
+            ],
+        ]));
     }
 
     /**
@@ -1652,6 +2086,8 @@ final class Kernel
             $resource === 'users' && $method === 'POST' && $rest === '' => $d->createUser($actor, $input),
             $resource === 'users' && $method === 'GET' && $rest === '/profile-schema' => $d->profileSchema(),
             $resource === 'users' && $rest !== '' => $this->userAction($d, $actor, $method, $rest, $input),
+            $resource === 'org' && $method === 'GET' && $rest === '/tiers' => $d->orgTiers($actor),
+            $resource === 'org' && $method === 'PUT' && $rest === '/tiers' => $d->setOrgTiers($actor, $input),
             default => ['status' => 404, 'body' => ['error' => 'Not found']],
         };
 
@@ -1666,7 +2102,7 @@ final class Kernel
         string $rest,
         array $input,
     ): array {
-        if (preg_match('#^/(\d+)(?:/(role|permissions|badges|password))?$#', $rest, $m) !== 1) {
+        if (preg_match('#^/(\d+)(?:/(role|tier|permissions|badges|password))?$#', $rest, $m) !== 1) {
             return ['status' => 404, 'body' => ['error' => 'Not found']];
         }
         $id = (int) $m[1];
@@ -1675,6 +2111,7 @@ final class Kernel
         return match (true) {
             $method === 'GET' && $sub === 'permissions' => $d->userPermissions($actor, $id),
             $method === 'PUT' && $sub === 'role' => $d->setUserRole($actor, $id, $input),
+            $method === 'PUT' && $sub === 'tier' => $d->setUserTier($actor, $id, $input),
             $method === 'PUT' && $sub === 'permissions' => $d->setUserPermissions($actor, $id, $input),
             $method === 'PUT' && $sub === 'password' => $d->setUserPassword($actor, $id, $input),
             $method === 'GET' && $sub === 'badges' => $d->userBadges($actor, $id),
@@ -1711,6 +2148,31 @@ final class Kernel
     /** @var array<string, bool> project privacy lookup cache */
     private array $projectPrivacyCache = [];
 
+    /**
+     * Reduce a content item to the whitelisted fields for anonymous
+     * stealth reads. Handles both array and stdClass item shapes.
+     *
+     * @param  list<string>  $fields
+     */
+    private function stealthStripItem(mixed $item, array $fields): mixed
+    {
+        if (is_array($item)) {
+            return array_intersect_key($item, array_flip($fields));
+        }
+        if (is_object($item)) {
+            $out = new \stdClass;
+            foreach ($fields as $f) {
+                if (isset($item->$f)) {
+                    $out->$f = $item->$f;
+                }
+            }
+
+            return $out;
+        }
+
+        return $item;
+    }
+
     private function itemPubliclyVisible(\stdClass $item): bool
     {
         $projectSlug = (string) ($item->project_slug ?? '');
@@ -1745,9 +2207,22 @@ final class Kernel
         array $query,
         ?string $authorization,
         string $host = 'localhost',
+        bool $stealthAnon = false,
     ): Response {
         if ($this->contentStore === null) {
             return Response::json(['error' => 'Content store unavailable'], 404);
+        }
+
+        // Stealth sites: anonymous reads are limited to collections
+        // declared in `privacy.public_collections`, and each item is
+        // stripped to the whitelisted fields (e.g. a countdown only
+        // needs `date` — titles, slugs, and timestamps stay private).
+        $stealthFields = null;
+        if ($stealthAnon) {
+            $stealthFields = $this->stealthPublicCollections($host)[$collection] ?? null;
+            if ($stealthFields === null || $stealthFields === []) {
+                return Response::json(['error' => 'Authentication required'], 401);
+            }
         }
 
         $store = $this->contentStore;
@@ -1755,10 +2230,13 @@ final class Kernel
         if ($method === 'GET') {
             if ($slug !== null) {
                 $item = $store->find($collection, $slug);
+                if ($item === null || ! $this->itemPubliclyVisible($item)) {
+                    return Response::json(['error' => 'Not found'], 404);
+                }
 
-                return $item === null || ! $this->itemPubliclyVisible($item)
-                    ? Response::json(['error' => 'Not found'], 404)
-                    : Response::json($item);
+                return Response::json(
+                    $stealthFields !== null ? $this->stealthStripItem($item, $stealthFields) : $item
+                );
             }
 
             // ?all=1 returns every status (drafts included) — admin only,
@@ -1774,8 +2252,15 @@ final class Kernel
             }
 
             $items = $store->published($collection);
+            $items = $this->filterProjectPrivate($items);
+            if ($stealthFields !== null) {
+                $items = array_map(
+                    fn ($item) => $this->stealthStripItem($item, $stealthFields),
+                    $items
+                );
+            }
 
-            return Response::json(['items' => $this->filterProjectPrivate($items)]);
+            return Response::json(['items' => $items]);
         }
 
         // Writes require auth
