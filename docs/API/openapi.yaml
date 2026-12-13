@@ -1041,6 +1041,80 @@ paths:
                 properties:
                   marked: { type: integer }
 
+  # ---------------------------------------------------------- Domicile
+  # Member-space aggregate channel — one request resolves many member
+  # keys for the /domicile shell. Keys with no backing surface on this
+  # node resolve to null. Per-key query overrides use the `key_param`
+  # convention (e.g. `notifications_unread=1`).
+  /api/domicile/bind:
+    get:
+      summary: Aggregate member bind channel
+      description: >
+        Resolves the requested member keys in one call. Recognized keys:
+        `profile`, `sessions`, `notifications`, `messages`, `appointments`,
+        `orders`, `site_status`, `village_standing`, `apps`. Each key's
+        payload is node-local — surfaces the node does not host resolve
+        to null rather than erroring.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: keys
+          in: query
+          required: true
+          description: Comma- or space-separated key list
+          schema: { type: string }
+      responses:
+        '200':
+          description: '{bind_data: {<key>: <payload|null>}}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bind_data:
+                    type: object
+                    additionalProperties: true
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { description: 'keys is required' }
+
+  /api/domicile/sessions:
+    get:
+      summary: List my session tokens
+      description: >
+        The member's active API tokens (sessions/devices), newest first,
+        with the token that authenticated this request flagged `current`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: '{sessions: [MemberSession]}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: '#/components/schemas/MemberSession' }
+
+  /api/domicile/sessions/{id}:
+    delete:
+      summary: Revoke one of my session tokens
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: '{revoked: int}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revoked: { type: integer }
+        '404': { description: 'Session not found' }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1216,6 +1290,15 @@ components:
           items: { $ref: '#/components/schemas/Reaction' }
           description: Present on detail payloads and after react toggles; omitted on send
         created_at: { type: string }
+    MemberSession:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string, nullable: true }
+        kind: { type: string, description: 'token kind (e.g. access, refresh, device)' }
+        last_used_at: { type: string, nullable: true }
+        created_at: { type: string, nullable: true }
+        current: { type: boolean, description: 'true for the token that authenticated this request' }
     Notification:
       type: object
       properties:
