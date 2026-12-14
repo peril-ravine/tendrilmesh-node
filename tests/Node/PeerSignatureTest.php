@@ -7,6 +7,7 @@ use Monolog\Handler\NullHandler;
 use Monolog\Logger;
 use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Gossip\GossipValidator;
+use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Gossip\GossipStore;
@@ -147,6 +148,62 @@ it('keeps the origin peer_sig valid across relay hop increments', function () {
 
     // Origin signature still verifies — peer_sig excludes hop_count.
     expect(GossipValidator::verifyPeer($relayed))->toBeTrue();
+});
+
+it('accepts a message signed by a rotated-out key inside its grace window', function () {
+    $store = peerSigStore();
+    $rotated = peerSigIdentity();
+    // Simulate the sender having rotated: keep the old key object for signing.
+    $oldKey = PeerSigningKey::generate();
+    $graceUntil = time() + 3600;
+
+    $message = GossipMessage::create(
+        GossipMessage::TYPE_PEER_DISCOVERY,
+        'rotated-peer',
+        [
+            'location' => 'http://rotated.test',
+            'identity' => [
+                'signing' => $rotated->peerId(),
+                'signing_prev' => ['key_id' => $oldKey->keyId(), 'grace_until' => $graceUntil],
+            ],
+        ],
+        time(),
+        'rot-'.bin2hex(random_bytes(4)),
+        ''
+    );
+    $message['peer_sig'] = GossipValidator::signPeer($oldKey, $message);
+    $message['signature'] = (new GossipValidator(PEER_SIG_HMAC_KEY))->sign($message);
+
+    $result = peerSigClient($store)->receive($message);
+    expect($result['accepted'])->toBeTrue()
+        ->and($result['peer_signature'])->toBe('verified');
+});
+
+it('rejects a rotated-out key signature after grace expiry', function () {
+    $store = peerSigStore();
+    $identity = peerSigIdentity();
+    $oldKey = PeerSigningKey::generate();
+
+    $message = GossipMessage::create(
+        GossipMessage::TYPE_PEER_DISCOVERY,
+        'expired-peer',
+        [
+            'location' => 'http://expired.test',
+            'identity' => [
+                'signing' => $identity->peerId(),
+                'signing_prev' => ['key_id' => $oldKey->keyId(), 'grace_until' => time() - 10],
+            ],
+        ],
+        time(),
+        'exp-'.bin2hex(random_bytes(4)),
+        ''
+    );
+    $message['peer_sig'] = GossipValidator::signPeer($oldKey, $message);
+    $message['signature'] = (new GossipValidator(PEER_SIG_HMAC_KEY))->sign($message);
+
+    $result = peerSigClient($store)->receive($message);
+    expect($result['accepted'])->toBeFalse()
+        ->and($result['reason'])->toBe('Previous signing key grace expired');
 });
 
 it('dual-signed announce carries peer_sig end to end', function () {

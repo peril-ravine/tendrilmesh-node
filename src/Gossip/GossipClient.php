@@ -332,13 +332,30 @@ final class GossipClient
             return ['ok' => false, 'reason' => 'Invalid peer signature', 'peer_signature' => 'invalid'];
         }
         // Origin binding: an advertised identity key that disagrees
-        // with the signing key is a forgery attempt.
-        $identityKey = $message['payload']['identity']['signing'] ?? null;
+        // with the signing key is a forgery attempt. During a rotation
+        // grace window the advertised signing_prev key is also valid —
+        // but only while its self-asserted grace_until is in the future.
         $sigKeyId = $message['peer_sig']['key_id'] ?? null;
-        if (is_string($identityKey) && $identityKey !== '' && $identityKey !== $sigKeyId) {
-            $this->store?->quarantine($message, 'identity_key_mismatch');
+        $identityBlock = $message['payload']['identity'] ?? null;
+        if (is_array($identityBlock)) {
+            $advertised = array_values(array_filter([
+                $identityBlock['signing'] ?? null,
+                $identityBlock['signing_prev']['key_id'] ?? null,
+            ], 'is_string'));
+            if ($advertised !== [] && ! in_array($sigKeyId, $advertised, true)) {
+                $this->store?->quarantine($message, 'identity_key_mismatch');
 
-            return ['ok' => false, 'reason' => 'Identity key mismatch', 'peer_signature' => 'invalid'];
+                return ['ok' => false, 'reason' => 'Identity key mismatch', 'peer_signature' => 'invalid'];
+            }
+            $prevId = $identityBlock['signing_prev']['key_id'] ?? null;
+            if (is_string($prevId) && $prevId === $sigKeyId) {
+                $graceUntil = (int) ($identityBlock['signing_prev']['grace_until'] ?? 0);
+                if ($graceUntil <= time()) {
+                    $this->store?->quarantine($message, 'prev_key_grace_expired');
+
+                    return ['ok' => false, 'reason' => 'Previous signing key grace expired', 'peer_signature' => 'invalid'];
+                }
+            }
         }
         $publicKey = PeerSigningKey::publicKeyFromKeyId((string) $sigKeyId);
         if ($publicKey !== null) {

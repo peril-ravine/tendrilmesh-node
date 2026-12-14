@@ -80,6 +80,50 @@ it('signs verifiably with the peer key and rejects tampering', function () {
         ->and(PeerSigningKey::verify($bytes.'tampered', $signature, $publicKey))->toBeFalse();
 });
 
+it('rotates to a new peer id and accepts the old key inside its grace window', function () {
+    $storage = identityStorage();
+    $before = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+    $oldPeerId = $before->peerId();
+
+    $rotated = $before->rotate(graceSeconds: 3600);
+
+    expect($rotated->peerId())->not->toBe($oldPeerId)
+        ->and($rotated->acceptedSigningKeyIds())->toContain($oldPeerId)
+        ->and($rotated->previousKeyId())->toBe($oldPeerId);
+
+    // Persists across reload — v2 file round-trips rotation state.
+    $reloaded = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+    expect($reloaded->peerId())->toBe($rotated->peerId())
+        ->and($reloaded->previousKeyId())->toBe($oldPeerId);
+});
+
+it('zero-grace rotation revokes the old key immediately', function () {
+    $storage = identityStorage();
+    $before = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+    $oldPeerId = $before->peerId();
+
+    $rotated = $before->rotate(graceSeconds: 0);
+
+    expect($rotated->previousKeyId())->toBeNull()
+        ->and($rotated->acceptedSigningKeyIds())->toBe([$rotated->peerId()])
+        ->and($rotated->acceptedSigningKeyIds())->not->toContain($oldPeerId);
+});
+
+it('advertises the previous key in the public document and attestation', function () {
+    $storage = identityStorage();
+    $before = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+    $rotated = $before->rotate(graceSeconds: 3600);
+
+    $doc = $rotated->publicDocument();
+    expect($doc['signing_prev']['key_id'] ?? null)->toBe($before->peerId())
+        ->and($doc['signing_prev']['grace_until'] ?? 0)->toBeGreaterThan(time());
+
+    $attestation = $rotated->attestation();
+    $result = PeerAttestation::verify($attestation);
+    expect($result['valid'])->toBeTrue()
+        ->and($result['claims']['prev_signing']['key_id'] ?? null)->toBe($before->peerId());
+});
+
 it('serves the identity document and attestation at /api/p2p/identity', function () {
     [$kernel, , , , $identity] = KernelFactory::make('p2pident');
 
