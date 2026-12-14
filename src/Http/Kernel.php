@@ -252,6 +252,7 @@ final class Kernel
         // then the opportunistic announce heartbeat.
         try {
             $this->gossip->drainOutbound();
+            $this->gossip->drainMailbox();
         } catch (\Throwable) {
             // Queue drain is best-effort — never break the tick.
         }
@@ -477,6 +478,84 @@ final class Kernel
             }
 
             return Response::json($result, $result['accepted'] ? 200 : 200);
+        }
+
+        // Addressed mailbox transport (W.2): store-and-forward app
+        // messages — no gossip fan-out. Inbound is open to mesh peers
+        // (signature-verified); inbox read/consume/send are admin-only.
+        if ($method === 'POST' && $path === '/api/p2p/mailbox') {
+            $message = json_decode($rawBody, true);
+            if (! is_array($message)) {
+                return Response::json(['error' => 'Invalid JSON'], 400);
+            }
+
+            return Response::json($this->gossip->receiveMailbox($message));
+        }
+
+        if ($method === 'GET' && $path === '/api/p2p/mailbox/inbox') {
+            $actor = $this->resolveActor($authorization, $proxyActor);
+            if ($actor === null
+                || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+
+            return Response::json([
+                'messages' => $this->gossip->inboxPending(),
+                'stats' => $this->gossip->mailboxStats(),
+            ]);
+        }
+
+        if ($method === 'POST' && $path === '/api/p2p/mailbox/inbox/consume') {
+            $actor = $this->resolveActor($authorization, $proxyActor);
+            if ($actor === null
+                || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            $messageId = is_array($input) ? ($input['message_id'] ?? null) : null;
+            if (! is_string($messageId) || $messageId === '') {
+                return Response::json(['error' => 'message_id is required'], 422);
+            }
+
+            return Response::json(['consumed' => $this->gossip->inboxConsume($messageId)]);
+        }
+
+        if ($method === 'POST' && $path === '/api/p2p/mailbox/send') {
+            $actor = $this->resolveActor($authorization, $proxyActor);
+            if ($actor === null
+                || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $input = json_decode($rawBody, true);
+            if (! is_array($input)) {
+                return Response::json(['error' => 'Invalid JSON'], 400);
+            }
+            $to = $input['to'] ?? null;
+            $body = $input['body'] ?? null;
+            if (! is_string($to) || $to === '' || ! is_array($body)) {
+                return Response::json(['error' => 'to (string) and body (object) are required'], 422);
+            }
+            // Resolve the target URL: explicit address wins, else look
+            // the peer up in the discovered-peer table by peer_id.
+            $targets = [];
+            $address = $input['address'] ?? null;
+            if (is_string($address) && $address !== '') {
+                $targets[] = rtrim($address, '/');
+            } else {
+                foreach ($this->contentStore?->peers() ?? [] as $peer) {
+                    if (($peer['peer_id'] ?? null) === $to && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
+                        $targets[] = rtrim($peer['address'], '/');
+                    }
+                }
+            }
+            if ($targets === []) {
+                return Response::json(['error' => 'No route to peer — unknown peer_id and no address given'], 422);
+            }
+
+            return Response::json([
+                'delivered' => $this->gossip->sendMailbox($to, $body, $targets),
+                'targets' => $targets,
+            ]);
         }
 
         // Mesh join: announce this node to the control server (hello),

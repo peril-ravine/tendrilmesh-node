@@ -56,6 +56,7 @@ use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Content\ContentMerger;
 use TendrilMesh\Node\Content\ContentStore;
 use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Http\Kernel;
 use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Security\FieldEncryptor;
@@ -71,7 +72,7 @@ final class KernelFactory
     /**
      * @param  \Closure(): StripeClient|null  $stripeClientFactory
      *                                                              test hook for StripeApi's HTTP layer (MockHandler queues)
-     * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig, 4: NodeIdentity}
+     * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig, 4: NodeIdentity, 5: GossipClient}
      */
     public static function make(string $tag, ?\Closure $stripeClientFactory = null, array $turn = [], array $siteFlags = [], ?bool $meshEnabled = null, ?GossipClient $gossip = null, array $configOverrides = []): array
     {
@@ -123,10 +124,15 @@ final class KernelFactory
             new VillageApi($store, $config, null, null),
         );
 
+        $gossipClient = $gossip ?? new GossipClient(
+            $config, new Client, $logger,
+            new GossipStore($storage.'/gossip.sqlite'), $identity
+        );
+
         $kernel = new Kernel(
             $config,
             $assets,
-            $gossip ?? new GossipClient($config, new Client, $logger),
+            $gossipClient,
             $logger,
             $sites,
             new ContentMerger($store),
@@ -181,6 +187,6 @@ final class KernelFactory
             $identity,
         );
 
-        return [$kernel, $store, $sites, $config, $identity];
+        return [$kernel, $store, $sites, $config, $identity, $gossipClient];
     }
 }

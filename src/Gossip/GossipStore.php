@@ -76,6 +76,39 @@ final class GossipStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gossip_outbound_due ON gossip_outbound (state, next_attempt_at)');
+        // Mailbox class (W.2): store-and-forward application messages.
+        // Outbound mirrors gossip_outbound; inbox is the durable
+        // delivery point — "delivered" means durably stored here.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS mailbox_outbound (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                next_attempt_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 8,
+                state TEXT NOT NULL DEFAULT 'queued',
+                last_error TEXT,
+                delivered_at INTEGER,
+                UNIQUE (message_id, target_url)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_outbound_due ON mailbox_outbound (state, next_attempt_at)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS mailbox_inbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL UNIQUE,
+                from_peer_id TEXT,
+                to_field TEXT,
+                payload TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'new',
+                consumed_at INTEGER
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_inbox_state ON mailbox_inbox (state, received_at)');
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_peer_keys (
                 key_id TEXT PRIMARY KEY,
@@ -280,6 +313,161 @@ final class GossipStore
     public function quarantineCount(): int
     {
         return (int) $this->db->query('SELECT COUNT(*) FROM gossip_quarantine')->fetchColumn();
+    }
+
+    // ---- mailbox transport (W.2) -------------------------------------------
+
+    /**
+     * @param  array<string, mixed>  $message
+     * @param  array<int, string>  $targetUrls  resolved peer base URLs
+     * @return int rows newly queued
+     */
+    public function enqueueMailbox(array $message, array $targetUrls, int $maxAttempts = 8): int
+    {
+        $messageId = (string) ($message['message_id'] ?? '');
+        if ($messageId === '' || $targetUrls === []) {
+            return 0;
+        }
+        $payload = json_encode($message);
+        if ($payload === false) {
+            return 0;
+        }
+
+        $now = time();
+        $stmt = $this->db->prepare(
+            'INSERT OR IGNORE INTO mailbox_outbound
+                (message_id, target_url, payload, created_at, next_attempt_at, max_attempts)
+             VALUES (?, ?, ?, ?, ?, ?)'
+        );
+        $queued = 0;
+        foreach (array_slice($targetUrls, 0, 16) as $url) {
+            $stmt->execute([$messageId, $url, $payload, $now, $now, $maxAttempts]);
+            $queued += $stmt->rowCount();
+        }
+
+        return $queued;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function dueMailbox(int $limit = 25): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT id, message_id, target_url, payload, attempts, max_attempts
+             FROM mailbox_outbound
+             WHERE state = 'queued' AND next_attempt_at <= ?
+             ORDER BY id LIMIT ?"
+        );
+        $stmt->bindValue(1, time(), PDO::PARAM_INT);
+        $stmt->bindValue(2, $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    public function markMailboxDelivered(int $id): void
+    {
+        $this->db->prepare(
+            "UPDATE mailbox_outbound SET state = 'delivered', delivered_at = ?, last_error = NULL WHERE id = ?"
+        )->execute([time(), $id]);
+    }
+
+    public function markMailboxFailed(int $id, string $error, int $messageTtl, int $messageTimestamp): void
+    {
+        $stmt = $this->db->prepare('SELECT attempts, max_attempts FROM mailbox_outbound WHERE id = ?');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return;
+        }
+
+        $attempts = (int) $row['attempts'] + 1;
+        $expired = (time() - (int) $messageTimestamp) > $messageTtl;
+        $exhausted = $attempts >= (int) $row['max_attempts'];
+
+        if ($expired || $exhausted) {
+            $this->db->prepare(
+                "UPDATE mailbox_outbound SET state = 'dead-letter', attempts = ?, last_error = ? WHERE id = ?"
+            )->execute([$attempts, $error, $id]);
+
+            return;
+        }
+
+        $backoff = min(self::BASE_BACKOFF_SECONDS * (2 ** min($attempts, 10)), self::MAX_BACKOFF_SECONDS);
+        $this->db->prepare(
+            'UPDATE mailbox_outbound SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?'
+        )->execute([$attempts, time() + $backoff, $error, $id]);
+    }
+
+    public function markMailboxDeadLetter(int $id, string $reason): void
+    {
+        $this->db->prepare(
+            "UPDATE mailbox_outbound SET state = 'dead-letter', last_error = ? WHERE id = ?"
+        )->execute([$reason, $id]);
+    }
+
+    /**
+     * Durably store an inbound mailbox message. Returns false on
+     * duplicate message_id (idempotent delivery).
+     *
+     * @param  array<string, mixed>  $message
+     */
+    public function inboxStore(array $message): bool
+    {
+        $stmt = $this->db->prepare(
+            'INSERT OR IGNORE INTO mailbox_inbox
+                (message_id, from_peer_id, to_field, payload, received_at)
+             VALUES (?, ?, ?, ?, ?)'
+        );
+        $stmt->execute([
+            (string) $message['message_id'],
+            isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null,
+            isset($message['payload']['to']) ? (string) $message['payload']['to'] : null,
+            json_encode($message) ?: '',
+            time(),
+        ]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> decoded messages, oldest first */
+    public function inboxPending(int $limit = 50): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT payload FROM mailbox_inbox WHERE state = 'new' ORDER BY id LIMIT ?"
+        );
+        $stmt->bindValue(1, $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) ?: [] as $payload) {
+            $decoded = json_decode((string) $payload, true);
+            if (is_array($decoded)) {
+                $out[] = $decoded;
+            }
+        }
+
+        return $out;
+    }
+
+    /** Mark an inbox message consumed by the local application. */
+    public function inboxConsume(string $messageId): bool
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE mailbox_inbox SET state = 'consumed', consumed_at = ? WHERE message_id = ? AND state = 'new'"
+        );
+        $stmt->execute([time(), $messageId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array{outbound_queued: int, outbound_dead_letter: int, inbox_new: int} */
+    public function mailboxStats(): array
+    {
+        return [
+            'outbound_queued' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'queued'")->fetchColumn(),
+            'outbound_dead_letter' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'dead-letter'")->fetchColumn(),
+            'inbox_new' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
+        ];
     }
 
     // ---- peer key evidence (W.1) -----------------------------------------

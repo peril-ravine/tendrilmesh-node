@@ -108,7 +108,7 @@ final class GossipClient
      * Receive an incoming gossip message: validate, dedup, and report acceptance.
      *
      * @param  array<string, mixed>  $message
-     * @return array{accepted: bool, reason: string|null}
+     * @return array{accepted: bool, reason: string|null, peer_signature?: string}
      */
     public function receive(array $message): array
     {
@@ -116,6 +116,164 @@ final class GossipClient
             return ['accepted' => false, 'reason' => 'mesh_disabled'];
         }
 
+        $check = $this->checkEnvelope($message);
+        if (! $check['ok']) {
+            return ['accepted' => false, 'reason' => $check['reason'], 'peer_signature' => $check['peer_signature']];
+        }
+
+        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+
+        return ['accepted' => true, 'reason' => null, 'peer_signature' => $check['peer_signature']];
+    }
+
+    /**
+     * Receive an addressed mailbox message (W.2): same envelope checks
+     * as gossip, plus recipient matching, then durable inbox storage.
+     * "accepted" here means durably stored in the inbox — still not
+     * application delivery (MeshRuntime §4.3).
+     *
+     * @param  array<string, mixed>  $message
+     * @return array{accepted: bool, reason: string|null, peer_signature?: string}
+     */
+    public function receiveMailbox(array $message): array
+    {
+        if (! $this->config->meshEnabled) {
+            return ['accepted' => false, 'reason' => 'mesh_disabled'];
+        }
+        if ($this->store === null) {
+            return ['accepted' => false, 'reason' => 'mailbox_unavailable'];
+        }
+
+        $check = $this->checkEnvelope($message);
+        if (! $check['ok']) {
+            return ['accepted' => false, 'reason' => $check['reason'], 'peer_signature' => $check['peer_signature']];
+        }
+
+        $to = $message['payload']['to'] ?? null;
+        if (! is_string($to) || ! $this->acceptsRecipient($to)) {
+            $this->store->quarantine($message, 'mailbox_not_for_us');
+
+            return ['accepted' => false, 'reason' => 'Not addressed to this node', 'peer_signature' => $check['peer_signature']];
+        }
+
+        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+        $stored = $this->store->inboxStore($message);
+
+        return [
+            'accepted' => $stored,
+            'reason' => $stored ? null : 'duplicate',
+            'peer_signature' => $check['peer_signature'],
+        ];
+    }
+
+    /**
+     * Queue + attempt delivery of an addressed mailbox message to the
+     * given peer base URLs. No gossip fan-out — direct store-and-forward.
+     *
+     * @param  array<int, string>  $targetUrls  resolved peer base URLs
+     * @return int peers that accepted (durably stored in their inbox)
+     */
+    public function sendMailbox(string $to, array $body, array $targetUrls): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null || $targetUrls === []) {
+            return 0;
+        }
+
+        $timestamp = time();
+        $id = GossipMessage::generateId(
+            GossipMessage::TYPE_MAILBOX,
+            $this->config->publicKey,
+            $timestamp,
+            bin2hex(random_bytes(8))
+        );
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_MAILBOX,
+            $this->config->publicKey,
+            ['to' => $to, 'body' => $body],
+            $timestamp,
+            $id,
+            ''
+        );
+        $message['ttl'] = GossipMessage::MAILBOX_TTL;
+        if ($this->identity !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($this->identity->signingKey(), $message);
+        }
+        $message['signature'] = $this->validator->sign($message);
+
+        $this->store->enqueueMailbox($message, $targetUrls);
+
+        return $this->drainMailbox();
+    }
+
+    /**
+     * Drain due mailbox outbound rows — direct POST to each peer's
+     * /api/p2p/mailbox. Returns count durably accepted by recipients.
+     */
+    public function drainMailbox(int $limit = 25): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null) {
+            return 0;
+        }
+
+        $delivered = 0;
+        foreach ($this->store->dueMailbox($limit) as $row) {
+            $message = json_decode($row['payload'], true);
+            if (! is_array($message)) {
+                $this->store->markMailboxDeadLetter($row['id'], 'corrupt_payload');
+
+                continue;
+            }
+            try {
+                $response = $this->http->post(
+                    "{$row['target_url']}/api/p2p/mailbox",
+                    ['json' => $message, 'timeout' => 5, 'connect_timeout' => 2]
+                );
+                $body = json_decode((string) $response->getBody(), true);
+                if ($response->getStatusCode() < 400 && ($body['accepted'] ?? false)) {
+                    $this->store->markMailboxDelivered($row['id']);
+                    $delivered++;
+                } else {
+                    $this->store->markMailboxFailed($row['id'], 'rejected:'.($body['reason'] ?? 'unknown'), (int) ($message['ttl'] ?? GossipMessage::MAILBOX_TTL), (int) ($message['timestamp'] ?? time()));
+                }
+            } catch (\Throwable $e) {
+                $this->store->markMailboxFailed($row['id'], $e->getMessage(), (int) ($message['ttl'] ?? GossipMessage::MAILBOX_TTL), (int) ($message['timestamp'] ?? time()));
+            }
+        }
+
+        return $delivered;
+    }
+
+    /**
+     * Pending inbox messages for the local application, and consume.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function inboxPending(int $limit = 50): array
+    {
+        return $this->store?->inboxPending($limit) ?? [];
+    }
+
+    public function inboxConsume(string $messageId): bool
+    {
+        return $this->store?->inboxConsume($messageId) ?? false;
+    }
+
+    /** @return array{outbound_queued: int, outbound_dead_letter: int, inbox_new: int} */
+    public function mailboxStats(): array
+    {
+        return $this->store?->mailboxStats() ?? ['outbound_queued' => 0, 'outbound_dead_letter' => 0, 'inbox_new' => 0];
+    }
+
+    /**
+     * Shared envelope verification for gossip + mailbox: structure,
+     * signature, TTL/hops, dedup, and dual-sign peer_sig checks.
+     * Does NOT markSeen — callers do that only on acceptance.
+     *
+     * @param  array<string, mixed>  $message
+     * @return array{ok: bool, reason: ?string, peer_signature: string}
+     */
+    private function checkEnvelope(array $message): array
+    {
         $result = $this->validator->validate(
             $message,
             reputationCheck: null, // node trusts control-server-issued tokens; full check optional
@@ -130,41 +288,54 @@ final class GossipClient
                 $this->store?->quarantine($message, $reason);
             }
 
-            return ['accepted' => false, 'reason' => $result['error']];
+            return ['ok' => false, 'reason' => $result['error'], 'peer_signature' => 'absent'];
         }
 
         // W.1 dual-sign verification: peer_sig is optional during the
         // HMAC transition, but when present it MUST verify — a bad
         // ed25519 signature is tamper evidence, not a legacy message.
-        $peerSigStatus = 'absent';
-        if (isset($message['peer_sig'])) {
-            if (! GossipValidator::verifyPeer($message)) {
-                $this->store?->quarantine($message, 'invalid_peer_signature');
+        if (! isset($message['peer_sig'])) {
+            return ['ok' => true, 'reason' => null, 'peer_signature' => 'absent'];
+        }
+        if (! GossipValidator::verifyPeer($message)) {
+            $this->store?->quarantine($message, 'invalid_peer_signature');
 
-                return ['accepted' => false, 'reason' => 'Invalid peer signature', 'peer_signature' => 'invalid'];
-            }
-            // Origin binding: an advertised identity key that disagrees
-            // with the signing key is a forgery attempt.
-            $identityKey = $message['payload']['identity']['signing'] ?? null;
-            $sigKeyId = $message['peer_sig']['key_id'] ?? null;
-            if (is_string($identityKey) && $identityKey !== '' && $identityKey !== $sigKeyId) {
-                $this->store?->quarantine($message, 'identity_key_mismatch');
+            return ['ok' => false, 'reason' => 'Invalid peer signature', 'peer_signature' => 'invalid'];
+        }
+        // Origin binding: an advertised identity key that disagrees
+        // with the signing key is a forgery attempt.
+        $identityKey = $message['payload']['identity']['signing'] ?? null;
+        $sigKeyId = $message['peer_sig']['key_id'] ?? null;
+        if (is_string($identityKey) && $identityKey !== '' && $identityKey !== $sigKeyId) {
+            $this->store?->quarantine($message, 'identity_key_mismatch');
 
-                return ['accepted' => false, 'reason' => 'Identity key mismatch', 'peer_signature' => 'invalid'];
-            }
-            $publicKey = PeerSigningKey::publicKeyFromKeyId((string) $sigKeyId);
-            if ($publicKey !== null) {
-                $this->store?->recordPeerKey(
-                    (string) $sigKeyId, $publicKey,
-                    isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null
-                );
-            }
-            $peerSigStatus = 'verified';
+            return ['ok' => false, 'reason' => 'Identity key mismatch', 'peer_signature' => 'invalid'];
+        }
+        $publicKey = PeerSigningKey::publicKeyFromKeyId((string) $sigKeyId);
+        if ($publicKey !== null) {
+            $this->store?->recordPeerKey(
+                (string) $sigKeyId, $publicKey,
+                isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null
+            );
         }
 
-        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+        return ['ok' => true, 'reason' => null, 'peer_signature' => 'verified'];
+    }
 
-        return ['accepted' => true, 'reason' => null, 'peer_signature' => $peerSigStatus];
+    /**
+     * Does this mailbox `to` field name this node? Matches any of the
+     * node's known identifiers: control-plane publicKey, W.1 peer_id,
+     * or its advertised address.
+     */
+    private function acceptsRecipient(string $to): bool
+    {
+        if ($to === $this->config->publicKey
+            || $to === $this->config->address
+            || ($this->identity !== null && $to === $this->identity->peerId())) {
+            return true;
+        }
+
+        return false;
     }
 
     /**
