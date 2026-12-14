@@ -10,6 +10,7 @@ use GuzzleHttp\Promise\Utils;
 use Psr\Log\LoggerInterface;
 use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Gossip\GossipValidator;
+use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Identity\NodeIdentity;
 
@@ -84,6 +85,12 @@ final class GossipClient
             $id,
             $reputationToken
         );
+        // W.1 dual-sign: per-peer ed25519 signature first (covers origin
+        // content, not hop bookkeeping), then the shared HMAC covers the
+        // whole envelope including peer_sig — legacy peers still verify.
+        if ($this->identity !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($this->identity->signingKey(), $message);
+        }
         $message['signature'] = $this->validator->sign($message);
 
         if ($this->store !== null) {
@@ -126,9 +133,38 @@ final class GossipClient
             return ['accepted' => false, 'reason' => $result['error']];
         }
 
+        // W.1 dual-sign verification: peer_sig is optional during the
+        // HMAC transition, but when present it MUST verify — a bad
+        // ed25519 signature is tamper evidence, not a legacy message.
+        $peerSigStatus = 'absent';
+        if (isset($message['peer_sig'])) {
+            if (! GossipValidator::verifyPeer($message)) {
+                $this->store?->quarantine($message, 'invalid_peer_signature');
+
+                return ['accepted' => false, 'reason' => 'Invalid peer signature', 'peer_signature' => 'invalid'];
+            }
+            // Origin binding: an advertised identity key that disagrees
+            // with the signing key is a forgery attempt.
+            $identityKey = $message['payload']['identity']['signing'] ?? null;
+            $sigKeyId = $message['peer_sig']['key_id'] ?? null;
+            if (is_string($identityKey) && $identityKey !== '' && $identityKey !== $sigKeyId) {
+                $this->store?->quarantine($message, 'identity_key_mismatch');
+
+                return ['accepted' => false, 'reason' => 'Identity key mismatch', 'peer_signature' => 'invalid'];
+            }
+            $publicKey = PeerSigningKey::publicKeyFromKeyId((string) $sigKeyId);
+            if ($publicKey !== null) {
+                $this->store?->recordPeerKey(
+                    (string) $sigKeyId, $publicKey,
+                    isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null
+                );
+            }
+            $peerSigStatus = 'verified';
+        }
+
         $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
 
-        return ['accepted' => true, 'reason' => null];
+        return ['accepted' => true, 'reason' => null, 'peer_signature' => $peerSigStatus];
     }
 
     /**
@@ -235,6 +271,10 @@ final class GossipClient
 
         $forwarded = $message;
         $forwarded['hop_count'] = (int) $message['hop_count'] + 1;
+        // Relays re-sign the shared HMAC (hop changed) but must NOT
+        // re-sign peer_sig — it authenticates the origin, not the relay.
+        // peer_sig excludes hop_count precisely so forwarding can't
+        // invalidate it (MeshRuntime §5: relays never re-sign as origin).
         $forwarded['signature'] = $this->validator->sign($forwarded);
 
         return $forwarded;

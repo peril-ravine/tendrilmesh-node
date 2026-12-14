@@ -77,6 +77,15 @@ final class GossipStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gossip_outbound_due ON gossip_outbound (state, next_attempt_at)');
         $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_peer_keys (
+                key_id TEXT PRIMARY KEY,
+                public_key TEXT NOT NULL,
+                from_peer TEXT,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT,
@@ -271,6 +280,34 @@ final class GossipStore
     public function quarantineCount(): int
     {
         return (int) $this->db->query('SELECT COUNT(*) FROM gossip_quarantine')->fetchColumn();
+    }
+
+    // ---- peer key evidence (W.1) -----------------------------------------
+
+    /**
+     * Record a verified peer_sig key as evidence. This is TOFU-grade
+     * evidence only — possession proof, not ownership trust; the
+     * peer-trust model arbitrates what the key may do.
+     */
+    public function recordPeerKey(string $keyId, string $publicKey, ?string $fromPeer = null): void
+    {
+        $now = time();
+        $this->db->prepare(
+            'INSERT INTO gossip_peer_keys (key_id, public_key, from_peer, first_seen, last_seen)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(key_id) DO UPDATE SET last_seen = excluded.last_seen,
+                 from_peer = COALESCE(excluded.from_peer, gossip_peer_keys.from_peer)'
+        )->execute([$keyId, $publicKey, $fromPeer, $now, $now]);
+    }
+
+    /** @return array{key_id: string, public_key: string, from_peer: ?string}|null */
+    public function peerKey(string $keyId): ?array
+    {
+        $stmt = $this->db->prepare('SELECT key_id, public_key, from_peer FROM gossip_peer_keys WHERE key_id = ?');
+        $stmt->execute([$keyId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
     }
 
     // ---- quarantine --------------------------------------------------------
