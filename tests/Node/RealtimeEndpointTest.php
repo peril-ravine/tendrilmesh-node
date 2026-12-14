@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\SiteShell;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\SiteShell;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 it('exposes realtime info publicly', function () {
     [$kernel] = KernelFactory::make('realtime');

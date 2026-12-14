@@ -14,6 +14,7 @@
       <tr style="text-align:left;opacity:0.7;">
         <th style="padding:4px 6px;">ID</th><th style="padding:4px 6px;">Name</th>
         <th style="padding:4px 6px;">Email</th><th style="padding:4px 6px;">Role</th>
+        <th style="padding:4px 6px;">Org tier</th>
         <th style="padding:4px 6px;">Actions</th>
       </tr>
     </thead>
@@ -28,35 +29,44 @@
             <select name="role" style="padding:3px 6px;font-size:0.8rem;">
               {{#each role_options}}<option value="{{value}}" {{#if selected}}selected{{/if}}>{{value}}</option>{{/each}}
             </select>
-            <button type="button" class="trellis-btn trellis-btn-sm"
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
               data-method="PUT" data-collect data-post="/users/{{id}}/role">Set</button>
           </div>
         </td>
+        <td style="padding:6px;" data-form>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <select name="org_tier" style="padding:3px 6px;font-size:0.8rem;">
+              {{#each tier_options}}<option value="{{value}}" {{#if selected}}selected{{/if}}>{{label}}</option>{{/each}}
+            </select>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
+              data-method="PUT" data-collect data-post="/users/{{id}}/tier">Set</button>
+          </div>
+        </td>
         <td style="padding:6px;">
-          <button type="button" class="trellis-btn trellis-btn-sm" title="View permissions"
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" title="View permissions"
             data-detail="/users/{{id}}/permissions">🔑</button>
-          <button type="button" class="trellis-btn trellis-btn-sm"
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
             data-method="PUT" data-prompt="Permissions for {{email}} (comma-separated):"
             data-prompt-field="permissions" data-post="/users/{{id}}/permissions">Perms</button>
-          <button type="button" class="trellis-btn trellis-btn-sm" title="Grant badge"
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" title="Grant badge"
             data-method="PUT" data-prompt="Badge to grant {{email}}:"
             data-prompt-field="badge" data-post="/users/{{id}}/badges">Badge</button>
-          <button type="button" class="trellis-btn trellis-btn-sm" title="Revoke badge"
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" title="Revoke badge"
             data-method="DELETE" data-prompt="Badge to revoke from {{email}}:"
             data-prompt-field="badge" data-post="/users/{{id}}/badges">Revoke</button>
-          <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;"
             data-method="DELETE" data-post="/users/{{id}}"
             data-confirm="Delete user {{email}}?">Delete</button>
         </td>
       </tr>
-      {{else}}<tr><td colspan="5" style="padding:12px;opacity:0.7;">No users match the current filters.</td></tr>{{/each}}
+      {{else}}<tr><td colspan="6" style="padding:12px;opacity:0.7;">No users match the current filters.</td></tr>{{/each}}
     </tbody>
   </table>
 
   <div data-detail-out style="margin-top:10px;display:none;"></div>
 
   <details style="margin-top:14px;">
-    <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ Add User</summary>
+    <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">+ Add User</summary>
     <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;display:flex;gap:6px;flex-wrap:wrap;">
       <input name="name" placeholder="Name *" required style="padding:5px 8px;font-size:0.8rem;min-width:140px;">
       <input name="email" type="email" autocomplete="off" placeholder="Email *" required style="padding:5px 8px;font-size:0.8rem;min-width:180px;">
@@ -65,7 +75,7 @@
       <select name="role" style="padding:5px 8px;font-size:0.8rem;">
         {{#each users.assignable_roles}}<option value="{{.}}">{{.}}</option>{{/each}}
       </select>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/users">Create</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/users">Create</button>
     </div>
   </details>
 </div>

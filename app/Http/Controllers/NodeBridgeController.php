@@ -7,16 +7,16 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Response as ResponseFactory;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
-use Trellis\Node\Bootstrap;
-use Trellis\Node\Http\ProxyIdentity;
-use Trellis\Node\Http\Response as NodeResponse;
+use TendrilMesh\Node\Bootstrap;
+use TendrilMesh\Node\Http\ProxyIdentity;
+use TendrilMesh\Node\Http\Response as NodeResponse;
 
 /**
- * Bridges Laravel HTTP requests into the Trellis node kernel.
+ * Bridges Laravel HTTP requests into the TendrilMesh node kernel.
  *
  * The node's domain logic (site definitions, content, auth, dashboard,
  * gossip, observability APIs) lives in the framework-agnostic
- * Trellis\Node\* services; this controller adapts Laravel requests to the
+ * TendrilMesh\Node\* services; this controller adapts Laravel requests to the
  * kernel's signature and converts its Response back to a Symfony one.
  * Laravel itself provides Reverb broadcasting, queues, and the artisan
  * toolchain around it.
@@ -25,6 +25,9 @@ final class NodeBridgeController
 {
     public function __invoke(Request $request, ?string $any = null)
     {
+        // PHP's SAPI advertises its version in X-Powered-By — free recon.
+        header_remove('X-Powered-By');
+
         $app = app(Bootstrap::class);
         $kernel = $app->kernel;
 
@@ -51,7 +54,7 @@ final class NodeBridgeController
         // Control-plane proxy identity: the control app asserts the
         // caller's identity with an HMAC signature so dashboard users
         // can act in the village (membership, roles, vitals). Only
-        // trusted when TRELLIS_VILLAGE_PROXY_SECRET is configured and
+        // trusted when TENDRILMESH_VILLAGE_PROXY_SECRET is configured and
         // the signature verifies.
         $proxyActor = $this->proxyActor($request);
 
@@ -88,7 +91,15 @@ final class NodeBridgeController
 
     private function toSymfony(NodeResponse $response): mixed
     {
-        $headers = ['Content-Type' => $response->contentType];
+        $headers = ['Content-Type' => $response->contentType]
+            + $response->headers;
+
+        // Stealth sites mark every response noindex — the kernel sets
+        // this as a static because it applies regardless of response
+        // type (HTML shell, JSON API, static file).
+        if (($robots = NodeResponse::robotsTag()) !== null) {
+            $headers['X-Robots-Tag'] = $robots;
+        }
 
         if ($response->filePath !== null) {
             return new BinaryFileResponse($response->filePath, $response->status, $headers);

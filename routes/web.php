@@ -5,7 +5,7 @@ use Illuminate\Support\Facades\Route;
 
 /*
 |--------------------------------------------------------------------------
-| Trellis node catch-all
+| TendrilMesh node catch-all
 |--------------------------------------------------------------------------
 |
 | Every request that isn't a Laravel-native route is handed to the node

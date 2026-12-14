@@ -157,12 +157,12 @@
           </div>
           <p style="margin:6px 0;white-space:pre-wrap;">{{body}}</p>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            {{#ifeq status new}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark read</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
-            {{#ifeq status read}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark new</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
-            {{#ifeq status archived}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark new</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark read</button>{{/ifeq}}
+            {{#ifeq status new}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark read</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
+            {{#ifeq status read}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark new</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
+            {{#ifeq status archived}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark new</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/messages/{{id}}/status">Mark read</button>{{/ifeq}}
           </div>
         </div>
       {{else}}<p style="opacity:0.6;">No messages.</p>{{/each}}
@@ -185,10 +185,10 @@
           </div>
           <p style="margin:6px 0;white-space:pre-wrap;">{{body}}</p>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            {{#ifeq status approved}}{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"approved"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}/status">Approve</button>{{/ifeq}}
-            {{#ifeq status rejected}}{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"rejected"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}/status">Reject</button>{{/ifeq}}
-            {{#ifeq status spam}}{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"spam"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}/status">Spam</button>{{/ifeq}}
-            <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}" data-confirm="Delete this comment?">Delete</button>
+            {{#ifeq status approved}}{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"approved"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}/status">Approve</button>{{/ifeq}}
+            {{#ifeq status rejected}}{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"rejected"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}/status">Reject</button>{{/ifeq}}
+            {{#ifeq status spam}}{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"spam"}' data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}/status">Spam</button>{{/ifeq}}
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/remote/nodes/{{node}}/proxy/admin/comments/{{id}}" data-confirm="Delete this comment?">Delete</button>
           </div>
         </div>
       {{else}}<p style="opacity:0.6;">No comments.</p>{{/each}}
@@ -225,7 +225,7 @@
               <div style="margin-top:6px;font-size:0.8rem;opacity:0.85;">post by <strong>{{author_name}}</strong> · reported by {{reporter_name}} · {{date_label}}</div>
             </div>
             <div style="flex-shrink:0;">
-              {{#ifeq reviewed false}}<button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/remote/nodes/{{node}}/proxy/social/admin/reports/{{id}}/resolve" data-confirm="Mark this report as reviewed?">Resolve</button>{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/remote/nodes/{{node}}/proxy/social/admin/reports/{{id}}/reopen">Reopen</button>{{/ifeq}}
+              {{#ifeq reviewed false}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/admin/remote/nodes/{{node}}/proxy/social/admin/reports/{{id}}/resolve" data-confirm="Mark this report as reviewed?">Resolve</button>{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/admin/remote/nodes/{{node}}/proxy/social/admin/reports/{{id}}/reopen">Reopen</button>{{/ifeq}}
             </div>
           </div>
           {{#if post_excerpt}}<p style="margin:8px 0 0;white-space:pre-wrap;line-height:1.45;opacity:0.9;">{{post_excerpt}}</p>{{/if}}

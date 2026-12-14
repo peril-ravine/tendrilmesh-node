@@ -1,0 +1,20 @@
+<div class="office-form-fields">
+  <div class="office-form-title-sm" data-form-title>Record entry</div>
+  <select data-field="kind"></select>
+  <div data-money-wrap>
+    <input type="number" min="0" step="0.01" placeholder="Amount ($)" data-field="amount">
+    <input type="text" placeholder="Category (e.g. subscriptions, printing)" data-field="category">
+  </div>
+  <select data-field="flag" style="display:none"></select>
+  <select data-field="subscriber" style="display:none" title="Link this payment to a subscriber — updates their status"></select>
+  <div data-inv-wrap style="display:none">
+    <input type="text" placeholder="Item (e.g. Envelopes, Stamps)" data-field="item">
+    <div class="office-form-addr-row">
+      <input type="number" step="any" placeholder="Qty" data-field="qty" class="office-ledger-qty">
+      <input type="text" placeholder="Unit (count, sheet…)" data-field="unit" class="office-ledger-unit">
+    </div>
+  </div>
+  <input type="text" placeholder="Note (optional)" data-field="note">
+  <input type="date" data-field="date">
+  <div class="office-form-actions office-form-actions--tight" data-actions></div>
+</div>

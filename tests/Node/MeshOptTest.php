@@ -5,17 +5,17 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Reporting\ControlClient;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 /**
  * Mesh participation + remote-admin opt-in flags (NodeConfig).
  *
- * meshEnabled defaults on; TRELLIS_MESH=false or a site-def
+ * meshEnabled defaults on; TENDRILMESH_MESH=false or a site-def
  * `"mesh": false` opts out. remoteAdmin defaults off;
- * TRELLIS_REMOTE_ADMIN or a site-def `"remote_admin": true` opts in.
+ * TENDRILMESH_REMOTE_ADMIN or a site-def `"remote_admin": true` opts in.
  */
 function meshSetEnv(string $key, ?string $value): void
 {
@@ -32,18 +32,18 @@ function meshSetEnv(string $key, ?string $value): void
 
 function meshFromEnv(string $storagePath, array $extra = []): NodeConfig
 {
-    meshSetEnv('TRELLIS_SIGNING_KEY', 'test-signing-key');
-    meshSetEnv('TRELLIS_STORAGE_PATH', $storagePath);
-    meshSetEnv('TRELLIS_MESH', $extra['TRELLIS_MESH'] ?? null);
-    meshSetEnv('TRELLIS_REMOTE_ADMIN', $extra['TRELLIS_REMOTE_ADMIN'] ?? null);
-    meshSetEnv('TRELLIS_NODE_PUBLIC_KEY', 'test-pubkey');
+    meshSetEnv('TENDRILMESH_SIGNING_KEY', 'test-signing-key');
+    meshSetEnv('TENDRILMESH_STORAGE_PATH', $storagePath);
+    meshSetEnv('TENDRILMESH_MESH', $extra['TENDRILMESH_MESH'] ?? null);
+    meshSetEnv('TENDRILMESH_REMOTE_ADMIN', $extra['TENDRILMESH_REMOTE_ADMIN'] ?? null);
+    meshSetEnv('TENDRILMESH_NODE_PUBLIC_KEY', 'test-pubkey');
 
     return NodeConfig::fromEnv();
 }
 
 function meshStorageWithSiteDef(string $tag, array $flags): string
 {
-    $dir = sys_get_temp_dir()."/trellis-mesh-{$tag}-".getmypid();
+    $dir = sys_get_temp_dir()."/tendrilmesh-mesh-{$tag}-".getmypid();
     $siteDir = "{$dir}/site-definitions";
     is_dir($siteDir) or mkdir($siteDir, 0755, true);
     file_put_contents("{$siteDir}/{$tag}.test.json", json_encode($flags));
@@ -52,22 +52,22 @@ function meshStorageWithSiteDef(string $tag, array $flags): string
 }
 
 afterEach(function () {
-    meshSetEnv('TRELLIS_SIGNING_KEY', null);
-    meshSetEnv('TRELLIS_STORAGE_PATH', null);
-    meshSetEnv('TRELLIS_MESH', null);
-    meshSetEnv('TRELLIS_REMOTE_ADMIN', null);
-    meshSetEnv('TRELLIS_NODE_PUBLIC_KEY', null);
+    meshSetEnv('TENDRILMESH_SIGNING_KEY', null);
+    meshSetEnv('TENDRILMESH_STORAGE_PATH', null);
+    meshSetEnv('TENDRILMESH_MESH', null);
+    meshSetEnv('TENDRILMESH_REMOTE_ADMIN', null);
+    meshSetEnv('TENDRILMESH_NODE_PUBLIC_KEY', null);
 });
 
 test('mesh is enabled and remote admin off by default', function () {
-    $config = meshFromEnv(sys_get_temp_dir().'/trellis-mesh-empty-'.getmypid());
+    $config = meshFromEnv(sys_get_temp_dir().'/tendrilmesh-mesh-empty-'.getmypid());
 
     expect($config->meshEnabled)->toBeTrue()
         ->and($config->remoteAdmin)->toBeFalse();
 });
 
-test('TRELLIS_MESH=false disables mesh participation', function (string $value) {
-    $config = meshFromEnv(sys_get_temp_dir().'/trellis-mesh-env-'.getmypid(), ['TRELLIS_MESH' => $value]);
+test('TENDRILMESH_MESH=false disables mesh participation', function (string $value) {
+    $config = meshFromEnv(sys_get_temp_dir().'/tendrilmesh-mesh-env-'.getmypid(), ['TENDRILMESH_MESH' => $value]);
 
     expect($config->meshEnabled)->toBeFalse();
 })->with(['false', '0', 'off', 'no']);
@@ -79,15 +79,15 @@ test('site-def "mesh": false opts the node out of the mesh', function () {
     expect($config->meshEnabled)->toBeFalse();
 });
 
-test('TRELLIS_MESH env overrides the site-def opt-out', function () {
+test('TENDRILMESH_MESH env overrides the site-def opt-out', function () {
     $storage = meshStorageWithSiteDef('meshenv', ['mesh' => false]);
-    $config = meshFromEnv($storage, ['TRELLIS_MESH' => 'true']);
+    $config = meshFromEnv($storage, ['TENDRILMESH_MESH' => 'true']);
 
     expect($config->meshEnabled)->toBeTrue();
 });
 
-test('TRELLIS_REMOTE_ADMIN opts the node into control remote admin', function () {
-    $config = meshFromEnv(sys_get_temp_dir().'/trellis-mesh-ra-'.getmypid(), ['TRELLIS_REMOTE_ADMIN' => 'true']);
+test('TENDRILMESH_REMOTE_ADMIN opts the node into control remote admin', function () {
+    $config = meshFromEnv(sys_get_temp_dir().'/tendrilmesh-mesh-ra-'.getmypid(), ['TENDRILMESH_REMOTE_ADMIN' => 'true']);
 
     expect($config->remoteAdmin)->toBeTrue();
 });

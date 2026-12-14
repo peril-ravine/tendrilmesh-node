@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function villageDefPath(string $tag): string
 {
-    return sys_get_temp_dir()."/trellis-node-{$tag}-site-".getmypid()
+    return sys_get_temp_dir()."/tendrilmesh-node-{$tag}-site-".getmypid()
         ."/site-definitions/{$tag}.test.json";
 }
 
@@ -28,17 +28,16 @@ it('serves a default /village page when the site opts in', function () {
         ->toContain('villageScene');
 });
 
-it('injects /village when the node hosts its settlement (no flag needed)', function () {
-    // villageHosted defaults to true for configs without an explicit
-    // hosted flag — hosting is the runtime opt-in.
+it('does not inject /village on hosting alone — the flag is the opt-in', function () {
+    // Workstream J: villageHosted defaults to true for configs without
+    // an explicit hosted flag, but hosting no longer enables the
+    // runtime — only site-def `village: true` does.
     [$kernel] = KernelFactory::make('hosted');
 
     $res = $kernel->handle('GET', '/api/rendering-config', '', 'hosted.test',
         ['route' => '/village']);
-    $body = json_decode($res->body, true);
 
-    expect($res->status)->toBe(200)
-        ->and($body['page']['route'])->toBe('/village');
+    expect($res->status)->toBe(404);
 });
 
 it('does not inject /village when hosting is off and no flag', function () {

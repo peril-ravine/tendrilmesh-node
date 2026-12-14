@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function stKernel(): Kernel
 {
@@ -35,6 +35,22 @@ function stPromote(Kernel $kernel, string $adminToken, string $email): void
         if (($u['email'] ?? '') === $email) {
             $kernel->handle('PUT', '/api/users/'.((int) $u['id']).'/role',
                 json_encode(['role' => 'admin']), 'st.test', [], null, $adminToken);
+
+            return;
+        }
+    }
+    throw new RuntimeException("User {$email} not found");
+}
+
+/** Set a user's organization tier via the admin users API. */
+function stTier(Kernel $kernel, string $adminToken, string $email, int $tier): void
+{
+    $users = stJson($kernel->handle('GET', '/api/users',
+        '', 'st.test', ['per_page' => 100], null, $adminToken));
+    foreach (($users['data'] ?? []) as $u) {
+        if (($u['email'] ?? '') === $email) {
+            $kernel->handle('PUT', '/api/users/'.((int) $u['id']).'/tier',
+                json_encode(['org_tier' => $tier]), 'st.test', [], null, $adminToken);
 
             return;
         }
@@ -345,13 +361,24 @@ test('ledger: entries, summary math, inventory stock, permissions', function () 
         json_encode(['kind' => 'expense', 'amount_cents' => 100, 'entry_date' => 'Dec 1']),
         'st.test', [], null, $alice)->status)->toBe(422);
 
-    // Permissions: the ledger is admin-only — members get 403 on every
-    // route, admins read and write everything.
-    expect($kernel->handle('GET', '/api/studio/ledger/entries', '', 'st.test', [], null, $bob)->status)->toBe(403)
-        ->and($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $bob)->status)->toBe(403)
+    // Permissions: the ledger is a shared board collection — every
+    // member reads and summarizes it, but writes need the Management
+    // org tier (200+); untagged members sit at Staff (100). Record-
+    // level moderation still applies (creator-or-admin).
+    $carol = stUser($kernel, 'lc@st.test', 'Carol');
+    expect($kernel->handle('GET', '/api/studio/ledger/entries', '', 'st.test', [], null, $carol)->status)->toBe(200)
+        ->and($kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $carol)->status)->toBe(200)
         ->and($kernel->handle('POST', '/api/studio/ledger/entries',
             json_encode(['kind' => 'income', 'amount_cents' => 1]),
-            'st.test', [], null, $bob)->status)->toBe(403);
+            'st.test', [], null, $carol)->status)->toBe(403);
+    stTier($kernel, $alice, 'lb@st.test', 200);
+    $bobEntry = stJson($kernel->handle('POST', '/api/studio/ledger/entries',
+        json_encode(['kind' => 'income', 'amount_cents' => 1]),
+        'st.test', [], null, $bob));
+    expect($bobEntry['entry']['slug'] ?? '')->not->toBe('');
+    expect($kernel->handle('DELETE',
+        '/api/studio/ledger/entries/'.$bobEntry['entry']['slug'],
+        '', 'st.test', [], null, $bob)->status)->toBe(200);
 
     // Admin deletes an entry
     $entries = stJson($kernel->handle('GET', '/api/studio/ledger/entries',
@@ -445,6 +472,9 @@ test('shipments: fulfillment flow posts inventory usage to ledger', function () 
     $bob = stUser($kernel, 'sb@st.test', 'Bob');
     $carol = stUser($kernel, 'sc@st.test', 'Carol');
     stPromote($kernel, $alice, 'sb@st.test');
+    // Carol needs Management tier to reach the handler — untagged
+    // Staff members are stopped at the org gate (403) first.
+    stTier($kernel, $alice, 'sc@st.test', 200);
 
     // Stock the envelopes first
     $kernel->handle('POST', '/api/studio/ledger/entries',
@@ -528,9 +558,10 @@ test('shipments: fulfillment flow posts inventory usage to ledger', function () 
     expect($withOrder['shipment']['progress']['total'])->toBe(3)
         ->and($withOrder['shipment']['status'])->toBe('open'); // reopened by new pending order
 
-    // Members can't touch shipments at all; admins can
-    expect($kernel->handle('DELETE', "/api/studio/shipments/{$slug}", '', 'st.test', [], null, $carol)->status)->toBe(403)
-        ->and($kernel->handle('GET', '/api/studio/shipments', '', 'st.test', [], null, $carol)->status)->toBe(403);
+    // Shipments are shared too — members read the list; deletes of
+    // others' shipments stay hidden (404, not 403).
+    expect($kernel->handle('GET', '/api/studio/shipments', '', 'st.test', [], null, $carol)->status)->toBe(200)
+        ->and($kernel->handle('DELETE', "/api/studio/shipments/{$slug}", '', 'st.test', [], null, $carol)->status)->toBe(404);
 });
 
 test('events: CRUD, scopes, lifecycle, permissions', function () {
@@ -783,6 +814,8 @@ test('subscribers: CRUD, status filter, import, bulk shipment labels', function 
     $kernel = stKernel();
     $alice = stUser($kernel, 'suba@st.test', 'Alice');
     $bob = stUser($kernel, 'subb@st.test', 'Bob');
+    // Bob writes the shared list — needs Management org tier.
+    stTier($kernel, $alice, 'subb@st.test', 200);
 
     // Validation: name required, bad email/sub_status rejected
     expect($kernel->handle('POST', '/api/studio/subscribers',
@@ -792,8 +825,7 @@ test('subscribers: CRUD, status filter, import, bulk shipment labels', function 
     expect($kernel->handle('POST', '/api/studio/subscribers',
         json_encode(['name' => 'X', 'sub_status' => 'bogus']), 'st.test', [], null, $alice)->status)->toBe(422);
 
-    // Create — the mailing list is admin-only; members get 403 on
-    // every subscribers route.
+    // Create — the mailing list is shared; any member can add.
     $created = stJson($kernel->handle('POST', '/api/studio/subscribers',
         json_encode([
             'name' => 'Jane Doe', 'email' => 'jane@example.com',
@@ -803,11 +835,17 @@ test('subscribers: CRUD, status filter, import, bulk shipment labels', function 
     expect($created['subscriber']['sub_status'])->toBe('active')
         ->and($created['subscriber']['name'])->toBe('Jane Doe');
 
-    expect($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test', [], null, $bob)->status)->toBe(403)
-        ->and($kernel->handle('POST', '/api/studio/subscribers',
-            json_encode(['name' => 'Nope']), 'st.test', [], null, $bob)->status)->toBe(403)
-        ->and($kernel->handle('PUT', "/api/studio/subscribers/{$slug}",
-            '{}', 'st.test', [], null, $bob)->status)->toBe(403);
+    // The mailing list is a shared board collection — members read,
+    // add, and edit like admins. Deletes stay creator-or-admin.
+    expect($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test', [], null, $bob)->status)->toBe(200);
+    $bobSub = stJson($kernel->handle('POST', '/api/studio/subscribers',
+        json_encode(['name' => 'Nope']), 'st.test', [], null, $bob));
+    expect($bobSub['subscriber']['slug'] ?? '')->not->toBe('');
+    expect($kernel->handle('PUT', "/api/studio/subscribers/{$slug}",
+        '{}', 'st.test', [], null, $bob)->status)->toBe(200);
+    expect($kernel->handle('DELETE',
+        '/api/studio/subscribers/'.$bobSub['subscriber']['slug'],
+        '', 'st.test', [], null, $bob)->status)->toBe(200);
 
     // Admin list + status filter
     $adminList = stJson($kernel->handle('GET', '/api/studio/subscribers', '', 'st.test', [], null, $alice));
@@ -1131,6 +1169,108 @@ test('venues: members rate venues; events link via venue_slug', function () {
         ->and($pub['venue']['rating_count'])->toBe(2);
 });
 
+test('venues: members create and edit; status stays admin-only', function () {
+    $kernel = stKernel();
+    $root = stUser($kernel, 'root-vw@st.test', 'Root'); // first user → admin
+    $alice = stUser($kernel, 'vw-a@st.test', 'Alice');
+
+    // A member creates a venue — a smuggled status is ignored, the
+    // venue lands active.
+    $v = stJson($kernel->handle('POST', '/api/studio/venues',
+        json_encode(['name' => 'Member Hall', 'location' => 'Nowhere',
+            'capacity' => 40, 'status' => 'archived']),
+        'st.test', [], null, $alice));
+    expect($v['ok'])->toBeTrue()
+        ->and($v['venue']['name'])->toBe('Member Hall')
+        ->and($v['venue']['status'])->toBe('active')
+        ->and($v['venue']['capacity'])->toBe(40);
+    $slug = (string) $v['venue']['slug'];
+
+    // Member edits details; a status change is ignored for non-admins.
+    $u = stJson($kernel->handle('PUT', "/api/studio/venues/{$slug}",
+        json_encode(['location' => 'Elsewhere', 'status' => 'archived']),
+        'st.test', [], null, $alice));
+    expect($u['venue']['location'])->toBe('Elsewhere')
+        ->and($u['venue']['status'])->toBe('active');
+
+    // Admins can still archive through the same route.
+    $a = stJson($kernel->handle('PUT', "/api/studio/venues/{$slug}",
+        json_encode(['status' => 'archived']), 'st.test', [], null, $root));
+    expect($a['venue']['status'])->toBe('archived');
+
+    // Name is required on create.
+    expect($kernel->handle('POST', '/api/studio/venues',
+        json_encode(['location' => 'x']), 'st.test', [], null, $alice)->status)
+        ->toBe(422);
+});
+
+test('org tiers: admin assigns via users API; payloads carry org_tier', function () {
+    $kernel = stKernel();
+    $root = stUser($kernel, 'root-tier@st.test', 'Root'); // first user → admin
+    $alice = stUser($kernel, 'tier-a@st.test', 'Alice');
+    $users = stJson($kernel->handle('GET', '/api/users',
+        '', 'st.test', ['per_page' => 100], null, $root));
+    $aliceId = null;
+    foreach (($users['data'] ?? []) as $u) {
+        if (($u['email'] ?? '') === 'tier-a@st.test') {
+            $aliceId = (int) $u['id'];
+        }
+    }
+    expect($aliceId)->not->toBeNull();
+
+    // Members default to Staff (100) — visible in their own profile.
+    $me = stJson($kernel->handle('GET', '/api/auth/me', '', 'st.test', [], null, $alice));
+    expect($me['org_tier'])->toBe(100);
+
+    // Non-admins cannot assign tiers.
+    expect($kernel->handle('PUT', "/api/users/{$aliceId}/tier",
+        json_encode(['org_tier' => 300]), 'st.test', [], null, $alice)->status)->toBe(403);
+
+    // Validation + assignment.
+    expect($kernel->handle('PUT', "/api/users/{$aliceId}/tier",
+        json_encode(['org_tier' => 'high']), 'st.test', [], null, $root)->status)->toBe(422);
+    $u = stJson($kernel->handle('PUT', "/api/users/{$aliceId}/tier",
+        json_encode(['org_tier' => 250]), 'st.test', [], null, $root));
+    expect($u['org_tier'])->toBe(250);
+    $me = stJson($kernel->handle('GET', '/api/auth/me', '', 'st.test', [], null, $alice));
+    expect($me['org_tier'])->toBe(250);
+});
+
+test('org tier labels: members read defaults; admin overrides via /api/org/tiers', function () {
+    $kernel = stKernel();
+    $root = stUser($kernel, 'root-labels@st.test', 'Root'); // first user → admin
+    $member = stUser($kernel, 'label-member@st.test', 'Member');
+
+    // Default labels are visible to any member.
+    $tiers = stJson($kernel->handle('GET', '/api/org/tiers', '', 'st.test', [], null, $member));
+    expect($tiers['tiers'][100])->toBe('Staff')
+        ->and($tiers['tiers'][200])->toBe('Management')
+        ->and($tiers['tiers'][300])->toBe('Executive');
+
+    // Members cannot redefine the org's tiers.
+    expect($kernel->handle('PUT', '/api/org/tiers',
+        json_encode(['tiers' => [100 => 'Member']]), 'st.test', [], null, $member)->status)->toBe(403);
+
+    // Admin renames levels — labels only, integers still gate.
+    $set = stJson($kernel->handle('PUT', '/api/org/tiers',
+        json_encode(['tiers' => [100 => 'Member', 200 => 'Officer', 300 => 'Director']]),
+        'st.test', [], null, $root));
+    expect($set['tiers'][200])->toBe('Officer');
+
+    // usersPage now offers the org's own labels in tier_options.
+    $users = stJson($kernel->handle('GET', '/api/users',
+        '', 'st.test', ['per_page' => 100], null, $root));
+    $found = false;
+    foreach (($users['data'] ?? []) as $u) {
+        if (($u['email'] ?? '') === 'label-member@st.test') {
+            $found = true;
+            $labels = array_column($u['tier_options'] ?? [], 'label');
+            expect($labels)->toContain('Officer')->toContain('Director');
+        }
+    }
+    expect($found)->toBeTrue();
+});
+
 test('ledger summary emits JSON objects even when empty', function () {
     $kernel = stKernel();
     $alice = stUser($kernel, 'carol@st.test', 'Carol');
@@ -1140,4 +1280,50 @@ test('ledger summary emits JSON objects even when empty', function () {
     $res = $kernel->handle('GET', '/api/studio/ledger/summary', '', 'st.test', [], null, $alice);
     expect($res->body)->toContain('"by_category":{')
         ->and($res->body)->toContain('"inventory":{');
+});
+
+test('bind: batched keys share the direct endpoints visibility and shaping', function () {
+    $kernel = stKernel();
+    $alice = stUser($kernel, 'bind-a@st.test', 'Alice');
+    $bob = stUser($kernel, 'bind-b@st.test', 'Bob');
+
+    stJson($kernel->handle('POST', '/api/studio/notes',
+        json_encode(['title' => 'Alice note', 'body' => 'a']), 'st.test', [], null, $alice));
+    stJson($kernel->handle('POST', '/api/studio/notes',
+        json_encode(['title' => 'Bob note', 'body' => 'b']), 'st.test', [], null, $bob));
+    stJson($kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'Alice open']), 'st.test', [], null, $alice));
+    $done = stJson($kernel->handle('POST', '/api/studio/tasks',
+        json_encode(['text' => 'Alice done', 'done' => true]), 'st.test', [], null, $alice));
+    stJson($kernel->handle('PUT', '/api/studio/tasks/'.$done['task']['slug'],
+        json_encode(['done' => true]), 'st.test', [], null, $alice));
+
+    // One request, several keys — each shaped exactly like its GET.
+    $res = stJson($kernel->handle('GET', '/api/studio/bind', '', 'st.test',
+        ['keys' => 'notes,tasks'], null, $alice));
+    expect($res['bind_data']['notes']['items'])->toHaveCount(1)
+        ->and($res['bind_data']['notes']['items'][0]['title'])->toBe('Alice note')
+        ->and($res['bind_data']['tasks']['items'])->toHaveCount(2);
+
+    // Per-key override: tasks_scope=done narrows just that key.
+    $scoped = stJson($kernel->handle('GET', '/api/studio/bind', '', 'st.test',
+        ['keys' => 'tasks', 'tasks_scope' => 'done'], null, $alice));
+    expect($scoped['bind_data']['tasks']['items'])->toHaveCount(1)
+        ->and($scoped['bind_data']['tasks']['items'][0]['text'])->toBe('Alice done');
+
+    // Bob's bind sees only his own note — personal visibility holds.
+    $bobRes = stJson($kernel->handle('GET', '/api/studio/bind', '', 'st.test',
+        ['keys' => 'notes'], null, $bob));
+    expect($bobRes['bind_data']['notes']['items'])->toHaveCount(1)
+        ->and($bobRes['bind_data']['notes']['items'][0]['title'])->toBe('Bob note');
+
+    // Unknown keys resolve to null rather than failing the batch.
+    $mixed = stJson($kernel->handle('GET', '/api/studio/bind', '', 'st.test',
+        ['keys' => 'notes,bogus'], null, $alice));
+    expect($mixed['bind_data']['bogus'])->toBeNull()
+        ->and($mixed['bind_data']['notes']['items'])->toHaveCount(1);
+
+    // Contract checks.
+    expect($kernel->handle('GET', '/api/studio/bind', '', 'st.test', [], null, $alice)->status)->toBe(422)
+        ->and($kernel->handle('GET', '/api/studio/bind', '', 'st.test')->status)->toBe(401);
 });

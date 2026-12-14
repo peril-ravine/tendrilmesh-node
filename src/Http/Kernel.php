@@ -2,63 +2,63 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Http;
+namespace TendrilMesh\Node\Http;
 
 use Psr\Log\LoggerInterface;
-use Trellis\Node\Api\BookingApi;
-use Trellis\Node\Api\CapabilitiesApi;
-use Trellis\Node\Api\ClaimsApi;
-use Trellis\Node\Api\CommerceApi;
-use Trellis\Node\Api\CommunityApi;
-use Trellis\Node\Api\CredentialsApi;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\DiagnosticsApi;
-use Trellis\Node\Api\DigitalCommonsApi;
-use Trellis\Node\Api\DomicileApi;
-use Trellis\Node\Api\EventsApi;
-use Trellis\Node\Api\GeoApi;
-use Trellis\Node\Api\GovernanceApi;
-use Trellis\Node\Api\LedgerApi;
-use Trellis\Node\Api\LibraryApi;
-use Trellis\Node\Api\ManifestsApi;
-use Trellis\Node\Api\MediaApi;
-use Trellis\Node\Api\MessagingApi;
-use Trellis\Node\Api\MusicApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\OrgsApi;
-use Trellis\Node\Api\PencraftApi;
-use Trellis\Node\Api\ProjectsApi;
-use Trellis\Node\Api\QrApi;
-use Trellis\Node\Api\QuotesApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\SchedulingApi;
-use Trellis\Node\Api\SearchApi;
-use Trellis\Node\Api\SeriesApi;
-use Trellis\Node\Api\SiteAdminApi;
-use Trellis\Node\Api\SocialApi;
-use Trellis\Node\Api\StorefrontApi;
-use Trellis\Node\Api\StripeApi;
-use Trellis\Node\Api\StudioApi;
-use Trellis\Node\Api\TelemetryApi;
-use Trellis\Node\Api\TemplatesApi;
-use Trellis\Node\Api\TenancyApi;
-use Trellis\Node\Api\TimelineApi;
-use Trellis\Node\Api\VaultApi;
-use Trellis\Node\Api\VideoApi;
-use Trellis\Node\Api\VillageApi;
-use Trellis\Node\Api\WebhooksApi;
-use Trellis\Node\Api\WorkflowsApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Realtime\ReverbBroadcaster;
-use Trellis\Node\Reporting\ControlClient;
-use Trellis\Node\Security\RateLimiter;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Api\BookingApi;
+use TendrilMesh\Node\Api\CapabilitiesApi;
+use TendrilMesh\Node\Api\ClaimsApi;
+use TendrilMesh\Node\Api\CommerceApi;
+use TendrilMesh\Node\Api\CommunityApi;
+use TendrilMesh\Node\Api\CredentialsApi;
+use TendrilMesh\Node\Api\DashboardApi;
+use TendrilMesh\Node\Api\DiagnosticsApi;
+use TendrilMesh\Node\Api\DigitalCommonsApi;
+use TendrilMesh\Node\Api\DomicileApi;
+use TendrilMesh\Node\Api\EventsApi;
+use TendrilMesh\Node\Api\GeoApi;
+use TendrilMesh\Node\Api\GovernanceApi;
+use TendrilMesh\Node\Api\LedgerApi;
+use TendrilMesh\Node\Api\LibraryApi;
+use TendrilMesh\Node\Api\ManifestsApi;
+use TendrilMesh\Node\Api\MediaApi;
+use TendrilMesh\Node\Api\MessagingApi;
+use TendrilMesh\Node\Api\MusicApi;
+use TendrilMesh\Node\Api\ObservabilityApi;
+use TendrilMesh\Node\Api\OrgsApi;
+use TendrilMesh\Node\Api\PencraftApi;
+use TendrilMesh\Node\Api\ProjectsApi;
+use TendrilMesh\Node\Api\QrApi;
+use TendrilMesh\Node\Api\QuotesApi;
+use TendrilMesh\Node\Api\ReputationApi;
+use TendrilMesh\Node\Api\SchedulingApi;
+use TendrilMesh\Node\Api\SearchApi;
+use TendrilMesh\Node\Api\SeriesApi;
+use TendrilMesh\Node\Api\SiteAdminApi;
+use TendrilMesh\Node\Api\SocialApi;
+use TendrilMesh\Node\Api\StorefrontApi;
+use TendrilMesh\Node\Api\StripeApi;
+use TendrilMesh\Node\Api\StudioApi;
+use TendrilMesh\Node\Api\TelemetryApi;
+use TendrilMesh\Node\Api\TemplatesApi;
+use TendrilMesh\Node\Api\TenancyApi;
+use TendrilMesh\Node\Api\TimelineApi;
+use TendrilMesh\Node\Api\VaultApi;
+use TendrilMesh\Node\Api\VideoApi;
+use TendrilMesh\Node\Api\VillageApi;
+use TendrilMesh\Node\Api\WebhooksApi;
+use TendrilMesh\Node\Api\WorkflowsApi;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Auth\ApiAuth;
+use TendrilMesh\Node\Auth\AuthService;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Security\RateLimiter;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Minimal front-controller kernel. No framework — just enough routing for a
@@ -1253,7 +1253,7 @@ final class Kernel
                     'submitter_email' => $actor['email'] ?? null,
                     'node_domain' => $host,
                 ]);
-                // Forward to trellis-control so admins there can triage.
+                // Forward to tendrilmesh-control so admins there can triage.
                 $this->control?->submitTicket([
                     'subject' => $subject,
                     'body' => $body,
@@ -1782,8 +1782,8 @@ final class Kernel
     }
 
     /**
-     * TURN relay for calls: when TRELLIS_TURN_URLS +
-     * TRELLIS_TURN_AUTH_SECRET are set, append an iceServers entry with
+     * TURN relay for calls: when TENDRILMESH_TURN_URLS +
+     * TENDRILMESH_TURN_AUTH_SECRET are set, append an iceServers entry with
      * ephemeral credentials minted per the TURN REST API (coturn
      * `use-auth-secret` + `static-auth-secret`). Username carries a
      * 24h expiry; credential is base64(HMAC-SHA1(username, secret)) —
@@ -1797,7 +1797,7 @@ final class Kernel
             return;
         }
 
-        $username = (time() + 86400).':trellis';
+        $username = (time() + 86400).':tendrilmesh';
         $credential = base64_encode(hash_hmac('sha1', $username, $secret, true));
 
         $video = $config->video ?? null;
@@ -1813,7 +1813,7 @@ final class Kernel
         $servers = array_values(array_filter($servers, static function ($s) {
             $u = is_object($s) ? ($s->username ?? '') : (is_array($s) ? ($s['username'] ?? '') : '');
 
-            return ! is_string($u) || ! str_ends_with($u, ':trellis');
+            return ! is_string($u) || ! str_ends_with($u, ':tendrilmesh');
         }));
 
         $entry = new \stdClass;
@@ -1882,7 +1882,7 @@ final class Kernel
             'title' => 'The Village',
             'route' => '/village',
             'meta' => [
-                'description' => 'Visit the village — a trust-based community on the Trellis mesh.',
+                'description' => 'Visit the village — a trust-based community on the TendrilMesh mesh.',
                 'keywords' => 'village, community, trust',
             ],
             'sections' => [
@@ -1911,7 +1911,7 @@ final class Kernel
                     'id' => 'village-about',
                     'type' => 'body',
                     'content' => [
-                        'html' => '<p>Villages on the Trellis mesh are places neighbors gather — everyone arrives as a <strong>stranger</strong>, denizens vouch for newcomers, and your wandering avatar keeps a journal of who you meet.</p><p>Sign in to enter the village.</p>',
+                        'html' => '<p>Villages on the TendrilMesh mesh are places neighbors gather — everyone arrives as a <strong>stranger</strong>, denizens vouch for newcomers, and your wandering avatar keeps a journal of who you meet.</p><p>Sign in to enter the village.</p>',
                     ],
                 ],
                 [
@@ -1921,11 +1921,11 @@ final class Kernel
                     'content' => [
                         'brand' => [
                             'name' => $siteTitle,
-                            'tagline' => 'Built on Trellis.',
+                            'tagline' => 'Built on TendrilMesh.',
                             'logo' => '',
                         ],
                         'bottom' => [
-                            'copyright' => '© '.$siteTitle.'. Built on Trellis.',
+                            'copyright' => '© '.$siteTitle.'. Built on TendrilMesh.',
                             'links' => [['text' => 'Home', 'link' => '/']],
                         ],
                     ],
@@ -2371,7 +2371,7 @@ final class Kernel
      * Channel domain must match what clients subscribe to — the request
      * host (port stripped), same value SiteShell puts in the domain meta.
      * Using the site-definition domain would break single-site nodes
-     * running under TRELLIS_SITE_DOMAIN on a different host.
+     * running under TENDRILMESH_SITE_DOMAIN on a different host.
      */
     private function channelDomain(string $host): string
     {
@@ -2416,7 +2416,7 @@ final class Kernel
     /**
      * Resolve the request actor, falling back to a Control-plane proxy
      * identity when it carries an admin role. The proxy signature is
-     * only minted by Trellis-Control for authenticated dashboard users,
+     * only minted by TendrilMesh-Control for authenticated dashboard users,
      * so an admin/superAdmin claim here is trusted for node admin APIs
      * (users, analytics, site admin) exactly like a local admin token.
      *

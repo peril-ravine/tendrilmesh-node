@@ -2,11 +2,13 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * /api/social/* — the public social face of the village.
@@ -34,11 +36,35 @@ final class SocialApi
     /** Kinds that must be scoped to a community. */
     private const COMMUNITY_KINDS = ['help', 'give', 'circle'];
 
+    /** Bulletin categories (O.2) — `kind` stays 'bulletin'. */
+    private const BULLETIN_CATEGORIES = [
+        'announcements', 'needed', 'services', 'free_items', 'sales',
+        'lost_found', 'events', 'housing', 'jobs', 'referrals',
+        'alerts', 'governance', 'other',
+    ];
+
+    private const BULLETIN_STATUSES = [
+        'draft', 'published', 'claimed', 'resolved', 'paused', 'expired', 'removed',
+    ];
+
+    private const CONTACT_PREFS = ['profile_link', 'message', 'none'];
+
+    /** Categories where a viewer may claim the item/service. */
+    private const CLAIMABLE = [
+        'needed', 'services', 'free_items', 'sales',
+        'lost_found', 'housing', 'jobs', 'referrals',
+    ];
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?NodeConfig $config = null,
+        private readonly ?ControlClient $control = null,
+        private readonly ?SiteConfigStore $sites = null,
     ) {}
+
+    /** Request host — set per handle() call for site-def lookups. */
+    private ?string $requestHost = null;
 
     /**
      * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
@@ -51,7 +77,9 @@ final class SocialApi
         array $input,
         ?array $actor,
         ?array $proxyClaims = null,
+        ?string $host = null,
     ): ?array {
+        $this->requestHost = $host;
         $actor ??= $this->actorFromProxyClaims($proxyClaims);
         $rest = substr($path, strlen('/api/social/'));
         $userId = $actor['user_id'] ?? null;
@@ -65,6 +93,25 @@ final class SocialApi
             $rest === 'follows' => $this->follows($method, $query, $userId),
             $rest === 'feed' => $this->feed($method, $query, $userId),
             $rest === 'posts' => $this->posts($method, $input, $userId),
+            // Bulletin board (Workstream O.2): node/org/community
+            // classified surface on social_posts kind='bulletin'. Gated
+            // independently via the `bulletin` site-def flag so generic
+            // nodes get it without the full social graph.
+            $rest === 'bulletin' => $this->bulletin($method, $input, $query, $userId),
+            // Public capability probe for dashboard `requires` deps —
+            // reachable only when the bulletin flag/social gate passes.
+            $rest === 'bulletin/info' => $this->ok(['enabled' => true]),
+            // Peer-facing federation feed (O.5) — public posts only,
+            // served only when this node opted into federation.
+            $rest === 'bulletin/federated' => $this->bulletinFederated($method),
+            $rest === 'bulletin/hidden' => $this->bulletinHidden($method, $userId),
+            preg_match('#^bulletin/(block|mute)/(\d+)$#', $rest, $m) === 1 => $this->bulletinBlockMute($method, $m[1], (int) $m[2], $userId),
+            $rest === 'bulletin/admin/reports' => $this->bulletinAdminReports($method, $query, $userId),
+            $rest === 'bulletin/admin/appeals' => $this->bulletinAdminAppeals($method, $userId),
+            preg_match('#^bulletin/admin/reports/(\d+)/(resolve|reopen)$#', $rest, $m) === 1 => $this->bulletinAdminReportAction($method, (int) $m[1], $m[2], $userId),
+            preg_match('#^bulletin/orgs/([a-z0-9-]+)$#', $rest, $m) === 1 => $this->bulletinOrg($method, $m[1], $query, $userId),
+            preg_match('#^bulletin/(\d+)$#', $rest, $m) === 1 => $this->bulletinPost($method, (int) $m[1], $input, $userId),
+            preg_match('#^bulletin/(\d+)/(claim|status|report|appeal)$#', $rest, $m) === 1 => $this->bulletinAction($method, (int) $m[1], $m[2], $input, $userId),
             preg_match('#^posts/(\d+)$#', $rest, $m) === 1 => $this->postById($method, (int) $m[1], $input, $userId),
             preg_match('#^posts/(\d+)/report$#', $rest, $m) === 1 => $this->reportPost($method, (int) $m[1], $input, $userId),
             preg_match('#^block/(\d+)$#', $rest, $m) === 1 => $this->blockUser($method, (int) $m[1], $userId),
@@ -412,9 +459,11 @@ final class SocialApi
         $isAdmin = $user !== null
             && in_array($user['role'] ?? '', ['admin', 'superadmin'], true);
         $mayorCache = [];
+        $orgRoleCache = [];
         foreach ($posts as &$p) {
             $authorId = (int) ($p['author_user_id'] ?? 0);
             $cid = isset($p['community_id']) ? (int) $p['community_id'] : null;
+            $oid = isset($p['org_id']) && $p['org_id'] !== null ? (int) $p['org_id'] : null;
             $isMayor = false;
             if ($cid !== null && $userId !== null) {
                 if (! array_key_exists($cid, $mayorCache)) {
@@ -423,11 +472,20 @@ final class SocialApi
                 }
                 $isMayor = $mayorCache[$cid];
             }
+            $isOrgOfficer = false;
+            if ($oid !== null && $userId !== null) {
+                if (! array_key_exists($oid, $orgRoleCache)) {
+                    $m = $this->store->orgMember($oid, $userId);
+                    $orgRoleCache[$oid] = in_array($m['role'] ?? '', ['founder', 'officer'], true);
+                }
+                $isOrgOfficer = $orgRoleCache[$oid];
+            }
+            $canModerate = $isAdmin || $isMayor || $isOrgOfficer;
             $p['can_delete'] = $userId !== null
-                && ($authorId === $userId || $isAdmin || $isMayor);
+                && ($authorId === $userId || $canModerate);
             $p['can_edit'] = $userId !== null && $authorId === $userId;
             $p['can_report'] = $userId !== null && $authorId !== $userId;
-            $p['can_moderate'] = $userId !== null && ($isAdmin || $isMayor);
+            $p['can_moderate'] = $userId !== null && $canModerate;
         }
         unset($p);
 
@@ -667,6 +725,874 @@ final class SocialApi
     }
 
     // ------------------------------------------------------------------
+    // Bulletin board (Workstream O.2) — classified/community posting on
+    // social_posts kind='bulletin'. Node board, org boards, and
+    // community boards share the same lifecycle.
+    // ------------------------------------------------------------------
+
+    /** GET/POST /api/social/bulletin — the node-wide board. */
+    private function bulletin(string $method, array $input, array $query, ?int $userId): ?array
+    {
+        if ($method === 'GET') {
+            $user = $this->requireUser($userId);
+            if ($user === null) {
+                return $this->error('Unauthenticated', 401);
+            }
+            // Opportunistic housekeeping — expiry sweep + retention
+            // purge; cheap UPDATE/DELETE, keeps stored state honest
+            // between decay runs.
+            $this->store->expireBulletinPosts();
+            $this->store->purgeBulletinPosts();
+            $opts = $this->bulletinQueryOpts($query);
+            $opts['exclude'] = array_merge(
+                $this->store->blockedUserIds($userId),
+                $this->store->mutedUserIds($userId));
+            // ?mine=1 → the caller's own posts in every status (drafts
+            // included) for their "my posts" view.
+            if (in_array($query['mine'] ?? '', ['1', 'true'], true)) {
+                $opts['statuses'] = self::BULLETIN_STATUSES;
+                $opts['author_id'] = $userId;
+                unset($opts['exclude']);
+            }
+            $posts = $this->store->bulletinPosts(null, null, true, $opts);
+            $posts = $this->annotateBulletin($posts, $userId);
+            // Federation (O.5): merge peer public posts unless the
+            // caller opted out — peer fetches pass federated=0 so
+            // they never recurse.
+            if (($query['federated'] ?? '1') !== '0'
+                && ! isset($opts['author_id'])
+                && $this->bulletinFederationEnabled()) {
+                $posts = array_merge($posts,
+                    $this->remoteBulletinPosts($opts));
+                usort($posts, fn ($a, $b) => strcmp((string) ($b['created_at'] ?? ''),
+                    (string) ($a['created_at'] ?? '')));
+                $posts = array_slice($posts, 0, 100);
+            }
+
+            return $this->ok([
+                'posts' => $posts,
+                'categories' => self::BULLETIN_CATEGORIES,
+            ]);
+        }
+        if ($method === 'POST') {
+            return $this->createBulletinPost($input, $userId);
+        }
+
+        return $this->error('Method not allowed', 405);
+    }
+
+    /**
+     * Federation opt-in (O.5): `bulletin_federation: true` on the
+     * site-def. Gates both directions — this node only merges peer
+     * posts and only serves its own feed to peers when enabled.
+     */
+    private function bulletinFederationEnabled(): bool
+    {
+        if ($this->sites === null || $this->requestHost === null) {
+            return false;
+        }
+        try {
+            $config = $this->sites->forDomain($this->requestHost);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        return ($config['bulletin_federation'] ?? null) === true;
+    }
+
+    /**
+     * GET /api/social/bulletin/federated — the peer-facing feed.
+     * Public, unauthenticated, and strictly node-wide public posts:
+     * no org/community scopes, no members audience, live statuses
+     * only. 404s unless this node opted into federation.
+     */
+    private function bulletinFederated(string $method): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        if (! $this->bulletinFederationEnabled()) {
+            return $this->error('Not found', 404);
+        }
+        $this->store->expireBulletinPosts();
+        $this->store->purgeBulletinPosts();
+        $posts = $this->store->bulletinPosts(null, null, true, [
+            'statuses' => ['published', 'claimed'],
+            'federation' => true,
+            'limit' => 50,
+        ]);
+        // Strip viewer-relative fields — peers get display data only.
+        $out = array_map(fn (array $p) => [
+            'id' => $p['id'],
+            'kind' => 'bulletin',
+            'body' => $p['body'] ?? '',
+            'category' => $p['category'] ?? 'other',
+            'location_text' => $p['location_text'] ?? null,
+            'starts_at' => $p['starts_at'] ?? null,
+            'expires_at' => $p['expires_at'] ?? null,
+            'contact_pref' => $p['contact_pref'] ?? null,
+            'status' => $p['status'] ?? 'published',
+            'created_at' => $p['created_at'] ?? null,
+            'author' => $p['author'] ?? null,
+        ], $posts);
+
+        return $this->ok([
+            'posts' => $out,
+            'categories' => self::BULLETIN_CATEGORIES,
+            'node' => $this->config->displayName ?? null,
+        ]);
+    }
+
+    /**
+     * Merge bulletin posts from peer nodes (market federation
+     * pattern): fetch each peer's public `/bulletin/federated` feed,
+     * namespace ids so local mutation routes can never hit a peer's
+     * row, tag `origin`/`origin_url`, cache ~60s. Category/text
+     * filters apply to remote rows too so `?category=` stays honest.
+     *
+     * @param  array<string, mixed>  $opts  local query opts (category/q)
+     * @return array<int, array<string, mixed>>
+     */
+    private function remoteBulletinPosts(array $opts = []): array
+    {
+        if ($this->control === null || $this->config === null) {
+            return [];
+        }
+        $cacheKey = 'bulletin_federated_'.($this->config->displayName ?? 'node');
+        $raw = $this->store->kvGet($cacheKey);
+        $cached = is_string($raw) ? (json_decode($raw, true) ?: []) : [];
+        if (is_array($cached) && time() - (int) ($cached['ts'] ?? 0) < 60) {
+            return $this->filterRemoteBulletin(
+                is_array($cached['remote'] ?? null) ? $cached['remote'] : [],
+                $opts);
+        }
+
+        $self = rtrim((string) $this->config->address, '/');
+        $selfPort = (int) (parse_url($self, PHP_URL_PORT) ?: $this->config->port);
+        $remote = [];
+        foreach (array_slice($this->control->fetchPeers(false), 0, 6) as $peer) {
+            $address = $peer['address'] ?? null;
+            if (! is_string($address) || $address === '') {
+                continue;
+            }
+            // Skip self — exact address AND port (localhost/127.0.0.1
+            // aliases would otherwise fetch our own feed).
+            $peerPort = (int) (parse_url($address, PHP_URL_PORT) ?: 0);
+            if (rtrim($address, '/') === $self
+                || ($peerPort !== 0 && $peerPort === $selfPort)) {
+                continue;
+            }
+            $origin = (string) ($peer['name'] ?? $peer['domain']
+                ?? $peer['display_name']
+                ?? parse_url($address, PHP_URL_HOST) ?? 'peer');
+            $data = $this->control->fetchRemoteJson(
+                $address.'/api/social/bulletin/federated');
+            foreach (is_array($data['posts'] ?? null) ? $data['posts'] : [] as $p) {
+                if (! is_array($p)) {
+                    continue;
+                }
+                // Remote ids collide with local ones — namespace them
+                // so claim/status/report routes can never hit a peer.
+                $p['id'] = 'remote:'.$origin.':'.($p['id'] ?? '?');
+                $p['origin'] = $origin;
+                $p['origin_url'] = $address;
+                $p['effective_status'] = 'published';
+                $remote[] = $p;
+            }
+        }
+        $remote = array_slice($remote, 0, 200);
+        $this->store->kvSet($cacheKey,
+            json_encode(['ts' => time(), 'remote' => $remote]));
+
+        return $this->filterRemoteBulletin($remote, $opts);
+    }
+
+    /**
+     * Apply the board's category/text filters to remote rows — the
+     * local SQL already filtered its own posts, peers return unfiltered.
+     *
+     * @param  array<int, array<string, mixed>>  $posts
+     * @param  array<string, mixed>  $opts
+     * @return array<int, array<string, mixed>>
+     */
+    private function filterRemoteBulletin(array $posts, array $opts): array
+    {
+        $category = (string) ($opts['category'] ?? '');
+        $q = mb_strtolower(trim((string) ($opts['q'] ?? '')));
+        if ($category === '' && $q === '') {
+            return $posts;
+        }
+
+        return array_values(array_filter($posts, function (array $p) use ($category, $q) {
+            if ($category !== '' && ($p['category'] ?? '') !== $category) {
+                return false;
+            }
+            if ($q !== '' && mb_strpos(mb_strtolower((string) ($p['body'] ?? '')), $q) === false) {
+                return false;
+            }
+
+            return true;
+        }));
+    }
+
+    /** GET /api/social/bulletin/orgs/{slug} — an organization's board. */
+    private function bulletinOrg(string $method, string $slug, array $query, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $org = $this->store->orgBySlug($slug);
+        if ($org === null || ($org['status'] ?? 'active') !== 'active') {
+            return $this->error('Organization not found', 404);
+        }
+        $oid = (int) $org['id'];
+        $member = $this->store->orgMember($oid, $userId) !== null;
+        $isAdmin = in_array($user['role'] ?? '', ['admin', 'superadmin'], true);
+        // Private orgs' boards are member-only; public orgs show their
+        // public-audience posts to any signed-in user.
+        if (! $member && ! $isAdmin
+            && ($org['visibility'] ?? 'private') !== 'public') {
+            return $this->error('Organization not found', 404);
+        }
+        $this->store->expireBulletinPosts();
+        $this->store->purgeBulletinPosts();
+        $opts = $this->bulletinQueryOpts($query);
+        $opts['exclude'] = array_merge(
+            $this->store->blockedUserIds($userId),
+            $this->store->mutedUserIds($userId));
+        if (in_array($query['mine'] ?? '', ['1', 'true'], true)) {
+            $opts['statuses'] = self::BULLETIN_STATUSES;
+            $opts['author_id'] = $userId;
+            unset($opts['exclude']);
+        }
+        $posts = $this->store->bulletinPosts($oid, null, $member || $isAdmin, $opts);
+        $posts = $this->annotateBulletin($posts, $userId);
+        $memberRow = $member ? $this->store->orgMember($oid, $userId) : null;
+
+        return $this->ok([
+            'posts' => $posts,
+            'org' => ['slug' => $org['slug'], 'name' => $org['name']],
+            'categories' => self::BULLETIN_CATEGORIES,
+            'my_role' => $memberRow['role'] ?? null,
+        ]);
+    }
+
+    /** PATCH/DELETE /api/social/bulletin/{id} — author edit/remove. */
+    private function bulletinPost(string $method, int $postId, array $input, ?int $userId): ?array
+    {
+        $post = $this->store->socialPostById($postId);
+        if ($post === null || ($post['kind'] ?? '') !== 'bulletin') {
+            return $this->error('Post not found', 404);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if (! $this->bulletinVisible($post, $userId)) {
+            return $this->error('Post not found', 404);
+        }
+
+        if ($method === 'DELETE') {
+            $isAuthor = (int) ($post['author_user_id'] ?? 0) === $userId;
+            if (! $isAuthor && ! $this->bulletinModerator($post, $userId)) {
+                return $this->error('Not allowed', 403);
+            }
+            $this->store->deleteSocialPost($postId);
+            $this->store->logModeration($postId, $userId, 'delete',
+                $post['status'] ?? null, 'removed');
+            $this->broadcastUpdate('post.deleted', ['post_id' => $postId]);
+
+            return $this->ok(['deleted' => true]);
+        }
+        if ($method !== 'PATCH') {
+            return $this->error('Method not allowed', 405);
+        }
+        if ((int) ($post['author_user_id'] ?? 0) !== $userId) {
+            return $this->error('Only the author may edit a post', 403);
+        }
+        $fields = [];
+        if (array_key_exists('body', $input)) {
+            $body = trim((string) $input['body']);
+            if ($body === '' || mb_strlen($body) > 2000) {
+                return $this->error('body must be 1–2000 characters', 422);
+            }
+            $this->store->updateSocialPost($postId, $body);
+        }
+        foreach (['category', 'location_text', 'geo', 'contact_pref'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $fields[$col] = match ($col) {
+                    'category' => in_array($input[$col], self::BULLETIN_CATEGORIES, true)
+                        ? $input[$col] : null,
+                    'contact_pref' => $this->cleanContactPref($input[$col]),
+                    default => mb_substr(trim((string) $input[$col]), 0, $col === 'location_text' ? 200 : 40),
+                };
+                if ($fields[$col] === null) {
+                    return $this->error('category must be one of: '.implode(', ', self::BULLETIN_CATEGORIES), 422);
+                }
+            }
+        }
+        foreach (['starts_at', 'expires_at'] as $col) {
+            if (array_key_exists($col, $input)) {
+                $raw = trim((string) $input[$col]);
+                if ($raw === '') {
+                    $fields[$col] = null;
+
+                    continue;
+                }
+                $ts = strtotime($raw);
+                if ($ts === false || ($col === 'expires_at' && $ts <= time())) {
+                    return $this->error("{$col} must be a valid future date/time", 422);
+                }
+                $fields[$col] = gmdate('Y-m-d H:i:s', $ts);
+            }
+        }
+        $this->store->updateSocialPostFields($postId, $fields);
+        $this->broadcastUpdate('post.updated', ['post_id' => $postId]);
+
+        return $this->ok(['post' => $this->store->socialPostById($postId)]);
+    }
+
+    /** POST /api/social/bulletin/{id}/claim|status */
+    private function bulletinAction(string $method, int $postId, string $action,
+        array $input, ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $post = $this->store->socialPostById($postId);
+        if ($post === null || ($post['kind'] ?? '') !== 'bulletin') {
+            return $this->error('Post not found', 404);
+        }
+        if (! $this->bulletinVisible($post, $userId)) {
+            return $this->error('Post not found', 404);
+        }
+
+        return match ($action) {
+            'claim' => $this->claimBulletin($post, $userId),
+            'report' => $this->reportBulletin($post, $input, $userId),
+            'appeal' => $this->appealBulletin($post, $input, $userId),
+            default => $this->setBulletinStatus($post, $input, $userId),
+        };
+    }
+
+    private function claimBulletin(array $post, int $userId): ?array
+    {
+        if ((int) ($post['author_user_id'] ?? 0) === $userId) {
+            return $this->error('You cannot claim your own post', 422);
+        }
+        if (! in_array($post['category'] ?? '', self::CLAIMABLE, true)) {
+            return $this->error('This category cannot be claimed', 422);
+        }
+        if (($post['status'] ?? 'published') !== 'published') {
+            return $this->error('Post is not open for claims', 422);
+        }
+        // Claim spam guard — claims are cheap but shouldn't be farmable.
+        if ($this->store->countBulletinClaimsSince($userId, '-1 hour') >= 30) {
+            return $this->error('Slow down — too many claims this hour', 429);
+        }
+        if (! $this->store->claimSocialPost((int) $post['id'], $userId)) {
+            return $this->error('Post is not open for claims', 422);
+        }
+        $this->store->logModeration((int) $post['id'], $userId, 'claim',
+            'published', 'claimed');
+        $this->broadcastUpdate('post.updated', ['post_id' => $post['id']]);
+        $fresh = $this->store->socialPostById((int) $post['id']);
+        $claimer = $this->store->findUser($userId);
+        $fresh['claimed_by_name'] = $claimer['name'] ?? null;
+
+        return $this->ok(['post' => $fresh]);
+    }
+
+    /**
+     * Lifecycle transitions. Author may publish/pause/resolve/reopen
+     * their own post; org officers, community mayors, and node admins
+     * may additionally remove or pause any post in their scope.
+     */
+    private function setBulletinStatus(array $post, array $input, int $userId): ?array
+    {
+        $target = (string) ($input['status'] ?? '');
+        if (! in_array($target, self::BULLETIN_STATUSES, true)) {
+            return $this->error('status must be one of: '.implode(', ', self::BULLETIN_STATUSES), 422);
+        }
+        $from = ContentStore::bulletinEffectiveStatus($post);
+        $isAuthor = (int) ($post['author_user_id'] ?? 0) === $userId;
+        $isMod = $this->bulletinModerator($post, $userId);
+        if (! $isAuthor && ! $isMod) {
+            return $this->error('Not allowed', 403);
+        }
+        $allowed = $this->bulletinTransitions($from, $isAuthor, $isMod);
+        if (! in_array($target, $allowed, true)) {
+            return $this->error("Cannot move post from {$from} to {$target}", 422);
+        }
+        $this->store->setSocialPostStatus((int) $post['id'], $target);
+        $this->store->logModeration((int) $post['id'], $userId, 'status',
+            $from, $target, isset($input['reason']) ? mb_substr((string) $input['reason'], 0, 300) : null);
+        if ($target === 'resolved' || $target === 'published') {
+            // Reopening/claim-release clears the claim pointer only when
+            // returning to published.
+            if ($target === 'published' && ($post['claimed_by'] ?? null) !== null) {
+                $this->store->updateSocialPostFields((int) $post['id'],
+                    ['claimed_by' => null, 'claimed_at' => null]);
+            }
+        }
+        $this->broadcastUpdate('post.updated', ['post_id' => $post['id']]);
+
+        return $this->ok(['post' => $this->store->socialPostById((int) $post['id'])]);
+    }
+
+    /** @return array<int, string> */
+    private function bulletinTransitions(string $from, bool $isAuthor, bool $isMod): array
+    {
+        $moves = [
+            'draft' => ['published'],
+            'published' => ['paused', 'resolved'],
+            'claimed' => ['resolved', 'published'],
+            'paused' => ['published', 'resolved'],
+            'resolved' => ['published'],
+            'expired' => [],
+            'removed' => [],
+        ];
+        if (! $isAuthor && ! $isMod) {
+            return [];
+        }
+        $allowed = $moves[$from] ?? [];
+        if ($isMod && ! in_array($from, ['removed', 'expired'], true)) {
+            // Moderators can remove or pause from any live state.
+            $allowed = array_values(array_unique(
+                array_merge($allowed, ['removed', 'paused'])));
+        }
+
+        return $allowed;
+    }
+
+    /** Scope check: may this user see the post at all? */
+    private function bulletinVisible(array $post, int $userId): bool
+    {
+        $cid = $post['community_id'] ?? null;
+        if ($cid !== null) {
+            $m = $this->store->villageMembership((int) $cid, $userId);
+            if ($m === null && ! $this->isNodeAdmin($userId)) {
+                return false;
+            }
+        }
+        $oid = $post['org_id'] ?? null;
+        if ($oid !== null) {
+            if ($this->store->orgMember((int) $oid, $userId) !== null
+                || $this->isNodeAdmin($userId)) {
+                return true;
+            }
+            // Non-members only see public-audience posts on public orgs.
+            $org = $this->store->orgById((int) $oid);
+
+            return ($post['audience'] ?? 'public') === 'public'
+                && ($org['visibility'] ?? 'private') === 'public';
+        }
+
+        return true;
+    }
+
+    /** Org officer / community mayor / node admin moderation rights. */
+    private function bulletinModerator(array $post, int $userId): bool
+    {
+        if ($this->isNodeAdmin($userId)) {
+            return true;
+        }
+        $oid = $post['org_id'] ?? null;
+        if ($oid !== null) {
+            $m = $this->store->orgMember((int) $oid, $userId);
+            if (in_array($m['role'] ?? '', ['founder', 'officer'], true)) {
+                return true;
+            }
+        }
+        $cid = $post['community_id'] ?? null;
+        if ($cid !== null) {
+            $m = $this->store->villageMembership((int) $cid, $userId);
+            if (($m['role'] ?? null) === 'mayor') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function isNodeAdmin(int $userId): bool
+    {
+        $user = $this->store->findUser($userId);
+
+        return $user !== null
+            && in_array($user['role'] ?? '', ['admin', 'superadmin'], true);
+    }
+
+    /**
+     * POST /api/social/bulletin — create a classified post.
+     * Scope: org slug, community_id, or node-wide (audience public).
+     */
+    private function createBulletinPost(array $input, ?int $userId): ?array
+    {
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($this->store->countSocialPostsSince($userId, '-1 hour') >= 60) {
+            return $this->error('Slow down — too many posts this hour', 429);
+        }
+        $body = trim((string) ($input['body'] ?? ''));
+        if ($body === '' || mb_strlen($body) > 2000) {
+            return $this->error('body must be 1–2000 characters', 422);
+        }
+        $category = (string) ($input['category'] ?? '');
+        if (! in_array($category, self::BULLETIN_CATEGORIES, true)) {
+            return $this->error('category must be one of: '.implode(', ', self::BULLETIN_CATEGORIES), 422);
+        }
+
+        // Scope resolution: org slug wins, then community, else node.
+        $orgId = null;
+        $communityId = null;
+        $orgSlug = trim((string) ($input['org'] ?? ''));
+        if ($orgSlug !== '') {
+            $org = $this->store->orgBySlug($orgSlug);
+            if ($org === null || ($org['status'] ?? 'active') !== 'active') {
+                return $this->error('Organization not found', 404);
+            }
+            if ($this->store->orgMember((int) $org['id'], $userId) === null
+                && ! $this->isNodeAdmin($userId)) {
+                return $this->error('Only organization members may post to its board', 403);
+            }
+            $orgId = (int) $org['id'];
+        } elseif (isset($input['community_id']) && (int) $input['community_id'] > 0) {
+            $communityId = (int) $input['community_id'];
+            $village = $this->store->villageById($communityId);
+            if ($village === null) {
+                return $this->error('Community not found', 404);
+            }
+            if ($this->store->villageMembership($communityId, $userId) === null
+                && ! $this->isNodeAdmin($userId)) {
+                return $this->error('Only community members may post', 403);
+            }
+        }
+
+        $audience = (string) ($input['audience'] ?? 'public');
+        if (! in_array($audience, ['public', 'members'], true)) {
+            return $this->error('audience must be public or members', 422);
+        }
+        // 'members' audience only makes sense inside a scope.
+        if ($audience === 'members' && $orgId === null && $communityId === null) {
+            return $this->error('members audience requires an org or community scope', 422);
+        }
+        // Org posts default to members-only; node posts are always public.
+        if ($orgId !== null && ! isset($input['audience'])) {
+            $audience = 'members';
+        }
+        if ($communityId !== null) {
+            $audience = 'members';
+        }
+        if ($orgId === null && $communityId === null) {
+            $audience = 'public';
+        }
+
+        $status = (string) ($input['status'] ?? 'published');
+        if (! in_array($status, ['draft', 'published'], true)) {
+            return $this->error('status may only be draft or published at create', 422);
+        }
+
+        $fields = [
+            'category' => $category,
+            'org_id' => $orgId,
+            'audience' => $audience,
+            'status' => $status,
+            'contact_pref' => $this->cleanContactPref($input['contact_pref'] ?? null),
+        ];
+        foreach (['location_text' => 200, 'geo' => 40] as $col => $max) {
+            $raw = trim((string) ($input[$col] ?? ''));
+            if ($raw !== '') {
+                if ($col === 'geo' && ! preg_match('/^-?\d+(\.\d+)?,-?\d+(\.\d+)?$/', $raw)) {
+                    return $this->error('geo must be "lat,lng"', 422);
+                }
+                $fields[$col] = mb_substr($raw, 0, $max);
+            }
+        }
+        foreach (['starts_at', 'expires_at'] as $col) {
+            $raw = trim((string) ($input[$col] ?? ''));
+            if ($raw === '') {
+                continue;
+            }
+            $ts = strtotime($raw);
+            if ($ts === false) {
+                return $this->error("{$col} must be a valid date/time", 422);
+            }
+            if ($col === 'expires_at' && $ts <= time()) {
+                return $this->error('expires_at must be in the future', 422);
+            }
+            $fields[$col] = gmdate('Y-m-d H:i:s', $ts);
+        }
+
+        $post = $this->store->createSocialPost($userId, $body, $communityId, 'bulletin', $fields);
+        $this->broadcastUpdate('post.created', ['post_id' => $post['id'] ?? null]);
+
+        return $this->ok(['post' => $post], 201);
+    }
+
+    /** @return array<string, mixed> query → bulletinPosts opts */
+    private function bulletinQueryOpts(array $query): array
+    {
+        $opts = [
+            'limit' => min(100, max(1, (int) ($query['limit'] ?? 50))),
+        ];
+        $category = trim((string) ($query['category'] ?? ''));
+        if ($category !== '') {
+            $opts['category'] = $category;
+        }
+        $q = trim((string) ($query['q'] ?? ''));
+        if ($q !== '') {
+            $opts['q'] = mb_substr($q, 0, 120);
+        }
+        if (in_array($query['expiring'] ?? '', ['1', 'true'], true)) {
+            $opts['expiring'] = true;
+        }
+        $before = isset($query['before']) ? (int) $query['before'] : null;
+        if ($before !== null && $before > 0) {
+            $opts['before'] = $before;
+        }
+        // Explicit status filter — restricted to live statuses unless
+        // ?mine=1 (handled by caller widening to all).
+        $status = trim((string) ($query['status'] ?? ''));
+        if ($status !== '') {
+            $wanted = array_values(array_intersect(
+                self::BULLETIN_STATUSES,
+                array_filter(array_map('trim', explode(',', $status)))));
+            if ($wanted !== []) {
+                $opts['statuses'] = $wanted;
+            }
+        }
+
+        return $opts;
+    }
+
+    /**
+     * Viewer-relative flags + org/community labels for board cards.
+     *
+     * @param  array<int, array<string, mixed>>  $posts
+     * @return array<int, array<string, mixed>>
+     */
+    private function annotateBulletin(array $posts, ?int $userId): array
+    {
+        $posts = $this->annotatePostPermissions($posts, $userId);
+        foreach ($posts as &$p) {
+            $p['effective_status'] = ContentStore::bulletinEffectiveStatus($p);
+            // org_name/org_slug (joined on org posts) give the node
+            // board context for org-sourced listings.
+            // claimed_by → resolve display name.
+            if (($p['claimed_by'] ?? null) !== null) {
+                $claimer = $this->store->findUser((int) $p['claimed_by']);
+                $p['claimed_by_name'] = $claimer['name'] ?? null;
+            }
+        }
+        unset($p);
+
+        return $posts;
+    }
+
+    /** POST /bulletin/{id}/report — flag a bulletin post for review. */
+    private function reportBulletin(array $post, array $input, int $userId): ?array
+    {
+        if ((int) ($post['author_user_id'] ?? 0) === $userId) {
+            return $this->error('You cannot report your own post', 422);
+        }
+        $reason = trim((string) ($input['reason'] ?? ''));
+        $this->store->reportSocialPost($userId, (int) $post['id'],
+            $reason === '' ? null : mb_substr($reason, 0, 500));
+        $this->store->logModeration((int) $post['id'], $userId, 'report_filed',
+            null, null, $reason === '' ? null : mb_substr($reason, 0, 300));
+
+        return $this->ok(['reported' => true]);
+    }
+
+    /**
+     * POST /bulletin/{id}/appeal — author appeals a removal/closure.
+     * Logged for the admin appeals queue; does not change status.
+     */
+    private function appealBulletin(array $post, array $input, int $userId): ?array
+    {
+        if ((int) ($post['author_user_id'] ?? 0) !== $userId) {
+            return $this->error('Only the author may appeal', 403);
+        }
+        $effective = ContentStore::bulletinEffectiveStatus($post);
+        if (! in_array($effective, ['removed', 'resolved', 'expired'], true)) {
+            return $this->error('Only removed, resolved, or expired posts can be appealed', 422);
+        }
+        // One open appeal per post — the log's latest entry decides.
+        $log = $this->store->moderationLogForPost((int) $post['id'], 1);
+        if (($log[0]['action'] ?? null) === 'appeal') {
+            return $this->error('An appeal is already open for this post', 409);
+        }
+        $reason = trim((string) ($input['reason'] ?? ''));
+        if ($reason === '') {
+            return $this->error('Appeal reason is required', 422);
+        }
+        $this->store->logModeration((int) $post['id'], $userId, 'appeal',
+            $effective, null, mb_substr($reason, 0, 500));
+
+        return $this->ok(['appealed' => true]);
+    }
+
+    /** GET /bulletin/hidden — authors the caller has blocked or muted. */
+    private function bulletinHidden(string $method, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $blocked = [];
+        foreach ($this->store->blockedUserIds($userId) as $id) {
+            $u = $this->store->findUser($id);
+            if ($u !== null) {
+                $blocked[] = $this->store->publicUser($u) + ['relation' => 'blocked'];
+            }
+        }
+        $muted = [];
+        foreach ($this->store->mutedUserIds($userId) as $id) {
+            $u = $this->store->findUser($id);
+            if ($u !== null) {
+                $muted[] = $this->store->publicUser($u) + ['relation' => 'muted'];
+            }
+        }
+
+        return $this->ok(['hidden' => ['blocked' => $blocked, 'muted' => $muted]]);
+    }
+
+    /** POST/DELETE /bulletin/block/{uid} and /bulletin/mute/{uid}. */
+    private function bulletinBlockMute(string $method, string $kind, int $targetId, ?int $userId): ?array
+    {
+        $user = $this->requireUser($userId);
+        if ($user === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($targetId === $userId) {
+            return $this->error('You cannot '.($kind === 'block' ? 'block' : 'mute').' yourself', 422);
+        }
+        if ($this->store->findUser($targetId) === null) {
+            return $this->error('User not found', 404);
+        }
+        $active = false;
+        if ($method === 'POST') {
+            if ($kind === 'block') {
+                $this->store->blockUser($userId, $targetId);
+            } else {
+                $this->store->muteUser($userId, $targetId);
+            }
+            $active = true;
+        } elseif ($method === 'DELETE') {
+            if ($kind === 'block') {
+                $this->store->unblockUser($userId, $targetId);
+            } else {
+                $this->store->unmuteUser($userId, $targetId);
+            }
+        } else {
+            return $this->error('Method not allowed', 405);
+        }
+
+        return $this->ok([$kind === 'block' ? 'blocked' : 'muted' => $active]);
+    }
+
+    /** GET /bulletin/admin/reports — bulletin-scoped report queue. */
+    private function bulletinAdminReports(string $method, array $query, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $admin = $this->requireAdmin($userId);
+        if ($admin === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($admin === false) {
+            return $this->error('Admin access required', 403);
+        }
+        $openOnly = ! in_array($query['all'] ?? '', ['1', 'true'], true);
+        $reports = array_values(array_filter(
+            $this->store->socialReportsForAdmin($openOnly),
+            fn (array $r) => ($r['post_kind'] ?? null) === 'bulletin'));
+        $open = 0;
+        foreach ($reports as &$r) {
+            $r['post_deleted'] = ($r['post_id'] ?? null) === null;
+            $r['reviewed'] = ($r['reviewed_at'] ?? null) !== null;
+            if (! $r['reviewed']) {
+                $open++;
+            }
+        }
+        unset($r);
+
+        return $this->ok(['reports' => $reports, 'open_count' => $open]);
+    }
+
+    /** POST /bulletin/admin/reports/{id}/resolve|reopen — audited. */
+    private function bulletinAdminReportAction(string $method, int $reportId, string $action,
+        ?int $userId): ?array
+    {
+        if ($method !== 'POST') {
+            return $this->error('Method not allowed', 405);
+        }
+        $admin = $this->requireAdmin($userId);
+        if ($admin === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($admin === false) {
+            return $this->error('Admin access required', 403);
+        }
+        $report = $this->store->findSocialReport($reportId);
+        if ($report === null) {
+            return $this->error('Report not found', 404);
+        }
+        $reported = $report['post_id'] !== null
+            ? $this->store->socialPostById((int) $report['post_id']) : null;
+        if (($reported['kind'] ?? null) !== 'bulletin') {
+            return $this->error('Report not found', 404);
+        }
+        if ($action === 'resolve') {
+            $this->store->resolveSocialReport($reportId);
+        } else {
+            $this->store->reopenSocialReport($reportId);
+        }
+        $this->store->logModeration((int) ($report['post_id'] ?? 0), $userId,
+            $action === 'resolve' ? 'report_resolved' : 'report_reopened',
+            null, null, 'report_id='.$reportId);
+
+        return $this->ok(['report_id' => $reportId, 'action' => $action]);
+    }
+
+    /** GET /bulletin/admin/appeals — open appeals on bulletin posts. */
+    private function bulletinAdminAppeals(string $method, ?int $userId): ?array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $admin = $this->requireAdmin($userId);
+        if ($admin === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        if ($admin === false) {
+            return $this->error('Admin access required', 403);
+        }
+
+        return $this->ok(['appeals' => $this->store->moderationAppeals()]);
+    }
+
+    private function cleanContactPref(mixed $raw): string
+    {
+        $pref = is_string($raw) ? trim($raw) : '';
+
+        return in_array($pref, self::CONTACT_PREFS, true) ? $pref : 'profile_link';
+    }
 
     // ------------------------------------------------------------------
     // Admin moderation — report review queue

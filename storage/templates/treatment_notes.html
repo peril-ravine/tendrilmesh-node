@@ -8,7 +8,7 @@
 </div>
 
 <details style="margin-bottom:10px;">
-  <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ Note</summary>
+  <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">+ Note</summary>
   <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
     <select name="client_user_id" style="width:100%;margin-bottom:6px;padding:5px 8px;font-size:0.8rem;">
       <option value="">Select client…</option>
@@ -24,7 +24,7 @@
       <option value="practitioner">Practitioner only</option>
       <option value="client_summary">Share summary with client</option>
     </select>
-    <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect
       data-post="/booking/admin/notes">Save note</button>
   </div>
 </details>
@@ -42,7 +42,7 @@
     </span>
     <span style="flex:1;"></span>
     <details style="display:inline-block;">
-      <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">Edit</summary>
+      <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">Edit</summary>
       <div data-form style="margin-top:6px;padding:8px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
         <textarea name="body" rows="4"
           style="width:100%;box-sizing:border-box;margin-bottom:6px;padding:6px 8px;font-size:0.85rem;background:var(--bg-secondary,#1a1a1a);border:1px solid var(--border);border-radius:4px;color:inherit;">{{body}}</textarea>
@@ -53,11 +53,11 @@
         <select name="appointment_id" style="width:100%;margin-bottom:8px;padding:5px 8px;font-size:0.8rem;">
           {{#each appointment_options}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{label}}</option>{{/each}}
         </select>
-        <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect
           data-method="PUT" data-post="/booking/admin/notes/{{id}}">Update note</button>
       </div>
     </details>
-    <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;"
       data-method="DELETE" data-post="/booking/admin/notes/{{id}}"
       data-confirm="Delete this note?">Delete</button>
   </div>

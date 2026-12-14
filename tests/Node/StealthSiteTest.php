@@ -5,15 +5,15 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Auth\ApiAuth;
+use TendrilMesh\Node\Auth\AuthService;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Stealth sites (`privacy.stealth`): anonymous callers get a sanitized
@@ -22,12 +22,12 @@ use Trellis\Node\Site\SiteConfigStore;
  */
 function stealthStore(): ContentStore
 {
-    return new ContentStore(sys_get_temp_dir().'/trellis-node-stealth-test-'.getmypid().'.sqlite');
+    return new ContentStore(sys_get_temp_dir().'/tendrilmesh-node-stealth-test-'.getmypid().'.sqlite');
 }
 
 function seedStealthDefinition(): void
 {
-    $dir = sys_get_temp_dir().'/trellis-node-stealth-site-'.getmypid().'/site-definitions';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-stealth-site-'.getmypid().'/site-definitions';
     is_dir($dir) or mkdir($dir, 0755, true);
 
     file_put_contents("{$dir}/stealth.test.json", json_encode([
@@ -62,7 +62,7 @@ function stealthKernel(?ContentStore $store = null, ?ApiAuth $auth = null): Kern
         address: 'http://stealth.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-stealth-site-'.getmypid(),
+        storagePath: sys_get_temp_dir().'/tendrilmesh-node-stealth-site-'.getmypid(),
         defaultSite: null,
     );
     $logger = new Logger('test', [new NullHandler]);
@@ -81,7 +81,7 @@ function stealthKernel(?ContentStore $store = null, ?ApiAuth $auth = null): Kern
 }
 
 beforeEach(function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-stealth-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-stealth-test-'.getmypid().'.sqlite');
     seedStealthDefinition();
 });
 
@@ -206,7 +206,7 @@ test('shell head is neutral and robots.txt disallows all', function () {
 });
 
 test('non-stealth sites are unaffected by the gate', function () {
-    $dir = sys_get_temp_dir().'/trellis-node-stealth-site-'.getmypid().'/site-definitions';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-stealth-site-'.getmypid().'/site-definitions';
     file_put_contents("{$dir}/public.test.json", json_encode([
         'site' => ['title' => 'Public Site', 'domain' => 'public.test'],
         'pages' => [['id' => 'home', 'route' => '/', 'title' => 'Home', 'sections' => []]],

@@ -1,0 +1,13 @@
+<div>
+  <label class="office-field">Title <input type="text" data-field="title"></label>
+  <label class="office-field">Kind
+    <select data-field="kind" data-doc-kind>
+      {{#each kinds}}
+      <option value="{{value}}">{{label}}</option>
+      {{/each}}
+    </select>
+  </label>
+  <label class="office-field">Tags <input type="text" data-field="tags"><span class="office-field-hint">Comma-separated — song, recipe, poem, series…</span></label>
+  <label class="office-field">Assign to <input type="text" data-field="assigned_to"><span class="office-field-hint">Who should pick this up (optional)</span></label>
+  <div data-doc-body></div>
+</div>

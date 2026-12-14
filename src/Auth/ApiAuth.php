@@ -2,15 +2,15 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Auth;
+namespace TendrilMesh\Node\Auth;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Bearer-token auth for the node's APIs.
  *
  * Two token sources, checked in order:
- *  1. TRELLIS_ADMIN_TOKEN env var — a break-glass admin credential,
+ *  1. TENDRILMESH_ADMIN_TOKEN env var — a break-glass admin credential,
  *     compared in constant time.
  *  2. api_tokens table in the content DB — service tokens issued via
  *     `bin/node token:create` and user access tokens from /api/auth/*.

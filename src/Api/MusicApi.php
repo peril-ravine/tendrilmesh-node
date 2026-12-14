@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Music API — ported from PerilRavine's Song/SongTrack/Milestone models.

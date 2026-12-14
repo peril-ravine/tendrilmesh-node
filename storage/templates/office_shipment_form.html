@@ -1,0 +1,12 @@
+<div class="office-form office-form--wide">
+  <h3 class="office-form-title">New shipment batch</h3>
+  <input type="text" class="office-form-input" data-field="title" placeholder="Title (e.g. Issue 12 mailing)">
+  <div class="office-form-label">Orders — one per line (name + address, or whatever identifies the package):</div>
+  <textarea class="office-form-orders" data-field="orders" placeholder="Jane D. — 12 Pine St&#10;Bob R. — 44 Oak Ave"></textarea>
+  <label class="office-form-check"><input type="checkbox" data-field="include-subs"> <span>Also enroll all active subscribers as orders</span></label>
+  <div class="office-form-label office-form-label--gap">Consumables used per package (packing auto-logs these to the ledger):</div>
+  <div class="office-form-slots" data-cons-rows></div>
+  <datalist id="ship-consumables" data-cons-datalist></datalist>
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-form-add-gap" data-add-cons>+ Consumable</button>
+  <button type="button" class="tendrilmesh-btn office-btn-primary office-form-submit" data-submit>Create shipment</button>
+</div>

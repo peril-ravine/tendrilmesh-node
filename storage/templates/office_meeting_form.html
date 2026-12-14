@@ -1,0 +1,11 @@
+<div class="office-form">
+  <h3 class="office-form-title">New meeting</h3>
+  <input type="text" class="office-form-input" data-field="title" placeholder="Meeting title (e.g. Weekly sync)">
+  <div class="office-form-label">Proposed times — members vote yes / maybe / no:</div>
+  <div class="office-form-slots" data-slot-rows></div>
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-form-slot-add" data-add-slot>+ Add a time</button>
+  <div class="office-form-label">—or schedule for an exact time (no poll):</div>
+  <input type="datetime-local" data-field="exact">
+  <p class="office-form-hint">If an exact time is set it wins; otherwise the meeting opens as a poll over the proposed times.</p>
+  <button type="button" class="tendrilmesh-btn office-btn-primary" data-submit>Create meeting</button>
+</div>

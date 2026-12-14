@@ -5,19 +5,19 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Auth\ApiAuth;
+use TendrilMesh\Node\Auth\AuthService;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 function contentTestStore(): ContentStore
 {
-    return new ContentStore(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    return new ContentStore(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
 }
 
 function contentTestKernel(
@@ -34,7 +34,7 @@ function contentTestKernel(
         address: 'http://node.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-site-test-'.getmypid(),
+        storagePath: sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid(),
         defaultSite: null,
     );
     $logger = new Logger('test', [new NullHandler]);
@@ -53,7 +53,7 @@ function contentTestKernel(
 }
 
 test('content store upserts and returns published items in order', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
 
     $store->upsert('blog', ['title' => 'Second', 'position' => 2]);
@@ -71,10 +71,10 @@ test('content store upserts and returns published items in order', function () {
 });
 
 test('content store importFile loads collection payloads', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
 
-    $path = sys_get_temp_dir().'/trellis-content-import-'.getmypid().'.json';
+    $path = sys_get_temp_dir().'/tendrilmesh-content-import-'.getmypid().'.json';
     file_put_contents($path, json_encode([
         'collection' => 'songs',
         'items' => [
@@ -88,7 +88,7 @@ test('content store importFile loads collection payloads', function () {
 });
 
 test('content merger injects items into the renderer content key', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $store->upsert('blog', ['title' => 'Post One']);
 
@@ -113,7 +113,7 @@ test('content merger injects items into the renderer content key', function () {
 });
 
 test('content merger respects contentKey override and skips empty sources', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $store->upsert('gallery', ['imageUrl' => '/x.png']);
 
@@ -141,7 +141,7 @@ test('content merger respects contentKey override and skips empty sources', func
 });
 
 test('kernel serves content collection api', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $store->upsert('merch', ['name' => 'Ravine Tee', 'price' => '$32']);
 
@@ -153,13 +153,13 @@ test('kernel serves content collection api', function () {
 });
 
 test('kernel page-config merges content into sections', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     seedSiteDefinition();
     $store = contentTestStore();
     $store->upsert('blog', ['title' => 'Merged Post']);
 
     // Point the blog page's body section at the blog collection
-    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions';
     $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
     $def['pages'][1]['sections'][] = [
         'id' => 'list', 'type' => 'blogList',
@@ -180,7 +180,7 @@ test('kernel page-config merges content into sections', function () {
 });
 
 test('api tokens validate and reject', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
 
     $token = $store->createToken('editor');
@@ -190,7 +190,7 @@ test('api tokens validate and reject', function () {
 });
 
 test('content writes require a bearer token', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $kernel = contentTestKernel($store, null, new ApiAuth($store));
 
@@ -202,7 +202,7 @@ test('content writes require a bearer token', function () {
 });
 
 test('content write api creates, reads, updates and deletes items', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $token = $store->createToken('editor');
     $auth = new ApiAuth($store);
@@ -240,7 +240,7 @@ test('content write api creates, reads, updates and deletes items', function () 
 });
 
 test('content write api accepts batch posts', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $token = $store->createToken('editor');
     $kernel = contentTestKernel($store, null, new ApiAuth($store));
@@ -256,7 +256,7 @@ test('content write api accepts batch posts', function () {
 });
 
 test('admin env token authenticates writes', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $kernel = contentTestKernel($store, null, new ApiAuth($store, 's3cret'));
 
@@ -269,7 +269,7 @@ test('admin env token authenticates writes', function () {
 });
 
 test('auth register login me refresh logout flow', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $kernel = contentTestKernel($store, null, new ApiAuth($store), new AuthService($store));
 
@@ -316,7 +316,7 @@ test('auth register login me refresh logout flow', function () {
 });
 
 test('auth rejects bad credentials and duplicate emails', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $kernel = contentTestKernel($store, null, new ApiAuth($store), new AuthService($store));
 
@@ -337,7 +337,7 @@ test('auth rejects bad credentials and duplicate emails', function () {
 });
 
 test('user access token can write content', function () {
-    @unlink(sys_get_temp_dir().'/trellis-node-content-test-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();
     $kernel = contentTestKernel($store, null, new ApiAuth($store), new AuthService($store));
 

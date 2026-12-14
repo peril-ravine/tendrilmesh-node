@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Rich media registry + timestamped review markers (H.3 primitive 11).
@@ -26,7 +26,6 @@ use Trellis\Node\Content\ContentStore;
  */
 final class MediaApi
 {
-    use ApiResponses;
     use ApiResponses;
 
     public function __construct(private readonly ContentStore $store) {}

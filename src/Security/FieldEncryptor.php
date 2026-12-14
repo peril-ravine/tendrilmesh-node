@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Security;
+namespace TendrilMesh\Node\Security;
 
 /**
  * Application-level field encryption for sensitive health-record data
@@ -13,7 +13,7 @@ namespace Trellis\Node\Security;
  * rows written before a key was configured remain readable and fields
  * can be encrypted selectively without a schema migration.
  *
- * Resolution order for the key: TRELLIS_ENCRYPTION_KEY env var
+ * Resolution order for the key: TENDRILMESH_ENCRYPTION_KEY env var
  * (64-char hex or any passphrase — hashed to 32 bytes). When unset the
  * encryptor is a passthrough so development/test environments work
  * without secrets; production nodes MUST set the key.
@@ -21,7 +21,9 @@ namespace Trellis\Node\Security;
 final class FieldEncryptor
 {
     private const PREFIX = 'enc:v1:';
+
     private const NONCE_LEN = 12;
+
     private const TAG_LEN = 16;
 
     private ?string $key = null;
@@ -40,9 +42,18 @@ final class FieldEncryptor
 
     public static function fromEnv(): self
     {
-        $env = static fn (string $k): ?string => $_ENV[$k] ?? $_SERVER[$k] ?? getenv($k) ?: null;
+        // TENDRILMESH_* canonical; TRELLIS_* legacy alias (X.11 rebrand).
+        $env = static function (string $k): ?string {
+            $value = $_ENV[$k] ?? $_SERVER[$k] ?? getenv($k);
+            if (! is_string($value) && str_starts_with($k, 'TENDRILMESH_')) {
+                $legacy = 'TRELLIS_'.substr($k, 12);
+                $value = $_ENV[$legacy] ?? $_SERVER[$legacy] ?? getenv($legacy);
+            }
 
-        return new self($env('TRELLIS_ENCRYPTION_KEY'));
+            return is_string($value) ? $value : null;
+        };
+
+        return new self($env('TENDRILMESH_ENCRYPTION_KEY'));
     }
 
     public function isEnabled(): bool

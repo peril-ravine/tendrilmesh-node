@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Http;
+namespace TendrilMesh\Node\Http;
 
 /**
  * Tiny value object for an HTTP response — either a JSON body or a file stream.
@@ -37,9 +37,9 @@ final class Response
         return new self(200, $contentType, $body, null, $headOnly);
     }
 
-    public static function file(string $path, string $contentType, bool $headOnly = false): self
+    public static function file(string $path, string $contentType, bool $headOnly = false, array $headers = []): self
     {
-        return new self(200, $contentType, null, $path, $headOnly);
+        return new self(200, $contentType, null, $path, $headOnly, $headers);
     }
 
     /**
@@ -72,7 +72,14 @@ final class Response
         }
 
         http_response_code($range === false ? 416 : ($range !== null ? 206 : $this->status));
+        // Never advertise the PHP version — version disclosure is free
+        // recon for anyone probing the node.
+        header_remove('X-Powered-By');
         header("Content-Type: {$this->contentType}");
+        // Never let the browser second-guess the declared type — an
+        // uploaded HTML/SVG mislabeled as an image must not execute.
+        header('X-Content-Type-Options: nosniff');
+        header('Referrer-Policy: strict-origin-when-cross-origin');
         foreach ($this->headers as $name => $value) {
             header("{$name}: {$value}");
         }
@@ -122,15 +129,57 @@ final class Response
     }
 
     /**
+     * CORS origin allowlist, set once by the kernel from NodeConfig.
+     * Null = permissive `*` (dev/default); a list restricts ACAO to
+     * matching origins only.
+     *
+     * @var list<string>|null
+     */
+    private static ?array $corsOrigins = null;
+
+    /** @param list<string>|null $origins */
+    public static function setCorsOrigins(?array $origins): void
+    {
+        self::$corsOrigins = $origins;
+    }
+
+    /**
+     * Stealth sites set `X-Robots-Tag: noindex, nofollow` on every
+     * response (HTML, JSON, files) so crawlers that ignore robots.txt
+     * still get the hint.
+     */
+    private static ?string $robotsTag = null;
+
+    public static function setRobotsTag(?string $tag): void
+    {
+        self::$robotsTag = $tag;
+    }
+
+    public static function robotsTag(): ?string
+    {
+        return self::$robotsTag;
+    }
+
+    /**
      * The WASM frontend may be served from a different origin (e.g. a
-     * preview proxy or a separate static host), so every response — including
-     * errors — carries permissive CORS headers.
+     * preview proxy or a separate static host), so every response —
+     * including errors — carries CORS headers. With an allowlist
+     * configured, only matching origins are echoed back.
      */
     private function sendCorsHeaders(): void
     {
-        header('Access-Control-Allow-Origin: *');
+        $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+        if (self::$corsOrigins === null) {
+            header('Access-Control-Allow-Origin: *');
+        } elseif ($origin !== '' && in_array($origin, self::$corsOrigins, true)) {
+            header("Access-Control-Allow-Origin: {$origin}");
+            header('Vary: Origin');
+        }
         header('Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
         header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-TOKEN, Accept');
         header('Access-Control-Max-Age: 86400');
+        if (self::$robotsTag !== null) {
+            header('X-Robots-Tag: '.self::$robotsTag);
+        }
     }
 }

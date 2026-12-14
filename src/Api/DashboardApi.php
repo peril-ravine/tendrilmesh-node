@@ -2,10 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Org\OrgTiers;
 
 /**
  * Dashboard-facing API: profile, user management, and user assets.
@@ -19,7 +20,7 @@ final class DashboardApi
 {
     use ApiResponses;
 
-    // Node roles are user|admin only — superAdmin is a Trellis-Control
+    // Node roles are user|admin only — superAdmin is a TendrilMesh-Control
     // (network admin) role and is never assigned on a node.
     private const ALLOWED_ROLES = ['user', 'admin'];
 
@@ -53,14 +54,52 @@ final class DashboardApi
         'audio/x-m4a' => ['m4a', 'audio'],
         'audio/flac' => ['flac', 'audio'],
         'application/pdf' => ['pdf', 'file'],
+        // E2EE chat attachments are client-encrypted blobs — opaque
+        // binary the node can't inspect (served nosniff+sandboxed).
+        'application/octet-stream' => ['bin', 'file'],
     ];
 
     private const ASSET_TYPES = ['image', 'video', 'audio', 'file'];
+
+    /** Uploads above this size are rejected before touching disk. */
+    private const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 
     public function __construct(
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
     ) {}
+
+    /**
+     * Real MIME type of an uploaded tmp file via finfo — the client-
+     * declared `type` field is attacker-controlled and never trusted.
+     */
+    private function sniffMime(string $tmpName): ?string
+    {
+        if (! is_file($tmpName)) {
+            return null;
+        }
+        $mime = (new \finfo(FILEINFO_MIME_TYPE))->file($tmpName);
+
+        return is_string($mime) && $mime !== '' ? $mime : null;
+    }
+
+    /** @param array<string, mixed> $file */
+    private function uploadError(array $file): ?string
+    {
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
+            return 'No file uploaded.';
+        }
+        $size = (int) ($file['size'] ?? 0);
+        if ($size > self::MAX_UPLOAD_BYTES) {
+            return 'File too large — 64 MB maximum.';
+        }
+        $tmp = (string) $file['tmp_name'];
+        if (! is_uploaded_file($tmp) || filesize($tmp) > self::MAX_UPLOAD_BYTES) {
+            return 'Invalid upload.';
+        }
+
+        return null;
+    }
 
     // ------------------------------------------------------------------
     // Profile
@@ -104,13 +143,14 @@ final class DashboardApi
         if ($userId === null) {
             return $this->error('Avatar upload requires a user account.', 403);
         }
-        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
-            return $this->error('No file uploaded.');
+        if ($err = $this->uploadError($file)) {
+            return $this->error($err);
         }
 
-        $mime = (string) ($file['type'] ?? '');
-        $ext = self::AVATAR_MIMES[$mime] ?? null;
-        if ($ext === null || ! is_uploaded_file((string) $file['tmp_name'])) {
+        // Verify against the real bytes, not the client-declared type.
+        $realMime = $this->sniffMime((string) $file['tmp_name']);
+        $ext = $realMime !== null ? (self::AVATAR_MIMES[$realMime] ?? null) : null;
+        if ($ext === null) {
             return $this->error('Avatar must be a JPG, PNG, WebP or GIF image.');
         }
 
@@ -143,13 +183,14 @@ final class DashboardApi
         if ($userId === null) {
             return $this->error('Asset upload requires a user account.', 403);
         }
-        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
-            return $this->error('No file uploaded.');
+        if ($err = $this->uploadError($file)) {
+            return $this->error($err);
         }
 
-        $mime = (string) ($file['type'] ?? '');
-        $meta = self::MEDIA_MIMES[$mime] ?? null;
-        if ($meta === null || ! is_uploaded_file((string) $file['tmp_name'])) {
+        // Verify against the real bytes, not the client-declared type.
+        $realMime = $this->sniffMime((string) $file['tmp_name']);
+        $meta = $realMime !== null ? (self::MEDIA_MIMES[$realMime] ?? null) : null;
+        if ($meta === null) {
             return $this->error('Unsupported file type — images, video, audio and PDF only.');
         }
         [$ext, $derivedType] = $meta;
@@ -263,14 +304,25 @@ final class DashboardApi
         // Assignable roles + per-user option lists for server-driven
         // widget templates (the WASM side has no role logic).
         $roles = self::ALLOWED_ROLES;
+        $tiers = OrgTiers::forStore($this->store);
         foreach ($page['data'] as &$u) {
             $u['role_options'] = array_map(
                 fn (string $r) => ['value' => $r, 'selected' => ($u['role'] ?? null) === $r],
                 $roles
             );
+            $u['tier_options'] = array_map(
+                fn (int $level, string $label) => [
+                    'value' => $level,
+                    'label' => $label,
+                    'selected' => (int) ($u['org_tier'] ?? OrgTiers::MEMBER) === $level,
+                ],
+                array_keys($tiers),
+                array_values($tiers),
+            );
         }
         unset($u);
         $page['assignable_roles'] = $roles;
+        $page['org_tiers'] = $tiers;
 
         return $this->ok($page);
     }
@@ -377,6 +429,83 @@ final class DashboardApi
         $this->store->setUserRole($id, $role);
 
         return $this->ok($this->store->findUser($id));
+    }
+
+    /**
+     * Set a user's organization tier — the per-node role level used by
+     * org-scoped gates (ledger/shipments/subscribers writes). Separate
+     * from the system role; see Org\OrgTiers for the level scale.
+     *
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function setUserTier(array $actor, int $id, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+        $tier = $input['org_tier'] ?? $input['tier'] ?? null;
+        if (! is_int($tier) && ! (is_string($tier) && ctype_digit($tier))) {
+            return $this->error('org_tier must be an integer.', 422);
+        }
+        $tier = (int) $tier;
+        if ($tier < 0 || $tier > 10000) {
+            return $this->error('org_tier must be between 0 and 10000.', 422);
+        }
+        if ($this->store->findUser($id) === null) {
+            return $this->error('User not found.', 404);
+        }
+        $this->store->setUserOrgTier($id, $tier);
+
+        return $this->ok($this->store->findUser($id));
+    }
+
+    /**
+     * The org's tier definitions (level → label). Readable by any
+     * member — labels are presentation-only; enforcement compares
+     * the integer levels.
+     *
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function orgTiers(array $actor): array
+    {
+        return $this->ok(['tiers' => OrgTiers::forStore($this->store)]);
+    }
+
+    /**
+     * Replace the org's tier label map. Admin-only: labels are
+     * cosmetic, but the set of levels defines what assignments are
+     * meaningful, so it stays with the node operator.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function setOrgTiers(array $actor, array $input): array
+    {
+        if (! $this->isAdmin($actor)) {
+            return $this->error('Admin role required.', 403);
+        }
+
+        // Accept either {"tiers": {100: "Staff", ...}} or a flat
+        // {100: "Staff", ...} map.
+        $map = $input['tiers'] ?? $input;
+        if (! is_array($map) || $map === []) {
+            return $this->error('tiers must be a non-empty object of level → label.', 422);
+        }
+
+        $tiers = [];
+        foreach ($map as $level => $label) {
+            if (! is_numeric($level) || ! is_string($label) || trim($label) === '') {
+                return $this->error('Each tier needs a numeric level and a non-empty label.', 422);
+            }
+            $level = (int) $level;
+            if ($level < 0 || $level > 10000) {
+                return $this->error('Tier levels must be between 0 and 10000.', 422);
+            }
+            $tiers[$level] = trim($label);
+        }
+        OrgTiers::saveForStore($this->store, $tiers);
+
+        return $this->ok(['tiers' => $tiers]);
     }
 
     /** @return array{status: int, body: array<string, mixed>} */

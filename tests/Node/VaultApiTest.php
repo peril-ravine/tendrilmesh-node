@@ -3,8 +3,8 @@
 declare(strict_types=1);
 
 use GuzzleHttp\Client;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function vaultKernel(): array
 {

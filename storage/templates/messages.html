@@ -24,12 +24,12 @@
         </div>
         <p style="margin:6px 0;white-space:pre-wrap;">{{body}}</p>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          {{#ifeq status new}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/messages/{{id}}/status">Mark read</button>
-          <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
-          {{#ifeq status read}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/messages/{{id}}/status">Mark new</button>
-          <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
-          {{#ifeq status archived}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/messages/{{id}}/status">Mark new</button>
-          <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/messages/{{id}}/status">Mark read</button>{{/ifeq}}
+          {{#ifeq status new}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/messages/{{id}}/status">Mark read</button>
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
+          {{#ifeq status read}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/messages/{{id}}/status">Mark new</button>
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/messages/{{id}}/status">Archive</button>{{/ifeq}}
+          {{#ifeq status archived}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"new"}' data-post="/admin/messages/{{id}}/status">Mark new</button>
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"read"}' data-post="/admin/messages/{{id}}/status">Mark read</button>{{/ifeq}}
         </div>
       </div>
       {{else}}
@@ -54,10 +54,10 @@
         </div>
         <p style="margin:6px 0;white-space:pre-wrap;">{{body}}</p>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          {{#ifeq status approved}}{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"approved"}' data-post="/admin/comments/{{id}}/status">Approve</button>{{/ifeq}}
-          {{#ifeq status rejected}}{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"rejected"}' data-post="/admin/comments/{{id}}/status">Reject</button>{{/ifeq}}
-          {{#ifeq status spam}}{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"spam"}' data-post="/admin/comments/{{id}}/status">Spam</button>{{/ifeq}}
-          <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/comments/{{id}}" data-confirm="Delete this comment?">Delete</button>
+          {{#ifeq status approved}}{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"approved"}' data-post="/admin/comments/{{id}}/status">Approve</button>{{/ifeq}}
+          {{#ifeq status rejected}}{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"rejected"}' data-post="/admin/comments/{{id}}/status">Reject</button>{{/ifeq}}
+          {{#ifeq status spam}}{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"spam"}' data-post="/admin/comments/{{id}}/status">Spam</button>{{/ifeq}}
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/comments/{{id}}" data-confirm="Delete this comment?">Delete</button>
         </div>
       </div>
       {{else}}
@@ -90,8 +90,8 @@
         </div>
         <p style="margin:6px 0;">{{city}} · joined {{joined_label}}</p>
         <div style="display:flex;gap:6px;">
-          {{#ifeq is_subscribed 1}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"is_subscribed":false}' data-post="/admin/fans/{{id}}">Unsubscribe</button>{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"is_subscribed":true}' data-post="/admin/fans/{{id}}">Subscribe</button>{{/ifeq}}
-          <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/fans/{{id}}" data-confirm="Delete this fan?">Delete</button>
+          {{#ifeq is_subscribed 1}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"is_subscribed":false}' data-post="/admin/fans/{{id}}">Unsubscribe</button>{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"is_subscribed":true}' data-post="/admin/fans/{{id}}">Subscribe</button>{{/ifeq}}
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/fans/{{id}}" data-confirm="Delete this fan?">Delete</button>
         </div>
       </div>
       {{else}}
@@ -104,7 +104,7 @@
         <input name="name" placeholder="Group name" required style="flex:2;padding:5px 8px;font-size:0.8rem;">
         <input name="description" placeholder="Description (optional)" style="flex:3;padding:5px 8px;font-size:0.8rem;">
         <input name="status" type="hidden" value="active">
-        <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/fan-groups">Create</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/admin/fan-groups">Create</button>
       </form>
       {{#each groups.data}}
       <div style="padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.2);">
@@ -114,8 +114,8 @@
         </div>
         <div class="messages-row-meta">{{slug}} · {{status}} · {{description}}</div>
         <div style="display:flex;gap:6px;margin-top:6px;">
-          {{#ifeq status active}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/fan-groups/{{id}}">Archive</button>{{else}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"active"}' data-post="/admin/fan-groups/{{id}}">Activate</button>{{/ifeq}}
-          <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/fan-groups/{{id}}" data-confirm="Delete this fan group?">Delete</button>
+          {{#ifeq status active}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"archived"}' data-post="/admin/fan-groups/{{id}}">Archive</button>{{else}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"active"}' data-post="/admin/fan-groups/{{id}}">Activate</button>{{/ifeq}}
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/admin/fan-groups/{{id}}" data-confirm="Delete this fan group?">Delete</button>
         </div>
       </div>
       {{else}}

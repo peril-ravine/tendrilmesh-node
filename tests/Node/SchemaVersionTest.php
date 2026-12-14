@@ -10,12 +10,17 @@ declare(strict_types=1);
  * When this test fails: bump SCHEMA_VERSION in ContentStore.php,
  * migrate affected databases, then update SCHEMA_HASH below.
  */
-
-const SCHEMA_HASH = 'ce0c870f9374b3eaf0a87f7a57691e2fb02f0fa1';
+const SCHEMA_HASH = '416c156095bd0f412c84fa21db6d0d1eb2344de9';
 
 function ensureSchemaSource(): string
 {
-    $src = file_get_contents(__DIR__.'/../../src/Content/ContentStore.php');
+    // In this package repo the source sits at ../../src; node-instance repos
+    // consume the package through Composer, so fall back to the vendored copy.
+    $path = __DIR__.'/../../src/Content/ContentStore.php';
+    if (! is_file($path)) {
+        $path = __DIR__.'/../../vendor/bramblebushlabs/tendrilmesh-node/src/Content/ContentStore.php';
+    }
+    $src = file_get_contents($path);
     expect($src)->not->toBeFalse();
 
     $start = strpos($src, 'private function ensureSchema');

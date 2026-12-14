@@ -15,32 +15,32 @@
     <div style="font-size:0.72rem;opacity:0.65;">{{status}}{{#if intake_label}} · {{intake_label}}{{/if}}</div>
   </div>
   {{#ifeq status booked}}
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"status":"confirmed"}'>Confirm</button>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"status":"completed"}'>Complete</button>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"status":"no_show"}'>No-show</button>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"status":"cancelled"}'>Cancel</button>
   {{/ifeq}}
   {{#ifeq status confirmed}}
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"status":"completed"}'>Complete</button>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"status":"no_show"}'>No-show</button>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"status":"cancelled"}'>Cancel</button>
   {{/ifeq}}
   {{#ifeq intake_status required}}
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PATCH" data-post="/booking/admin/appointments/{{id}}"
     data-body='{"intake_status":"waived"}'>Waive intake</button>
   {{/ifeq}}

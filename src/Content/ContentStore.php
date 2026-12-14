@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Content;
+namespace TendrilMesh\Node\Content;
 
 use PDO;
 use stdClass;
-use Trellis\Node\Security\FieldEncryptor;
+use TendrilMesh\Node\Security\FieldEncryptor;
 
 /**
  * SQLite-backed content store for the node.
@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 40;
+    private const SCHEMA_VERSION = 47;
 
     public function __construct(
         string $dbPath,
@@ -243,6 +243,9 @@ final class ContentStore
         if (! in_array('parent_id', $userColumns, true)) {
             $this->db->exec('ALTER TABLE users ADD COLUMN parent_id INTEGER');
         }
+        if (! in_array('org_tier', $userColumns, true)) {
+            $this->db->exec('ALTER TABLE users ADD COLUMN org_tier INTEGER NOT NULL DEFAULT 100');
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS user_permissions (
@@ -440,6 +443,15 @@ final class ContentStore
                 UNIQUE (group_id, user_id)
             )
         SQL);
+        $dcGroupCols = array_column(
+            $this->db->query('PRAGMA table_info(dc_groups)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('org_id', $dcGroupCols, true)) {
+            // Workstream O: link a commons group to its organization so
+            // org-owned resources ride the existing permission model.
+            $this->db->exec('ALTER TABLE dc_groups ADD COLUMN org_id INTEGER');
+        }
         $dcCols = array_column(
             $this->db->query('PRAGMA table_info(dc_resources)')->fetchAll(PDO::FETCH_ASSOC),
             'name'
@@ -1014,6 +1026,81 @@ final class ContentStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_msg_reactions_msg ON message_reactions (message_id)');
+
+        // E2EE: per-device X25519 identity public keys and per-device
+        // wrapped conversation keys. The node stores ONLY public keys
+        // and wrapped blobs — conversation keys never touch the server.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS user_e2ee_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                device_id TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_seen_at TEXT,
+                UNIQUE(user_id, device_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_e2ee_keys_user ON user_e2ee_keys (user_id)');
+
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS conversation_key_envelopes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL,
+                target_user_id INTEGER NOT NULL,
+                target_device_id TEXT NOT NULL,
+                wrapped_by_user_id INTEGER NOT NULL,
+                wrapped_by_device_id TEXT,
+                wrapped_key TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                epoch INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(conversation_id, target_user_id, target_device_id, epoch)
+            )
+        SQL);
+        // v41→v42: existing tables lack `epoch` and have a 3-column UNIQUE
+        // that can't hold multiple key epochs — rebuild preserving rows.
+        $envCols = array_column(
+            $this->db->query('PRAGMA table_info(conversation_key_envelopes)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if ($envCols !== [] && ! in_array('epoch', $envCols, true)) {
+            $this->db->exec('ALTER TABLE conversation_key_envelopes RENAME TO conversation_key_envelopes_v41');
+            $this->db->exec(<<<'SQL'
+                CREATE TABLE conversation_key_envelopes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id INTEGER NOT NULL,
+                    target_user_id INTEGER NOT NULL,
+                    target_device_id TEXT NOT NULL,
+                    wrapped_by_user_id INTEGER NOT NULL,
+                    wrapped_by_device_id TEXT,
+                    wrapped_key TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    epoch INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(conversation_id, target_user_id, target_device_id, epoch)
+                )
+            SQL);
+            $this->db->exec(
+                'INSERT INTO conversation_key_envelopes
+                    (conversation_id, target_user_id, target_device_id,
+                     wrapped_by_user_id, wrapped_by_device_id, wrapped_key,
+                     created_at, epoch)
+                 SELECT conversation_id, target_user_id, target_device_id,
+                     wrapped_by_user_id, wrapped_by_device_id, wrapped_key,
+                     created_at, 0
+                 FROM conversation_key_envelopes_v41'
+            );
+            $this->db->exec('DROP TABLE conversation_key_envelopes_v41');
+        }
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_conv_env ON conversation_key_envelopes (conversation_id, target_user_id)');
+
+        // conversations.e2ee flag — added via ALTER for existing DBs.
+        $convColumns = array_column(
+            $this->db->query('PRAGMA table_info(conversations)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('e2ee', $convColumns, true)) {
+            $this->db->exec('ALTER TABLE conversations ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0');
+        }
 
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS conversation_participants (
@@ -2180,6 +2267,72 @@ final class ContentStore
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_inventory_owner ON village_inventory (village_id, owner_key)');
 
+        // Circle (Workstream J.2): restorative case records. Rows only
+        // ever exist on village-enabled nodes; case detail is private
+        // to parties, facilitator, and admins — the public surface is
+        // the originating social_posts kind:'circle' acknowledgement.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS village_circle_cases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                community_id INTEGER NOT NULL,
+                post_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'screening',
+                outcome TEXT,
+                facilitator_id INTEGER NOT NULL,
+                requester_id INTEGER NOT NULL,
+                respondent_id INTEGER,
+                requester_consented INTEGER NOT NULL DEFAULT 0,
+                respondent_consented INTEGER NOT NULL DEFAULT 0,
+                summary TEXT,
+                agreements TEXT,
+                session_log TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                closed_at TEXT
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_circle_community ON village_circle_cases (community_id, status)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_circle_parties ON village_circle_cases (requester_id, respondent_id)');
+
+        // Organizations (Workstream O.1): the generic Guild primitive —
+        // unions, clubs, co-ops, associations. Node-local; public
+        // visibility controls profile exposure, member rosters stay
+        // private by default. Village guilds remain a separate
+        // game-scoped consumer.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS orgs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'guild',
+                visibility TEXT NOT NULL DEFAULT 'private',
+                join_policy TEXT NOT NULL DEFAULT 'approval',
+                roster_visibility TEXT NOT NULL DEFAULT 'members',
+                description TEXT,
+                bylaws TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                founded_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_orgs_visibility ON orgs (visibility, status)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS org_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                role_label TEXT,
+                title TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(org_id, user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_org_members_org ON org_members (org_id, role)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_org_members_user ON org_members (user_id, status)');
+
         // Social graph: friend requests between users (pending →
         // accepted). Either-direction accepted edges count as friends
         // for the 3-degree feed.
@@ -2217,8 +2370,32 @@ final class ContentStore
         if (! in_array('resolved_at', $postColumns, true)) {
             $this->db->exec('ALTER TABLE social_posts ADD COLUMN resolved_at TEXT');
         }
+        // Bulletin board fields (Workstream O.2): additive — plain
+        // social posts leave these NULL/default. `status` lifecycle
+        // applies to kind='bulletin' rows; `org_id` scopes a post to
+        // an organization (orgs table), `audience` controls whether it
+        // also surfaces on the node-wide board.
+        foreach ([
+            'category' => 'TEXT',
+            'org_id' => 'INTEGER',
+            'location_text' => 'TEXT',
+            'geo' => 'TEXT',
+            'starts_at' => 'TEXT',
+            'expires_at' => 'TEXT',
+            'contact_pref' => "TEXT NOT NULL DEFAULT 'profile_link'",
+            'status' => "TEXT NOT NULL DEFAULT 'published'",
+            'audience' => "TEXT NOT NULL DEFAULT 'public'",
+            'claimed_by' => 'INTEGER',
+            'claimed_at' => 'TEXT',
+        ] as $col => $ddl) {
+            if (! in_array($col, $postColumns, true)) {
+                $this->db->exec("ALTER TABLE social_posts ADD COLUMN {$col} {$ddl}");
+            }
+        }
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_community ON social_posts (community_id, id)');
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_kind ON social_posts (community_id, kind, id)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_org ON social_posts (org_id, status, id)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_expiry ON social_posts (kind, status, expires_at)');
 
         // Moderation: user blocks (hide their posts/directory rows)
         // and post reports (admin review queue).
@@ -2250,6 +2427,36 @@ final class ContentStore
             $this->db->exec('ALTER TABLE social_reports ADD COLUMN reviewed_at TEXT');
         }
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_reviewed ON social_reports (reviewed_at)');
+
+        // Mutes (O.3): lighter than blocks — hides an author's posts
+        // from your boards/feeds but their profile stays reachable.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS social_mutes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                muter_user_id INTEGER NOT NULL,
+                muted_user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(muter_user_id, muted_user_id)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_mutes_muted ON social_mutes (muted_user_id)');
+
+        // Moderation audit trail (O.3): every status change, removal,
+        // report resolution, claim, and appeal on a social post.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS social_moderation_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL,
+                actor_user_id INTEGER,
+                action TEXT NOT NULL,
+                from_status TEXT,
+                to_status TEXT,
+                reason TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_modlog_post ON social_moderation_log (post_id, id)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_modlog_action ON social_moderation_log (action, created_at)');
     }
 
     /**
@@ -2460,7 +2667,7 @@ final class ContentStore
     public function validateToken(string $token): ?array
     {
         $stmt = $this->db->prepare(
-            "SELECT t.id, t.name, t.kind, t.user_id, u.role, u.name AS user_name
+            "SELECT t.id, t.name, t.kind, t.user_id, u.role, u.name AS user_name, u.org_tier
              FROM api_tokens t LEFT JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = :hash
                AND t.kind IN ('access', 'service')
@@ -2483,6 +2690,7 @@ final class ContentStore
             'user_id' => $row['user_id'] === null ? null : (int) $row['user_id'],
             'role' => (string) ($row['role'] ?? 'service'),
             'kind' => (string) $row['kind'],
+            'org_tier' => $row['org_tier'] === null ? null : (int) $row['org_tier'],
         ];
     }
 
@@ -2678,6 +2886,84 @@ final class ContentStore
         )->execute(['user_id' => $userId]);
     }
 
+    /**
+     * Resolve a raw bearer token to its row id (any kind) without
+     * mutating last_used_at — lets the member-space API flag the
+     * session the request itself arrived on.
+     */
+    public function findTokenId(string $rawToken): ?int
+    {
+        $stmt = $this->db->prepare(
+            'SELECT id FROM api_tokens WHERE token_hash = :hash'
+        );
+        $stmt->execute(['hash' => hash('sha256', $rawToken)]);
+        $id = $stmt->fetchColumn();
+
+        return $id === false ? null : (int) $id;
+    }
+
+    /**
+     * A member's session tokens (access + refresh) for the
+     * account-sessions surface. Hashes are never returned.
+     *
+     * @return list<array{id: int, name: string, kind: string, created_at: ?string, last_used_at: ?string, expires_at: ?string}>
+     */
+    public function userSessionTokens(int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT id, name, kind, created_at, last_used_at, expires_at
+             FROM api_tokens
+             WHERE user_id = :user_id AND kind IN ('access', 'refresh')
+             ORDER BY id DESC LIMIT 100"
+        );
+        $stmt->execute(['user_id' => $userId]);
+
+        return array_map(static fn (array $row): array => [
+            'id' => (int) $row['id'],
+            'name' => (string) $row['name'],
+            'kind' => (string) $row['kind'],
+            'created_at' => $row['created_at'],
+            'last_used_at' => $row['last_used_at'],
+            'expires_at' => $row['expires_at'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
+     * Revoke one session token owned by the member. Returns false when
+     * the token does not exist or belongs to someone else.
+     */
+    public function revokeUserSessionToken(int $userId, int $tokenId): bool
+    {
+        $stmt = $this->db->prepare(
+            "DELETE FROM api_tokens
+             WHERE id = :id AND user_id = :user_id
+               AND kind IN ('access', 'refresh')"
+        );
+        $stmt->execute(['id' => $tokenId, 'user_id' => $userId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Website requests filed under a contact email — the node-local
+     * half of the member's site-status view (Workstream P).
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function websiteRequestsByEmail(string $email): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM website_requests WHERE contact_email = :email
+             ORDER BY id DESC LIMIT 50'
+        );
+        $stmt->execute(['email' => strtolower(trim($email))]);
+
+        return array_map(
+            fn (array $row): array => $this->decodeWebsiteRequestRow($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []
+        );
+    }
+
     public function userCount(): int
     {
         return (int) $this->db->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -2737,7 +3023,7 @@ final class ContentStore
     public function findUser(int $id): ?array
     {
         $stmt = $this->db->prepare(
-            'SELECT id, name, email, role, avatar_path, bio, reputation_score, last_activity, preferences, parent_id, created_at, updated_at FROM users WHERE id = :id'
+            'SELECT id, name, email, role, org_tier, avatar_path, bio, reputation_score, last_activity, preferences, parent_id, created_at, updated_at FROM users WHERE id = :id'
         );
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -2842,7 +3128,7 @@ final class ContentStore
         $offset = ($page - 1) * $perPage;
 
         $stmt = $this->db->prepare(
-            "SELECT id, name, email, role, avatar_path, created_at, updated_at
+            "SELECT id, name, email, role, org_tier, avatar_path, created_at, updated_at
              FROM users {$whereSql} ORDER BY id ASC LIMIT :limit OFFSET :offset"
         );
         foreach ($params as $k => $v) {
@@ -2871,6 +3157,16 @@ final class ContentStore
     {
         $this->db->prepare("UPDATE users SET role = :role, updated_at = datetime('now') WHERE id = :id")
             ->execute(['role' => $role, 'id' => $id]);
+    }
+
+    /**
+     * Set a user's organization tier (per-node role level, independent
+     * of the system role). See Org\OrgTiers for the level scale.
+     */
+    public function setUserOrgTier(int $id, int $tier): void
+    {
+        $this->db->prepare("UPDATE users SET org_tier = :tier, updated_at = datetime('now') WHERE id = :id")
+            ->execute(['tier' => $tier, 'id' => $id]);
     }
 
     // ------------------------------------------------------------------
@@ -4234,6 +4530,23 @@ final class ContentStore
         return (int) $this->db->lastInsertId();
     }
 
+    /** Commons group linked to an organization (Workstream O). */
+    public function dcGroupByOrgId(int $orgId): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM dc_groups WHERE org_id = :o LIMIT 1');
+        $stmt->execute(['o' => $orgId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $this->decodeDcGroup($row);
+    }
+
+    /** Link (or relink) a commons group to an organization. */
+    public function setDcGroupOrg(int $groupId, ?int $orgId): void
+    {
+        $this->db->prepare('UPDATE dc_groups SET org_id = :o WHERE id = :id')
+            ->execute(['o' => $orgId, 'id' => $groupId]);
+    }
+
     /** Idempotent group creation for site-definition-declared groups. */
     public function ensureDcGroup(array $input, ?int $userId = null): ?string
     {
@@ -4296,8 +4609,8 @@ final class ContentStore
     private function decodeDcGroup(array $row): array
     {
         $row['id'] = (int) $row['id'];
-        $row['member_count'] = (int) $row['member_count'];
-        $row['resource_count'] = (int) $row['resource_count'];
+        $row['member_count'] = (int) ($row['member_count'] ?? 0);
+        $row['resource_count'] = (int) ($row['resource_count'] ?? 0);
 
         return $row;
     }
@@ -5344,13 +5657,14 @@ final class ContentStore
     public function createConversation(array $input): array
     {
         $this->db->prepare(
-            'INSERT INTO conversations (subject, type, created_by, status)
-             VALUES (:subject, :type, :created_by, :status)'
+            'INSERT INTO conversations (subject, type, created_by, status, e2ee)
+             VALUES (:subject, :type, :created_by, :status, :e2ee)'
         )->execute([
             'subject' => $input['subject'] ?? null,
             'type' => (string) ($input['type'] ?? 'direct'),
             'created_by' => (int) ($input['created_by'] ?? 0),
             'status' => (string) ($input['status'] ?? 'active'),
+            'e2ee' => ! empty($input['e2ee']) ? 1 : 0,
         ]);
         $id = (int) $this->db->lastInsertId();
 
@@ -5385,6 +5699,114 @@ final class ContentStore
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findConversation($id) !== null;
+    }
+
+    // ------------------------------------------------------------------
+    // E2EE keys — public identity keys + wrapped conversation keys.
+    // The node is a dumb store here: public_key is public by design and
+    // wrapped_key is ciphertext only participants can open.
+    // ------------------------------------------------------------------
+
+    /** Register/rotate this device's X25519 public key (base64url). */
+    public function upsertE2eeKey(int $userId, string $deviceId, string $publicKey): void
+    {
+        $this->db->prepare(
+            'INSERT INTO user_e2ee_keys (user_id, device_id, public_key, last_seen_at)
+             VALUES (:uid, :did, :pub, datetime(\'now\'))
+             ON CONFLICT(user_id, device_id) DO UPDATE SET
+                public_key = excluded.public_key,
+                last_seen_at = datetime(\'now\')'
+        )->execute(['uid' => $userId, 'did' => $deviceId, 'pub' => $publicKey]);
+    }
+
+    /**
+     * All registered device keys for the given users — used by clients
+     * to wrap conversation keys for every device of every participant.
+     *
+     * @param  array<int, int>  $userIds
+     * @return array<int, array<string, mixed>>
+     */
+    public function e2eeKeysForUsers(array $userIds): array
+    {
+        $userIds = array_values(array_unique(array_map('intval', $userIds)));
+        if ($userIds === []) {
+            return [];
+        }
+        $in = implode(',', array_fill(0, count($userIds), '?'));
+        $stmt = $this->db->prepare(
+            "SELECT user_id, device_id, public_key, created_at FROM user_e2ee_keys
+             WHERE user_id IN ({$in}) ORDER BY user_id, device_id"
+        );
+        $stmt->execute($userIds);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Store (or replace) a wrapped conversation key for one device.
+     * The blob is opaque to the node — AES-GCM ciphertext produced by
+     * the wrapping participant's client.
+     */
+    public function putConversationKeyEnvelope(
+        int $conversationId,
+        int $targetUserId,
+        string $targetDeviceId,
+        int $wrappedByUserId,
+        ?string $wrappedByDeviceId,
+        string $wrappedKey,
+        int $epoch = 0,
+    ): void {
+        $this->db->prepare(
+            'INSERT INTO conversation_key_envelopes
+                (conversation_id, target_user_id, target_device_id,
+                 wrapped_by_user_id, wrapped_by_device_id, wrapped_key, epoch)
+             VALUES (:cid, :tuid, :tdid, :wuid, :wdid, :wk, :epoch)
+             ON CONFLICT(conversation_id, target_user_id, target_device_id, epoch)
+             DO UPDATE SET wrapped_key = excluded.wrapped_key,
+                wrapped_by_user_id = excluded.wrapped_by_user_id,
+                wrapped_by_device_id = excluded.wrapped_by_device_id,
+                created_at = datetime(\'now\')'
+        )->execute([
+            'cid' => $conversationId,
+            'tuid' => $targetUserId,
+            'tdid' => $targetDeviceId,
+            'wuid' => $wrappedByUserId,
+            'wdid' => $wrappedByDeviceId,
+            'wk' => $wrappedKey,
+            'epoch' => $epoch,
+        ]);
+    }
+
+    /** Highest key epoch stored for a conversation (-1 when none). */
+    public function maxConversationKeyEnvelopeEpoch(int $conversationId): int
+    {
+        $stmt = $this->db->prepare(
+            'SELECT COALESCE(MAX(epoch), -1) FROM conversation_key_envelopes
+             WHERE conversation_id = :cid'
+        );
+        $stmt->execute(['cid' => $conversationId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /**
+     * Envelopes addressed to this user in a conversation — clients pick
+     * the row matching their own device_id.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function keyEnvelopesForUser(int $conversationId, int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT target_device_id, wrapped_by_user_id, wrapped_by_device_id,
+                    wrapped_key, created_at, epoch
+             FROM conversation_key_envelopes
+             WHERE conversation_id = :cid AND target_user_id = :uid
+             ORDER BY epoch ASC, id ASC'
+        );
+        $stmt->execute(['cid' => $conversationId, 'uid' => $userId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /**
@@ -5535,7 +5957,7 @@ final class ContentStore
         $stmt = $this->db->prepare(
             'SELECT m.*, u.name AS sender_name, u.avatar_path AS sender_avatar,
                     u.preferences AS sender_preferences,
-                    r.body AS reply_body, ru.name AS reply_sender_name,
+                    r.body AS reply_body, r.sender_id AS reply_sender_id, ru.name AS reply_sender_name,
                     ru.preferences AS reply_sender_preferences
              FROM conversation_messages m
              LEFT JOIN users u ON u.id = m.sender_id
@@ -5555,7 +5977,7 @@ final class ContentStore
         $stmt = $this->db->prepare(
             'SELECT m.*, u.name AS sender_name, u.avatar_path AS sender_avatar,
                     u.preferences AS sender_preferences,
-                    r.body AS reply_body, ru.name AS reply_sender_name,
+                    r.body AS reply_body, r.sender_id AS reply_sender_id, ru.name AS reply_sender_name,
                     ru.preferences AS reply_sender_preferences
              FROM conversation_messages m
              LEFT JOIN users u ON u.id = m.sender_id
@@ -5741,10 +6163,16 @@ final class ContentStore
 
     public function markConversationRead(int $conversationId, int $userId): void
     {
+        // Only stamp when unread messages actually exist — an
+        // unconditional UPDATE makes last_read_at drift every poll,
+        // which shows up as phantom "changes" to diff-based clients.
         $this->db->prepare(
             "UPDATE conversation_participants SET last_read_at = datetime('now')
-             WHERE conversation_id = :cid AND user_id = :uid"
-        )->execute(['cid' => $conversationId, 'uid' => $userId]);
+             WHERE conversation_id = :cid AND user_id = :uid
+               AND (last_read_at IS NULL OR last_read_at < COALESCE(
+                 (SELECT MAX(created_at) FROM conversation_messages
+                  WHERE conversation_id = :cid2), ''))"
+        )->execute(['cid' => $conversationId, 'uid' => $userId, 'cid2' => $conversationId]);
     }
 
     public function createNotification(int $userId, string $type, ?array $data = null): int
@@ -7162,6 +7590,295 @@ final class ContentStore
             ->execute(['id' => $membershipId]);
     }
 
+    // ------------------------------------------------------------------
+    // Circle cases (Workstream J.2) — private restorative records.
+    // ------------------------------------------------------------------
+
+    private const CIRCLE_CASE_COLUMNS = [
+        'community_id', 'post_id', 'status', 'outcome', 'facilitator_id',
+        'requester_id', 'respondent_id', 'requester_consented',
+        'respondent_consented', 'summary', 'agreements', 'session_log',
+        'created_at', 'updated_at', 'closed_at',
+    ];
+
+    /** @param  array<string, mixed>  $fields */
+    public function createVillageCircleCase(array $fields): int
+    {
+        $cols = [];
+        $vals = [];
+        foreach (self::CIRCLE_CASE_COLUMNS as $col) {
+            if (array_key_exists($col, $fields)) {
+                $cols[] = $col;
+                $vals[$col] = $fields[$col];
+            }
+        }
+        $sql = 'INSERT INTO village_circle_cases ('.implode(',', $cols).') VALUES (:'.implode(',:', $cols).')';
+        $this->db->prepare($sql)->execute($vals);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function villageCircleCase(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM village_circle_cases WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** Cases where the user is requester or respondent (party view). */
+    public function villageCircleCasesForUser(int $userId, int $limit = 50): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM village_circle_cases
+             WHERE requester_id = :u OR respondent_id = :u2
+             ORDER BY id DESC LIMIT :lim'
+        );
+        $stmt->bindValue('u', $userId, PDO::PARAM_INT);
+        $stmt->bindValue('u2', $userId, PDO::PARAM_INT);
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Facilitator queue: cases in a community, optionally status-filtered. */
+    public function villageCircleCasesForCommunity(int $communityId, ?string $status = null, int $limit = 100): array
+    {
+        $sql = 'SELECT * FROM village_circle_cases WHERE community_id = :c';
+        if ($status !== null) {
+            $sql .= ' AND status = :s';
+        }
+        $sql .= ' ORDER BY id DESC LIMIT :lim';
+        $stmt = $this->db->prepare($sql);
+        $stmt->bindValue('c', $communityId, PDO::PARAM_INT);
+        if ($status !== null) {
+            $stmt->bindValue('s', $status, PDO::PARAM_STR);
+        }
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Whitelisted column update; JSON fields are passed pre-encoded. */
+    public function updateVillageCircleCase(int $id, array $fields): void
+    {
+        $sets = [];
+        $params = ['id' => $id];
+        foreach ($fields as $col => $val) {
+            if (! in_array($col, self::CIRCLE_CASE_COLUMNS, true) || $col === 'id') {
+                continue;
+            }
+            $sets[] = "{$col} = :{$col}";
+            $params[$col] = $val;
+        }
+        if ($sets === []) {
+            return;
+        }
+        $sets[] = "updated_at = datetime('now')";
+        $this->db->prepare('UPDATE village_circle_cases SET '.implode(', ', $sets).' WHERE id = :id')
+            ->execute($params);
+    }
+
+    // ------------------------------------------------------------------
+    // Organizations (Workstream O.1) — generic guild/community primitive.
+    // ------------------------------------------------------------------
+
+    private const ORG_COLUMNS = [
+        'slug', 'name', 'kind', 'visibility', 'join_policy',
+        'roster_visibility', 'description', 'bylaws',
+        'status', 'founded_by', 'created_at', 'updated_at',
+    ];
+
+    /** @param  array<string, mixed>  $fields */
+    public function createOrg(array $fields): int
+    {
+        $cols = [];
+        $vals = [];
+        foreach (self::ORG_COLUMNS as $col) {
+            if (array_key_exists($col, $fields)) {
+                $cols[] = $col;
+                $vals[$col] = $fields[$col];
+            }
+        }
+        $sql = 'INSERT INTO orgs ('.implode(',', $cols).') VALUES (:'.implode(',:', $cols).')';
+        $this->db->prepare($sql)->execute($vals);
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function orgBySlug(string $slug): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM orgs WHERE slug = :s');
+        $stmt->execute(['s' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    public function orgById(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM orgs WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Org directory — public orgs for anonymous callers, all statuses
+     * for admins. Optional kind filter.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function orgsPage(?string $kind = null, bool $includePrivate = false, int $limit = 100): array
+    {
+        $sql = 'SELECT * FROM orgs WHERE status = \'active\'';
+        $params = [];
+        if (! $includePrivate) {
+            $sql .= " AND visibility = 'public'";
+        }
+        if ($kind !== null && $kind !== '') {
+            $sql .= ' AND kind = :k';
+            $params['k'] = $kind;
+        }
+        $sql .= ' ORDER BY name LIMIT :lim';
+        $stmt = $this->db->prepare($sql);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @param  array<string, mixed>  $fields */
+    public function updateOrg(int $id, array $fields): void
+    {
+        $sets = [];
+        $params = ['id' => $id];
+        foreach ($fields as $col => $val) {
+            if (! in_array($col, self::ORG_COLUMNS, true)) {
+                continue;
+            }
+            $sets[] = "{$col} = :{$col}";
+            $params[$col] = $val;
+        }
+        if ($sets === []) {
+            return;
+        }
+        $sets[] = "updated_at = datetime('now')";
+        $this->db->prepare('UPDATE orgs SET '.implode(', ', $sets).' WHERE id = :id')
+            ->execute($params);
+    }
+
+    public function orgMember(int $orgId, int $userId): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM org_members WHERE org_id = :o AND user_id = :u AND status = \'active\''
+        );
+        $stmt->execute(['o' => $orgId, 'u' => $userId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** Membership row regardless of status (pending/removed included). */
+    public function orgMemberAnyStatus(int $orgId, int $userId): ?array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM org_members WHERE org_id = :o AND user_id = :u'
+        );
+        $stmt->execute(['o' => $orgId, 'u' => $userId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** All membership rows including pending/removed — officer view. */
+    public function orgMemberRows(int $orgId, int $limit = 500): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM org_members WHERE org_id = :o ORDER BY joined_at LIMIT :lim'
+        );
+        $stmt->bindValue('o', $orgId, PDO::PARAM_INT);
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function orgMembers(int $orgId, int $limit = 500): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM org_members WHERE org_id = :o AND status = \'active\' ORDER BY joined_at LIMIT :lim'
+        );
+        $stmt->bindValue('o', $orgId, PDO::PARAM_INT);
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Active member count for an org. */
+    public function orgMemberCount(int $orgId): int
+    {
+        $stmt = $this->db->prepare(
+            'SELECT COUNT(*) FROM org_members WHERE org_id = :o AND status = \'active\''
+        );
+        $stmt->execute(['o' => $orgId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** Add or reactivate a membership; returns the row. */
+    public function addOrgMember(int $orgId, int $userId, string $role = 'member', ?string $roleLabel = null, ?string $title = null): array
+    {
+        $this->db->prepare(
+            'INSERT INTO org_members (org_id, user_id, role, role_label, title)
+             VALUES (:o, :u, :r, :rl, :t)
+             ON CONFLICT(org_id, user_id)
+             DO UPDATE SET status = \'active\', role = excluded.role,
+                 role_label = COALESCE(excluded.role_label, org_members.role_label),
+                 title = COALESCE(excluded.title, org_members.title)'
+        )->execute(['o' => $orgId, 'u' => $userId, 'r' => $role, 'rl' => $roleLabel, 't' => $title]);
+
+        return $this->orgMember($orgId, $userId);
+    }
+
+    public function setOrgMemberStatus(int $orgId, int $userId, string $status): void
+    {
+        $this->db->prepare(
+            'UPDATE org_members SET status = :s WHERE org_id = :o AND user_id = :u'
+        )->execute(['s' => $status, 'o' => $orgId, 'u' => $userId]);
+    }
+
+    public function setOrgMemberRole(int $orgId, int $userId, string $role, ?string $roleLabel = null, ?string $title = null): void
+    {
+        $this->db->prepare(
+            'UPDATE org_members SET role = :r, role_label = COALESCE(:rl, role_label), title = COALESCE(:t, title)
+             WHERE org_id = :o AND user_id = :u'
+        )->execute(['r' => $role, 'rl' => $roleLabel, 't' => $title, 'o' => $orgId, 'u' => $userId]);
+    }
+
+    /** Orgs the user belongs to — `{orgs: [{org, role}]}`-shaped rows joined. */
+    public function orgsForUser(int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT o.*, m.role AS member_role, m.role_label AS member_role_label, m.title AS member_title
+             FROM org_members m JOIN orgs o ON o.id = m.org_id
+             WHERE m.user_id = :u AND m.status = \'active\' AND o.status = \'active\'
+             ORDER BY o.name'
+        );
+        $stmt->execute(['u' => $userId]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
     /**
      * Add [qty] of an item to an owner's satchel, stacking onto an
      * existing row with the same kind+name.
@@ -8377,15 +9094,30 @@ final class ContentStore
         return null;
     }
 
-    /** @return array<string, mixed> */
+    /** Bulletin-writable columns on social_posts (O.2). */
+    private const BULLETIN_COLUMNS = [
+        'category', 'org_id', 'location_text', 'geo',
+        'starts_at', 'expires_at', 'contact_pref',
+        'status', 'audience', 'claimed_by', 'claimed_at',
+    ];
+
+    /** @param  array<string, mixed>  $fields  optional bulletin columns */
     public function createSocialPost(int $authorId, string $body,
-        ?int $communityId = null, string $kind = 'post'): array
+        ?int $communityId = null, string $kind = 'post',
+        array $fields = []): array
     {
+        $cols = ['author_user_id', 'community_id', 'kind', 'body'];
+        $vals = ['u' => $authorId, 'c' => $communityId, 'k' => $kind, 'b' => $body];
+        foreach (self::BULLETIN_COLUMNS as $col) {
+            if (array_key_exists($col, $fields)) {
+                $cols[] = $col;
+                $vals[$col] = $fields[$col];
+            }
+        }
         $this->db->prepare(
-            'INSERT INTO social_posts (author_user_id, community_id, kind, body)
-             VALUES (:u, :c, :k, :b)'
-        )->execute(['u' => $authorId, 'c' => $communityId,
-            'k' => $kind, 'b' => $body]);
+            'INSERT INTO social_posts ('.implode(',', $cols).')
+             VALUES (:'.implode(',:', array_keys($vals)).')'
+        )->execute($vals);
         $id = (int) $this->db->lastInsertId();
 
         return $this->socialPostById($id) ?? [];
@@ -8421,6 +9153,162 @@ final class ContentStore
     {
         $this->db->prepare('UPDATE social_posts SET body = :b WHERE id = :id')
             ->execute(['b' => $body, 'id' => $id]);
+    }
+
+    /** Update bulletin columns on a post (author edits). */
+    public function updateSocialPostFields(int $id, array $fields): void
+    {
+        $sets = [];
+        $params = ['id' => $id];
+        foreach ($fields as $col => $val) {
+            if (! in_array($col, self::BULLETIN_COLUMNS, true)) {
+                continue;
+            }
+            $sets[] = "{$col} = :{$col}";
+            $params[$col] = $val;
+        }
+        if ($sets === []) {
+            return;
+        }
+        $this->db->prepare('UPDATE social_posts SET '.implode(', ', $sets).' WHERE id = :id')
+            ->execute($params);
+    }
+
+    public function setSocialPostStatus(int $id, string $status): void
+    {
+        $this->db->prepare('UPDATE social_posts SET status = :s WHERE id = :id')
+            ->execute(['s' => $status, 'id' => $id]);
+    }
+
+    /** Claim a published bulletin post; returns false when already claimed/closed. */
+    public function claimSocialPost(int $id, int $userId): bool
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE social_posts SET status = 'claimed', claimed_by = :u, claimed_at = datetime('now')
+             WHERE id = :id AND status = 'published'"
+        );
+        $stmt->execute(['u' => $userId, 'id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** Persist expiry: published posts past expires_at become expired. */
+    public function expireBulletinPosts(): int
+    {
+        $stmt = $this->db->exec(
+            "UPDATE social_posts SET status = 'expired'
+             WHERE kind = 'bulletin' AND status = 'published'
+               AND expires_at IS NOT NULL AND expires_at < datetime('now')"
+        );
+
+        return $stmt === false ? 0 : $stmt;
+    }
+
+    /**
+     * Bulletin board listing (O.2). kind='bulletin' rows only.
+     *
+     * Scope modes:
+     *  - orgId set: that org's posts; audience='members' rows only when
+     *    $includeMembersAudience, otherwise public-audience only.
+     *  - orgId null + communityId null: node board — global posts plus
+     *    org posts whose audience is 'public'.
+     *
+     * @param  array{category?: string|null, q?: string|null, statuses?: array<int,string>|null, before?: int|null, limit?: int, expiring?: bool, author_id?: int|null, exclude?: array<int, int>}  $opts
+     * @return array<int, array<string, mixed>>
+     */
+    public function bulletinPosts(?int $orgId = null, ?int $communityId = null,
+        bool $includeMembersAudience = true, array $opts = []): array
+    {
+        $limit = max(1, min(100, (int) ($opts['limit'] ?? 50)));
+        $sql = 'SELECT p.*, u.name, u.avatar_path, u.bio,
+                    o.name AS org_name, o.slug AS org_slug
+                FROM social_posts p
+                JOIN users u ON u.id = p.author_user_id
+                LEFT JOIN orgs o ON o.id = p.org_id
+                WHERE p.kind = \'bulletin\'';
+        $params = [];
+        if ($orgId !== null) {
+            $sql .= ' AND p.org_id = ?';
+            $params[] = $orgId;
+            if (! $includeMembersAudience) {
+                $sql .= " AND p.audience = 'public'";
+            }
+        } elseif ($communityId !== null) {
+            $sql .= ' AND p.community_id = ?';
+            $params[] = $communityId;
+        } else {
+            $sql .= ' AND p.community_id IS NULL';
+            $sql .= " AND (p.org_id IS NULL OR p.audience = 'public')";
+        }
+        if (! empty($opts['federation'])) {
+            // Federation feed (O.5): strictly node-wide public posts —
+            // org-scoped and members-audience content never leaves
+            // the node it was posted to.
+            $sql .= " AND p.org_id IS NULL AND p.community_id IS NULL
+                      AND p.audience = 'public'";
+        }
+        // Effective status: a published post past expires_at reads as
+        // expired even before the sweep persists it. Skipped when the
+        // caller explicitly asks for expired rows (e.g. ?mine=1).
+        if (! in_array('expired', $opts['statuses'] ?? [], true)) {
+            $sql .= " AND NOT (p.status = 'published' AND p.expires_at IS NOT NULL
+                      AND p.expires_at < datetime('now'))";
+        }
+        if (isset($opts['statuses']) && $opts['statuses'] !== []) {
+            $in = implode(',', array_fill(0, count($opts['statuses']), '?'));
+            $sql .= " AND p.status IN ($in)";
+            $params = array_merge($params, $opts['statuses']);
+        } else {
+            // Default board: live posts only — paused is a temporary
+            // hide, drafts/removed/expired/resolved stay off.
+            $sql .= " AND p.status IN ('published','claimed')";
+        }
+        if (! empty($opts['category'])) {
+            $sql .= ' AND p.category = ?';
+            $params[] = $opts['category'];
+        }
+        if (! empty($opts['q'])) {
+            $sql .= ' AND p.body LIKE ?';
+            $params[] = '%'.str_replace(['%', '_'], ['\\%', '\\_'], (string) $opts['q']).'%';
+        }
+        if (! empty($opts['expiring'])) {
+            $sql .= " AND p.expires_at IS NOT NULL
+                      AND p.expires_at > datetime('now')
+                      AND p.expires_at < datetime('now', '+7 days')";
+        }
+        if (! empty($opts['author_id'])) {
+            $sql .= ' AND p.author_user_id = ?';
+            $params[] = (int) $opts['author_id'];
+        }
+        if (! empty($opts['exclude'])) {
+            // Viewer-relative hides: blocked + muted authors (O.3).
+            $ex = implode(',', array_fill(0, count($opts['exclude']), '?'));
+            $sql .= " AND p.author_user_id NOT IN ($ex)";
+            $params = array_merge($params, array_map('intval', $opts['exclude']));
+        }
+        if (! empty($opts['before'])) {
+            $sql .= ' AND p.id < ?';
+            $params[] = (int) $opts['before'];
+        }
+        $sql .= ' ORDER BY p.id DESC LIMIT '.(int) $limit;
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map(fn (array $row) => $this->formatSocialPost($row),
+            $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** Effective display status — expiry wins over stored 'published'. */
+    public static function bulletinEffectiveStatus(array $post): string
+    {
+        $status = (string) ($post['status'] ?? 'published');
+        $expires = $post['expires_at'] ?? null;
+        if ($status === 'published' && is_string($expires) && $expires !== ''
+            && strtotime($expires) !== false && strtotime($expires) < time()) {
+            return 'expired';
+        }
+
+        return $status;
     }
 
     // ------------------------------------------------------------------
@@ -8493,7 +9381,8 @@ final class ContentStore
     {
         $sql = 'SELECT r.id, r.reason, r.created_at, r.reviewed_at,
                     r.reporter_user_id, ru.name AS reporter_name,
-                    p.id AS post_id, p.body AS post_body, p.created_at AS post_created_at,
+                    p.id AS post_id, p.kind AS post_kind, p.body AS post_body,
+                    p.created_at AS post_created_at, p.status AS post_status,
                     p.author_user_id, au.name AS author_name, au.avatar_path AS author_avatar
                 FROM social_reports r
                 LEFT JOIN social_posts p ON p.id = r.post_id
@@ -8507,6 +9396,16 @@ final class ContentStore
         return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
     }
 
+    /** @return array<string, mixed>|null */
+    public function findSocialReport(int $id): ?array
+    {
+        $stmt = $this->db->prepare('SELECT * FROM social_reports WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
     public function resolveSocialReport(int $id): void
     {
         $this->db->prepare('UPDATE social_reports SET reviewed_at = :t WHERE id = :id')
@@ -8518,6 +9417,115 @@ final class ContentStore
     {
         $this->db->prepare('UPDATE social_reports SET reviewed_at = NULL WHERE id = :id')
             ->execute(['id' => $id]);
+    }
+
+    // ------------------------------------------------------------------
+    // Mutes + moderation audit (O.3)
+    // ------------------------------------------------------------------
+
+    public function muteUser(int $muterId, int $mutedId): void
+    {
+        $this->db->prepare(
+            'INSERT OR IGNORE INTO social_mutes (muter_user_id, muted_user_id)
+             VALUES (:m, :u)'
+        )->execute(['m' => $muterId, 'u' => $mutedId]);
+    }
+
+    public function unmuteUser(int $muterId, int $mutedId): void
+    {
+        $this->db->prepare(
+            'DELETE FROM social_mutes WHERE muter_user_id = :m AND muted_user_id = :u'
+        )->execute(['m' => $muterId, 'u' => $mutedId]);
+    }
+
+    /** @return array<int, int> user ids I have muted */
+    public function mutedUserIds(int $userId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT muted_user_id FROM social_mutes WHERE muter_user_id = :u'
+        );
+        $stmt->execute(['u' => $userId]);
+
+        return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /** @param array<string, mixed> $row */
+    public function logModeration(int $postId, ?int $actorId, string $action,
+        ?string $fromStatus = null, ?string $toStatus = null, ?string $reason = null): void
+    {
+        $this->db->prepare(
+            'INSERT INTO social_moderation_log
+                (post_id, actor_user_id, action, from_status, to_status, reason)
+             VALUES (:p, :a, :act, :f, :t, :r)'
+        )->execute([
+            'p' => $postId, 'a' => $actorId, 'act' => $action,
+            'f' => $fromStatus, 't' => $toStatus, 'r' => $reason,
+        ]);
+    }
+
+    /** Recent moderation events for one post (newest first). */
+    public function moderationLogForPost(int $postId, int $limit = 50): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT l.*, u.name AS actor_name FROM social_moderation_log l
+             LEFT JOIN users u ON u.id = l.actor_user_id
+             WHERE l.post_id = :p ORDER BY l.id DESC LIMIT :lim'
+        );
+        $stmt->bindValue('p', $postId, PDO::PARAM_INT);
+        $stmt->bindValue('lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Appeals awaiting review: latest 'appeal' per post with no later mod action. */
+    public function moderationAppeals(int $limit = 100): array
+    {
+        return $this->db->query(
+            "SELECT l.post_id, l.actor_user_id, l.reason, l.created_at,
+                    p.body AS post_body, p.status AS post_status,
+                    au.name AS author_name
+             FROM social_moderation_log l
+             JOIN social_posts p ON p.id = l.post_id
+             LEFT JOIN users au ON au.id = p.author_user_id
+             WHERE l.action = 'appeal'
+               AND l.id = (SELECT MAX(id) FROM social_moderation_log
+                           WHERE post_id = l.post_id)
+             ORDER BY l.id DESC LIMIT ".(int) $limit
+        )->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** Claims a user made since a SQL interval — rate limiting. */
+    public function countBulletinClaimsSince(int $userId, string $since): int
+    {
+        $stmt = $this->db->prepare(
+            "SELECT COUNT(*) FROM social_posts
+             WHERE claimed_by = :u AND claimed_at >= datetime('now', :s)"
+        );
+        $stmt->execute(['u' => $userId, 's' => $since]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /**
+     * Retention sweep (O.3): hard-delete terminal posts past their
+     * retention window. Removed posts purge after 30 days, expired
+     * after 90. Resolved posts are kept (they're the record).
+     */
+    public function purgeBulletinPosts(): int
+    {
+        $removed = $this->db->exec(
+            "DELETE FROM social_posts
+             WHERE kind = 'bulletin' AND status = 'removed'
+               AND created_at < datetime('now', '-30 days')"
+        );
+        $expired = $this->db->exec(
+            "DELETE FROM social_posts
+             WHERE kind = 'bulletin' AND status = 'expired'
+               AND created_at < datetime('now', '-90 days')"
+        );
+
+        return ($removed === false ? 0 : $removed) + ($expired === false ? 0 : $expired);
     }
 
     /**
@@ -8538,6 +9546,12 @@ final class ContentStore
         }
         $sql = 'SELECT p.*, u.name, u.avatar_path, u.bio FROM social_posts p
                 JOIN users u ON u.id = p.author_user_id WHERE 1=1';
+        // Bulletin lifecycle: drafts, removed, and lapsed posts stay
+        // off feeds/boards (they remain reachable via the author's own
+        // status-filtered views).
+        $sql .= " AND p.status NOT IN ('draft','removed','expired')
+                  AND NOT (p.status = 'published' AND p.expires_at IS NOT NULL
+                           AND p.expires_at < datetime('now'))";
         $params = [];
         if ($communityId !== null) {
             $sql .= ' AND p.community_id = ?';
@@ -8619,6 +9633,8 @@ final class ContentStore
         $row['id'] = (int) $row['id'];
         $row['author_user_id'] = (int) $row['author_user_id'];
         $row['community_id'] = isset($row['community_id']) ? (int) $row['community_id'] : null;
+        $row['org_id'] = isset($row['org_id']) && $row['org_id'] !== null ? (int) $row['org_id'] : null;
+        $row['claimed_by'] = isset($row['claimed_by']) && $row['claimed_by'] !== null ? (int) $row['claimed_by'] : null;
         $author = $this->publicUser($row);
         unset($row['name'], $row['avatar_path'], $row['bio']);
         $row['author'] = $author;

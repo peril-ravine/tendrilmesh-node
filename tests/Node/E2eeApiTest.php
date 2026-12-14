@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function e2eeKernel(): Kernel
 {

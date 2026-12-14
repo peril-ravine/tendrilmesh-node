@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Realtime\ReverbBroadcaster;
-use Trellis\Node\Reporting\ControlClient;
-use Trellis\Node\Site\SiteConfigStore;
-use Trellis\Node\World\WorldMap;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\World\WorldMap;
 
 /**
  * The Village API — trust-based community domain.
@@ -74,13 +74,18 @@ final class VillageApi
 
     private ?string $requestHost = null;
 
+    private readonly CircleApi $circle;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly NodeConfig $config,
         private readonly ?ReverbBroadcaster $realtime = null,
         private readonly ?ControlClient $control = null,
         private readonly ?SiteConfigStore $sites = null,
-    ) {}
+        ?CircleApi $circle = null,
+    ) {
+        $this->circle = $circle ?? new CircleApi($store, $config);
+    }
 
     /**
      * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
@@ -100,6 +105,16 @@ final class VillageApi
         $rest = substr($path, strlen('/api/village/'));
         $this->maybeDecayReputations();
         $this->maybeFlushVillageEvents();
+
+        // Circle restorative cases live under the same opt-in gate
+        // (J.2) — delegated to CircleApi before the village match.
+        if (str_starts_with($rest, 'circle')) {
+            $circle = $this->circle->handle(
+                $method, substr($rest, strlen('circle')), $query, $input, $actor);
+            if ($circle !== null) {
+                return $circle;
+            }
+        }
 
         return match (true) {
             $rest === 'info' => $this->info($method, $query),
@@ -2252,7 +2267,7 @@ final class VillageApi
         if ($method === 'GET') {
             $local = array_values($this->readPresence($slug));
             // Federated view: merge presence from peer nodes' home
-            // villages so avatars from other Trellis sites appear as
+            // villages so avatars from other TendrilMesh sites appear as
             // visitors, tagged with their origin node.
             $federated = ($query['federated'] ?? '1') !== '0';
             $remote = $federated ? $this->remotePresence() : [];
@@ -3122,7 +3137,7 @@ final class VillageApi
     /**
      * The hub-maintained world map: terrain cells (hills, forests,
      * marshes, deserts, rivers) every village renders identically.
-     * Nodes configured with TRELLIS_VILLAGE_HUB_URL proxy the hub's
+     * Nodes configured with TENDRILMESH_VILLAGE_HUB_URL proxy the hub's
      * map; the hub itself generates and persists it.
      */
     private function world(string $method, array $query): array

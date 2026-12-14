@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Geo;
+namespace TendrilMesh\Node\Geo;
 
 /** Shared geodesy helpers — single source for haversine distance. */
 final class GeoMath

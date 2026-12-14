@@ -2,7 +2,7 @@
 
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
-use Trellis\Node\Bootstrap;
+use TendrilMesh\Node\Bootstrap;
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
@@ -43,6 +43,15 @@ Artisan::command('health:purge {--dry-run : Report expired records without delet
 
 Artisan::command('village:decay', function () {
     $bootstrap = new Bootstrap;
+    // Village runtime is opt-in (Workstream J): skip on nodes whose
+    // site definition doesn't enable it and that host no settlement.
+    $host = (string) ($bootstrap->config->defaultSite ?? 'localhost');
+    $cfg = $bootstrap->sites->objectForDomain($host);
+    if (($cfg->village ?? null) !== true) {
+        $this->info('Village runtime not enabled on this node — skipping.');
+
+        return;
+    }
     $bootstrap->village->tick();
     $this->info('Village tick complete (reputation decay + event flush, self-gated).');
 })->purpose('Run village maintenance now: reputation decay and pending event flush');

@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Config\NodeConfig;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Config\NodeConfig;
 
 function testConfig(): NodeConfig
 {
@@ -15,7 +15,7 @@ function testConfig(): NodeConfig
         address: 'http://node.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-test-'.getmypid(),
+        storagePath: sys_get_temp_dir().'/tendrilmesh-node-test-'.getmypid(),
     );
 }
 
@@ -26,7 +26,7 @@ test('content-addressed path rejects non-sha256 input', function () {
 });
 
 test('content-addressed path returns a stored asset', function () {
-    $dir = sys_get_temp_dir().'/trellis-node-test-'.getmypid().'/assets';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-test-'.getmypid().'/assets';
     is_dir($dir) or mkdir($dir, 0755, true);
     $content = 'hello world';
     $hash = hash('sha256', $content);
@@ -39,7 +39,7 @@ test('content-addressed path returns a stored asset', function () {
 });
 
 test('checksum verification detects tampering', function () {
-    $dir = sys_get_temp_dir().'/trellis-node-test-'.getmypid().'/assets';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-test-'.getmypid().'/assets';
     is_dir($dir) or mkdir($dir, 0755, true);
     $path = "{$dir}/sample.bin";
     file_put_contents($path, 'original');
@@ -53,12 +53,12 @@ test('checksum verification detects tampering', function () {
 
 test('localPath falls back to the bundle shipped in the package', function () {
     // testConfig's storagePath is an empty temp dir — no storage/wasm —
-    // so resolution must reach trellis-node/public/wasm.
+    // so resolution must reach tendrilmesh-node/public/wasm.
     $server = new AssetServer(testConfig());
-    $path = $server->localPath('frontend/trellis.css');
+    $path = $server->localPath('frontend/tendrilmesh.css');
 
     expect($path)->not->toBeNull()
-        ->and($path)->toContain('public/wasm/frontend/trellis.css')
+        ->and($path)->toContain('public/wasm/frontend/tendrilmesh.css')
         ->and($server->localPath('frontend/does-not-exist.wasm'))->toBeNull()
         ->and($server->localPath('../etc/passwd'))->toBeNull();
 });
@@ -71,9 +71,9 @@ test('mime type resolution', function () {
 });
 
 test('config requires a signing key', function () {
-    // No TRELLIS_SIGNING_KEY in env
-    putenv('TRELLIS_SIGNING_KEY');
-    unset($_ENV['TRELLIS_SIGNING_KEY'], $_SERVER['TRELLIS_SIGNING_KEY']);
+    // No TENDRILMESH_SIGNING_KEY in env
+    putenv('TENDRILMESH_SIGNING_KEY');
+    unset($_ENV['TENDRILMESH_SIGNING_KEY'], $_SERVER['TENDRILMESH_SIGNING_KEY']);
 
     expect(fn () => NodeConfig::fromEnv())->toThrow(RuntimeException::class);
 });

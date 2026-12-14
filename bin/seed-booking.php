@@ -6,15 +6,15 @@ declare(strict_types=1);
 /**
  * Seed a booking provider, services, and weekly availability on a node.
  *
- * Canonical home: trellis-node package. Nodes reach it through the
+ * Canonical home: tendrilmesh-node package. Nodes reach it through the
  * vendor symlink — run from the node root:
  *
- *   php vendor/trellistechnologies/trellis-node/bin/seed-booking.php \
+ *   php vendor/bramblebushlabs/tendrilmesh-node/bin/seed-booking.php \
  *       --spec=booking-seed.json [--user-email=EMAIL | --user-id=ID]
  *
  * Or from anywhere with an explicit node dir:
  *
- *   php /path/to/trellis-node/bin/seed-booking.php --node-dir=/path/to/node \
+ *   php /path/to/tendrilmesh-node/bin/seed-booking.php --node-dir=/path/to/node \
  *       --spec=booking-seed.json
  *
  * Spec JSON shape:
@@ -32,7 +32,7 @@ declare(strict_types=1);
  */
 
 use Dotenv\Dotenv;
-use Trellis\Node\Bootstrap;
+use TendrilMesh\Node\Bootstrap;
 
 $options = getopt('', [
     'node-dir:', 'spec:', 'user-email:', 'user-id:', 'help',

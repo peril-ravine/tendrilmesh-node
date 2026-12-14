@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function messagingKernel(): array
 {
@@ -366,4 +366,47 @@ test('emoji reactions toggle and serialize per message', function () {
         $bob['token'])->body, true)['conversation'];
     expect(msgCall($kernel, 'POST', "/api/conversations/{$other['id']}/messages/{$msg['id']}/react",
         '{"emoji":"👍"}', $bob['token'])->status)->toBe(404);
+});
+
+test('group list payload carries members; participants can rename', function () {
+    [$kernel] = messagingKernel();
+    $alice = msgRegister($kernel, 'Alice', 'alice@grp.dev');
+    $bob = msgRegister($kernel, 'Bob', 'bob@grp.dev');
+    $carol = msgRegister($kernel, 'Carol', 'carol@grp.dev');
+
+    $group = json_decode(msgCall($kernel, 'POST', '/api/conversations',
+        json_encode(['type' => 'group', 'subject' => 'Group chat',
+            'participant_ids' => [$alice['user']['id'], $carol['user']['id']]]),
+        $bob['token'])->body, true)['conversation'];
+    $direct = json_decode(msgCall($kernel, 'POST', '/api/conversations',
+        json_encode(['type' => 'direct', 'participant_ids' => [$alice['user']['id']]]),
+        $bob['token'])->body, true)['conversation'];
+
+    // Group rows carry a member roster; direct rows don't need one.
+    $list = json_decode(msgCall($kernel, 'GET', '/api/conversations', null, $bob['token'], ['status' => 'all'])->body, true)['data'];
+    $g = collect($list)->firstWhere('id', $group['id']);
+    $d = collect($list)->firstWhere('id', $direct['id']);
+    expect($g['members'])->toHaveCount(3)
+        ->and($g['members'][0])->toHaveKeys(['user_id', 'name', 'avatar_url', 'is_online'])
+        ->and($d)->not->toHaveKey('members');
+
+    // Rename: participant only, subject required, empty clears.
+    $outsider = msgRegister($kernel, 'Outsider', 'out@grp.dev');
+    expect(msgCall($kernel, 'PUT', "/api/conversations/{$group['id']}",
+        '{"subject":"Board meeting"}', $outsider['token'])->status)->toBe(404);
+    expect(msgCall($kernel, 'PUT', "/api/conversations/{$group['id']}", '{}', $alice['token'])->status)->toBe(422);
+
+    $renamed = msgCall($kernel, 'PUT', "/api/conversations/{$group['id']}",
+        '{"subject":"Board meeting"}', $carol['token']);
+    expect($renamed->status)->toBe(200)
+        ->and(json_decode($renamed->body, true)['conversation']['subject'])->toBe('Board meeting');
+
+    // List reflects the new subject for every participant.
+    $aliceList = json_decode(msgCall($kernel, 'GET', '/api/conversations', null, $alice['token'], ['status' => 'all'])->body, true)['data'];
+    expect(collect($aliceList)->firstWhere('id', $group['id'])['subject'])->toBe('Board meeting');
+
+    // Empty subject clears back to null.
+    $cleared = msgCall($kernel, 'PUT', "/api/conversations/{$group['id']}",
+        '{"subject":"  "}', $bob['token']);
+    expect(json_decode($cleared->body, true)['conversation']['subject'])->toBeNull();
 });

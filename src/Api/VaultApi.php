@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Security\FieldEncryptor;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Security\FieldEncryptor;
 
 /**
  * Privacy vault (H.3 primitive 10): field-encrypted records for any
@@ -26,7 +26,7 @@ use Trellis\Node\Security\FieldEncryptor;
  *   POST   /purge                     hard-delete expired items (admin)
  *
  * `fields` is JSON-encrypted at rest via FieldEncryptor; without
- * TRELLIS_ENCRYPTION_KEY it passes through (dev mode). Every read,
+ * TENDRILMESH_ENCRYPTION_KEY it passes through (dev mode). Every read,
  * write, delete, and share redemption is appended to the immutable
  * vault_access_log.
  */

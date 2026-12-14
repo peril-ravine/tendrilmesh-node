@@ -2,16 +2,16 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Site;
+namespace TendrilMesh\Node\Site;
 
-use Trellis\Node\Config\NodeConfig;
+use TendrilMesh\Node\Config\NodeConfig;
 
 /**
  * Loads site-definition JSON scripts from storage/site-definitions/.
  *
  * A node is provisioned by dropping `{domain}.json` files into that
  * directory — the "JSON creation script". The file for the request's Host
- * (or TRELLIS_SITE_DOMAIN when set, for single-site nodes) becomes the
+ * (or TENDRILMESH_SITE_DOMAIN when set, for single-site nodes) becomes the
  * site's runtime configuration, served to the Dart WASM frontend via
  * /api/site-config and /api/page-config.
  */
@@ -177,7 +177,7 @@ final class SiteConfigStore
     }
 
     /**
-     * Find a page by route or slug, mirroring trellis-control's loadPage().
+     * Find a page by route or slug, mirroring tendrilmesh-control's loadPage().
      *
      * @param  array<string, mixed>  $config
      * @return array<string, mixed>|null

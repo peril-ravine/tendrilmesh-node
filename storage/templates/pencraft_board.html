@@ -1,6 +1,6 @@
 <div>
   <details style="margin-bottom:14px;">
-    <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ New document</summary>
+    <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">+ New document</summary>
     <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
       <input type="text" name="title" placeholder="Title" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
       <select name="kind" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
@@ -13,7 +13,7 @@
       </select>
       <input type="text" name="assigned_to" placeholder="Assign to (name/email, optional)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
       <textarea name="body" placeholder="Draft text…" rows="5" style="width:100%;margin-bottom:8px;box-sizing:border-box;"></textarea>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/pencraft/docs">Create draft</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/pencraft/docs">Create draft</button>
     </div>
   </details>
 
@@ -25,8 +25,8 @@
         {{kind}}{{#if word_count}} · {{word_count}}w{{/if}}{{#if by_name}} · {{by_name}}{{/if}}{{#if assigned_to}} → {{assigned_to}}{{/if}}
       </div>
       <div style="display:flex;gap:4px;flex-wrap:wrap;">
-        <button type="button" class="trellis-btn trellis-btn-sm" data-post="/pencraft/docs/{{slug}}/submit">Submit</button>
-        <button type="button" class="trellis-btn trellis-btn-sm" data-method="DELETE" data-confirm="Delete this draft?" data-post="/pencraft/docs/{{slug}}">✕</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/pencraft/docs/{{slug}}/submit">Submit</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="DELETE" data-confirm="Delete this draft?" data-post="/pencraft/docs/{{slug}}">✕</button>
       </div>
     </div>
     {{/each}}
@@ -38,8 +38,8 @@
         {{kind}}{{#if word_count}} · {{word_count}}w{{/if}}{{#if by_name}} · {{by_name}}{{/if}}
       </div>
       <div style="display:flex;gap:4px;flex-wrap:wrap;">
-        <button type="button" class="trellis-btn trellis-btn-sm" data-post="/pencraft/docs/{{slug}}/approve">Approve</button>
-        <button type="button" class="trellis-btn trellis-btn-sm" data-prompt="What needs to change?" data-prompt-field="note" data-post="/pencraft/docs/{{slug}}/request-changes">Changes</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/pencraft/docs/{{slug}}/approve">Approve</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="What needs to change?" data-prompt-field="note" data-post="/pencraft/docs/{{slug}}/request-changes">Changes</button>
       </div>
     </div>
     {{/each}}
@@ -51,7 +51,7 @@
         {{kind}}{{#if reviewed_by}} · ✓ {{reviewed_by}}{{/if}}
       </div>
       <div style="display:flex;gap:4px;flex-wrap:wrap;">
-        <button type="button" class="trellis-btn trellis-btn-sm" data-post="/pencraft/docs/{{slug}}/publish">Publish</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/pencraft/docs/{{slug}}/publish">Publish</button>
       </div>
     </div>
     {{/each}}
@@ -71,13 +71,13 @@
 
   <h3 style="margin:18px 0 8px;font-size:0.9rem;">Issues</h3>
   <details style="margin-bottom:10px;">
-    <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ New issue</summary>
+    <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">+ New issue</summary>
     <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
       <input type="text" name="title" placeholder="Issue title (e.g. Issue 12)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
       <input type="date" name="release_date" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
       <input type="text" name="edition" placeholder="Edition (e.g. colour, b&w)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
       <textarea name="notes" placeholder="Notes for the printer / layout" rows="2" style="width:100%;margin-bottom:8px;box-sizing:border-box;"></textarea>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/pencraft/issues">Create issue</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/pencraft/issues">Create issue</button>
     </div>
   </details>
 
@@ -101,7 +101,7 @@
         <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
           {{title}} <span style="opacity:0.55;">· {{kind}} · {{status}}</span>
         </span>
-        <button type="button" class="trellis-btn trellis-btn-sm"
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
           data-method="DELETE" data-confirm="Remove from this issue?" data-post="/pencraft/issues/{{issue_slug}}/items/{{slug}}">✕</button>
       </div>
       {{else}}
@@ -121,8 +121,8 @@
         <option value="locked"{{#ifeq status locked}} selected{{/ifeq}}>locked</option>
         <option value="released"{{#ifeq status released}} selected{{/ifeq}}>released</option>
       </select>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-method="PUT" data-post="/pencraft/issues/{{slug}}">Save</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-method="DELETE" data-confirm="Delete this issue? Documents are kept." data-post="/pencraft/issues/{{slug}}">Delete</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-method="PUT" data-post="/pencraft/issues/{{slug}}">Save</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="DELETE" data-confirm="Delete this issue? Documents are kept." data-post="/pencraft/issues/{{slug}}">Delete</button>
     </div>
   </div>
   {{else}}<p style="opacity:0.6;font-size:0.85rem;">No issues yet.</p>{{/each}}

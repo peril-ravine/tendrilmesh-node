@@ -5,32 +5,36 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Api\CommunityApi;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\DigitalCommonsApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\SiteAdminApi;
-use Trellis\Node\Api\SocialApi;
-use Trellis\Node\Api\VillageApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Api\CommunityApi;
+use TendrilMesh\Node\Api\DashboardApi;
+use TendrilMesh\Node\Api\DigitalCommonsApi;
+use TendrilMesh\Node\Api\ObservabilityApi;
+use TendrilMesh\Node\Api\ReputationApi;
+use TendrilMesh\Node\Api\SiteAdminApi;
+use TendrilMesh\Node\Api\SocialApi;
+use TendrilMesh\Node\Api\VillageApi;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Auth\ApiAuth;
+use TendrilMesh\Node\Auth\AuthService;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 function socialKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-social-sqlite-'.getmypid().'.sqlite');
-    $storage = sys_get_temp_dir().'/trellis-node-social-test-'.getmypid();
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-social-sqlite-'.getmypid().'.sqlite');
+    $storage = sys_get_temp_dir().'/tendrilmesh-node-social-test-'.getmypid();
     is_dir("{$storage}/site-definitions") or mkdir("{$storage}/site-definitions", 0755, true);
     file_put_contents("{$storage}/site-definitions/thesocial.test.json", json_encode([
         'site' => ['title' => 'Social', 'domain' => 'thesocial.test'],
         'pages' => [['slug' => 'home', 'route' => '/', 'title' => 'Home', 'sections' => []]],
+        // Workstream J: social + village are opt-in per site-def; the
+        // community-market tests below exercise /api/village/market.
+        'social' => true,
+        'village' => true,
     ]));
 
     $config = new NodeConfig(
@@ -44,7 +48,7 @@ function socialKernel(): array
         storagePath: $storage,
         defaultSite: 'thesocial.test',
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-social-sqlite-'.getmypid().'.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/tendrilmesh-node-social-sqlite-'.getmypid().'.sqlite');
     $store->createUser('System', 'system@thesocial.test', 'x', 'admin');
     $store->kvSet('village_cfg_thesocial-test', json_encode(['hosted' => true]));
     $logger = new Logger('test', [new NullHandler]);

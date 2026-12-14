@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function videoKernel(): Kernel
 {
@@ -163,21 +163,24 @@ test('signal inbox: members poll signals, own signals not echoed', function () {
     videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $admin);
     videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $member);
 
-    // Admin signals member; member signals admin.
+    // Admin signals member; member signals admin. Signal 1 targets a
+    // user who isn't in the room ('u0') — the inbox filters it out.
     videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $admin,
-        ['type' => 'offer', 'to' => 'u'.$memberId = 0, 'data' => ['sdp' => 'x']]);
+        ['type' => 'offer', 'to' => 'u0', 'data' => ['sdp' => 'x']]);
     [, $sig] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/signal", $admin,
         ['type' => 'ice', 'to' => 'u2', 'data' => ['candidate' => 'c']]);
 
-    // Member polls — sees admin's signals, not their own (none sent).
+    // Member polls — sees only the signal addressed to them (seq 2),
+    // not the one targeted at 'u0' and not their own (none sent).
     $poll = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
         'video.test', ['after' => 0], null, $member);
     expect($poll->status)->toBe(200);
     $body = json_decode($poll->body, true);
-    expect($body['signals'])->toHaveCount(2)
+    expect($body['signals'])->toHaveCount(1)
         ->and($body['latest'])->toBe(2)
         ->and($body['signals'][0]['from']['name'])->toBe('Admin')
-        ->and($body['signals'][0]['seq'])->toBe(1);
+        ->and($body['signals'][0]['seq'])->toBe(2)
+        ->and($body['signals'][0]['to'])->toBe('u2');
 
     // after=1 → only second signal
     $poll2 = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
@@ -194,6 +197,16 @@ test('signal inbox: members poll signals, own signals not echoed', function () {
     $body3 = json_decode($poll3->body, true);
     expect($body3['signals'])->toHaveCount(0);
 
+    // Admin sees both of their own signals' targets plus the member's
+    // answer addressed to 'u1' — own signals are not echoed either.
+    $pollAdmin = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
+        'video.test', ['after' => 0], null, $admin);
+    $bodyAdmin = json_decode($pollAdmin->body, true);
+    // seq1 ('u0') filtered for everyone; seq2 was admin's own → not
+    // echoed; seq3 (member→'u1') visible to admin.
+    expect($bodyAdmin['signals'])->toHaveCount(1)
+        ->and($bodyAdmin['signals'][0]['seq'])->toBe(3);
+
     // Non-member cannot read the inbox.
     $outsider = videoUser($kernel, 'o5@video.test', 'Out');
     $poll4 = $kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
@@ -201,19 +214,26 @@ test('signal inbox: members poll signals, own signals not echoed', function () {
     expect($poll4->status)->toBe(403);
 });
 
-test('ring and end broadcast call events for any authed user', function () {
+test('ring and end broadcast call events for room members', function () {
     $kernel = videoKernel();
     $admin = videoAdmin($kernel, 'admin@video.test');
     $member = videoUser($kernel, 'member@video.test', 'Member One');
 
     [, $b] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin,
-        ['name' => 'Chat call', 'ref' => 'conv-7']);
+        ['name' => 'Chat call']);
     $slug = $b['room']['slug'];
 
     // Ring requires auth and an open room.
     expect($kernel->handle('POST', "/api/video/rooms/$slug/ring", '{}',
         'video.test')->status)->toBe(401);
 
+    // Non-members cannot ring — the node would otherwise let any
+    // authed user spam incoming-call prompts node-wide.
+    [$nr] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/ring", $member,
+        ['conversation_id' => 7]);
+    expect($nr)->toBe(403);
+
+    videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $member);
     [$s, $r] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/ring", $member,
         ['conversation_id' => 7]);
     expect($s)->toBe(200)->and($r['ringing'])->toBeTrue();
@@ -224,4 +244,47 @@ test('ring and end broadcast call events for any authed user', function () {
     // Unknown room → 404 on both.
     expect(videoAuthed($kernel, 'POST', '/api/video/rooms/vnosuchroom/ring', $member)[0])->toBe(404)
         ->and(videoAuthed($kernel, 'POST', '/api/video/rooms/vnosuchroom/end', $member)[0])->toBe(404);
+});
+
+test('conv-linked rooms are private to conversation participants', function () {
+    $kernel = videoKernel();
+    $admin = videoAdmin($kernel, 'admincv@video.test');
+    $member = videoUser($kernel, 'membercv@video.test', 'Member CV');
+    $outsider = videoUser($kernel, 'outcv@video.test', 'Outsider CV');
+
+    // Real direct conversation between admin and member.
+    $memberProfile = json_decode($kernel->handle('GET', '/api/auth/me', '',
+        'video.test', [], null, $member)->body, true);
+    $memberId = (int) ($memberProfile['id'] ?? 0);
+    expect($memberId)->toBeGreaterThan(0);
+
+    $conv = json_decode($kernel->handle('POST', '/api/conversations',
+        json_encode(['type' => 'direct', 'participant_ids' => [$memberId]]),
+        'video.test', [], null, $admin)->body, true);
+    $convId = (int) ($conv['conversation']['id'] ?? 0);
+    expect($convId)->toBeGreaterThan(0);
+
+    // Room linked to that conversation.
+    [, $b] = videoAuthed($kernel, 'POST', '/api/video/rooms', $admin,
+        ['name' => 'Private call', 'ref' => 'conv-'.$convId]);
+    $slug = $b['room']['slug'];
+
+    // Outsider: invisible in list, 404 on detail/join/signal-inbox.
+    [, $list] = videoAuthed($kernel, 'GET', '/api/video/rooms', $outsider);
+    expect(collect($list['rooms'])->firstWhere('slug', $slug))->toBeNull();
+    expect(videoAuthed($kernel, 'GET', "/api/video/rooms/$slug", $outsider)[0])->toBe(404);
+    expect(videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $outsider)[0])->toBe(404);
+    expect($kernel->handle('GET', "/api/video/rooms/$slug/signals", '',
+        'video.test', [], null, $outsider)->status)->toBe(403);
+
+    // Outsider cannot reuse the ref to probe the roster either.
+    [, $probe] = videoAuthed($kernel, 'POST', '/api/video/rooms', $outsider,
+        ['name' => 'Probe', 'ref' => 'conv-'.$convId]);
+    expect($probe['error'] ?? '')->not->toBe('');
+
+    // Participant sees it and can join.
+    [, $list2] = videoAuthed($kernel, 'GET', '/api/video/rooms', $member);
+    expect(collect($list2['rooms'])->firstWhere('slug', $slug))->not->toBeNull();
+    [$js, $jb] = videoAuthed($kernel, 'POST', "/api/video/rooms/$slug/join", $member);
+    expect($js)->toBe(200)->and($jb['room']['slug'])->toBe($slug);
 });

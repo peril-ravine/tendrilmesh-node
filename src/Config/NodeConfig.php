@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Config;
+namespace TendrilMesh\Node\Config;
 
 /**
  * Node configuration, resolved from environment variables.
@@ -28,14 +28,14 @@ final class NodeConfig
         public readonly ?string $publicPath = null,
         // / Hub node that collates village gap reports (The Village).
         public readonly ?string $villageHubUrl = null,
-        // Opt-in to remote administration from Trellis-Control — set by
-        // TRELLIS_REMOTE_ADMIN or any site definition carrying
+        // Opt-in to remote administration from TendrilMesh-Control — set by
+        // TENDRILMESH_REMOTE_ADMIN or any site definition carrying
         // "remote_admin": true. Default off: a node is only controllable
         // from Control when it explicitly opts in.
         public readonly bool $remoteAdmin = false,
         // Mesh participation (gossip fan-out, control-plane registration,
         // peer federation pulls). Default on; opt out with
-        // TRELLIS_MESH=false or "mesh": false in a site definition.
+        // TENDRILMESH_MESH=false or "mesh": false in a site definition.
         public readonly bool $meshEnabled = true,
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
@@ -45,13 +45,13 @@ final class NodeConfig
         // re-assert the caller's identity when forwarding admin calls
         // to the village hub.
         public readonly ?string $proxySecret = null,
-        // CORS origin allowlist (TRELLIS_CORS_ORIGINS, comma-separated).
+        // CORS origin allowlist (TENDRILMESH_CORS_ORIGINS, comma-separated).
         // Null keeps the historical permissive `*` for standalone/dev
         // nodes; production nodes should pin this to their frontends.
         public readonly ?array $corsOrigins = null,
         // TURN relay for video calls (coturn `use-auth-secret` mode):
-        // TRELLIS_TURN_URLS is a comma-separated list of turn:/turns:
-        // URLs; TRELLIS_TURN_AUTH_SECRET is the shared secret coturn
+        // TENDRILMESH_TURN_URLS is a comma-separated list of turn:/turns:
+        // URLs; TENDRILMESH_TURN_AUTH_SECRET is the shared secret coturn
         // verifies ephemeral credentials against. Both must be set —
         // credentials are minted per site-config request and expire.
         public readonly ?array $turnUrls = null,
@@ -60,67 +60,90 @@ final class NodeConfig
 
     public static function fromEnv(): self
     {
-        $env = static fn (string $key, ?string $default = null): ?string => $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key) ?: $default;
+        // TENDRILMESH_* is canonical; TRELLIS_* remains a legacy alias so
+        // existing .env files keep working (X.11 rebrand).
+        $env = static function (string $key, ?string $default = null): ?string {
+            $read = static function (string $k): ?string {
+                $value = $_ENV[$k] ?? $_SERVER[$k] ?? getenv($k);
 
-        $signingKey = (string) $env('TRELLIS_SIGNING_KEY', '');
+                return is_string($value) ? $value : null;
+            };
+            $value = $read($key);
+            if ($value === null && str_starts_with($key, 'TENDRILMESH_')) {
+                $value = $read('TRELLIS_'.substr($key, 12));
+            }
+
+            return $value ?? $default;
+        };
+
+        $signingKey = (string) $env('TENDRILMESH_SIGNING_KEY', '');
         if ($signingKey === '') {
-            throw new \RuntimeException('TRELLIS_SIGNING_KEY is required — it must match the control server signing key.');
+            throw new \RuntimeException('TENDRILMESH_SIGNING_KEY is required — it must match the control server signing key.');
         }
 
-        $storagePath = (string) $env('TRELLIS_STORAGE_PATH', dirname(__DIR__, 2).'/storage');
-        $remoteAdmin = self::envFlag('TRELLIS_REMOTE_ADMIN') || self::remoteAdminEnabled($storagePath);
+        $storagePath = (string) $env('TENDRILMESH_STORAGE_PATH', dirname(__DIR__, 2).'/storage');
+        $remoteAdmin = self::envFlag('TENDRILMESH_REMOTE_ADMIN') || self::remoteAdminEnabled($storagePath);
         $meshEnabled = self::meshEnabled($storagePath);
         $village = self::villageEnabled($storagePath);
 
         return new self(
-            controlUrl: rtrim((string) $env('TRELLIS_CONTROL_URL', 'http://localhost:8000'), '/'),
-            publicKey: (string) $env('TRELLIS_NODE_PUBLIC_KEY', ''),
-            displayName: (string) $env('TRELLIS_NODE_NAME', gethostname() ?: 'trellis-node'),
+            controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
+            publicKey: (string) $env('TENDRILMESH_NODE_PUBLIC_KEY', ''),
+            displayName: (string) $env('TENDRILMESH_NODE_NAME', gethostname() ?: 'tendrilmesh-node'),
             signingKey: $signingKey,
-            address: (string) $env('TRELLIS_NODE_ADDRESS', 'http://localhost:3000'),
+            address: (string) $env('TENDRILMESH_NODE_ADDRESS', 'http://localhost:3000'),
             port: (int) $env('PORT', '3000'),
-            region: $env('TRELLIS_NODE_REGION'),
+            region: $env('TENDRILMESH_NODE_REGION'),
             storagePath: $storagePath,
-            defaultSite: $env('TRELLIS_SITE_DOMAIN'),
-            contentDbPath: $env('TRELLIS_CONTENT_DB')
-                ? (string) $env('TRELLIS_CONTENT_DB')
+            defaultSite: $env('TENDRILMESH_SITE_DOMAIN'),
+            contentDbPath: $env('TENDRILMESH_CONTENT_DB')
+                ? (string) $env('TENDRILMESH_CONTENT_DB')
                 : null,
-            adminToken: $env('TRELLIS_ADMIN_TOKEN'),
-            publicPath: (string) $env('TRELLIS_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
-            villageHubUrl: ($hub = $env('TRELLIS_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
+            adminToken: $env('TENDRILMESH_ADMIN_TOKEN'),
+            publicPath: (string) $env('TENDRILMESH_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
+            villageHubUrl: ($hub = $env('TENDRILMESH_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
             remoteAdmin: $remoteAdmin,
             meshEnabled: $meshEnabled,
             village: $village,
-            proxySecret: ($proxy = $env('TRELLIS_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
-            corsOrigins: ($cors = $env('TRELLIS_CORS_ORIGINS'))
+            proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
+            corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
                 ? array_values(array_filter(array_map('trim', explode(',', (string) $cors))))
                 : null,
-            turnUrls: ($turn = $env('TRELLIS_TURN_URLS'))
+            turnUrls: ($turn = $env('TENDRILMESH_TURN_URLS'))
                 ? array_values(array_filter(array_map('trim', explode(',', (string) $turn))))
                 : null,
-            turnAuthSecret: ($ts = $env('TRELLIS_TURN_AUTH_SECRET')) ? (string) $ts : null,
+            turnAuthSecret: ($ts = $env('TENDRILMESH_TURN_AUTH_SECRET')) ? (string) $ts : null,
         );
     }
 
     /**
      * Truthy env flag (1/true/yes/on). Used for opt-in booleans like
-     * TRELLIS_REMOTE_ADMIN.
+     * TENDRILMESH_REMOTE_ADMIN.
      */
     private static function envFlag(string $key): bool
     {
         $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
+        if (! is_string($value) && str_starts_with($key, 'TENDRILMESH_')) {
+            $legacy = 'TRELLIS_'.substr($key, 12);
+            $value = $_ENV[$legacy] ?? $_SERVER[$legacy] ?? getenv($legacy);
+        }
 
         return is_string($value) && in_array(strtolower($value), ['1', 'true', 'yes', 'on'], true);
     }
 
     /**
-     * Mesh participation: on by default. TRELLIS_MESH (when set) wins;
+     * Mesh participation: on by default. TENDRILMESH_MESH (when set) wins;
      * otherwise any site definition carrying `"mesh": false` opts the
      * whole node out of gossip, control registration, and peer pulls.
      */
     private static function meshEnabled(string $storagePath): bool
     {
-        $env = $_ENV['TRELLIS_MESH'] ?? $_SERVER['TRELLIS_MESH'] ?? getenv('TRELLIS_MESH');
+        $env = $_ENV['TENDRILMESH_MESH'] ?? $_SERVER['TENDRILMESH_MESH'] ?? getenv('TENDRILMESH_MESH');
+        // Legacy TRELLIS_MESH alias — only when the new name is unset
+        // (getenv() returns false, and '0' is a real value here).
+        if (! is_string($env)) {
+            $env = $_ENV['TRELLIS_MESH'] ?? $_SERVER['TRELLIS_MESH'] ?? getenv('TRELLIS_MESH');
+        }
         if (is_string($env) && $env !== '') {
             return ! in_array(strtolower($env), ['0', 'false', 'no', 'off'], true);
         }

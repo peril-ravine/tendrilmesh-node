@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Http;
+namespace TendrilMesh\Node\Http;
 
 /**
  * Renders the HTML shell that boots the Dart WASM apps.
  *
- * Mirrors trellis-control's app.blade.php / dashboard.blade.php, but with
+ * Mirrors tendrilmesh-control's app.blade.php / dashboard.blade.php, but with
  * meta values resolved per-request (api-url, domain) and basic SEO fields
  * pulled from the site definition.
  */
@@ -18,7 +18,7 @@ final class SiteShell
      */
     public static function frontend(array $siteConfig, string $schemeHost, string $storagePath): string
     {
-        return self::render('frontend', $siteConfig, $schemeHost, 'Trellis Site', $storagePath);
+        return self::render('frontend', $siteConfig, $schemeHost, 'TendrilMesh Site', $storagePath);
     }
 
     /**
@@ -26,7 +26,7 @@ final class SiteShell
      */
     public static function dashboard(array $siteConfig, string $schemeHost, string $storagePath): string
     {
-        return self::render('dashboard', $siteConfig, $schemeHost, 'Trellis Dashboard', $storagePath);
+        return self::render('dashboard', $siteConfig, $schemeHost, 'TendrilMesh Dashboard', $storagePath);
     }
 
     /**
@@ -37,7 +37,7 @@ final class SiteShell
      */
     public static function domicile(array $siteConfig, string $schemeHost, string $storagePath): string
     {
-        return self::render('domicile', $siteConfig, $schemeHost, 'Trellis Domicile', $storagePath);
+        return self::render('domicile', $siteConfig, $schemeHost, 'TendrilMesh Domicile', $storagePath);
     }
 
     /**
@@ -47,7 +47,7 @@ final class SiteShell
      */
     public static function office(array $siteConfig, string $schemeHost, string $storagePath): string
     {
-        return self::render('office', $siteConfig, $schemeHost, 'Trellis Office', $storagePath);
+        return self::render('office', $siteConfig, $schemeHost, 'TendrilMesh Office', $storagePath);
     }
 
     /**
@@ -56,7 +56,7 @@ final class SiteShell
      */
     public static function design(array $siteConfig, string $schemeHost, string $storagePath): string
     {
-        return self::render('design', $siteConfig, $schemeHost, 'Trellis Design', $storagePath);
+        return self::render('design', $siteConfig, $schemeHost, 'TendrilMesh Design', $storagePath);
     }
 
     /**
@@ -86,6 +86,38 @@ final class SiteShell
         // Ordered failover candidates (primary first) as a JSON array —
         // clients try each until one connects.
         $wsUrls = self::e((string) json_encode(self::reverbWsUrls($schemeHost)));
+
+        // Stealth sites (`privacy.stealth`): the shell must not identify
+        // the site to anyone who views source — no title, description,
+        // OG/Twitter cards, canonical, or branded favicon. Functional
+        // metas (api/ws endpoints, domain) stay; styling (fonts, custom
+        // CSS, theme tokens) is identity-free by convention.
+        $stealth = ($siteConfig['privacy']['stealth'] ?? false) === true;
+        if ($stealth) {
+            $title = '';
+            $description = '';
+            $ogTitle = '';
+            $ogDescription = '';
+            $ogImage = '';
+            $twitterCard = '';
+            $favicon = '';
+            $appleIcon = '';
+            $canonical = '';
+            $robots = 'noindex, nofollow';
+        }
+
+        // Identity/SEO meta block — emitted only for non-stealth sites.
+        $seoMeta = $stealth ? '' : <<<HTML
+            <meta property="og:title" content="{$ogTitle}">
+            <meta property="og:description" content="{$ogDescription}">
+            <meta property="og:image" content="{$ogImage}">
+            <meta property="og:type" content="{$ogType}">
+            <meta name="twitter:card" content="{$twitterCard}">
+            <link rel="icon" href="{$favicon}">
+            <link rel="apple-touch-icon" href="{$appleIcon}">
+            <link rel="canonical" href="{$canonical}">
+            HTML;
+
         // Site-specific theming is frontend-only — dashboards keep the
         // shared generic look regardless of the site's public face.
         $isFrontend = $app === 'frontend';
@@ -95,7 +127,7 @@ final class SiteShell
         $wasmFile = rtrim($storagePath, '/')."/wasm/{$app}/main.wasm";
         if (! is_file($wasmFile)) {
             // No per-node override — version against the bundle shipped
-            // inside the trellis-node package.
+            // inside the tendrilmesh-node package.
             $bundled = dirname(__DIR__, 2)."/public/wasm/{$app}/main.wasm";
             if (is_file($bundled)) {
                 $wasmFile = $bundled;
@@ -104,7 +136,7 @@ final class SiteShell
         $wasmV = is_file($wasmFile) ? '?v='.filemtime($wasmFile) : '';
 
         // Optional per-site theme layer (e.g. TPR's noir/CRT). Lives at
-        // {storage}/wasm/{app}/site.css and loads after trellis.css so it can
+        // {storage}/wasm/{app}/site.css and loads after tendrilmesh.css so it can
         // override shared rules without polluting every node.
         $siteCssFile = rtrim($storagePath, '/')."/wasm/{$app}/site.css";
         $siteCss = is_file($siteCssFile)
@@ -113,7 +145,7 @@ final class SiteShell
 
         // Office hosts widget-backed modules (dashboard.apps) — it needs
         // the dashboard stylesheet bundle (Phosphor icons + OPA view
-        // styles) on top of the shared trellis.css.
+        // styles) on top of the shared tendrilmesh.css.
         $stylesheets = in_array($app, ['dashboard', 'office'], true)
             ? <<<HTML
             <link
@@ -126,13 +158,13 @@ final class SiteShell
               type="text/css"
               href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.1/src/fill/style.css"
             />
-            <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
+            <link rel="stylesheet" href="/wasm/frontend/tendrilmesh.css{$wasmV}">
             <link rel="stylesheet" href="/wasm/dashboard/dashboard.css{$wasmV}">
             {$siteCss}
             HTML
             : <<<HTML
             <link rel="stylesheet" href="/wasm/frontend/styles.css{$wasmV}">
-            <link rel="stylesheet" href="/wasm/frontend/trellis.css{$wasmV}">
+            <link rel="stylesheet" href="/wasm/frontend/tendrilmesh.css{$wasmV}">
             {$siteCss}
             HTML;
 
@@ -144,14 +176,7 @@ final class SiteShell
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <title>{$title}</title>
             <meta name="description" content="{$description}">
-            <meta property="og:title" content="{$ogTitle}">
-            <meta property="og:description" content="{$ogDescription}">
-            <meta property="og:image" content="{$ogImage}">
-            <meta property="og:type" content="{$ogType}">
-            <meta name="twitter:card" content="{$twitterCard}">
-            <link rel="icon" href="{$favicon}">
-            <link rel="apple-touch-icon" href="{$appleIcon}">
-            <link rel="canonical" href="{$canonical}">
+            {$seoMeta}
             <meta name="robots" content="{$robots}">
             <meta name="api-url" content="{$apiUrl}">
             <meta name="ws-url" content="{$wsUrl}">
@@ -245,7 +270,7 @@ final class SiteShell
 
     /**
      * Pusher-protocol WebSocket URL for the configured Reverb server,
-     * matching trellis-control's blade templates. Empty when Reverb
+     * matching tendrilmesh-control's blade templates. Empty when Reverb
      * isn't configured — clients then fall back to REST polling.
      */
     public static function reverbWsUrl(?string $clientHost = null): string

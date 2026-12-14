@@ -3,7 +3,7 @@
 namespace App\Providers;
 
 use Illuminate\Support\ServiceProvider;
-use Trellis\Node\Bootstrap;
+use TendrilMesh\Node\Bootstrap;
 
 class AppServiceProvider extends ServiceProvider
 {

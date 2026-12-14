@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Security;
+namespace TendrilMesh\Node\Security;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Fixed-window rate limiter backed by node_kv.
@@ -51,7 +51,7 @@ final class RateLimiter
     {
         return [
             // Auth — credential stuffing / spam account creation.
-            ['POST', '#^/api/auth/(register|login|magic-link|refresh|password-reset)$#', 'auth', 20, 300],
+            ['POST', '#^/api/auth/(register|login|magic-link|magic-login|refresh|password-reset)$#', 'auth', 20, 300],
             // Booking — the highest-value write path.
             ['POST', '#^/api/booking/appointments#', 'booking', 10, 300],
             ['POST', '#^/api/booking/intake#', 'booking-intake', 20, 300],
@@ -59,8 +59,20 @@ final class RateLimiter
             ['POST', '#^/api/village/(posts|referrals|market|events|news)$#', 'village-write', 30, 300],
             // Commons uploads are the heaviest write.
             ['POST', '#^/api/digital-commons/resources#', 'commons-write', 20, 300],
+            // Video signaling/joins — mesh rooms are cheap to spam.
+            ['POST', '#^/api/video/rooms/[^/]+/(signal|join|leave)$#', 'video-signal', 120, 60],
+            // Call rings — each one pops a prompt on every participant's
+            // device, so keep this tight.
+            ['POST', '#^/api/video/rooms/[^/]+/ring$#', 'video-ring', 10, 300],
+            // Chat messages — per-IP cap complements per-conversation
+            // validation; bursts beyond this are almost certainly abuse.
+            ['POST', '#^/api/conversations/\d+/messages#', 'chat-message', 60, 60],
+            // Media uploads — disk + memory heavy.
+            ['POST', '#^/api/(profile/avatar|assets/user)$#', 'upload', 20, 300],
             // Public forms — contact, newsletter.
             ['POST', '#^/api/(contact|newsletter)#', 'public-form', 10, 300],
+            // Public commerce — unauthenticated order/donation records.
+            ['POST', '#^/api/(commerce/checkout|donations)$#', 'commerce', 20, 300],
         ];
     }
 

@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 
 /**
  * Governance ballots (H.3 primitive 9).

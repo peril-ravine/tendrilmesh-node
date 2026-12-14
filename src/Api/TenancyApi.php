@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Sub-tenant provisioning (H.3 primitive 12).
@@ -39,7 +39,14 @@ final class TenancyApi
         $rest = substr($path, strlen('/api/tenants'));
         $rest = $rest === '' ? '/' : $rest;
 
+        // Tenant inventory reveals infra topology (slugs, base domains,
+        // config overrides) — admin-only. Public tenant rendering goes
+        // through /{slug}/site-config below.
         if ($rest === '/' && $method === 'GET') {
+            if (! $this->isAdmin($actor)) {
+                return $this->error('Admin role required.', 403);
+            }
+
             return $this->ok(['tenants' => $this->store->tenants($query['status'] ?? null)]);
         }
         if ($rest === '/' && $method === 'POST') {
@@ -52,6 +59,9 @@ final class TenancyApi
             return $this->setStatus($actor, $m[1], $input);
         }
         if (preg_match('#^/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET') {
+            if (! $this->isAdmin($actor)) {
+                return $this->error('Admin role required.', 403);
+            }
             $tenant = $this->store->findTenant($m[1]);
             if ($tenant === null) {
                 return $this->error('Tenant not found.', 404);

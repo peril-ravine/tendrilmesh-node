@@ -1,5 +1,5 @@
 <div data-detail-scope style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;">
-  <div class="trellis-widget-header"><span>🤝 REPUTATION &amp; TRUST</span></div>
+  <div class="tendrilmesh-widget-header"><span>🤝 REPUTATION &amp; TRUST</span></div>
   <div style="display:flex;gap:4px;padding:8px 16px 0;">
     <button type="button" class="tab-button active" data-tab="rep">My Reputation</button>
     <button type="button" class="tab-button" data-tab="rels">Trust Relationships</button>
@@ -32,7 +32,7 @@
         {{#each rep.stats_rows}}<tr><td>{{label}}</td><td>{{value}}</td></tr>{{/each}}
       </table>
 
-      <button type="button" class="trellis-btn trellis-btn-sm" data-detail="/reputation/token">Generate reputation token</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-detail="/reputation/token">Generate reputation token</button>
       <div data-detail-out style="margin-top:10px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;display:none;"></div>
 
       <h4 style="margin-top:20px;">Recent history</h4>
@@ -54,7 +54,7 @@
           <td>{{peer_name}}</td>
           <td>{{trust_label}}</td>
           <td>{{established_at}}</td>
-          <td><button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/trust/{{id}}" data-confirm="Revoke this trust relationship?">Revoke</button></td>
+          <td><button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/trust/{{id}}" data-confirm="Revoke this trust relationship?">Revoke</button></td>
         </tr>
         {{else}}
         <tr><td colspan="4" class="content-item-meta">No trust relationships yet.</td></tr>
@@ -94,7 +94,7 @@
       <form data-form style="max-width:520px;display:flex;flex-direction:column;gap:10px;">
         <label style="font-size:0.8rem;">Peer user ID<input name="peer_id" type="number" class="form-input" placeholder="Peer user ID" style="width:100%;"></label>
         <label style="font-size:0.8rem;">Peer reputation token<textarea name="peer_reputation_token" class="form-input" rows="3" placeholder="Peer reputation token" style="width:100%;"></textarea></label>
-        <div><button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/trust/establish">Establish trust</button></div>
+        <div><button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/trust/establish">Establish trust</button></div>
       </form>
     </div>
 

@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\World;
+namespace TendrilMesh\Node\World;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * The hub-maintained world map: a seeded terrain grid every village

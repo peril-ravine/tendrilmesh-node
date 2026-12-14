@@ -4,8 +4,6 @@
     <button type="button" class="tab-button" data-tab="search">Search</button>
     <button type="button" class="tab-button" data-tab="trending">Trending</button>
     <button type="button" class="tab-button" data-tab="upload">Upload</button>
-    <button type="button" class="tab-button" data-tab="guilds">Guilds</button>
-    <button type="button" class="tab-button" data-tab="market">Market</button>
   </div>
   <div style="flex:1;overflow-y:auto;padding:16px;">
 
@@ -18,10 +16,10 @@
           {{#if license}}<div class="content-item-meta">License: {{license}}</div>{{/if}}
           <div class="content-item-meta">{{size_label}} · {{tags_label}} · {{created_label}}</div>
           <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
-            <button type="button" class="trellis-btn trellis-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
           </div>
         </div>
         {{else}}
@@ -44,10 +42,10 @@
           {{#if license}}<div class="content-item-meta">License: {{license}}</div>{{/if}}
           <div class="content-item-meta">{{size_label}} · {{tags_label}} · {{created_label}}</div>
           <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
-            <button type="button" class="trellis-btn trellis-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
           </div>
         </div>
         {{else}}
@@ -65,10 +63,10 @@
           {{#if license}}<div class="content-item-meta">License: {{license}}</div>{{/if}}
           <div class="content-item-meta">{{size_label}} · {{tags_label}} · {{created_label}}</div>
           <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
-            <button type="button" class="trellis-btn trellis-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
-            <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
           </div>
         </div>
         {{else}}
@@ -91,69 +89,8 @@
           <option value="public">public</option><option value="private">private</option><option value="collaborative">collaborative</option>
         </select></label>
         <label style="font-size:0.8rem;">File<input name="file" type="file" class="form-input" style="width:100%;"></label>
-        <div><button type="button" class="trellis-btn trellis-btn-sm" data-upload="/digital-commons/resources">Create resource + upload</button></div>
+        <div><button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-upload="/digital-commons/resources">Create resource + upload</button></div>
       </form>
-    </div>
-
-    <div data-tab-pane="guilds" style="display:none;">
-      {{#each guilds.guilds}}
-      <div class="content-item" style="margin-bottom:10px;">
-        <div class="content-item-title">🛡 {{name}}</div>
-        <div class="content-item-meta">{{#if member_roll}}{{member_roll}}{{else}}No members{{/if}}</div>
-        {{#if rules}}<div class="content-item-meta" style="white-space:pre-wrap;">📜 {{rules}}</div>{{/if}}
-        {{#if post_0_show}}<div class="content-item-meta">💬 {{post_0}}</div>{{/if}}
-        {{#if post_1_show}}<div class="content-item-meta">💬 {{post_1}}</div>{{/if}}
-        {{#if post_2_show}}<div class="content-item-meta">💬 {{post_2}}</div>{{/if}}
-        {{#if ad_0_show}}<div class="content-item-meta">📌 {{ad_0}}</div>{{/if}}
-        {{#if ad_1_show}}<div class="content-item-meta">📌 {{ad_1}}</div>{{/if}}
-        {{#if ad_2_show}}<div class="content-item-meta">📌 {{ad_2}}</div>{{/if}}
-      </div>
-      {{else}}
-      <p class="content-item-meta">No guilds in this village yet.</p>
-      {{/each}}
-      <p class="content-item-meta">Manage guilds, funds and quests from the Village widget.</p>
-    </div>
-
-    <div data-tab-pane="market" style="display:none;">
-      {{#if market.viewer_is_member}}
-      <form data-form style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;">
-        <input name="title" placeholder="Title *" required style="flex:2;min-width:140px;padding:6px 8px;font-size:0.85rem;">
-        <input name="business" placeholder="Business / stall name" style="flex:2;min-width:140px;padding:6px 8px;font-size:0.85rem;">
-        <select name="category" style="padding:6px 8px;font-size:0.85rem;">
-          <option value="general">general</option><option value="goods">goods</option><option value="services">services</option>
-          <option value="food">food</option><option value="health">health</option><option value="art">art</option><option value="other">other</option>
-        </select>
-        <input name="price" placeholder="Price (e.g. $20/hr, free, trade)" style="flex:1;min-width:120px;padding:6px 8px;font-size:0.85rem;">
-        <input name="url" placeholder="Link (optional)" style="flex:1;min-width:140px;padding:6px 8px;font-size:0.85rem;">
-        <input name="description" placeholder="Description (optional)" style="flex:2;min-width:160px;padding:6px 8px;font-size:0.85rem;">
-        <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/village/market">Post to The Market</button>
-      </form>
-      {{/if}}
-      {{#each market.listings}}
-      <div class="content-item" style="margin-bottom:10px;">
-        <div class="content-item-title">🏪 {{title}}{{#if price}} — {{price}}{{/if}}</div>
-        <div class="content-item-meta">{{business}} · {{category}}{{#if author_name}} · by {{author_name}}{{/if}}{{#if origin}} · via {{origin}}{{/if}}</div>
-        {{#if description}}<div class="content-item-meta">{{description}}</div>{{/if}}
-        <div style="display:flex;gap:8px;margin-top:6px;align-items:center;">
-          {{#if url}}<a class="trellis-btn trellis-btn-sm" href="{{url}}" target="_blank" rel="noopener">Visit →</a>{{/if}}
-          {{#if can_delete}}<button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/village/market/{{id}}" data-confirm="Remove this listing?">Remove</button>{{/if}}
-        </div>
-        {{#if can_inquire}}
-        <form data-form style="display:flex;gap:6px;margin-top:6px;">
-          <input name="message" placeholder="Interested? Ask the seller…" style="flex:1;padding:5px 8px;font-size:0.8rem;">
-          <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/village/market/{{id}}/inquire">Send</button>
-        </form>
-        {{/if}}
-        {{#if inquiries}}
-        <div class="content-item-meta" style="margin-top:6px;">
-          <div>💬 {{inquiries.length}} inquir{{#if inquiries}}ies{{/if}}</div>
-          {{#each inquiries}}<div style="padding-left:10px;">{{from_name}}: {{message}}</div>{{/each}}
-        </div>
-        {{/if}}
-      </div>
-      {{else}}
-      <p class="content-item-meta">{{#if market.viewer_is_member}}The Market is empty — be the first to advertise a service or product.{{else}}The Market is empty — villagers can advertise services and products here.{{/if}}</p>
-      {{/each}}
     </div>
 
   </div>

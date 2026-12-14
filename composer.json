@@ -1,8 +1,8 @@
 {
     "$schema": "https://getcomposer.org/schema.json",
-    "name": "trellistechnologies/trellis-node",
+    "name": "bramblebushlabs/tendrilmesh-node",
     "type": "project",
-    "description": "Trellis node \u2014 Laravel-stack server that renders JSON-defined sites via Dart WASM, serves content APIs, and participates in the P2P trust/gossip mesh.",
+    "description": "TendrilMesh node \u2014 Laravel-stack server that renders JSON-defined sites via Dart WASM, serves content APIs, and participates in the P2P trust/gossip mesh.",
     "keywords": [
         "laravel",
         "framework"
@@ -14,31 +14,32 @@
         "laravel/framework": "^13.17",
         "laravel/reverb": "^1.0",
         "laravel/tinker": "^3.0",
-        "trellistechnologies/trellis-core": "@dev"
+        "bramblebushlabs/tendrilmesh-core": "@dev"
     },
     "require-dev": {
         "fakerphp/faker": "^1.23",
+        "laravel/boost": "^2.11",
         "laravel/pail": "^1.2.5",
         "laravel/pao": "^1.0.6",
         "laravel/pint": "^1.27",
         "mockery/mockery": "^1.6",
         "nunomaduro/collision": "^8.6",
-        "phpunit/phpunit": "^12.5.12",
         "pestphp/pest": "^4.7",
-        "pestphp/pest-plugin-laravel": "^4.0"
+        "pestphp/pest-plugin-laravel": "^4.0",
+        "phpunit/phpunit": "^12.5.12"
     },
     "autoload": {
         "psr-4": {
             "App\\": "app/",
             "Database\\Factories\\": "database/factories/",
             "Database\\Seeders\\": "database/seeders/",
-            "Trellis\\Node\\": "src/"
+            "TendrilMesh\\Node\\": "src/"
         }
     },
     "autoload-dev": {
         "psr-4": {
             "Tests\\": "tests/",
-            "Trellis\\Node\\Tests\\": "tests/"
+            "TendrilMesh\\Node\\Tests\\": "tests/"
         }
     },
     "scripts": {
@@ -102,7 +103,7 @@
     "repositories": [
         {
             "type": "path",
-            "url": "../trellis-core"
+            "url": "../tendrilmesh-core"
         }
     ]
 }

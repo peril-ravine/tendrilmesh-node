@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function pcKernel(): Kernel
 {
@@ -31,6 +31,22 @@ function pcAdmin(Kernel $kernel, string $email): string
 function pcJson($response): array
 {
     return json_decode($response->body, true) ?? [];
+}
+
+/** Set a user's org tier via the admin users API. */
+function pcTier(Kernel $kernel, string $adminToken, string $email, int $tier): void
+{
+    $users = pcJson($kernel->handle('GET', '/api/users',
+        '', 'pc.test', ['per_page' => 100], null, $adminToken));
+    foreach (($users['data'] ?? []) as $u) {
+        if (($u['email'] ?? '') === $email) {
+            $kernel->handle('PUT', '/api/users/'.((int) $u['id']).'/tier',
+                json_encode(['org_tier' => $tier]), 'pc.test', [], null, $adminToken);
+
+            return;
+        }
+    }
+    throw new RuntimeException("User {$email} not found");
 }
 
 test('pencraft requires authentication', function () {
@@ -410,7 +426,7 @@ test('flatplan round-trips on an issue and validates frames', function () {
         'pages' => [[
             'id' => 'p1',
             'frames' => [
-                ['type' => 'doc', 'ref' => $doc, 'x' => 0, 'y' => 0, 'w' => 55, 'h' => 100, 'caption' => 'main'],
+                ['type' => 'doc', 'ref' => $doc, 'x' => 0, 'y' => 0, 'w' => 55, 'h' => 100, 'caption' => 'main', 'headline' => true, 'columns' => 2],
                 ['type' => 'asset', 'ref' => '/media/photo.jpg', 'x' => 55, 'y' => 0, 'w' => 45, 'h' => 40],
                 ['type' => 'text', 'text' => 'Continued on page 2', 'x' => 55, 'y' => 80, 'w' => 45, 'h' => 20],
             ],
@@ -423,7 +439,9 @@ test('flatplan round-trips on an issue and validates frames', function () {
 
     $got = pcJson($kernel->handle('GET', "/api/pencraft/issues/{$issueSlug}/flatplan", '', 'pc.test', [], null, $admin));
     expect($got['flatplan']['size'])->toBe('tabloid')
-        ->and($got['flatplan']['pages'][0]['frames'][0]['ref'])->toBe($doc);
+        ->and($got['flatplan']['pages'][0]['frames'][0]['ref'])->toBe($doc)
+        ->and($got['flatplan']['pages'][0]['frames'][0]['headline'])->toBeTrue()
+        ->and($got['flatplan']['pages'][0]['frames'][0]['columns'])->toBe(2);
 
     // Sheet descriptor round-trips; bogus sheet rejected
     $withSheet = pcJson($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
@@ -448,7 +466,7 @@ test('flatplan round-trips on an issue and validates frames', function () {
         json_encode(['pages' => [['frames' => [['type' => 'doc', 'x' => 0, 'y' => 0, 'w' => 10, 'h' => 10]]]]]),
         'pc.test', [], null, $admin)->status)->toBe(422);
     expect($kernel->handle('PUT', "/api/pencraft/issues/{$issueSlug}/flatplan",
-        json_encode(['pages' => [['frames' => [['type' => 'text', 'x' => -5, 'y' => 0, 'w' => 10, 'h' => 10]]]]]),
+        json_encode(['pages' => [['frames' => [['type' => 'text', 'x' => -30, 'y' => 0, 'w' => 10, 'h' => 10]]]]]),
         'pc.test', [], null, $admin)->status)->toBe(422);
 });
 
@@ -624,4 +642,37 @@ test('brand kits CRUD with style validation', function () {
 
     expect($kernel->handle('DELETE', "/api/pencraft/brand-kits/{$slug}", '', 'pc.test', [], null, $editor)->status)->toBe(403);
     expect($kernel->handle('DELETE', "/api/pencraft/brand-kits/{$slug}", '', 'pc.test', [], null, $admin)->status)->toBe(200);
+});
+
+test('org tiers gate editorial transitions and issue lock', function () {
+    $kernel = pcKernel();
+    $admin = pcAdmin($kernel, 'tier-admin@pc.test');
+    $manager = pcUser($kernel, 'mgr@pc.test', 'Manager');
+    $staff = pcUser($kernel, 'staff@pc.test', 'Staff');
+
+    // Manager at Management (200); staff stays default Staff (100).
+    pcTier($kernel, $admin, 'mgr@pc.test', 200);
+
+    $doc = pcJson($kernel->handle('POST', '/api/pencraft/docs',
+        json_encode(['title' => 'Gated Piece', 'kind' => 'article', 'body' => 'text']),
+        'pc.test', [], null, $manager));
+    $slug = $doc['doc']['slug'];
+    $kernel->handle('POST', "/api/pencraft/docs/{$slug}/submit", '{}', 'pc.test', [], null, $manager);
+
+    // Staff cannot approve; Management-tier manager can.
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve",
+        '{}', 'pc.test', [], null, $staff)->status)->toBe(403);
+    expect($kernel->handle('POST', "/api/pencraft/docs/{$slug}/approve",
+        '{}', 'pc.test', [], null, $manager)->status)->toBe(200);
+
+    // Issue lock (the print/publish moment) is tier-gated too.
+    $issue = pcJson($kernel->handle('POST', '/api/pencraft/issues',
+        json_encode(['title' => 'Issue X']), 'pc.test', [], null, $manager));
+    $islug = $issue['issue']['slug'];
+    $kernel->handle('PUT', "/api/pencraft/issues/{$islug}",
+        json_encode(['items' => [$slug]]), 'pc.test', [], null, $manager);
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$islug}",
+        json_encode(['status' => 'locked']), 'pc.test', [], null, $staff)->status)->toBe(403);
+    expect($kernel->handle('PUT', "/api/pencraft/issues/{$islug}",
+        json_encode(['status' => 'locked']), 'pc.test', [], null, $manager)->status)->toBe(200);
 });

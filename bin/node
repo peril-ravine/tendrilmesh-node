@@ -4,7 +4,7 @@
 declare(strict_types=1);
 
 /**
- * Trellis Node CLI.
+ * TendrilMesh Node CLI.
  *
  * Commands:
  *   register       — announce this node to the control server (POST /p2p/hello)
@@ -15,8 +15,8 @@ declare(strict_types=1);
  */
 
 use Dotenv\Dotenv;
-use Trellis\Core\Reputation\ReputationToken;
-use Trellis\Node\Bootstrap;
+use TendrilMesh\Core\Reputation\ReputationToken;
+use TendrilMesh\Node\Bootstrap;
 
 require dirname(__DIR__).'/vendor/autoload.php';
 
@@ -35,7 +35,7 @@ $reputationToken = $tokenSvc->generate($app->config->publicKey, 50.0);
 switch ($command) {
     case 'register':
         if (! $app->config->meshEnabled) {
-            echo "Mesh participation is disabled (TRELLIS_MESH / site-def \"mesh\": false) — not registering.\n";
+            echo "Mesh participation is disabled (TENDRILMESH_MESH / site-def \"mesh\": false) — not registering.\n";
             exit(1);
         }
         $result = $app->control->hello($reputationToken);
@@ -150,7 +150,7 @@ switch ($command) {
         exit(0);
 
     default:
-        echo "Trellis Node CLI\n\nUsage: bin/node <command>\n\n";
+        echo "TendrilMesh Node CLI\n\nUsage: bin/node <command>\n\n";
         echo "  register        Announce this node to the control server\n";
         echo "  gossip:tick     Fetch peers and fan a discovery message\n";
         echo "  peers           List known peers\n";

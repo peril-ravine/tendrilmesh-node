@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function dashboardKernel(): array
 {
@@ -73,7 +73,7 @@ test('admin can list create update role and delete users', function () {
         'test.dev', [], null, $adminToken);
     expect(json_decode($role->body, true)['role'])->toBe('admin');
 
-    // superAdmin is a Trellis-Control (network) role — nodes reject it
+    // superAdmin is a TendrilMesh-Control (network) role — nodes reject it
     // on both create and update.
     $superCreate = $kernel->handle('POST', '/api/users',
         '{"name":"Net","email":"net@test.dev","password":"password123","role":"superAdmin"}',
@@ -305,8 +305,32 @@ test('badges grant revoke expire and gate via hasBadge', function () {
         '{"badge":"x"}', 'test.dev', [], null, $makerToken)->status)->toBe(403);
 });
 
+test('magic-link dev_url requires TENDRILMESH_DEV_MAGIC_LINK', function () {
+    [$kernel, $store] = dashboardKernel();
+
+    // Default (flag unset): no redeemable token leaks in the response.
+    $req = $kernel->handle('POST', '/api/auth/magic-link',
+        '{"email":"guest2@test.dev"}', 'test.dev');
+    $body = json_decode($req->body, true);
+    expect($req->status)->toBe(200)
+        ->and($body['delivered'])->toBeFalse()
+        ->and($body)->not->toHaveKey('dev_url');
+
+    // Opt-in dev flag restores the dev_url escape hatch.
+    putenv('TENDRILMESH_DEV_MAGIC_LINK=true');
+    try {
+        $req2 = $kernel->handle('POST', '/api/auth/magic-link',
+            '{"email":"guest3@test.dev"}', 'test.dev');
+        $body2 = json_decode($req2->body, true);
+        expect($body2['dev_url'] ?? '')->toContain('magic_token=');
+    } finally {
+        putenv('TENDRILMESH_DEV_MAGIC_LINK');
+    }
+});
+
 test('magic-link creates guest account and redeems single-use token', function () {
     [$kernel, $store] = dashboardKernel();
+    putenv('TENDRILMESH_DEV_MAGIC_LINK=true');
 
     // Request a magic link for a new email — guest account created
     $req = $kernel->handle('POST', '/api/auth/magic-link',
@@ -344,6 +368,8 @@ test('magic-link creates guest account and redeems single-use token', function (
     // Bad input rejected
     expect($kernel->handle('POST', '/api/auth/magic-link',
         '{"email":"not-an-email"}', 'test.dev')->status)->toBe(400);
+
+    putenv('TENDRILMESH_DEV_MAGIC_LINK');
 });
 
 test('sub-accounts link to parent and list correctly', function () {
@@ -379,7 +405,7 @@ test('signed proxy actor can use dashboard admin endpoints', function () {
         'role' => 'superAdmin',
     ];
 
-    // Trellis-Control's remote proxy asserts identity via X-Village-Actor
+    // TendrilMesh-Control's remote proxy asserts identity via X-Village-Actor
     // claims passed as $proxyActor — dashboard API must honor them.
     $users = $kernel->handle('GET', '/api/users', '', 'test.dev',
         ['per_page' => '5'], null, null, [], null, $proxyActor);

@@ -5,15 +5,15 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 function nodeTestConfig(?string $defaultSite = null, ?string $publicPath = null): NodeConfig
 {
-    $storage = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid();
+    $storage = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid();
 
     return new NodeConfig(
         controlUrl: 'http://control.test',
@@ -31,7 +31,7 @@ function nodeTestConfig(?string $defaultSite = null, ?string $publicPath = null)
 
 function seedSiteDefinition(): void
 {
-    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions';
     is_dir($dir) or mkdir($dir, 0755, true);
 
     file_put_contents("{$dir}/test.dev.json", json_encode([
@@ -153,8 +153,8 @@ test('kernel returns the frontend shell for page routes', function () {
 test('kernel returns the dashboard shell for /dashboard when the site opts in', function () {
     seedSiteDefinition();
     // Nodes only serve the dashboard app when the site definition
-    // declares site.dashboard — administration lives on Trellis-Control.
-    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    // declares site.dashboard — administration lives on TendrilMesh-Control.
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions';
     $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
     $def['site']['dashboard'] = ['route' => '/dashboard'];
     file_put_contents("{$dir}/test.dev.json", json_encode($def));
@@ -164,7 +164,7 @@ test('kernel returns the dashboard shell for /dashboard when the site opts in', 
 
     expect($response->body)->toContain('/wasm/dashboard/main.mjs')
         ->and($response->body)->toContain('/wasm/dashboard/dashboard.css')
-        ->and($response->body)->toContain('/wasm/frontend/trellis.css')
+        ->and($response->body)->toContain('/wasm/frontend/tendrilmesh.css')
         ->and($response->body)->toContain('phosphor-icons')
         ->and($response->body)->not->toContain('/wasm/dashboard/styles.css');
 });
@@ -182,7 +182,7 @@ test('kernel serves the frontend shell for /dashboard when the site does not opt
 test('shell inlines site.customCss and site.fonts from the site definition', function () {
     seedSiteDefinition();
     // Rewrite the seeded def with theme extras.
-    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions';
     $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
     $def['site']['customCss'] = ".hero-section { letter-spacing: -0.02em; }\n</style><script>alert(1)</script>";
     $def['site']['fonts'] = ['Inter:400;700', ['family' => 'Playfair Display', 'weights' => '400;600']];
@@ -204,7 +204,7 @@ test('shell inlines site.customCss and site.fonts from the site definition', fun
 
 test('dashboard shell omits site.customCss and site.fonts', function () {
     seedSiteDefinition();
-    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions';
     $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
     $def['site']['dashboard'] = ['route' => '/dashboard'];
     $def['site']['customCss'] = '.hero-section { letter-spacing: -0.02em; }';
@@ -226,7 +226,7 @@ test('frontend shell links frontend stylesheets', function () {
     $response = $kernel->handle('GET', '/', '', 'test.dev');
 
     expect($response->body)->toContain('/wasm/frontend/styles.css')
-        ->and($response->body)->toContain('/wasm/frontend/trellis.css')
+        ->and($response->body)->toContain('/wasm/frontend/tendrilmesh.css')
         ->and($response->body)->not->toContain('phosphor-icons');
 });
 
@@ -247,7 +247,7 @@ test('kernel answers CORS preflight requests', function () {
 });
 
 test('api responses preserve empty JSON objects', function () {
-    $dir = sys_get_temp_dir().'/trellis-node-site-test-'.getmypid().'/site-definitions';
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions';
     is_dir($dir) or mkdir($dir, 0755, true);
     file_put_contents("{$dir}/emptyobj.dev.json", json_encode([
         'site' => ['title' => 'EmptyObj', 'domain' => 'emptyobj.dev'],
@@ -268,7 +268,7 @@ test('api responses preserve empty JSON objects', function () {
 
 test('kernel serves real files from the public directory', function () {
     seedSiteDefinition();
-    $public = sys_get_temp_dir().'/trellis-node-public-test-'.getmypid();
+    $public = sys_get_temp_dir().'/tendrilmesh-node-public-test-'.getmypid();
     is_dir("{$public}/brand") or mkdir("{$public}/brand", 0755, true);
     file_put_contents("{$public}/brand/logo.png", 'fake-png-bytes');
     file_put_contents("{$public}/favicon.ico", 'fake-ico');
@@ -288,7 +288,7 @@ test('kernel serves real files from the public directory', function () {
 
 test('kernel falls back to the SPA shell for missing public paths', function () {
     seedSiteDefinition();
-    $public = sys_get_temp_dir().'/trellis-node-public-test-'.getmypid();
+    $public = sys_get_temp_dir().'/tendrilmesh-node-public-test-'.getmypid();
     is_dir($public) or mkdir($public, 0755, true);
 
     $kernel = testKernel(publicPath: $public);

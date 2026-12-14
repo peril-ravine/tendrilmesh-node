@@ -5,22 +5,22 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\SiteAdminApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Api\DashboardApi;
+use TendrilMesh\Node\Api\ObservabilityApi;
+use TendrilMesh\Node\Api\SiteAdminApi;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Auth\ApiAuth;
+use TendrilMesh\Node\Auth\AuthService;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 function adminTestStorage(): string
 {
-    $storage = sys_get_temp_dir().'/trellis-node-admin-test-'.getmypid();
+    $storage = sys_get_temp_dir().'/tendrilmesh-node-admin-test-'.getmypid();
     $dir = "{$storage}/site-definitions";
     is_dir($dir) or mkdir($dir, 0755, true);
     foreach (glob("{$dir}/*.json") ?: [] as $stale) {
@@ -46,7 +46,7 @@ function adminTestStorage(): string
 
 function adminKernel(): array
 {
-    @unlink(sys_get_temp_dir().'/trellis-node-admin-sqlite-'.getmypid().'.sqlite');
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-admin-sqlite-'.getmypid().'.sqlite');
     $storage = adminTestStorage();
     $config = new NodeConfig(
         controlUrl: 'http://control.test',
@@ -58,7 +58,7 @@ function adminKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir().'/trellis-node-admin-sqlite-'.getmypid().'.sqlite');
+    $store = new ContentStore(sys_get_temp_dir().'/tendrilmesh-node-admin-sqlite-'.getmypid().'.sqlite');
     $logger = new Logger('test', [new NullHandler]);
     $auth = new ApiAuth($store);
     $sites = new SiteConfigStore($config);
@@ -127,7 +127,7 @@ test('site-config show and partial update persist to the definition file', funct
     expect($public['site']['description'])->toBe('updated');
 
     // And it is on disk
-    $raw = json_decode(file_get_contents(sys_get_temp_dir().'/trellis-node-admin-test-'.getmypid().'/site-definitions/admin.dev.json'), true);
+    $raw = json_decode(file_get_contents(sys_get_temp_dir().'/tendrilmesh-node-admin-test-'.getmypid().'/site-definitions/admin.dev.json'), true);
     expect($raw['site']['description'])->toBe('updated');
 });
 
@@ -164,7 +164,7 @@ test('page and section CRUD mutate the definition', function () {
     // Delete section then page
     expect(call($kernel, 'DELETE', '/api/admin/pages/about/sections/s1', null, $h, $token)->status)->toBe(200);
     expect(call($kernel, 'DELETE', '/api/admin/pages/about', null, $h, $token)->status)->toBe(200);
-    // Mutation errors surface as 422 (matches trellis-control's modifyConfig)
+    // Mutation errors surface as 422 (matches tendrilmesh-control's modifyConfig)
     expect(call($kernel, 'DELETE', '/api/admin/pages/about', null, $h, $token)->status)->toBe(422);
 });
 

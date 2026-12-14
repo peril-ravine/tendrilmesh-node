@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 
 /**
  * Generic commerce ledger (H.3 primitive 6).
@@ -53,6 +53,10 @@ final class StorefrontApi
     private const ORDER_STATUSES = ['pending', 'paid', 'fulfilled', 'refunded', 'cancelled'];
 
     private const PAYMENT_STATUSES = ['pending', 'authorized', 'captured', 'held_escrow', 'released', 'refunded', 'failed'];
+
+    /** Studio simple-books collection mirrored on payment capture —
+     *  the office Ledger tab is where the board reads income. */
+    private const STUDIO_LEDGER = 'studio_ledger';
 
     public function __construct(
         private readonly ContentStore $store,
@@ -335,9 +339,89 @@ final class StorefrontApi
         if (in_array($status, ['captured', 'released'], true)) {
             $this->store->updateOrderStatus($orderId, 'paid');
             $this->emitInvoicePaid($orderId, $pid, $amount, $status);
+            $this->syncLedgerForPayment($pid, $actor);
         }
 
         return $this->ok(['payment' => $this->store->findPayment($pid)], 201);
+    }
+
+    /**
+     * Mirror a captured/released payment into studio_ledger as income
+     * so the office Ledger tab reflects store sales without manual
+     * entry. Idempotent: slug led-store-pay-{id} + external_ref
+     * store-pay-{id}; re-capture updates in place, later refund/failed
+     * transitions only move the flag (flagLedgerForPayment).
+     */
+    private function syncLedgerForPayment(int $paymentId, ?array $actor): void
+    {
+        $payment = $this->store->findPayment($paymentId);
+        if ($payment === null || (int) ($payment['amount_cents'] ?? 0) <= 0) {
+            return;
+        }
+        $orderId = (int) ($payment['order_id'] ?? 0);
+        $order = $this->store->findOrder($orderId);
+        $buyer = '';
+        if ($order !== null) {
+            $buyerId = (int) ($order['user_id'] ?? 0);
+            if ($buyerId > 0) {
+                $buyer = trim((string) ($this->store->findUser($buyerId)['name'] ?? ''));
+            }
+        }
+        $method = trim((string) ($payment['method'] ?? ''));
+        $note = 'Store order #'.$orderId.($method !== '' ? ' · '.$method : '')
+            .($buyer !== '' ? ' · '.$buyer : '');
+
+        $slug = 'led-store-pay-'.$paymentId;
+        $existing = $this->store->find(self::STUDIO_LEDGER, $slug);
+        $status = (string) ($payment['status'] ?? '');
+        $flag = match ($status) {
+            'refunded' => 'refunded',
+            'failed' => 'failed',
+            default => '',
+        };
+
+        $item = [
+            'kind' => 'income',
+            'category' => 'store',
+            'amount_cents' => (int) $payment['amount_cents'],
+            'qty' => null,
+            'item' => '',
+            'unit' => '',
+            'note' => mb_substr($note, 0, 500),
+            'entry_date' => date('Y-m-d'),
+            'flag' => $flag,
+            'subscriber' => '',
+            'external_ref' => 'store-pay-'.$paymentId,
+            'status' => 'private',
+        ];
+        if ($existing !== null) {
+            $item['created_by'] = (int) ($existing->created_by ?? 0);
+            $item['created_by_name'] = (string) ($existing->created_by_name ?? '');
+            if (isset($existing->created_at)) {
+                $item['created_at'] = (string) $existing->created_at;
+            }
+        } else {
+            $item['created_by'] = (int) ($actor['user_id'] ?? 0);
+            $item['created_by_name'] = (string) ($actor['name'] ?? 'store');
+        }
+        $this->store->upsert(self::STUDIO_LEDGER, $item, $slug);
+    }
+
+    /** Move the reconciliation flag on a payment's ledger entry when
+     *  the payment is refunded or fails after capture. No-op when no
+     *  entry exists (payment was never captured). */
+    private function flagLedgerForPayment(int $paymentId, string $status): void
+    {
+        $slug = 'led-store-pay-'.$paymentId;
+        $existing = $this->store->find(self::STUDIO_LEDGER, $slug);
+        if ($existing === null) {
+            return;
+        }
+        $data = get_object_vars($existing);
+        unset($data['status'], $data['position'], $data['updated_at'], $data['created_at']);
+        $data['flag'] = $status === 'refunded' ? 'refunded' : 'failed';
+        $data['status'] = 'private';
+        $this->store->upsert(self::STUDIO_LEDGER, $data, $slug);
     }
 
     private function emitInvoicePaid(int $orderId, int $paymentId, int $amountCents, string $status): void
@@ -544,7 +628,7 @@ final class StorefrontApi
             $rest === '/orders' && $method === 'GET' => $this->ok(['orders' => $this->store->orders($query)]),
             preg_match('#^/orders/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminOrderStatus((int) $m[1], $input),
             $rest === '/payments' && $method === 'GET' => $this->ok(['payments' => $this->store->payments($query)]),
-            preg_match('#^/payments/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPaymentStatus((int) $m[1], $input),
+            preg_match('#^/payments/(\d+)/status$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPaymentStatus((int) $m[1], $input, $actor),
             $rest === '/payouts' && $method === 'GET' => $this->ok(['payouts' => $this->store->payouts($query['payee'] ?? null)]),
             preg_match('#^/payouts/(\d+)/paid$#', $rest, $m) === 1 && $method === 'PUT' => $this->adminPayoutPaid((int) $m[1]),
             $rest === '/terms' && $method === 'GET' => $this->ok(['terms' => $this->store->customerTermsAll()]),
@@ -594,7 +678,7 @@ final class StorefrontApi
         return $this->ok(['id' => $id, 'status' => $status]);
     }
 
-    private function adminPaymentStatus(int $id, array $input): array
+    private function adminPaymentStatus(int $id, array $input, ?array $actor): array
     {
         $status = (string) ($input['status'] ?? '');
         if (! in_array($status, self::PAYMENT_STATUSES, true)) {
@@ -608,7 +692,10 @@ final class StorefrontApi
             if ($payment !== null) {
                 $this->store->updateOrderStatus((int) $payment['order_id'], 'paid');
                 $this->emitInvoicePaid((int) $payment['order_id'], $id, (int) $payment['amount_cents'], $status);
+                $this->syncLedgerForPayment($id, $actor);
             }
+        } elseif (in_array($status, ['refunded', 'failed'], true)) {
+            $this->flagLedgerForPayment($id, $status);
         }
 
         return $this->ok(['id' => $id, 'status' => $status]);

@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Digital commons API backing the digital_commons dashboard widget.
@@ -14,7 +14,7 @@ use Trellis\Node\Site\SiteConfigStore;
  * Covers the routes the widget actually calls: resource browse/search/
  * CRUD, file upload/download, rating, share, and tag/category/trending
  * listings. Access requires reputation >= 10 (admins and service tokens
- * bypass), matching the trellis-control enforcement.
+ * bypass), matching the tendrilmesh-control enforcement.
  */
 final class DigitalCommonsApi
 {
@@ -591,7 +591,12 @@ final class DigitalCommonsApi
             return ['status' => 500, 'body' => ['error' => 'Failed to store file']];
         }
 
-        $mime = (string) ($file['type'] ?? 'application/octet-stream');
+        // Real bytes over client-declared type — the stored mime is
+        // served back to downloaders.
+        $realMime = (new \finfo(FILEINFO_MIME_TYPE))->file((string) $file['tmp_name']);
+        $mime = is_string($realMime) && $realMime !== ''
+            ? $realMime
+            : 'application/octet-stream';
         $this->store->attachDcFile($id, $storedName, (string) ($file['name'] ?? $safeName), $size, $mime);
 
         return ['status' => 200, 'body' => $this->store->findDcResource($id)];

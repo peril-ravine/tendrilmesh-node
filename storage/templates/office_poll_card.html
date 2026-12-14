@@ -1,0 +1,4 @@
+<div class="office-poll-card">
+  <div class="office-poll-question">{{question}}</div>
+  {{#each options}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-poll-opt{{#if voted}} office-poll-opt--voted{{/if}}" data-poll-opt="{{id}}">{{label}}  ·  {{votes}}</button>{{/each}}
+</div>

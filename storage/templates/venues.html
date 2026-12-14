@@ -11,7 +11,7 @@
     <input name="notes" type="text" placeholder="Notes">
     <input type="hidden" name="status" value="active">
     <div>
-      <button type="button" class="trellis-btn trellis-btn-sm"
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
         data-post="/admin/venues" data-collect>Create venue</button>
     </div>
   </div>
@@ -28,16 +28,16 @@
   </div>
   <div style="display:flex;gap:6px;margin-top:4px;">
     {{#ifeq status active}}
-    <button type="button" class="trellis-btn trellis-btn-sm"
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
       data-method="PUT" data-post="/admin/venues/{{id}}"
       data-body='{"status":"archived"}'>Archive</button>
     {{/ifeq}}
     {{#ifeq status archived}}
-    <button type="button" class="trellis-btn trellis-btn-sm"
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
       data-method="PUT" data-post="/admin/venues/{{id}}"
       data-body='{"status":"active"}'>Restore</button>
     {{/ifeq}}
-    <button type="button" class="trellis-btn trellis-btn-sm venues-delete"
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm venues-delete"
       data-method="DELETE" data-post="/admin/venues/{{id}}"
       data-confirm="Delete this venue?">Delete</button>
   </div>

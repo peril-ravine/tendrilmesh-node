@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Mail;
+namespace TendrilMesh\Node\Mail;
 
 use Symfony\Component\Mailer\Message\Email;
 use Symfony\Component\Mailer\Transport\EsmtpTransport;
@@ -116,7 +116,7 @@ final class Mailer
             }
 
             $email = (new Email)
-                ->from($this->fromAddress() ?? 'noreply@localhost', $this->fromName() ?? 'Trellis')
+                ->from($this->fromAddress() ?? 'noreply@localhost', $this->fromName() ?? 'TendrilMesh')
                 ->to($toEmail, $toName !== '' ? $toName : $toEmail)
                 ->subject($subject)
                 ->html($html);

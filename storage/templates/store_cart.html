@@ -3,13 +3,13 @@
 <div data-form style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(128,128,128,0.15);font-size:0.85rem;gap:8px;">
   <span style="flex:1;"><strong>{{item.name}}</strong> · {{line_total_cents}}¢</span>
   <input name="qty" type="number" min="0" value="{{qty}}" style="width:56px;padding:4px;border-radius:6px;border:1px solid rgba(128,128,128,0.3);background:transparent;color:inherit;">
-  <button type="button" class="trellis-btn trellis-btn-sm" data-method="PATCH" data-post="/store/cart/items/{{id}}" data-collect>Update</button>
-  <button type="button" class="trellis-btn trellis-btn-sm" data-method="DELETE" data-post="/store/cart/items/{{id}}">Remove</button>
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PATCH" data-post="/store/cart/items/{{id}}" data-collect>Update</button>
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="DELETE" data-post="/store/cart/items/{{id}}">Remove</button>
 </div>
 {{else}}<p style="opacity:0.6;font-size:0.85rem;">Your cart is empty — pick a unit on the <a href="/units">floorplan</a>.</p>{{/each}}
 <p style="font-size:0.9rem;margin:10px 0;">Subtotal: <strong>{{subtotal_cents}}¢</strong></p>
 <form data-form="checkout" style="display:flex;flex-direction:column;gap:8px;max-width:340px;">
   <input name="guest_email" type="email" placeholder="Email for receipt" style="padding:7px;border-radius:6px;border:1px solid rgba(128,128,128,0.3);background:transparent;color:inherit;">
-  <button type="button" class="trellis-btn" data-post="/store/checkout" data-collect data-confirm="Place this order?">Checkout</button>
+  <button type="button" class="tendrilmesh-btn" data-post="/store/checkout" data-collect data-confirm="Place this order?">Checkout</button>
 </form>
 </div>

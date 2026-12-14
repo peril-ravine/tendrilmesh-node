@@ -1,15 +1,15 @@
-<div data-tab="tracks" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Tracks</div>
-<div data-tab="milestones" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Milestones</div>
-<div data-tab="links" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Song ↔ Project</div>
+<div data-tab="tracks" class="tendrilmesh-btn tendrilmesh-btn-sm" style="cursor:pointer;">Tracks</div>
+<div data-tab="milestones" class="tendrilmesh-btn tendrilmesh-btn-sm" style="cursor:pointer;">Milestones</div>
+<div data-tab="links" class="tendrilmesh-btn tendrilmesh-btn-sm" style="cursor:pointer;">Song ↔ Project</div>
 
 <div data-tab-pane="tracks" style="display:none;">
   <div data-form style="display:flex;gap:6px;padding:4px 0 8px;flex-wrap:wrap;">
-    <input name="song_slug" placeholder="song slug *" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="name" placeholder="track name" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="track_type" placeholder="type (master/stem/mixdown/alternate)" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="url" placeholder="file URL / path *" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="meta" placeholder="duration,bpm,key (e.g. 3:45,120,Amin)" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/song-tracks">Add track</button>
+    <input name="song_slug" placeholder="song slug *" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="name" placeholder="track name" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="track_type" placeholder="type (master/stem/mixdown/alternate)" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="url" placeholder="file URL / path *" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="meta" placeholder="duration,bpm,key (e.g. 3:45,120,Amin)" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/admin/song-tracks">Add track</button>
   </div>
   {{#each tracks.data}}
   <div class="music-manager-row" style="padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.12);">
@@ -17,7 +17,7 @@
     <div style="font-size:0.72rem;opacity:0.65;">
       {{track_type}}{{#if duration}} · {{duration}}{{/if}}{{#if bpm}} · {{bpm}} bpm{{/if}}{{#if key}} · {{key}}{{/if}}{{#if status}} · {{status}}{{/if}}
     </div>
-    <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;"
       data-method="DELETE" data-post="/admin/song-tracks/{{id}}"
       data-confirm="Delete this track?">Delete</button>
   </div>
@@ -26,10 +26,10 @@
 
 <div data-tab-pane="milestones" style="display:none;">
   <div data-form style="display:flex;gap:6px;padding:4px 0 8px;flex-wrap:wrap;">
-    <input name="project_slug" placeholder="project slug *" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="title" placeholder="title *" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="due_date" placeholder="due date (YYYY-MM-DD)" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <button type="button" class="trellis-btn trellis-btn-sm" data-body='{"status":"pending"}' data-collect data-post="/admin/milestones">Add milestone</button>
+    <input name="project_slug" placeholder="project slug *" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="title" placeholder="title *" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="due_date" placeholder="due date (YYYY-MM-DD)" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-body='{"status":"pending"}' data-collect data-post="/admin/milestones">Add milestone</button>
   </div>
   {{#each milestones.data}}
   <div class="music-manager-row" style="padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.12);">
@@ -39,21 +39,21 @@
     </div>
     <div style="display:flex;gap:6px;margin-top:4px;">
       {{#ifeq status pending}}
-      <button type="button" class="trellis-btn trellis-btn-sm"
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
         data-method="PUT" data-post="/admin/milestones/{{id}}"
         data-body='{"status":"in_progress"}'>→ in_progress</button>
       {{/ifeq}}
       {{#ifeq status in_progress}}
-      <button type="button" class="trellis-btn trellis-btn-sm"
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
         data-method="PUT" data-post="/admin/milestones/{{id}}"
         data-body='{"status":"complete"}'>→ complete</button>
       {{/ifeq}}
       {{#ifeq status complete}}
-      <button type="button" class="trellis-btn trellis-btn-sm"
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
         data-method="PUT" data-post="/admin/milestones/{{id}}"
         data-body='{"status":"pending"}'>→ pending</button>
       {{/ifeq}}
-      <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;"
         data-method="DELETE" data-post="/admin/milestones/{{id}}"
         data-confirm="Delete this milestone?">Delete</button>
     </div>
@@ -63,10 +63,10 @@
 
 <div data-tab-pane="links" style="display:none;">
   <div data-form style="display:flex;gap:6px;padding:4px 0 8px;flex-wrap:wrap;">
-    <input name="song_slug" placeholder="song slug *" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="project_slug" placeholder="project slug *" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <input name="role" placeholder="role (single/b-side/demo)" class="trellis-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
-    <button type="button" class="trellis-btn trellis-btn-sm" data-collect data-post="/admin/song-projects">Link</button>
+    <input name="song_slug" placeholder="song slug *" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="project_slug" placeholder="project slug *" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <input name="role" placeholder="role (single/b-side/demo)" class="tendrilmesh-input" style="padding:5px 8px;font-size:0.8rem;min-width:0;">
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/admin/song-projects">Link</button>
   </div>
   {{#each links.data}}
   <div class="music-manager-row" style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.12);">
@@ -74,7 +74,7 @@
       <div style="font-size:0.85rem;font-weight:600;">{{song_slug}} ↔ {{project_slug}}</div>
       {{#if role}}<div style="font-size:0.72rem;opacity:0.65;">{{role}}</div>{{/if}}
     </div>
-    <button type="button" class="trellis-btn trellis-btn-sm" style="color:#e07a7a;"
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;"
       data-method="DELETE" data-confirm="Unlink this song and project?"
       data-post="/admin/song-projects?song_slug={{song_slug}}&project_slug={{project_slug}}">Unlink</button>
   </div>

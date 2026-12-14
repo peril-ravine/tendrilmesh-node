@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function asKernel(): Kernel
 {
@@ -65,7 +65,7 @@ test('profile update without password keeps the session alive', function () {
 test('site def auth.allow_registration=false closes register and magic-link', function () {
     [$kernel] = KernelFactory::make('regclosed');
 
-    $defPath = sys_get_temp_dir().'/trellis-node-regclosed-site-'.getmypid()
+    $defPath = sys_get_temp_dir().'/tendrilmesh-node-regclosed-site-'.getmypid()
         .'/site-definitions/regclosed.test.json';
     $def = json_decode((string) file_get_contents($defPath), true);
     $def['auth'] = ['allow_registration' => false];

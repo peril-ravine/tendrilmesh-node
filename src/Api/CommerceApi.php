@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Commerce API — light model ported from PerilRavine's merch/donation
@@ -56,7 +56,7 @@ final class CommerceApi
     public function checkout(array $input): array
     {
         $slug = trim((string) ($input['slug'] ?? ''));
-        $quantity = max(1, (int) ($input['quantity'] ?? 1));
+        $quantity = max(1, min(100, (int) ($input['quantity'] ?? 1)));
         if ($slug === '') {
             return $this->error('slug is required', 422);
         }

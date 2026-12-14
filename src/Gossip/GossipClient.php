@@ -2,18 +2,18 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Gossip;
+namespace TendrilMesh\Node\Gossip;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\Utils;
 use Psr\Log\LoggerInterface;
-use Trellis\Core\Gossip\GossipMessage;
-use Trellis\Core\Gossip\GossipValidator;
-use Trellis\Node\Config\NodeConfig;
+use TendrilMesh\Core\Gossip\GossipMessage;
+use TendrilMesh\Core\Gossip\GossipValidator;
+use TendrilMesh\Node\Config\NodeConfig;
 
 /**
- * Node-side gossip participation. Uses the framework-agnostic trellis-core
+ * Node-side gossip participation. Uses the framework-agnostic tendrilmesh-core
  * GossipMessage + GossipValidator for message shape/signing/validation, and
  * Guzzle for the actual peer HTTP transport.
  *

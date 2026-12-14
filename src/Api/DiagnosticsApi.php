@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Diagnostics API — runs a battery of live health checks against the node
@@ -145,7 +145,7 @@ final class DiagnosticsApi
     {
         // Resolve through AssetServer so the check sees the same files the
         // site actually serves: storage/wasm overrides first, then the
-        // bundled trellis-node/public/wasm fallback. localPath expects the
+        // bundled tendrilmesh-node/public/wasm fallback. localPath expects the
         // /wasm prefix already stripped (same as Kernel's asset route).
         $missing = [];
         foreach (['main.wasm', 'main.mjs'] as $file) {

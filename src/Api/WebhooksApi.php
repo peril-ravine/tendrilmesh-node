@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Outbound webhooks / IoT bridge (wildcard hardware pillar).
@@ -14,7 +14,7 @@ use Trellis\Node\Content\ContentStore;
  * Domain events (invoice.paid, tenancy.suspended, gate.pin_issue, …)
  * fan out to registered HTTPS endpoints. Each delivery is an HMAC-
  * SHA256-signed POST of the event payload; receivers verify
- * `X-Trellis-Signature` against the webhook secret shown once at
+ * `X-TendrilMesh-Signature` against the webhook secret shown once at
  * creation. Deliveries queue durably and retry via /drain — a slow or
  * dead receiver never blocks the emitting request.
  *
@@ -78,6 +78,15 @@ final class WebhooksApi
         $events = $input['events'] ?? null;
         if ($url === '' || ! filter_var($url, FILTER_VALIDATE_URL)) {
             return $this->error('A valid https url is required.', 422);
+        }
+        // Payloads carry an HMAC signature — never send them over
+        // cleartext. Plain http is tolerated only for loopback dev
+        // receivers.
+        $scheme = strtolower((string) (parse_url($url, PHP_URL_SCHEME) ?? ''));
+        $host = strtolower((string) (parse_url($url, PHP_URL_HOST) ?? ''));
+        $loopback = in_array($host, ['localhost', '127.0.0.1', '::1'], true);
+        if ($scheme !== 'https' && ! ($scheme === 'http' && $loopback)) {
+            return $this->error('Webhook url must use https (http allowed for localhost only).', 422);
         }
         if (! is_array($events) || $events === []) {
             return $this->error('events[] is required (use ["*"] for all).', 422);
@@ -205,9 +214,9 @@ final class WebhooksApi
                 'body' => $body,
                 'headers' => [
                     'Content-Type' => 'application/json',
-                    'X-Trellis-Event' => (string) $delivery['event'],
-                    'X-Trellis-Signature' => 'sha256='.$signature,
-                    'X-Trellis-Delivery' => (string) $id,
+                    'X-TendrilMesh-Event' => (string) $delivery['event'],
+                    'X-TendrilMesh-Signature' => 'sha256='.$signature,
+                    'X-TendrilMesh-Delivery' => (string) $id,
                 ],
             ]);
             $code = $response->getStatusCode();

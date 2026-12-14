@@ -4,10 +4,10 @@ use Illuminate\Support\Facades\Broadcast;
 
 /*
 |--------------------------------------------------------------------------
-| Trellis broadcast channels
+| TendrilMesh broadcast channels
 |--------------------------------------------------------------------------
 |
-| Channel names mirror trellis-control so the shared Dart frontend
+| Channel names mirror tendrilmesh-control so the shared Dart frontend
 | subscribes identically against either backend. Domain-scoped channels
 | are public (the WASM client has no private-channel auth flow yet);
 | admin-config stays private for future authenticated dashboard use.

@@ -5,14 +5,14 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Api\DiagnosticsApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Api\DiagnosticsApi;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Smoke suite — exercises the whole public surface of a node in-process:
@@ -23,7 +23,7 @@ use Trellis\Node\Site\SiteConfigStore;
 function smokeConfig(): array
 {
     static $booted = false;
-    $dir = sys_get_temp_dir().'/trellis-node-smoke-'.getmypid();
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-smoke-'.getmypid();
     $siteDir = "{$dir}/site-definitions";
     is_dir($siteDir) or mkdir($siteDir, 0755, true);
 

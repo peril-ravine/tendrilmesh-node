@@ -16,7 +16,7 @@
       <option value="refunded"{{#ifeq status refunded}} selected{{/ifeq}}>refunded</option>
       <option value="cancelled"{{#ifeq status cancelled}} selected{{/ifeq}}>cancelled</option>
     </select>
-    <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect
       data-method="PUT" data-post="/admin/store/orders/{{id}}/status">Save</button>
   </div>
 </div>

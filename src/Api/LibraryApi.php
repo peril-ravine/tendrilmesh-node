@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Shared asset library — board/team file storage backed by the
@@ -46,6 +46,9 @@ final class LibraryApi
         'video/' => 'video',
     ];
 
+    /** Uploads above this size are rejected before touching disk. */
+    private const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+
     public function __construct(
         private readonly ContentStore $store,
         private readonly string $storagePath,
@@ -85,8 +88,15 @@ final class LibraryApi
             || empty($file['tmp_name']) || ! is_uploaded_file((string) $file['tmp_name'])) {
             return ['status' => 422, 'body' => ['error' => 'A valid file upload is required.']];
         }
+        $tmp = (string) $file['tmp_name'];
+        if ((int) ($file['size'] ?? 0) > self::MAX_UPLOAD_BYTES || filesize($tmp) > self::MAX_UPLOAD_BYTES) {
+            return ['status' => 422, 'body' => ['error' => 'File too large — 64 MB maximum.']];
+        }
 
-        $mime = (string) ($file['type'] ?? '');
+        // Verify against the real bytes — the client-declared type is
+        // attacker-controlled.
+        $realMime = (new \finfo(FILEINFO_MIME_TYPE))->file($tmp);
+        $mime = is_string($realMime) && $realMime !== '' ? $realMime : '';
         $ext = self::ALLOWED_MIMES[$mime] ?? null;
         if ($ext === null) {
             return ['status' => 422, 'body' => ['error' => 'Unsupported file type — images, audio, video, PDF, text and zip only.']];

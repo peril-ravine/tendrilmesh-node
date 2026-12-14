@@ -5,15 +5,15 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Api\TemplatesApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Reporting\ControlClient;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Api\TemplatesApi;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 function tplKernel(?Closure $remoteFetch = null, ?string $siteTemplatesJson = null): array
 {

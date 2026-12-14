@@ -1,0 +1,8 @@
+<div class="office-line-row office-line-row--flat">
+  <div class="office-sub-main">
+    <div class="office-sub-name{{#if lapsed}} office-sub-name--lapsed{{/if}}">{{name}}</div>
+    <div class="office-sub-meta">{{meta}}</div>
+  </div>
+  {{#if can_moderate}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-icon-ghost" data-sub-edit data-slug="{{slug}}" title="Edit subscriber">✎</button>
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-icon-danger" data-sub-del data-slug="{{slug}}">✕</button>{{/if}}
+</div>

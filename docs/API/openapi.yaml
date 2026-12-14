@@ -1,10 +1,10 @@
 openapi: 3.0.3
 info:
-  title: Trellis Node API — Studio, Messaging & Auth
+  title: TendrilMesh Node API — Studio, Messaging & Auth
   version: 1.1.0
   description: |
     Auth, Studio (Office work surfaces), and Messaging (chat)
-    endpoints served by the Trellis node (`src/Api/StudioApi.php`,
+    endpoints served by the TendrilMesh node (`src/Api/StudioApi.php`,
     `src/Api/MessagingApi.php`, `src/Auth/AuthService.php`, routed in
     `src/Http/Kernel.php`). All requests/responses are JSON.
 

@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function timelineKernel(): array
 {
@@ -30,11 +30,11 @@ test('timeline entries CRUD, visibility and filters', function () {
 
     // Admin create
     $create = timelineCall($kernel, 'POST', '/api/admin/timeline-entries',
-        '{"title":"Trellis Platform","client_or_company":"Trellis Technologies","role":"Core Architect","era":"Modern Applications","tech_stack":["Dart","WASM"],"featured":true,"start_date":"2025-06-01","end_date":"2026-07-13"}', $token);
+        '{"title":"TendrilMesh Platform","client_or_company":"TendrilMesh Technologies","role":"Core Architect","era":"Modern Applications","tech_stack":["Dart","WASM"],"featured":true,"start_date":"2025-06-01","end_date":"2026-07-13"}', $token);
     expect($create->status)->toBe(201);
     $entry = json_decode($create->body, true)['entry'];
-    expect($entry['slug'])->toBe('trellis-platform')
-        ->and($entry['company_or_project'])->toBe('Trellis Technologies')
+    expect($entry['slug'])->toBe('tendrilmesh-platform')
+        ->and($entry['company_or_project'])->toBe('TendrilMesh Technologies')
         ->and($entry['tech_stack'])->toEqual(['Dart', 'WASM'])
         ->and($entry['featured'])->toBeTrue();
 
@@ -47,7 +47,7 @@ test('timeline entries CRUD, visibility and filters', function () {
     $data = json_decode($list->body, true)['data'];
     expect($list->status)->toBe(200)
         ->and(count($data))->toBe(1)
-        ->and($data[0]['client_or_company'])->toBe('Trellis Technologies')
+        ->and($data[0]['client_or_company'])->toBe('TendrilMesh Technologies')
         ->and($data[0]['metadata']['image'])->toBeNull();
 
     // Era filter
@@ -57,9 +57,9 @@ test('timeline entries CRUD, visibility and filters', function () {
     expect(count(json_decode($other->body, true)['data']))->toBe(0);
 
     // Public detail
-    $show = timelineCall($kernel, 'GET', '/api/timeline/trellis-platform', null, null);
+    $show = timelineCall($kernel, 'GET', '/api/timeline/tendrilmesh-platform', null, null);
     expect($show->status)->toBe(200)
-        ->and(json_decode($show->body, true)['entry']['title'])->toBe('Trellis Platform');
+        ->and(json_decode($show->body, true)['entry']['title'])->toBe('TendrilMesh Platform');
     $missing = timelineCall($kernel, 'GET', '/api/timeline/secret-project', null, null);
     expect($missing->status)->toBe(404);
 
@@ -82,7 +82,7 @@ test('timeline entries CRUD, visibility and filters', function () {
     // Delete
     $del = timelineCall($kernel, 'DELETE', "/api/admin/timeline-entries/{$id}", null, $token);
     expect($del->status)->toBe(200);
-    $gone = timelineCall($kernel, 'GET', '/api/timeline/trellis-platform', null, null);
+    $gone = timelineCall($kernel, 'GET', '/api/timeline/tendrilmesh-platform', null, null);
     expect($gone->status)->toBe(404);
 });
 

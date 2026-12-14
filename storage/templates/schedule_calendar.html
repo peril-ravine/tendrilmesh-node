@@ -2,9 +2,9 @@
   {{#if schedule.view}}
   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
     <div style="display:flex;gap:4px;">
-      <button type="button" class="trellis-btn trellis-btn-sm" data-var="view=month" style="opacity:{{#ifeq schedule.view month}}1{{else}}0.55{{/ifeq}};font-weight:{{#ifeq schedule.view month}}700{{else}}400{{/ifeq}};">Month</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-var="view=week" style="opacity:{{#ifeq schedule.view week}}1{{else}}0.55{{/ifeq}};font-weight:{{#ifeq schedule.view week}}700{{else}}400{{/ifeq}};">Week</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-var="view=day" style="opacity:{{#ifeq schedule.view day}}1{{else}}0.55{{/ifeq}};font-weight:{{#ifeq schedule.view day}}700{{else}}400{{/ifeq}};">Day</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-var="view=month" style="opacity:{{#ifeq schedule.view month}}1{{else}}0.55{{/ifeq}};font-weight:{{#ifeq schedule.view month}}700{{else}}400{{/ifeq}};">Month</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-var="view=week" style="opacity:{{#ifeq schedule.view week}}1{{else}}0.55{{/ifeq}};font-weight:{{#ifeq schedule.view week}}700{{else}}400{{/ifeq}};">Week</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-var="view=day" style="opacity:{{#ifeq schedule.view day}}1{{else}}0.55{{/ifeq}};font-weight:{{#ifeq schedule.view day}}700{{else}}400{{/ifeq}};">Day</button>
     </div>
     <div style="display:flex;align-items:center;gap:6px;">
       <select name="provider_id" data-set="pid" data-refresh style="font-size:0.8rem;padding:2px 4px;">
@@ -12,11 +12,11 @@
         <option value="{{id}}">{{name}}</option>
         {{/each}}
       </select>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-var="cursor={{schedule.prev_cursor}}">‹</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-var="cursor={{schedule.today_cursor}};day={{schedule.today_day}}">Today</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-var="cursor={{schedule.next_cursor}}">›</button>
-      <span class="trellis-widget-title" style="margin-left:8px;">{{schedule.period_label}}</span>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-refresh>↻</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-var="cursor={{schedule.prev_cursor}}">‹</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-var="cursor={{schedule.today_cursor}};day={{schedule.today_day}}">Today</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-var="cursor={{schedule.next_cursor}}">›</button>
+      <span class="tendrilmesh-widget-title" style="margin-left:8px;">{{schedule.period_label}}</span>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-refresh>↻</button>
     </div>
   </div>
 
@@ -71,17 +71,17 @@
       <div style="min-width:52px;font-size:0.8rem;">{{time_label}}</div>
       <div style="flex:1;font-size:0.8rem;">{{client_name}} · {{service_name}} ({{status}}{{#ifeq intake_label intake pending}} · intake pending{{/ifeq}})</div>
       {{#ifeq status booked}}
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"confirmed"}'>Confirm</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"confirmed"}'>Confirm</button>
       {{/ifeq}}
       {{#ifeq status confirmed}}
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"completed"}'>Done</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"no_show"}'>No-show</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"completed"}'>Done</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"no_show"}'>No-show</button>
       {{/ifeq}}
       {{#ifeq status booked}}
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
       {{/ifeq}}
       {{#ifeq status confirmed}}
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
       {{/ifeq}}
     </div>
     {{else}}
@@ -95,22 +95,22 @@
   <div style="margin-top:12px;border-top:1px solid rgba(128,128,128,0.25);padding-top:8px;">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
       <div style="font-weight:600;font-size:0.85rem;">{{schedule.selected.title}}</div>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-var="day=">✕</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-var="day=">✕</button>
     </div>
     {{#each schedule.selected.appointments}}
     <div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.12);">
       <div style="min-width:52px;font-size:0.8rem;">{{time_label}}</div>
       <div style="flex:1;font-size:0.8rem;">{{client_name}} · {{service_name}} ({{status}}{{#ifeq intake_label intake pending}} · intake pending{{/ifeq}})</div>
       {{#ifeq status booked}}
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"confirmed"}'>Confirm</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"completed"}'>Done</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"no_show"}'>No-show</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"confirmed"}'>Confirm</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"completed"}'>Done</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"no_show"}'>No-show</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
       {{/ifeq}}
       {{#ifeq status confirmed}}
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"completed"}'>Done</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"no_show"}'>No-show</button>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"completed"}'>Done</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"no_show"}'>No-show</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/booking/admin/appointments/{{id}}" data-method="PATCH" data-body='{"status":"cancelled"}'>Cancel</button>
       {{/ifeq}}
     </div>
     {{else}}

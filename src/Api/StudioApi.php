@@ -2,9 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Org\OrgTiers;
 
 /**
  * Studio — the node's private work surfaces (Office "studio" modules).
@@ -89,6 +90,9 @@ use Trellis\Node\Content\ContentStore;
  *   GET    /api/studio/projects/{slug}      project + resolved link items
  *   PUT    /api/studio/projects/{slug}      (owner or admin; links replaces the set)
  *   DELETE /api/studio/projects/{slug}      (owner or admin)
+ *   GET    /api/studio/bind?keys=…           batched bind payloads for
+ *                                           data-bound views (Roadmap K.1);
+ *                                           per-key overrides via key_param
  */
 final class StudioApi
 {
@@ -156,12 +160,19 @@ final class StudioApi
 
         $rest = substr($path, strlen('/api/studio/'));
 
-        // Operational collections — mailing list (PII), shipments, and
-        // the ledger — are admin-only; members keep the workflow
-        // collections (notes/tasks/meetings/events/venues/projects).
-        if (preg_match('#^(ledger|subscribers|shipments)(/|$)#', $rest) === 1
-            && ! $this->isAdmin($actor)) {
-            return $this->error('Admin role required', 403);
+        // Ledger, subscribers, and shipments are shared board
+        // collections — any signed-in member reads them, but writes
+        // require the Management org tier (per-organization gating,
+        // independent of the system admin role; system admins bypass
+        // as node operators). Record-level rules still apply inside
+        // the handlers: deletes and edits of packed/shipped records
+        // stay creator-or-admin, and per-item ownership checks are
+        // unchanged.
+        if ($method !== 'GET' && $this->isOrgManagedResource($rest)) {
+            $gate = $this->requireOrgTier($actor, OrgTiers::MANAGEMENT);
+            if ($gate !== null) {
+                return $gate;
+            }
         }
 
         return match (true) {
@@ -197,6 +208,7 @@ final class StudioApi
             $rest === 'projects' => $this->projects($method, $query, $input, $actor),
             str_starts_with($rest, 'projects/') => $this->projectItem(
                 $method, substr($rest, 9), $input, $actor),
+            $rest === 'bind' => $this->bind($method, $query, $actor),
             default => $this->error('Unknown studio resource', 404),
         };
     }
@@ -204,6 +216,36 @@ final class StudioApi
     private function isAdmin(?array $actor): bool
     {
         return in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /**
+     * Shared money/ops collections whose writes are org-tier gated:
+     * the ledger, shipments, and the subscriber list.
+     */
+    private function isOrgManagedResource(string $rest): bool
+    {
+        return $rest === 'shipments' || str_starts_with($rest, 'shipments/')
+            || $rest === 'subscribers' || str_starts_with($rest, 'subscribers/')
+            || str_starts_with($rest, 'ledger/');
+    }
+
+    /**
+     * Per-organization tier gate — separate from the system role.
+     * System admins/superAdmins bypass as node operators; members
+     * need users.org_tier >= $min (untagged members default to
+     * OrgTiers::MEMBER).
+     *
+     * @return array{status: int, body: mixed}|null error response, or
+     *                                              null when the actor clears the tier
+     */
+    private function requireOrgTier(array $actor, int $min): ?array
+    {
+        if ($this->orgTierAtLeast($actor, $min)) {
+            return null;
+        }
+
+        return $this->error(
+            'Your organization role does not permit this action.', 403);
     }
 
     /**
@@ -275,6 +317,83 @@ final class StudioApi
             array_slice($items, $offset, $limit),
             ['total' => $total, 'truncated' => $offset + $limit < $total],
         ];
+    }
+
+    // ------------------------------------------------ bind channel
+
+    /**
+     * Bind channel (Roadmap K.1): resolve many list keys in one
+     * request so clients can data-bind without per-view fetches.
+     *   GET /api/studio/bind?keys=notes,tasks&tasks_scope=today
+     *
+     * Each key maps to the resource's own GET handler, so visibility
+     * and shaping stay identical to the direct endpoints. Per-key
+     * query overrides use the `key_param` convention (PHP flattens
+     * dots to underscores anyway); unknown keys resolve to null.
+     *
+     * @return array{status: int, body: mixed}
+     */
+    private function bind(string $method, array $query, array $actor): array
+    {
+        if ($method !== 'GET') {
+            return $this->error('Method not allowed', 405);
+        }
+        $keys = preg_split('/[\s,]+/', trim((string) ($query['keys'] ?? '')), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $keys = array_values(array_unique($keys));
+        if ($keys === []) {
+            return $this->error('keys is required', 422);
+        }
+
+        // Bind key => studio sub-resource (same path space as the
+        // direct endpoints, minus the /api/studio/ prefix).
+        static $map = [
+            'notes' => 'notes',
+            'tasks' => 'tasks',
+            'meetings' => 'meetings',
+            'ledger' => 'ledger/entries',
+            'ledger_summary' => 'ledger/summary',
+            'subscribers' => 'subscribers',
+            'shipments' => 'shipments',
+            'events' => 'events',
+            'venues' => 'venues',
+            'projects' => 'projects',
+            'calendar' => 'calendar',
+        ];
+
+        // Split global params from per-key `key_param` overrides.
+        // Longest key first so `ledger_summary_x` isn't eaten by
+        // the `ledger_` prefix.
+        $global = $query;
+        unset($global['keys']);
+        $byLength = $keys;
+        usort($byLength, static fn ($a, $b) => strlen((string) $b) <=> strlen((string) $a));
+        $overrides = array_fill_keys($keys, []);
+        foreach ($global as $param => $value) {
+            foreach ($byLength as $key) {
+                $prefix = $key.'_';
+                if (str_starts_with((string) $param, $prefix)) {
+                    $overrides[$key][substr((string) $param, strlen($prefix))] = $value;
+                    unset($global[$param]);
+                    break;
+                }
+            }
+        }
+
+        $out = [];
+        foreach ($keys as $key) {
+            $res = $map[$key] ?? null;
+            if ($res === null) {
+                $out[$key] = null;
+
+                continue;
+            }
+            $result = $this->handle(
+                'GET', '/api/studio/'.$res,
+                array_merge($global, $overrides[$key]), [], $actor);
+            $out[$key] = $result['body'] ?? null;
+        }
+
+        return $this->ok(['bind_data' => $out]);
     }
 
     // ------------------------------------------------ notes
@@ -1074,7 +1193,7 @@ final class StudioApi
     {
         $ctx = stream_context_create(['http' => [
             'timeout' => 8,
-            'user_agent' => 'TrellisCalendar/1.0',
+            'user_agent' => 'TendrilMeshCalendar/1.0',
             'follow_location' => 1,
             'max_redirects' => 3,
         ]]);
@@ -1570,6 +1689,7 @@ final class StudioApi
             'entry_date' => (string) ($item->entry_date ?? ''),
             'flag' => (string) ($item->flag ?? ''),
             'subscriber' => (string) ($item->subscriber ?? ''),
+            'external_ref' => (string) ($item->external_ref ?? ''),
             'created_by' => (int) ($item->created_by ?? 0),
             'created_by_name' => (string) ($item->created_by_name ?? ''),
             'updated_at' => (string) ($item->updated_at ?? ''),
@@ -2516,9 +2636,25 @@ final class StudioApi
     // ------------------------------------------------ venues
 
     /** Active venues with community rating stats — feeds the office
-     *  event venue picker and the Venues tab. */
+     *  event venue picker and the Venues tab. Any member can add a
+     *  venue; archiving stays admin-only. */
     private function venues(string $method, array $input, array $actor): array
     {
+        if ($method === 'POST') {
+            $name = trim((string) ($input['name'] ?? ''));
+            if ($name === '') {
+                return $this->error('name is required', 422);
+            }
+            if (! $this->isAdmin($actor)) {
+                unset($input['status']);
+            }
+            $venue = $this->store->createVenue($input);
+
+            return $this->ok([
+                'ok' => true,
+                'venue' => $this->venueOut($venue, (int) $actor['user_id']),
+            ], 201);
+        }
         if ($method !== 'GET') {
             return $this->error('Method not allowed', 405);
         }
@@ -2548,6 +2684,22 @@ final class StudioApi
             }
 
             return $this->rateVenue($venue, $input, $actor);
+        }
+        if ($method === 'PUT') {
+            // Member edit — venue details are community-maintained;
+            // status (archive) stays admin-only.
+            if (! $this->isAdmin($actor)) {
+                unset($input['status']);
+            }
+            if (! $this->store->updateVenue((int) $venue['id'], $input)) {
+                return $this->error('Venue not found', 404);
+            }
+            $fresh = $this->store->findVenue((int) $venue['id']);
+
+            return $this->ok([
+                'ok' => true,
+                'venue' => $this->venueOut($fresh ?? $venue, (int) $actor['user_id']),
+            ]);
         }
         if ($method !== 'GET') {
             return $this->error('Method not allowed', 405);

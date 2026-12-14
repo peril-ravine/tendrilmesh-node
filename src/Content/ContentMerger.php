@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Content;
+namespace TendrilMesh\Node\Content;
 
 use stdClass;
 

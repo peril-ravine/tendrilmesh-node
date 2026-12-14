@@ -2,65 +2,68 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node;
+namespace TendrilMesh\Node;
 
 use GuzzleHttp\Client;
 use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface;
-use Trellis\Node\Api\BookingApi;
-use Trellis\Node\Api\CapabilitiesApi;
-use Trellis\Node\Api\ClaimsApi;
-use Trellis\Node\Api\CommerceApi;
-use Trellis\Node\Api\CommunityApi;
-use Trellis\Node\Api\CredentialsApi;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\DiagnosticsApi;
-use Trellis\Node\Api\DigitalCommonsApi;
-use Trellis\Node\Api\EventsApi;
-use Trellis\Node\Api\GeoApi;
-use Trellis\Node\Api\GovernanceApi;
-use Trellis\Node\Api\LedgerApi;
-use Trellis\Node\Api\LibraryApi;
-use Trellis\Node\Api\ManifestsApi;
-use Trellis\Node\Api\MediaApi;
-use Trellis\Node\Api\MessagingApi;
-use Trellis\Node\Api\MusicApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\PencraftApi;
-use Trellis\Node\Api\ProjectsApi;
-use Trellis\Node\Api\QrApi;
-use Trellis\Node\Api\QuotesApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\SchedulingApi;
-use Trellis\Node\Api\SearchApi;
-use Trellis\Node\Api\SeriesApi;
-use Trellis\Node\Api\SiteAdminApi;
-use Trellis\Node\Api\SocialApi;
-use Trellis\Node\Api\StorefrontApi;
-use Trellis\Node\Api\StudioApi;
-use Trellis\Node\Api\TelemetryApi;
-use Trellis\Node\Api\TemplatesApi;
-use Trellis\Node\Api\TenancyApi;
-use Trellis\Node\Api\TimelineApi;
-use Trellis\Node\Api\VaultApi;
-use Trellis\Node\Api\VideoApi;
-use Trellis\Node\Api\VillageApi;
-use Trellis\Node\Api\WebhooksApi;
-use Trellis\Node\Api\WorkflowsApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Mail\Mailer;
-use Trellis\Node\Realtime\ReverbBroadcaster;
-use Trellis\Node\Reporting\ControlClient;
-use Trellis\Node\Security\FieldEncryptor;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Api\BookingApi;
+use TendrilMesh\Node\Api\CapabilitiesApi;
+use TendrilMesh\Node\Api\ClaimsApi;
+use TendrilMesh\Node\Api\CommerceApi;
+use TendrilMesh\Node\Api\CommunityApi;
+use TendrilMesh\Node\Api\CredentialsApi;
+use TendrilMesh\Node\Api\DashboardApi;
+use TendrilMesh\Node\Api\DiagnosticsApi;
+use TendrilMesh\Node\Api\DigitalCommonsApi;
+use TendrilMesh\Node\Api\DomicileApi;
+use TendrilMesh\Node\Api\EventsApi;
+use TendrilMesh\Node\Api\GeoApi;
+use TendrilMesh\Node\Api\GovernanceApi;
+use TendrilMesh\Node\Api\LedgerApi;
+use TendrilMesh\Node\Api\LibraryApi;
+use TendrilMesh\Node\Api\ManifestsApi;
+use TendrilMesh\Node\Api\MediaApi;
+use TendrilMesh\Node\Api\MessagingApi;
+use TendrilMesh\Node\Api\MusicApi;
+use TendrilMesh\Node\Api\ObservabilityApi;
+use TendrilMesh\Node\Api\OrgsApi;
+use TendrilMesh\Node\Api\PencraftApi;
+use TendrilMesh\Node\Api\ProjectsApi;
+use TendrilMesh\Node\Api\QrApi;
+use TendrilMesh\Node\Api\QuotesApi;
+use TendrilMesh\Node\Api\ReputationApi;
+use TendrilMesh\Node\Api\SchedulingApi;
+use TendrilMesh\Node\Api\SearchApi;
+use TendrilMesh\Node\Api\SeriesApi;
+use TendrilMesh\Node\Api\SiteAdminApi;
+use TendrilMesh\Node\Api\SocialApi;
+use TendrilMesh\Node\Api\StorefrontApi;
+use TendrilMesh\Node\Api\StripeApi;
+use TendrilMesh\Node\Api\StudioApi;
+use TendrilMesh\Node\Api\TelemetryApi;
+use TendrilMesh\Node\Api\TemplatesApi;
+use TendrilMesh\Node\Api\TenancyApi;
+use TendrilMesh\Node\Api\TimelineApi;
+use TendrilMesh\Node\Api\VaultApi;
+use TendrilMesh\Node\Api\VideoApi;
+use TendrilMesh\Node\Api\VillageApi;
+use TendrilMesh\Node\Api\WebhooksApi;
+use TendrilMesh\Node\Api\WorkflowsApi;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Auth\ApiAuth;
+use TendrilMesh\Node\Auth\AuthService;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Mail\Mailer;
+use TendrilMesh\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Security\FieldEncryptor;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Wires the node's collaborators together. Deliberately tiny — no container,
@@ -134,6 +137,8 @@ final class Bootstrap
 
     public GovernanceApi $governance;
 
+    public OrgsApi $orgs;
+
     public VaultApi $vault;
 
     public MediaApi $media;
@@ -146,7 +151,11 @@ final class Bootstrap
 
     public StudioApi $studio;
 
+    public DomicileApi $domicile;
+
     public VideoApi $video;
+
+    public StripeApi $stripe;
 
     public TenancyApi $tenancy;
 
@@ -174,7 +183,7 @@ final class Bootstrap
     {
         $this->config = NodeConfig::fromEnv();
 
-        $this->logger = new Logger('trellis-node');
+        $this->logger = new Logger('tendrilmesh-node');
         $this->logger->pushHandler(new StreamHandler('php://stderr'));
 
         $http = new Client;
@@ -188,7 +197,9 @@ final class Bootstrap
             $this->config->contentDbPath
                 ?? rtrim($this->config->storagePath, '/').'/content.sqlite',
             $encryptor,
-            (int) (getenv('TRELLIS_RECORD_RETENTION_YEARS') ?: 10)
+            // TENDRILMESH_* canonical; TRELLIS_* legacy alias (X.11 rebrand).
+            (int) (((($v = getenv('TENDRILMESH_RECORD_RETENTION_YEARS')) !== false) ? $v
+                : (getenv('TRELLIS_RECORD_RETENTION_YEARS') ?: '10')) ?: 10)
         );
         $this->control->setStore($this->content);
         $this->auth = new ApiAuth($this->content, $this->config->adminToken);
@@ -211,7 +222,7 @@ final class Bootstrap
         $this->mailer = Mailer::fromEnv($this->config->storagePath);
         $this->booking = new BookingApi($this->content, $this->sites, $this->config->signingKey, $this->mailer);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control, $this->sites);
-        $this->social = new SocialApi($this->content, $realtime, $this->config);
+        $this->social = new SocialApi($this->content, $realtime, $this->config, $this->control, $this->sites);
         $this->templates = new TemplatesApi($this->content, $this->config, $this->sites, $this->control);
         $this->webhooks = new WebhooksApi($this->content);
         $this->workflows = new WorkflowsApi($this->content, $realtime, $this->webhooks, $this->config);
@@ -222,13 +233,20 @@ final class Bootstrap
         $this->telemetry = new TelemetryApi($this->content, $this->webhooks);
         $this->storefront = new StorefrontApi($this->content, $realtime, $this->webhooks, $this->config);
         $this->governance = new GovernanceApi($this->content, $realtime, $this->config);
+        $this->orgs = new OrgsApi($this->content, $realtime, $this->config);
         $this->vault = new VaultApi($this->content, $encryptor);
         $this->media = new MediaApi($this->content);
         $this->library = new LibraryApi($this->content, $this->config->storagePath);
         $this->qr = new QrApi($this->content);
         $this->pencraft = new PencraftApi($this->content);
         $this->studio = new StudioApi($this->content);
+        $this->domicile = new DomicileApi(
+            $this->content, $this->sites,
+            $this->dashboard, $this->messaging, $this->booking,
+            $this->storefront, $this->social, $this->village,
+        );
         $this->video = new VideoApi($this->content, $realtime, $this->config);
+        $this->stripe = new StripeApi($this->content, $encryptor);
         $this->tenancy = new TenancyApi($this->content, $this->sites);
         $this->credentials = new CredentialsApi($this->content);
         $this->geo = new GeoApi($this->content);
@@ -287,6 +305,9 @@ final class Bootstrap
             $this->pencraft,
             $this->studio,
             $this->video,
+            $this->stripe,
+            $this->domicile,
+            $this->orgs,
         );
     }
 }

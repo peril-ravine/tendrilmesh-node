@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Http;
+namespace TendrilMesh\Node\Http;
 
 /**
  * Verifies the control plane's signed proxy identity
@@ -25,8 +25,19 @@ final class ProxyIdentity
             return null;
         }
         $claims = json_decode((string) base64_decode($encoded, true), true);
+        if (! is_array($claims)) {
+            return null;
+        }
+        // Expiry is enforced when the signer includes it — assertions
+        // are minted per-request with a 5-minute window, so a captured
+        // X-Village-Actor header can't be replayed later. Legacy
+        // assertions without `exp` are still accepted during rollout.
+        $exp = $claims['exp'] ?? null;
+        if (is_numeric($exp) && (int) $exp < time()) {
+            return null;
+        }
 
-        return is_array($claims) ? $claims : null;
+        return $claims;
     }
 
     /**
@@ -43,9 +54,16 @@ final class ProxyIdentity
         // Control-issued credential — the shared env secret is only a
         // fallback for nodes that have not completed a credentialed
         // hello yet.
+        // TENDRILMESH_* canonical; TRELLIS_* legacy alias (X.11 rebrand).
+        // getenv() returns false when unset — normalize to null so the
+        // ?? chain keeps falling through.
+        $readEnv = static fn (string $k): ?string => $_ENV[$k] ?? $_SERVER[$k]
+            ?? ((($v = getenv($k)) === false) ? null : $v);
         $secret = $nodeCredential
-            ?? (string) ($server['TRELLIS_VILLAGE_PROXY_SECRET']
-                ?? getenv('TRELLIS_VILLAGE_PROXY_SECRET') ?: '');
+            ?? (string) ($server['TENDRILMESH_VILLAGE_PROXY_SECRET']
+                ?? $readEnv('TENDRILMESH_VILLAGE_PROXY_SECRET')
+                ?? $readEnv('TRELLIS_VILLAGE_PROXY_SECRET')
+                ?? '');
 
         return self::verify(
             isset($server['HTTP_X_VILLAGE_ACTOR']) ? (string) $server['HTTP_X_VILLAGE_ACTOR'] : null,

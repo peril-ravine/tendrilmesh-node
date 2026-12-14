@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 
 /**
  * Video room signaling for WebRTC mesh calls.
@@ -67,9 +67,9 @@ final class VideoApi
         }
 
         return match (true) {
-            $rest === '/rooms' && $method === 'GET' => $this->rooms(),
+            $rest === '/rooms' && $method === 'GET' => $this->rooms($actor),
             $rest === '/rooms' && $method === 'POST' => $this->createRoom($input, $actor),
-            preg_match('#^/rooms/([a-z0-9]{6,32})$#', $rest, $m) === 1 && $method === 'GET' => $this->room($m[1]),
+            preg_match('#^/rooms/([a-z0-9]{6,32})$#', $rest, $m) === 1 && $method === 'GET' => $this->room($m[1], $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/join$#', $rest, $m) === 1 && $method === 'POST' => $this->join($m[1], $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/leave$#', $rest, $m) === 1 && $method === 'POST' => $this->leave($m[1], $actor),
             preg_match('#^/rooms/([a-z0-9]{6,32})/ring$#', $rest, $m) === 1 && $method === 'POST' => $this->ring($m[1], $input, $actor),
@@ -109,10 +109,49 @@ final class VideoApi
         return null;
     }
 
-    private function rooms(): array
+    /**
+     * Rooms created from a chat thread carry ref `conv-{id}`. Those are
+     * private to the conversation's participants — everyone else must
+     * not see them in listings, read their roster, or join.
+     */
+    private function convIdFromRef(mixed $ref): ?int
     {
+        if (is_string($ref) && preg_match('/^conv-(\d+)$/', $ref, $m) === 1) {
+            return (int) $m[1];
+        }
+
+        return null;
+    }
+
+    /**
+     * Access gate for room reads/joins: admins, room members, and — for
+     * conv-linked rooms — participants of the backing conversation.
+     * Rooms without a conv- ref stay open (public/board calls).
+     */
+    private function canAccessRoom(object $room, array $actor): bool
+    {
+        if ($this->isAdmin($actor)) {
+            return true;
+        }
+        $convId = $this->convIdFromRef($room->ref ?? null);
+        if ($convId === null) {
+            return true;
+        }
+        $uid = (int) ($actor['user_id'] ?? 0);
+
+        return $uid > 0 && $this->store->isParticipant($convId, $uid);
+    }
+
+    /** @param array<string, mixed> $actor */
+    private function rooms(array $actor): array
+    {
+        $userId = (int) ($actor['user_id'] ?? 0);
         $rooms = [];
         foreach ($this->store->all(self::ROOMS) as $room) {
+            // Hide conv-linked rooms from non-participants entirely.
+            if (! $this->canAccessRoom($room, $actor)) {
+                continue;
+            }
             $members = $this->membersOf($room);
             $rooms[] = [
                 'slug' => $room->slug ?? '',
@@ -120,6 +159,8 @@ final class VideoApi
                 'status' => $room->status ?? 'open',
                 'member_count' => count($members),
                 'created_by' => $room->created_by ?? '',
+                'created_by_id' => (int) ($room->created_by_id ?? 0),
+                'is_member' => $this->memberIndex($members, $userId) !== null,
                 'created_at' => $room->created_at ?? '',
             ];
         }
@@ -134,10 +175,16 @@ final class VideoApi
         $ref = preg_replace('/[^a-zA-Z0-9_-]/', '', (string) ($input['ref'] ?? ''));
         $ref = $ref !== '' ? substr($ref, 0, 64) : null;
 
-        // Idempotent by ref: reuse an open room with the same ref.
+        // Idempotent by ref: reuse an open room with the same ref —
+        // but only when the caller may access it (conv-linked rooms
+        // would otherwise leak their roster to anyone guessing conv-N).
         if ($ref !== null) {
             foreach ($this->store->all(self::ROOMS) as $existing) {
                 if (($existing->ref ?? null) === $ref && ($existing->status ?? 'open') === 'open') {
+                    if (! $this->canAccessRoom($existing, $actor)) {
+                        return $this->err('Room not found.', 404);
+                    }
+
                     return $this->ok(['room' => $this->roomPayload($existing)]);
                 }
             }
@@ -161,10 +208,10 @@ final class VideoApi
         return $this->ok(['room' => $this->roomPayload($this->store->find(self::ROOMS, $slug))], 201);
     }
 
-    private function room(string $slug): array
+    private function room(string $slug, array $actor): array
     {
         $room = $this->store->find(self::ROOMS, $slug);
-        if ($room === null) {
+        if ($room === null || ! $this->canAccessRoom($room, $actor)) {
             return $this->err('Room not found.', 404);
         }
 
@@ -197,6 +244,9 @@ final class VideoApi
         }
         if (($room->status ?? 'open') !== 'open') {
             return $this->err('Room is closed.', 410);
+        }
+        if (! $this->canAccessRoom($room, $actor)) {
+            return $this->err('Room not found.', 404);
         }
 
         $data = json_decode(json_encode($room), true);
@@ -293,12 +343,14 @@ final class VideoApi
         $roomData['signal_seq'] = $seq;
         $this->store->upsert(self::ROOMS, $roomData, $slug);
 
+        // The Reverb channel is public — anyone who learns the slug can
+        // subscribe and read every SDP/ICE payload (IP addresses, call
+        // MITM material). Signal payloads therefore travel ONLY through
+        // the member-gated, `to`-filtered REST inbox the clients poll
+        // every second. This event is a seq hint; clients ignore it
+        // (no `from`/`type`) and pick the payload up on the next poll.
         $this->realtime?->broadcast('video-signal', [$this->channel($slug)], [
             'seq' => $seq,
-            'from' => ['user_id' => $userId, 'name' => (string) ($actor['name'] ?? '')],
-            'to' => $to,
-            'type' => $type,
-            'data' => $input['data'] ?? null,
             'at' => gmdate('c'),
         ]);
 
@@ -329,6 +381,9 @@ final class VideoApi
         if ($this->memberIndex($members, $userId) === null) {
             return $this->err('Join the room before reading signals.', 403);
         }
+        if (! $this->canAccessRoom($room, $actor)) {
+            return $this->err('Room not found.', 404);
+        }
 
         $after = max(0, (int) ($query['after'] ?? 0));
         $log = $this->signalLog($room);
@@ -338,6 +393,20 @@ final class VideoApi
         $fresh = array_values(array_filter(
             $fresh,
             fn ($s) => (int) ($s['from']['user_id'] ?? 0) !== $userId
+        ));
+
+        // `to` is a routing hint, not a confidentiality boundary — the
+        // inbox is shared, so filter server-side: only signals addressed
+        // to everyone or to this member are returned. Without this every
+        // member harvests every peer's SDP/ICE (IP addresses).
+        $addressedTo = 'u'.$userId;
+        $fresh = array_values(array_filter(
+            $fresh,
+            function ($s) use ($addressedTo) {
+                $to = $s['to'] ?? null;
+
+                return $to === null || $to === '' || $to === $addressedTo;
+            }
         ));
 
         return $this->ok([
@@ -379,6 +448,12 @@ final class VideoApi
         }
         if (($room->status ?? 'open') !== 'open') {
             return $this->err('Room is closed.', 410);
+        }
+        // Only room members may ring — otherwise any authenticated user
+        // who learns a slug can spam incoming-call prompts node-wide.
+        // Callers always join before ringing (_joinAndRing contract).
+        if ($this->memberIndex($this->membersOf($room), (int) ($actor['user_id'] ?? 0)) === null) {
+            return $this->err('Join the room before ringing.', 403);
         }
 
         $this->broadcastCall('call.incoming', $slug, $actor, [

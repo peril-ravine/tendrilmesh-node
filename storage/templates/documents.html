@@ -12,7 +12,7 @@
 </div>
 
 <details style="margin-bottom:10px;">
-  <summary class="trellis-btn trellis-btn-sm" style="display:inline-block;cursor:pointer;">+ Upload</summary>
+  <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">+ Upload</summary>
   <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
     <input type="file" name="file" data-file="file" style="width:100%;margin-bottom:6px;">
     <input type="text" name="title" placeholder="Title (defaults to filename)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
@@ -23,7 +23,7 @@
     <label style="font-size:0.8rem;display:flex;gap:6px;align-items:center;margin-bottom:8px;">
       <input type="checkbox" name="shared_with_client"> Share with client
     </label>
-    <button type="button" class="trellis-btn trellis-btn-sm" data-upload="/booking/admin/documents">Upload</button>
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-upload="/booking/admin/documents">Upload</button>
   </div>
 </details>
 {{else}}
@@ -41,12 +41,12 @@
   <label title="Share with client" style="display:flex;align-items:center;">
     <input type="checkbox" name="shared_with_client" {{#if shared_with_client}}checked{{/if}}>
   </label>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="PUT" data-collect data-post="/booking/admin/documents/{{id}}">Save</button>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-download="/booking/documents/{{id}}/download"
     data-download-as="{{filename}}">Download</button>
-  <button type="button" class="trellis-btn trellis-btn-sm"
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
     data-method="DELETE" data-post="/booking/documents/{{id}}"
     data-confirm="Delete this document?">Delete</button>
 </div>

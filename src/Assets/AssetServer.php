@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Assets;
+namespace TendrilMesh\Node\Assets;
 
-use Trellis\Node\Config\NodeConfig;
+use TendrilMesh\Node\Config\NodeConfig;
 
 /**
  * Serves WASM frontend bundles and content-addressed assets from local storage,
@@ -76,7 +76,7 @@ final class AssetServer
         }
 
         // Canonical fallback: the compiled frontend/dashboard bundles ship
-        // inside the trellis-node package (public/wasm) so every node serves
+        // inside the tendrilmesh-node package (public/wasm) so every node serves
         // byte-identical assets. storage/wasm stays as a per-node override
         // for staged rollouts — it is checked first.
         $bundledBase = dirname(__DIR__, 2).'/public/wasm';

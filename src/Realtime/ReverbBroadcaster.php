@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Realtime;
+namespace TendrilMesh\Node\Realtime;
 
 use GuzzleHttp\ClientInterface;
 use Psr\Log\LoggerInterface;
@@ -25,7 +25,7 @@ use Psr\Log\LoggerInterface;
  * Endpoint configuration (first match wins):
  *   REVERB_ENDPOINTS  JSON array of full endpoint objects:
  *                     [{"scheme":"http","host":"reverb1","port":8080,
- *                       "app_id":"trellis","key":"...","secret":"..."}]
+ *                       "app_id":"tendrilmesh","key":"...","secret":"..."}]
  *   REVERB_HOST + REVERB_FANOUT_HOSTS
  *                     primary from REVERB_* env; FANOUT_HOSTS is a
  *                     comma list of "scheme://host:port" entries that
@@ -57,7 +57,7 @@ final class ReverbBroadcaster
         }
 
         $primary = [
-            'app_id' => (string) $env('REVERB_APP_ID', 'trellis'),
+            'app_id' => (string) $env('REVERB_APP_ID', 'tendrilmesh'),
             'key' => $key,
             'secret' => $secret,
             'host' => (string) $env('REVERB_HOST', 'localhost'),

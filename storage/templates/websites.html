@@ -35,7 +35,7 @@
             {{#each plans.plans}}<option value="{{id}}">{{name}} — {{price_cents}}¢</option>{{/each}}
           </select>
           <input name="description" placeholder="Description (optional)" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
-          <div style="grid-column:1/-1;"><button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/websites" data-collect data-confirm="Create this website?">Create website</button></div>
+          <div style="grid-column:1/-1;"><button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/admin/websites" data-collect data-confirm="Create this website?">Create website</button></div>
         </form>
       </details>
 
@@ -53,11 +53,11 @@
               </div>
             </div>
             <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
-              <button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/websites/{{id}}/export" data-confirm="Queue a site export?">Export</button>
+              <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/admin/websites/{{id}}/export" data-confirm="Queue a site export?">Export</button>
               {{#ifeq status active}}
-                <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"inactive"}' data-post="/admin/websites/{{id}}" data-confirm="Deactivate this website?">Deactivate</button>
+                <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"inactive"}' data-post="/admin/websites/{{id}}" data-confirm="Deactivate this website?">Deactivate</button>
               {{else}}
-                <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"status":"active"}' data-post="/admin/websites/{{id}}">Activate</button>
+                <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"status":"active"}' data-post="/admin/websites/{{id}}">Activate</button>
               {{/ifeq}}
             </div>
           </div>
@@ -76,7 +76,7 @@
           <input name="limits[pages]" required type="number" min="0" placeholder="Max pages" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
           <input name="limits[storage_mb]" required type="number" min="0" placeholder="Storage MB" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
           <input name="sort_order" type="number" min="0" placeholder="Sort order" style="padding:6px 9px;font-size:0.82rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
-          <div style="grid-column:1/-1;"><button type="button" class="trellis-btn trellis-btn-sm" data-post="/admin/plans" data-collect data-confirm="Create this plan?">Create plan</button></div>
+          <div style="grid-column:1/-1;"><button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/admin/plans" data-collect data-confirm="Create this plan?">Create plan</button></div>
         </form>
       </details>
 
@@ -88,7 +88,7 @@
           </div>
           <span style="font-size:0.82rem;">{{price_cents}}¢</span>
           <span style="font-size:0.72rem;border-radius:999px;padding:1px 9px;{{#ifeq is_active true}}background:rgba(80,160,80,0.15);{{else}}background:rgba(160,120,40,0.15);{{/ifeq}}">{{#ifeq is_active true}}active{{else}}inactive{{/ifeq}}</span>
-          <button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-body='{"is_active":{{#ifeq is_active true}}false{{else}}true{{/ifeq}}}' data-post="/admin/plans/{{id}}">{{#ifeq is_active true}}Deactivate{{else}}Activate{{/ifeq}}</button>
+          <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-body='{"is_active":{{#ifeq is_active true}}false{{else}}true{{/ifeq}}}' data-post="/admin/plans/{{id}}">{{#ifeq is_active true}}Deactivate{{else}}Activate{{/ifeq}}</button>
         </div>
       {{else}}<p style="opacity:0.6;">No plans defined — the public wizard has nothing to sell.</p>{{/each}}
     </div>

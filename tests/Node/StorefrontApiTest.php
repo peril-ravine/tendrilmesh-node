@@ -3,8 +3,8 @@
 declare(strict_types=1);
 
 use GuzzleHttp\Client;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function storeKernel(): array
 {
@@ -98,6 +98,23 @@ test('catalog → cart → checkout → payment → escrow payout flow', functio
         ->and($payouts2['payouts'][0]['amount_cents'])->toBe(3350);
     $payoutId = $payouts2['payouts'][0]['id'];
     $kernel->handle('PUT', "/api/admin/store/payouts/{$payoutId}/paid", '', 'store.dev', [], null, $adminToken);
+
+    // Released payment mirrors into studio_ledger as income (I.3:
+    // order → ledger automation). Idempotent on external_ref.
+    $ledger = storeBody($kernel->handle('GET', '/api/studio/ledger/entries', '', 'store.dev', ['kind' => 'income'], null, $adminToken));
+    $entry = collect($ledger['items'])->firstWhere('external_ref', 'store-pay-'.$pid);
+    expect($entry)->not->toBeNull()
+        ->and($entry['amount_cents'])->toBe(3350)
+        ->and($entry['category'])->toBe('store')
+        ->and($entry['flag'] ?? '')->toBe('');
+
+    // Refund flags the entry instead of duplicating it.
+    $kernel->handle('PUT', "/api/admin/store/payments/{$pid}/status",
+        '{"status":"refunded"}', 'store.dev', [], null, $adminToken);
+    $ledger2 = storeBody($kernel->handle('GET', '/api/studio/ledger/entries', '', 'store.dev', ['kind' => 'income'], null, $adminToken));
+    $refunded = collect($ledger2['items'])->where('external_ref', 'store-pay-'.$pid);
+    expect($refunded)->toHaveCount(1)
+        ->and($refunded->first()['flag'])->toBe('refunded');
 
     // Orders list for admin
     $orders = storeBody($kernel->handle('GET', '/api/admin/store/orders', '', 'store.dev', ['status' => 'paid'], null, $adminToken));

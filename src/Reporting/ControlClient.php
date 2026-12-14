@@ -2,16 +2,16 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Reporting;
+namespace TendrilMesh\Node\Reporting;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
 use Psr\Log\LoggerInterface;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
- * Talks to the Trellis control server: node registration (hello), peer
+ * Talks to the TendrilMesh control server: node registration (hello), peer
  * discovery, and reporting. Includes the single-use nonce required by the
  * control server's replay protection.
  */

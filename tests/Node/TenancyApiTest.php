@@ -5,45 +5,45 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Node\Api\BookingApi;
-use Trellis\Node\Api\ClaimsApi;
-use Trellis\Node\Api\CommerceApi;
-use Trellis\Node\Api\CommunityApi;
-use Trellis\Node\Api\DashboardApi;
-use Trellis\Node\Api\DiagnosticsApi;
-use Trellis\Node\Api\DigitalCommonsApi;
-use Trellis\Node\Api\EventsApi;
-use Trellis\Node\Api\GovernanceApi;
-use Trellis\Node\Api\MediaApi;
-use Trellis\Node\Api\MessagingApi;
-use Trellis\Node\Api\MusicApi;
-use Trellis\Node\Api\ObservabilityApi;
-use Trellis\Node\Api\ReputationApi;
-use Trellis\Node\Api\SchedulingApi;
-use Trellis\Node\Api\SeriesApi;
-use Trellis\Node\Api\SiteAdminApi;
-use Trellis\Node\Api\SocialApi;
-use Trellis\Node\Api\StorefrontApi;
-use Trellis\Node\Api\TenancyApi;
-use Trellis\Node\Api\VaultApi;
-use Trellis\Node\Api\VillageApi;
-use Trellis\Node\Api\WorkflowsApi;
-use Trellis\Node\Assets\AssetServer;
-use Trellis\Node\Auth\ApiAuth;
-use Trellis\Node\Auth\AuthService;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentMerger;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Gossip\GossipClient;
-use Trellis\Node\Http\Kernel;
-use Trellis\Node\Security\FieldEncryptor;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Api\BookingApi;
+use TendrilMesh\Node\Api\ClaimsApi;
+use TendrilMesh\Node\Api\CommerceApi;
+use TendrilMesh\Node\Api\CommunityApi;
+use TendrilMesh\Node\Api\DashboardApi;
+use TendrilMesh\Node\Api\DiagnosticsApi;
+use TendrilMesh\Node\Api\DigitalCommonsApi;
+use TendrilMesh\Node\Api\EventsApi;
+use TendrilMesh\Node\Api\GovernanceApi;
+use TendrilMesh\Node\Api\MediaApi;
+use TendrilMesh\Node\Api\MessagingApi;
+use TendrilMesh\Node\Api\MusicApi;
+use TendrilMesh\Node\Api\ObservabilityApi;
+use TendrilMesh\Node\Api\ReputationApi;
+use TendrilMesh\Node\Api\SchedulingApi;
+use TendrilMesh\Node\Api\SeriesApi;
+use TendrilMesh\Node\Api\SiteAdminApi;
+use TendrilMesh\Node\Api\SocialApi;
+use TendrilMesh\Node\Api\StorefrontApi;
+use TendrilMesh\Node\Api\TenancyApi;
+use TendrilMesh\Node\Api\VaultApi;
+use TendrilMesh\Node\Api\VillageApi;
+use TendrilMesh\Node\Api\WorkflowsApi;
+use TendrilMesh\Node\Assets\AssetServer;
+use TendrilMesh\Node\Auth\ApiAuth;
+use TendrilMesh\Node\Auth\AuthService;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentMerger;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Security\FieldEncryptor;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 function tenancyKernel(): array
 {
     $pid = getmypid();
-    @unlink(sys_get_temp_dir()."/trellis-node-tenancy-test-{$pid}.sqlite");
-    $storage = sys_get_temp_dir()."/trellis-node-tenancy-site-{$pid}";
+    @unlink(sys_get_temp_dir()."/tendrilmesh-node-tenancy-test-{$pid}.sqlite");
+    $storage = sys_get_temp_dir()."/tendrilmesh-node-tenancy-site-{$pid}";
     @mkdir($storage.'/site-definitions', 0777, true);
     file_put_contents($storage.'/site-definitions/parent.test.json', json_encode([
         'site' => ['title' => 'Parent Site', 'tagline' => 'Base tagline'],
@@ -61,7 +61,7 @@ function tenancyKernel(): array
         region: 'us-east',
         storagePath: $storage,
     );
-    $store = new ContentStore(sys_get_temp_dir()."/trellis-node-tenancy-test-{$pid}.sqlite");
+    $store = new ContentStore(sys_get_temp_dir()."/tendrilmesh-node-tenancy-test-{$pid}.sqlite");
     $logger = new Logger('test', [new NullHandler]);
     $sites = new SiteConfigStore($config);
 
@@ -168,6 +168,6 @@ test('tenants: provision, merged site-config, suspend', function () {
     expect($kernel->handle('GET', '/api/tenants/acme/site-config', '', 'ten.dev')->status)->toBe(404);
 
     // List reflects status filter
-    $active = tenancyBody($kernel->handle('GET', '/api/tenants', '', 'ten.dev', ['status' => 'active']));
+    $active = tenancyBody($kernel->handle('GET', '/api/tenants', '', 'ten.dev', ['status' => 'active'], null, $adminToken));
     expect(array_column($active['tenants'], 'slug'))->toBe(['ghost']);
 });

@@ -4,7 +4,7 @@
 <div data-form style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid rgba(128,128,128,0.15);font-size:0.82rem;">
   <span><strong>#{{order_number}}</strong> · {{guest_email}} · {{created_at}}</span>
   <span>{{status}} · {{total_cents}}¢
-    {{#ifeq status pending}}<button type="button" class="trellis-btn trellis-btn-sm" data-method="PUT" data-post="/admin/store/orders/{{id}}/status" data-body='{"status":"paid"}'>Mark paid</button>{{/ifeq}}
+    {{#ifeq status pending}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="PUT" data-post="/admin/store/orders/{{id}}/status" data-body='{"status":"paid"}'>Mark paid</button>{{/ifeq}}
   </span>
 </div>
 {{else}}<p style="opacity:0.6;font-size:0.82rem;">No orders yet.</p>{{/each}}

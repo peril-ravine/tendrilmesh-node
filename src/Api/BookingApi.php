@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Mail\Mailer;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Mail\Mailer;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Booking & scheduling API — generic appointment engine.
@@ -1509,11 +1509,17 @@ final class BookingApi
         if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
             return $this->error('No file uploaded.');
         }
-        $mime = (string) ($file['type'] ?? '');
-        $ext = self::DOCUMENT_MIMES[$mime] ?? null;
         $size = (int) ($file['size'] ?? 0);
+        $tmp = (string) $file['tmp_name'];
+        // Verify against the real bytes — the client-declared type is
+        // attacker-controlled.
+        $realMime = is_uploaded_file($tmp)
+            ? (new \finfo(FILEINFO_MIME_TYPE))->file($tmp)
+            : false;
+        $mime = is_string($realMime) ? $realMime : '';
+        $ext = self::DOCUMENT_MIMES[$mime] ?? null;
         if ($ext === null || $size <= 0 || $size > self::DOCUMENT_MAX_BYTES
-            || ! is_uploaded_file((string) $file['tmp_name'])) {
+            || ! is_uploaded_file($tmp)) {
             return $this->error('Unsupported file type or size (max 15MB; PDF, image, text, Office docs).');
         }
 
@@ -2254,7 +2260,7 @@ final class BookingApi
 
     // ------------------------------------------------------------------
     // Transactional email (booking confirmations, intake receipts,
-    // reminders). Transport is env-driven via Trellis\Node\Mail\Mailer —
+    // reminders). Transport is env-driven via TendrilMesh\Node\Mail\Mailer —
     // log driver in dev, SMTP (any provider / host relay) in production.
     // ------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
-<div data-tab="orders" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Orders</div>
-<div data-tab="donations" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Donations</div>
-<div data-tab="settings" class="trellis-btn trellis-btn-sm" style="cursor:pointer;">Payment links</div>
+<div data-tab="orders" class="tendrilmesh-btn tendrilmesh-btn-sm" style="cursor:pointer;">Orders</div>
+<div data-tab="donations" class="tendrilmesh-btn tendrilmesh-btn-sm" style="cursor:pointer;">Donations</div>
+<div data-tab="settings" class="tendrilmesh-btn tendrilmesh-btn-sm" style="cursor:pointer;">Payment links</div>
 
 <div data-tab-pane="orders" style="display:none;">
   <select data-set="sale_status" data-refresh
@@ -33,7 +33,7 @@
         <option value="fulfilled"{{#ifeq fulfillment_status fulfilled}} selected{{/ifeq}}>fulfilled</option>
         <option value="shipped"{{#ifeq fulfillment_status shipped}} selected{{/ifeq}}>shipped</option>
       </select>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect
         data-method="PUT" data-post="/admin/merch-sales/{{id}}">Save</button>
     </div>
   </div>
@@ -52,7 +52,7 @@
       · {{payment_method}} · {{status}}{{#if message}} — {{message}}{{/if}}
     </div>
     {{#if acknowledged}}{{else}}
-    <button type="button" class="trellis-btn trellis-btn-sm" style="margin-top:4px;"
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="margin-top:4px;"
       data-method="PUT" data-post="/admin/donations/{{id}}"
       data-body='{"acknowledge":true}'>Acknowledge</button>
     {{/if}}
@@ -75,7 +75,7 @@
       <label style="font-size:0.78rem;display:flex;gap:4px;align-items:center;white-space:nowrap;">
         <input type="checkbox" name="is_active"{{#if is_active}} checked{{/if}}> active
       </label>
-      <button type="button" class="trellis-btn trellis-btn-sm" data-collect
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect
         data-method="PUT" data-post="/admin/payment-settings">Save</button>
     </div>
   </div>

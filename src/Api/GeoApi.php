@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Geo\GeoMath;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Geo\GeoMath;
 
 /**
  * Geospatial content + zone matching (H.3 primitive 8, server half).
@@ -15,7 +15,7 @@ use Trellis\Node\Geo\GeoMath;
  * venue pins. /api/geo/near answers "which features cover or are near
  * this coordinate" using haversine distance for points and ray-cast
  * point-in-polygon for areas. The client-side offline outbox lives in
- * trellis-frontend packages/shared.
+ * tendrilmesh-frontend packages/shared.
  *
  * Routes (all under /api/geo):
  *   GET    /features?collection=    list (public)

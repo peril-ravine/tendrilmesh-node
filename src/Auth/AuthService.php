@@ -2,17 +2,17 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Auth;
+namespace TendrilMesh\Node\Auth;
 
 use Illuminate\Support\Facades\Mail;
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * User authentication for the node — register, login, token refresh,
  * profile updates.
  *
  * Mirrors the contract the Dart AuthService expects (same shapes as
- * trellis-control's AuthController): login/register return
+ * tendrilmesh-control's AuthController): login/register return
  * {user, token, refresh_token}; /auth/me returns the bare user object;
  * /auth/refresh rotates the pair when called with the refresh token as
  * the bearer credential.
@@ -91,7 +91,11 @@ final class AuthService
         $delivered = $this->sendMagicLinkEmail($email, $url, $host);
 
         $body = ['sent' => true, 'expires_in' => 900, 'delivered' => $delivered];
-        if (! $delivered) {
+        // dev_url carries a redeemable login token — exposing it in the
+        // API response is an account-takeover primitive on any node
+        // without a working mailer. Dev-only escape hatch:
+        // TENDRILMESH_DEV_MAGIC_LINK=true.
+        if (! $delivered && self::devMagicLinkEnabled()) {
             $body['dev_url'] = $url;
         }
 
@@ -130,7 +134,7 @@ final class AuthService
                 return false;
             }
 
-            $site = (string) (config('app.name') ?: $host ?: 'Trellis');
+            $site = (string) (config('app.name') ?: $host ?: 'TendrilMesh');
             $subject = "Your sign-in link for {$site}";
             $body = "Sign in to {$site}:\n\n{$url}\n\n"
                 ."This link works once and expires in 15 minutes.\n"
@@ -144,6 +148,26 @@ final class AuthService
         } catch (\Throwable) {
             return false;
         }
+    }
+
+    /**
+     * Whether undelivered magic links may echo their redeem URL back in
+     * the API response. Off unless TENDRILMESH_DEV_MAGIC_LINK is truthy —
+     * never enable on a production node.
+     */
+    private static function devMagicLinkEnabled(): bool
+    {
+        $raw = $_ENV['TENDRILMESH_DEV_MAGIC_LINK']
+            ?? $_SERVER['TENDRILMESH_DEV_MAGIC_LINK']
+            ?? getenv('TENDRILMESH_DEV_MAGIC_LINK');
+        // Legacy TRELLIS_DEV_MAGIC_LINK alias (X.11 rebrand).
+        if (! is_string($raw)) {
+            $raw = $_ENV['TRELLIS_DEV_MAGIC_LINK']
+                ?? $_SERVER['TRELLIS_DEV_MAGIC_LINK']
+                ?? getenv('TRELLIS_DEV_MAGIC_LINK');
+        }
+
+        return filter_var($raw, FILTER_VALIDATE_BOOLEAN);
     }
 
     /**

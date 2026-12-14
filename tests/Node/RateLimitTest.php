@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 test('rate limiter blocks repeated writes from one ip', function () {
     [$kernel] = KernelFactory::make('ratelimit');

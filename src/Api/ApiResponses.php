@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
+
+use TendrilMesh\Node\Org\OrgTiers;
 
 /**
  * Shared API response + role helpers.
@@ -36,5 +38,25 @@ trait ApiResponses
     {
         return $actor !== null
             && in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true);
+    }
+
+    /**
+     * Per-organization tier check — separate from the system role.
+     * System admins/superAdmins pass as node operators; members need
+     * users.org_tier >= $min (untagged members default to
+     * OrgTiers::MEMBER).
+     */
+    private function orgTierAtLeast(?array $actor, int $min): bool
+    {
+        if ($actor === null) {
+            return false;
+        }
+        if ($this->isAdmin($actor)) {
+            return true;
+        }
+        $tier = $actor['org_tier'] ?? null;
+        $level = $tier === null ? OrgTiers::MEMBER : (int) $tier;
+
+        return $level >= $min;
     }
 }

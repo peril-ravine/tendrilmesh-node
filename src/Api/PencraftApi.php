@@ -2,9 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Org\OrgTiers;
 
 /**
  * Pencraft — group publishing workflow for editorial boards.
@@ -82,9 +83,9 @@ final class PencraftApi
 
     private const TRANSITIONS = [
         'submit' => ['from' => 'draft', 'to' => 'in_review', 'roles' => ['author', 'admin']],
-        'approve' => ['from' => 'in_review', 'to' => 'approved', 'roles' => ['admin']],
-        'publish' => ['from' => 'approved', 'to' => 'published', 'roles' => ['admin']],
-        'request-changes' => ['from' => 'in_review', 'to' => 'draft', 'roles' => ['admin']],
+        'approve' => ['from' => 'in_review', 'to' => 'approved', 'roles' => ['admin', 'management']],
+        'publish' => ['from' => 'approved', 'to' => 'published', 'roles' => ['admin', 'management']],
+        'request-changes' => ['from' => 'in_review', 'to' => 'draft', 'roles' => ['admin', 'management']],
         'unapprove' => ['from' => 'approved', 'to' => 'draft', 'roles' => ['author', 'admin']],
     ];
 
@@ -121,7 +122,7 @@ final class PencraftApi
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/(submit|approve|publish|request-changes|unapprove)$#', $rest, $m) === 1 && $method === 'POST' => $this->transition($m[1], $m[2], $input, $actor),
             preg_match('#^/docs/([a-z0-9][a-z0-9-]*)/notes$#', $rest, $m) === 1 && $method === 'POST' => $this->addNote($m[1], $input, $actor),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'GET' => $this->issue($m[1]),
-            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateIssue($m[1], $input),
+            preg_match('#^/issues/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'PUT' => $this->updateIssue($m[1], $input, $actor),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items$#', $rest, $m) === 1 && $method === 'POST' => $this->issueItemAdd($m[1], $input),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/items/([a-z0-9][a-z0-9-]*)$#', $rest, $m) === 1 && $method === 'DELETE' => $this->issueItemRemove($m[1], $m[2]),
             preg_match('#^/issues/([a-z0-9][a-z0-9-]*)/flatplan$#', $rest, $m) === 1 && $method === 'GET' => $this->flatplan($m[1]),
@@ -359,6 +360,9 @@ final class PencraftApi
             if ($role === 'admin' && $this->isAdmin($actor)) {
                 $allowed = true;
             }
+            if ($role === 'management' && $this->orgTierAtLeast($actor, OrgTiers::MANAGEMENT)) {
+                $allowed = true;
+            }
             if ($role === 'author' && (int) ($doc->by ?? 0) === (int) ($actor['user_id'] ?? 0)) {
                 $allowed = true;
             }
@@ -416,8 +420,8 @@ final class PencraftApi
         return $this->ok(['doc' => $this->store->find(self::DOCS, $slug)]);
     }
 
-    /// Standalone review comment — doesn't move the doc through the
-    /// pipeline. Author or admin; notes accumulate on revision_notes.
+    // / Standalone review comment — doesn't move the doc through the
+    // / pipeline. Author or admin; notes accumulate on revision_notes.
     private function addNote(string $slug, array $input, array $actor): array
     {
         $doc = $this->store->find(self::DOCS, $slug);
@@ -900,19 +904,33 @@ final class PencraftApi
         }
 
         $pages = [];
+        $pageIds = [];
+        $totalFrames = 0;
+        $totalText = 0;
         foreach ($pagesIn as $pi => $p) {
             if (! is_array($p)) {
                 continue;
             }
+            $pageId = mb_substr(trim((string) ($p['id'] ?? '')), 0, 40) ?: 'p'.($pi + 1);
+            if (isset($pageIds[$pageId])) {
+                return ['error' => "duplicate page id '$pageId'"];
+            }
+            $pageIds[$pageId] = true;
             $framesIn = (array) ($p['frames'] ?? []);
             if (count($framesIn) > 100) {
                 return ['error' => 'too many frames on a page (max 100)'];
             }
             $frames = [];
+            $frameIds = [];
             foreach ($framesIn as $fi => $f) {
                 if (! is_array($f)) {
                     continue;
                 }
+                $frameId = mb_substr(trim((string) ($f['id'] ?? '')), 0, 40) ?: 'f'.($fi + 1);
+                if (isset($frameIds[$frameId])) {
+                    return ['error' => "duplicate frame id '$frameId' on page '$pageId'"];
+                }
+                $frameIds[$frameId] = true;
                 $type = (string) ($f['type'] ?? 'doc');
                 if (! in_array($type, self::FLATPLAN_FRAME_TYPES, true)) {
                     return ['error' => 'frame type must be one of: '.implode(', ', self::FLATPLAN_FRAME_TYPES)];
@@ -925,12 +943,14 @@ final class PencraftApi
                     }
                     $geo[$k] = (float) $v;
                 }
-                if ($geo['x'] < 0 || $geo['y'] < 0 || $geo['x'] > 100 || $geo['y'] > 100
-                    || $geo['w'] <= 0 || $geo['h'] <= 0 || $geo['w'] > 100 || $geo['h'] > 100) {
-                    return ['error' => 'frame geometry must be percentages within 0–100'];
+                // Frames may bleed past the sheet edge (print bleed) but
+                // not absurdly — keeps the document renderable.
+                if ($geo['x'] < -25 || $geo['x'] > 125 || $geo['y'] < -25 || $geo['y'] > 125
+                    || $geo['w'] <= 0 || $geo['h'] <= 0 || $geo['w'] > 150 || $geo['h'] > 150) {
+                    return ['error' => 'frame geometry out of range (x/y -25–125, w/h 0–150 percent)'];
                 }
                 $frame = [
-                    'id' => mb_substr(trim((string) ($f['id'] ?? '')), 0, 40) ?: 'f'.($fi + 1),
+                    'id' => $frameId,
                     'type' => $type,
                     'x' => $geo['x'],
                     'y' => $geo['y'],
@@ -955,6 +975,7 @@ final class PencraftApi
                     $v = trim((string) ($f[$k] ?? ''));
                     if ($v !== '') {
                         $frame[$k] = mb_substr($v, 0, 4000);
+                        $totalText += mb_strlen($v);
                     }
                 }
                 // Optional column count for doc frames (text flow).
@@ -982,6 +1003,13 @@ final class PencraftApi
                         && preg_match('/^#[0-9a-fA-F]{3,8}$|^[a-zA-Z]{3,20}$|^(rgb|hsl)a?\([^)]{1,60}\)$/', $v) !== 1) {
                         return ['error' => "frame $k must be a CSS color"];
                     }
+                    // font is injected into style.cssText — restrict to
+                    // font-family characters so it can't smuggle other
+                    // CSS declarations (no ; : { } ( ) < >).
+                    if ($k === 'font'
+                        && preg_match('/^[a-zA-Z0-9 ,.\'"_\-]+$/', $v) !== 1) {
+                        return ['error' => 'frame font may only contain font-family characters'];
+                    }
                     $frame[$k] = $v;
                 }
                 if (isset($f['size']) && is_numeric($f['size'])) {
@@ -998,10 +1026,19 @@ final class PencraftApi
                     }
                     $frame['align'] = $f['align'];
                 }
+                // Opt-in headline — the renderer prints the doc title
+                // above the body only when the frame asks for it.
+                if (($f['headline'] ?? null) === true) {
+                    $frame['headline'] = true;
+                }
                 $frames[] = $frame;
+                $totalFrames++;
+                if ($totalFrames > 500 || $totalText > 200000) {
+                    return ['error' => 'flatplan too large (max 500 frames / 200k chars of text)'];
+                }
             }
             $pages[] = [
-                'id' => mb_substr(trim((string) ($p['id'] ?? '')), 0, 40) ?: 'p'.($pi + 1),
+                'id' => $pageId,
                 'frames' => $frames,
             ];
         }
@@ -1014,7 +1051,7 @@ final class PencraftApi
         return ['data' => $data];
     }
 
-    private function updateIssue(string $slug, array $input): array
+    private function updateIssue(string $slug, array $input, array $actor): array
     {
         $issue = $this->store->find(self::ISSUES, $slug);
         if ($issue === null) {
@@ -1048,6 +1085,17 @@ final class PencraftApi
                     return $this->err("'{$itemSlug}' is already published and can't be added to an issue.", 409);
                 }
             }
+        }
+
+        // Locking sends the issue to print and auto-publishes its
+        // approved docs; releasing un-sends it. Both are org-tier
+        // gated (Management+) — planning edits stay open to members.
+        $newStatus = $data['status'] ?? null;
+        if (in_array($newStatus, ['locked', 'released'], true)
+            && ($issue->status ?? '') !== $newStatus
+            && ! $this->orgTierAtLeast($actor, OrgTiers::MANAGEMENT)) {
+            return $this->err(
+                'Locking or releasing an issue requires the Management org tier.', 403);
         }
 
         // Locking an issue is the print moment: every approved document

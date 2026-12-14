@@ -2,18 +2,18 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
-use Trellis\Core\Reputation\ReputationToken;
-use Trellis\Core\Trust\TrustProof;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Content\ContentStore;
+use TendrilMesh\Core\Reputation\ReputationToken;
+use TendrilMesh\Core\Trust\TrustProof;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Content\ContentStore;
 
 /**
  * Reputation & trust API backing the reputation_trust dashboard widget.
  *
- * Mirrors the trellis-control P2P endpoints (/reputation/*, /trust/*)
- * using the node's own users table and trellis-core token/proof
+ * Mirrors the tendrilmesh-control P2P endpoints (/reputation/*, /trust/*)
+ * using the node's own users table and tendrilmesh-core token/proof
  * primitives signed with the node signing key.
  */
 final class ReputationApi

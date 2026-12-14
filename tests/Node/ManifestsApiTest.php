@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use Trellis\Node\Tests\Support\KernelFactory;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function manifestsKernel(): array
 {

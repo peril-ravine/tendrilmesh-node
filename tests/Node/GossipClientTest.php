@@ -5,9 +5,9 @@ declare(strict_types=1);
 use GuzzleHttp\Client;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
-use Trellis\Core\Gossip\GossipMessage;
-use Trellis\Node\Config\NodeConfig;
-use Trellis\Node\Gossip\GossipClient;
+use TendrilMesh\Core\Gossip\GossipMessage;
+use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Gossip\GossipClient;
 
 function gossipTestClient(): GossipClient
 {
@@ -19,7 +19,7 @@ function gossipTestClient(): GossipClient
         address: 'http://gossip.test:3000',
         port: 3000,
         region: 'us-east',
-        storagePath: sys_get_temp_dir().'/trellis-node-gossip-'.getmypid(),
+        storagePath: sys_get_temp_dir().'/tendrilmesh-node-gossip-'.getmypid(),
     );
 
     return new GossipClient($config, new Client, new Logger('test', [new NullHandler]));

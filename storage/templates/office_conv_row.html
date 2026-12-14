@@ -1,0 +1,7 @@
+<button type="button" class="office-conv-row{{#if active}} office-conv-row-active{{/if}}">
+  <span class="office-conv-ava">{{{avatars}}}</span>
+  <span class="office-conv-body">
+    <span class="office-conv-top"><span class="office-conv-title">{{title}}</span><span class="office-conv-meta">{{#if time}}<span class="office-conv-time">{{time}}</span>{{/if}}{{#if unread}}<span class="office-conv-unread">{{unread}}</span>{{/if}}</span></span>
+    {{#if preview}}<span class="office-conv-preview">{{preview}}</span>{{/if}}
+  </span>
+</button>

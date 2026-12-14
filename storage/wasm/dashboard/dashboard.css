@@ -258,6 +258,14 @@ body {
   background: #0055aa;
 }
 
+.footer-newsletter-status.is-ok {
+  color: var(--color-terminal-green, #39ff14);
+}
+
+.footer-newsletter-status.is-error {
+  color: #f87171;
+}
+
 .footer-newsletter-status {
   font-size: 0.75rem;
   margin-top: 0.5rem;
@@ -1036,6 +1044,14 @@ body {
   color: var(--text, #2b2924);
 }
 
+.trellis-widget-subtitle {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--text-muted, #8a867c);
+}
+
 .trellis-widget-content {
   flex: 1;
   overflow-y: auto;
@@ -1206,6 +1222,58 @@ body.layout-mobile .div3d-viewport-stage {
   padding: 1rem;
   /* leave room for the bottom tab bar */
   padding-bottom: 5rem;
+}
+
+/* div3d stage + widget chrome. The stage element is in-flow; the
+   widget cards themselves mount to document.body (3D space) so their
+   chrome uses unscoped classes — scoped viewport selectors can't
+   reach them. Per-frame position/transform stays inline in the RAF
+   loop. */
+.div3d-viewport-stage {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+  perspective: 8000px;
+  perspective-origin: 50% 50%;
+  transform-style: preserve-3d;
+}
+.div3d-widget-card {
+  transform-origin: center center;
+  backface-visibility: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface, #22262c);
+}
+.div3d-widget-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+  cursor: pointer;
+  user-select: none;
+}
+.div3d-widget-header-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.div3d-widget-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.div3d-widget-header .widget-header-title {
+  font-weight: 600;
+}
+.div3d-widget-control-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 2px 6px;
 }
 
 /* Widget cards mounted to body: stack them full-width in mobile flow. */
@@ -1493,6 +1561,79 @@ body.layout-mobile .div2d-dropdown-drawer {
   min-height: 200px;
   max-width: 500px;
   transition: opacity 0.25s ease, filter 0.25s ease;
+}
+
+/* X.6 tile-first cockpit: grid children are small tiles; each app's
+   widget element lives in a .cockpit-stage overlay opened on click. */
+.cockpit-stage {
+  display: none;
+}
+
+.cockpit-stage--open {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  padding: 1rem;
+  background: rgba(10, 12, 16, 0.97);
+}
+
+.cockpit-stage--open > [id^="widget-render-"] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+}
+
+.cockpit-tile {
+  cursor: pointer;
+  min-height: 140px;
+  border-radius: 14px;
+  border: 1px solid rgba(74, 246, 38, 0.25);
+  background: linear-gradient(165deg, #23262d 0%, #17191e 55%, #121317 100%);
+  padding: 0.75rem;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.15s ease;
+}
+
+.cockpit-tile:hover {
+  border-color: rgba(74, 246, 38, 0.55);
+  transform: translateY(-2px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5), 0 0 14px rgba(74, 246, 38, 0.08);
+}
+
+.cockpit-tile .opa-rep-card {
+  height: 100%;
+}
+
+.cockpit-tile--plain {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+}
+
+.cockpit-tile-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 1rem;
+  color: #d7f5d0;
+}
+
+.cockpit-tile-head .widget-header-icon {
+  font-size: 1.4rem;
+}
+
+.cockpit-tile-hint {
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(215, 245, 208, 0.55);
 }
 
 .cockpit-item--dimmed {
@@ -2446,6 +2587,11 @@ body.layout-mobile .cockpit-dropdown-drawer {
 .opa-form-row { display: flex; gap: 12px; }
 .opa-form-row .opa-field { flex: 1; }
 .opa-comment-meta { font-size: 0.75rem; color: var(--text-muted, #9aa0a6); margin-bottom: 8px; }
+.opa-log-filters {
+  display: flex; gap: 10px; align-items: center; margin-bottom: 10px;
+}
+.opa-log-filters .opa-input-sm { max-width: 180px; }
+.opa-log-filters input[type="search"] { max-width: 320px; }
 .opa-log-list {
   font-family: monospace; font-size: 0.78rem; line-height: 1.5;
   background: var(--bg-secondary, #14161a); border: 1px solid var(--border, #2a2d33);

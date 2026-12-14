@@ -1,4 +1,4 @@
-/* Trellis Base Styles */
+/* TendrilMesh Base Styles */
 :root {
   /* Design tokens are injected by the frontend as --color-*, --typography-*,
      --spacing-* and --radius-* custom properties. These aliases keep the
@@ -3575,6 +3575,15 @@ a.node-card:hover {
 .social-msg-sender { font-size: 0.75rem; opacity: 0.65; display: block; }
 .social-msg-body { margin: 0.1rem 0; white-space: pre-wrap; word-break: break-word; }
 .social-msg-when { font-size: 0.7rem; opacity: 0.55; display: block; text-align: right; }
+.social-msg-foot { display: flex; align-items: center; justify-content: flex-end; gap: 0.35rem; margin-top: 0.15rem; }
+.social-msg-reactions { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.25rem; }
+.social-reaction { font-size: 0.8rem; padding: 0.05rem 0.45rem; border-radius: 999px; border: 1px solid rgba(128, 128, 128, 0.35); background: rgba(128, 128, 128, 0.12); cursor: pointer; }
+.social-reaction-mine { border-color: rgba(90, 140, 200, 0.8); background: rgba(90, 140, 200, 0.25); }
+.social-msg-react { border: none; background: transparent; cursor: pointer; font-size: 0.85rem; opacity: 0.4; padding: 0 0.2rem; line-height: 1; }
+.social-msg:hover .social-msg-react, .social-msg-react:focus { opacity: 0.95; }
+.social-react-bar { display: flex; gap: 0.15rem; margin-top: 0.3rem; padding: 0.2rem; border-radius: 10px; background: rgba(128, 128, 128, 0.15); }
+.social-react-option { border: none; background: transparent; font-size: 1.05rem; cursor: pointer; padding: 0.1rem 0.3rem; border-radius: 6px; }
+.social-react-option:hover { background: rgba(128, 128, 128, 0.3); }
 .social-msg-composer { border-top: 1px solid rgba(128, 128, 128, 0.2); padding: 0.5rem 0.75rem; }
 .social-msg-composer input { flex: 1; }
 
@@ -4609,9 +4618,9 @@ a.node-card:hover {
 .sort-before { box-shadow: 0 -2px 0 var(--accent, #888); }
 .sort-after { box-shadow: 0 2px 0 var(--accent, #888); }
 /* village_render overview card — pane chrome (flex/scroll come from
-   .trellis-widget-card / .trellis-widget-content). */
-.village-overview > .trellis-widget-content { padding: 16px; }
-.village-overview--scene > .trellis-widget-content {
+   .tendrilmesh-widget-card / .tendrilmesh-widget-content). */
+.village-overview > .tendrilmesh-widget-content { padding: 16px; }
+.village-overview--scene > .tendrilmesh-widget-content {
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -4712,14 +4721,13 @@ a.node-card:hover {
 .opa-rich-body ul { padding-left: 20px; }
 .opa-rich-body a { text-decoration: underline; }
 
-/* ==========================================================================
-   Office studio theme — warm paper-and-ink work surface.
+/* ==========================================================================   Office studio theme — neutral greyscale work surface.
    Scoped to .office-shell so public/frontend/dashboard apps are untouched.
    ========================================================================== */
 .office-shell {
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
-  background: #f5efe3;   /* warm paper */
-  color: #2b2118;        /* warm ink — high contrast for readability */
+  background: #f4f4f2;   /* paper */
+  color: #262626;        /* ink — high contrast for readability */
 }
 .office-shell h1,
 .office-shell h2,
@@ -4732,49 +4740,1029 @@ a.node-card:hover {
   font-size: 1.15rem !important;
   letter-spacing: 0.02em;
 }
-.office-shell ::selection { background: rgba(163, 74, 36, 0.25); }
+.office-shell ::selection { background: rgba(0, 0, 0, 0.18); }
 
-/* trellis-btn has no base stylesheet — office defines its own chrome. */
-.office-shell .trellis-btn {
+/* tendrilmesh-btn has no base stylesheet — office defines its own chrome. */
+.office-shell .tendrilmesh-btn {
   font: inherit;
   padding: 0.4rem 0.85rem;
   border-radius: 8px;
-  border: 1px solid rgba(80, 60, 40, 0.55);
-  background: rgba(255, 252, 244, 0.75);
+  border: 1px solid rgba(0, 0, 0, 0.40);
+  background: rgba(255, 255, 255, 0.80);
   color: inherit;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
-.office-shell .trellis-btn:hover {
-  background: rgba(166, 124, 82, 0.16);
-  border-color: rgba(80, 60, 40, 0.75);
+.office-shell .tendrilmesh-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
+  border-color: rgba(0, 0, 0, 0.60);
 }
-.office-shell .trellis-btn-sm {
+.office-shell .tendrilmesh-btn-sm {
   padding: 0.22rem 0.6rem;
   border-radius: 7px;
 }
-.office-shell .trellis-btn-primary {
-  background: #7a4a21;
-  border-color: #7a4a21;
-  color: #fdf8ef;
+.office-shell .tendrilmesh-btn-primary {
+  background: #3f3f46;
+  border-color: #3f3f46;
+  color: #fafafa;
 }
-.office-shell .trellis-btn-primary:hover {
-  background: #8f5829;
-  border-color: #8f5829;
+.office-shell .tendrilmesh-btn-primary:hover {
+  background: #52525b;
+  border-color: #52525b;
 }
-.office-shell .trellis-btn:disabled { opacity: 0.5; cursor: default; }
+.office-shell .tendrilmesh-btn:disabled { opacity: 0.5; cursor: default; }
 
-/* Active view tab — warm accent underline. */
+/* Active view tab — accent underline. */
 .office-shell .office-tab-active {
-  box-shadow: inset 0 -2px 0 #a34a24;
+  box-shadow: inset 0 -2px 0 #3f3f46;
   font-weight: 600;
   opacity: 1;
 }
 
-/* Warm the shared rgba-gray chrome inside office panes. */
+/* Neutral chrome inside office panes. */
 .office-shell input,
 .office-shell textarea,
 .office-shell select { color: inherit; }
+
+/* Form-field chrome — was `_inputStyle()` inlined at ~80 call sites in
+   apps/office. Living here means field styling is editable per-node via
+   storage/wasm/office/site.css without a WASM rebuild. Excludes
+   checkboxes/radios/file/hidden/range/color pickers and OPA kit fields
+   (.opa-input carries its own theme). */
+.office-shell input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]):not([type="range"]):not([type="color"]):not(.opa-input),
+.office-shell textarea:not(.opa-input),
+.office-shell select:not(.opa-input) {
+  padding: 0.4rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 0, 0, 0.20);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  box-sizing: border-box;
+}
+
+/* ---- Office structural chrome (migrated from inline cssText) ---- */
+.office-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.office-modal-card {
+  background: var(--surface, #fff);
+  color: inherit;
+  border-radius: 12px;
+  padding: 1.25rem 1.5rem;
+  width: min(560px, 92vw);
+  max-height: 85vh;
+  overflow-y: auto;
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.3);
+}
+.office-modal-title { font-size: 1rem; margin: 0 0 0.75rem; }
+.office-modal-actions {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+.office-modal-actions .tendrilmesh-btn { font-size: 0.85rem; }
+.office-modal-cancel { opacity: 0.7; }
+
+.office-field { display: block; margin-bottom: 0.6rem; font-size: 0.85rem; }
+.office-field > input,
+.office-field > textarea,
+.office-field > select {
+  display: block;
+  width: 100%;
+  margin-top: 0.2rem;
+}
+.office-field-hint {
+  display: block;
+  font-size: 0.72rem;
+  opacity: 0.6;
+  margin-top: 0.15rem;
+}
+
+.office-card {
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+  margin-bottom: 0.9rem;
+}
+.office-card-title {
+  font-size: 0.95rem;
+  font-weight: 600;
+  margin: 0 0 0.5rem;
+}
+.office-empty {
+  opacity: 0.6;
+  font-size: 0.85rem;
+  padding: 0.5rem;
+  text-align: center;
+}
+.office-hint {
+  font-size: 0.72rem;
+  opacity: 0.6;
+  margin-top: 2px;
+}
+.office-muted { opacity: 0.65; }
+.office-error { color: crimson; font-size: 0.8rem; }
+
+/* Media attachment grid (pencraft submissions, doc editor). */
+.office-media-grid {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  margin: 0.25rem 0 0.6rem;
+}
+.office-media-thumb {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.office-media-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.office-media-thumb-remove {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  font-size: 0.6rem;
+  line-height: 15px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.7);
+  color: #f4f4f4;
+  cursor: pointer;
+}
+.office-media-empty {
+  font-size: 0.75rem;
+  opacity: 0.6;
+  align-self: center;
+}
+
+/* ---- Office list rows (template-rendered via office_*_row keys) ---- */
+.office-row-btn {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  padding: 0.55rem 0.65rem;
+  border-radius: 8px;
+  cursor: pointer;
+  margin-bottom: 2px;
+}
+.office-row-btn:hover { background: rgba(0, 0, 0, 0.05); }
+.office-row-btn--active { background: rgba(0, 0, 0, 0.08); }
+.office-row-title { font-size: 0.88rem; font-weight: 600; }
+.office-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.72rem;
+  opacity: 0.85;
+  margin-top: 2px;
+}
+.office-row-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.office-row-tags {
+  font-size: 0.68rem;
+  opacity: 0.5;
+  margin-top: 2px;
+}
+.office-meta-kind { opacity: 0.75; }
+.office-meta-sep { opacity: 0.5; }
+.office-meta-status { font-weight: 600; }
+
+/* Interactive list rows (tasks, meetings, shipments…) — the row is a
+   flex line; chips/badges are data-driven so they stay as modifier
+   classes supplied by the template context. */
+.office-line-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 8px;
+  margin-bottom: 2px;
+}
+.office-line-row--done { opacity: 0.55; }
+.office-line-label {
+  flex: 1;
+  font-size: 0.9rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-line-label--done { text-decoration: line-through; }
+.office-due {
+  font-size: 0.72rem;
+  opacity: 0.6;
+}
+.office-due--today { font-weight: 600; }
+.office-due--overdue { color: crimson; font-weight: 600; opacity: 1; }
+.office-chip {
+  font-size: 0.7rem;
+  opacity: 0.5;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  border-radius: 10px;
+  padding: 0.05rem 0.5rem;
+  flex-shrink: 0;
+}
+.office-row-time {
+  font-size: 0.7rem;
+  opacity: 0.55;
+  margin-top: 2px;
+}
+.office-row-title--ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-row-pin { border-left: 3px solid currentColor; }
+.office-row-sub {
+  font-size: 0.78rem;
+  opacity: 0.65;
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-row-actions {
+  display: flex;
+  gap: 0.3rem;
+  flex-shrink: 0;
+  align-items: center;
+}
+.office-btn-danger-ghost {
+  font-size: 0.7rem;
+  opacity: 0.6;
+}
+.office-status-pill {
+  font-size: 0.68rem;
+  font-weight: 600;
+  border-radius: 10px;
+  padding: 0.08rem 0.5rem;
+  flex-shrink: 0;
+}
+.office-empty-list {
+  opacity: 0.6;
+  font-size: 0.85rem;
+  padding: 0.5rem;
+  text-align: center;
+}
+
+/* Boxed/flat variants for ledger-style line rows. */
+.office-line-row--boxed {
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  padding: 0.5rem 0.65rem;
+  margin-bottom: 0.4rem;
+  flex-wrap: wrap;
+}
+.office-line-row--flat {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.07);
+  border-radius: 0;
+  padding: 0.5rem 0.65rem;
+  margin-bottom: 0;
+  font-size: 0.85rem;
+}
+.office-status-chip {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  border-radius: 9px;
+  padding: 0.08rem 0.5rem;
+  min-width: 56px;
+  text-align: center;
+  flex-shrink: 0;
+}
+.office-status-chip--muted { opacity: 0.55; }
+.office-order-label {
+  flex: 1;
+  min-width: 140px;
+  font-size: 0.88rem;
+}
+.office-order-label--shipped {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+.office-stamp { font-size: 0.7rem; opacity: 0.55; }
+.office-action { font-size: 0.75rem; }
+.office-action--primary { font-weight: 700; }
+.office-action--ghost { opacity: 0.75; }
+.office-action--active {
+  outline: 2px solid currentColor;
+  font-weight: 700;
+  opacity: 1;
+}
+.office-action--pick { margin-left: auto; }
+.office-icon-ghost {
+  font-size: 0.65rem;
+  opacity: 0.55;
+  padding: 0.1rem 0.4rem;
+}
+.office-icon-danger {
+  font-size: 0.65rem;
+  opacity: 0.55;
+  padding: 0.1rem 0.4rem;
+  color: crimson;
+}
+.office-slot-when {
+  font-size: 0.88rem;
+  font-weight: 600;
+  min-width: 130px;
+}
+.office-slot-counts { font-size: 0.78rem; opacity: 0.7; }
+.office-ledger-date {
+  font-size: 0.75rem;
+  opacity: 0.6;
+  min-width: 64px;
+}
+.office-ledger-kind {
+  font-size: 0.7rem;
+  font-weight: 600;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 9px;
+  padding: 0.05rem 0.45rem;
+  min-width: 58px;
+  text-align: center;
+}
+.office-ledger-flag {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: crimson;
+  border: 1px solid crimson;
+  border-radius: 9px;
+  padding: 0.05rem 0.4rem;
+}
+.office-ledger-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-ledger-note {
+  font-size: 0.75rem;
+  opacity: 0.55;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-ledger-amount {
+  font-size: 0.85rem;
+  font-weight: 600;
+  min-width: 70px;
+  text-align: right;
+}
+.office-ledger-amount--neg { color: crimson; }
+.office-ledger-bal {
+  font-size: 0.68rem;
+  opacity: 0.5;
+  min-width: 76px;
+  text-align: right;
+}
+.office-ledger-by {
+  font-size: 0.7rem;
+  opacity: 0.5;
+  min-width: 56px;
+}
+.office-sub-main { flex: 1; min-width: 0; }
+.office-sub-name { font-weight: 600; }
+.office-sub-name--lapsed { opacity: 0.55; }
+.office-sub-meta {
+  font-size: 0.75rem;
+  opacity: 0.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-conv-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  padding: 0.55rem 0.6rem;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  margin-bottom: 2px;
+  background: transparent;
+  color: inherit;
+}
+.office-conv-row:hover { background: rgba(0, 0, 0, 0.05); }
+.office-conv-row-active { background: rgba(0, 0, 0, 0.09); }
+.office-conv-ava { flex-shrink: 0; }
+.office-conv-avatars { display: inline-flex; align-items: center; }
+.office-conv-av {
+  display: inline-flex;
+  width: 30px;
+  height: 30px;
+  margin-left: -9px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  background: rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+  position: relative;
+}
+.office-conv-av-first { margin-left: 0; }
+.office-conv-av img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.office-conv-av-init {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+.office-conv-av-more {
+  align-items: center;
+  justify-content: center;
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: rgba(0, 0, 0, 0.55);
+}
+.office-conv-body { flex: 1; min-width: 0; display: block; }
+.office-conv-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+.office-conv-meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+.office-conv-time {
+  font-size: 0.68rem;
+  opacity: 0.55;
+  white-space: nowrap;
+}
+.office-conv-title {
+  font-weight: 600;
+  font-size: 0.88rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-conv-unread {
+  font-size: 0.7rem;
+  background: #c0392b;
+  color: #fff;
+  border-radius: 9px;
+  padding: 0 6px;
+  line-height: 18px;
+}
+.office-conv-preview {
+  display: block;
+  font-size: 0.75rem;
+  opacity: 0.6;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- Office form chrome (template-rendered office_*_form keys) ---- */
+.office-form { max-width: 560px; }
+.office-form--wide { max-width: 580px; }
+.office-form-title {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}
+.office-form-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  margin-bottom: 0.4rem;
+}
+.office-form-hint {
+  font-size: 0.75rem;
+  opacity: 0.55;
+  margin: 0.4rem 0 0.9rem;
+}
+.office-form-input {
+  width: 100%;
+  margin-bottom: 0.75rem;
+}
+.office-form-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 0.4rem;
+}
+.office-form-slot-row {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+.office-form-slot-row input { flex: 1; }
+.office-form-slot-add {
+  font-size: 0.78rem;
+  margin-bottom: 0.9rem;
+}
+.office-btn-ghost { font-size: 0.78rem; opacity: 0.75; }
+.office-btn-primary { font-size: 0.85rem; }
+.office-form-field-gap { margin-bottom: 0.5rem; }
+.office-form > input,
+.office-form > select,
+.office-form > textarea {
+  width: 100%;
+  margin-bottom: 0.5rem;
+}
+.office-form-time-row {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+.office-form-time-row input {
+  flex: 1;
+  width: auto;
+  margin-bottom: 0;
+}
+.office-form-submit {
+  margin-top: 0.8rem;
+  font-size: 0.85rem;
+}
+.office-form-orders {
+  width: 100%;
+  min-height: 110px;
+  font-family: inherit;
+  font-size: 0.85rem;
+  box-sizing: border-box;
+}
+.office-form-check {
+  font-size: 0.82rem;
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  margin: 0.4rem 0;
+  cursor: pointer;
+}
+.office-form-check input {
+  width: auto;
+  margin: 0;
+}
+.office-form-label--gap {
+  margin: 0.9rem 0 0.4rem;
+}
+.office-form-cons-item { flex: 1; }
+.office-form-cons-qty { width: 70px; }
+.office-form-cons-unit { width: 90px; }
+.office-form-add-gap {
+  margin: 0.4rem 0 0.9rem;
+  font-size: 0.75rem;
+}
+.office-form-title-sm {
+  font-size: 0.9rem;
+  font-weight: 700;
+  margin-bottom: 0.6rem;
+}
+.office-field-label {
+  font-size: 0.72rem;
+  opacity: 0.6;
+  margin-bottom: 0.15rem;
+}
+.office-field-label--row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.office-field--last { margin-bottom: 0; }
+.office-form-addr-row {
+  display: flex;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+.office-form-addr-row .office-sub-city {
+  flex: 2;
+  min-width: 0;
+}
+.office-form-addr-row .office-sub-state {
+  width: 52px;
+  flex: 0 0 auto;
+}
+.office-form-addr-row .office-sub-zip {
+  width: 80px;
+  flex: 0 0 auto;
+}
+.office-form-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.7rem;
+}
+.office-form-actions--tight { gap: 0.4rem; }
+.office-form-actions .tendrilmesh-btn { font-size: 0.85rem; }
+.office-btn-grow { flex: 1; }
+.office-form-fields input,
+.office-form-fields select,
+.office-form-fields textarea {
+  width: 100%;
+  margin-bottom: 0.5rem;
+  box-sizing: border-box;
+}
+.office-form-fields .office-form-addr-row {
+  margin-bottom: 0.5rem;
+}
+.office-form-fields .office-form-addr-row input {
+  width: auto;
+  margin-bottom: 0;
+}
+.office-ledger-qty {
+  width: 90px;
+  flex: 0 0 auto;
+}
+.office-ledger-unit {
+  flex: 1;
+  min-width: 0;
+}
+.office-amen-row {
+  display: flex;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+  margin: 0.2rem 0 0.6rem;
+  font-size: 0.85rem;
+}
+.office-amen {
+  display: flex;
+  gap: 0.3rem;
+  align-items: center;
+  cursor: pointer;
+}
+.office-amen input {
+  width: auto;
+  margin: 0;
+}
+.office-img-row {
+  display: flex;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+.office-img-row input {
+  flex: 1;
+  width: auto;
+  margin-bottom: 0;
+}
+.office-img-upload {
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+.office-form > textarea { font-size: 0.85rem; }
+
+/* ---- Office chat message row (office_chat_msg template) ---- */
+.office-chat-msg { flex: 1; min-width: 0; }
+.office-chat-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.72rem;
+  margin-bottom: 2px;
+}
+.office-chat-sender { font-weight: 600; }
+.office-chat-sender--mine { opacity: 0.85; }
+.office-chat-time { opacity: 0.5; }
+.office-chat-act {
+  font-size: 0.65rem;
+  padding: 0 0.35rem;
+  opacity: 0.55;
+}
+.office-chat-quote {
+  font-size: 0.75rem;
+  opacity: 0.65;
+  border-left: 2px solid rgba(0, 0, 0, 0.25);
+  padding: 0.1rem 0.5rem;
+  margin-bottom: 3px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-chat-bubble {
+  max-width: 82%;
+  padding: 0.45rem 0.65rem;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  background: rgba(0, 0, 0, 0.08);
+}
+.office-chat-bubble--mine { background: rgba(70, 110, 200, 0.35); }
+.office-chat-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-top: 0.25rem;
+}
+.office-chat-reaction {
+  font-size: 0.78rem;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  cursor: pointer;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  background: rgba(0, 0, 0, 0.05);
+}
+.office-chat-reaction--mine {
+  border-color: rgba(70, 110, 200, 0.8);
+  background: rgba(70, 110, 200, 0.18);
+}
+.office-chat-attach-img,
+.office-chat-attach-video {
+  max-width: 280px;
+  max-height: 320px;
+  border-radius: 10px;
+  display: block;
+  margin-bottom: 4px;
+}
+.office-chat-attach-img { cursor: pointer; }
+.office-chat-attach-pending {
+  font-size: 0.78rem;
+  opacity: 0.6;
+  padding: 0.3rem 0;
+}
+
+/* ---- Office assembly row (office_assembly_row template) ---- */
+.office-assembly-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.65rem;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.07);
+  font-size: 0.85rem;
+  cursor: grab;
+}
+.office-assembly-index { opacity: 0.5; min-width: 1.4em; }
+.office-assembly-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-assembly-btn {
+  font-size: 0.75rem;
+  padding: 0.15rem 0.4rem;
+}
+.office-assembly-btn--danger { color: crimson; }
+
+/* ---- Office poll card (office_poll_card template) ---- */
+.office-poll-card {
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 10px;
+  padding: 0.6rem 0.75rem;
+  max-width: 340px;
+  background: rgba(0, 0, 0, 0.06);
+}
+.office-poll-question {
+  font-size: 0.85rem;
+  font-weight: 700;
+  margin-bottom: 0.45rem;
+}
+.office-poll-opt {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  font-size: 0.8rem;
+  margin-bottom: 0.3rem;
+  text-align: left;
+}
+.office-poll-opt--voted { outline: 2px solid #2e9e5b; }
+.office-poll-input {
+  width: 100%;
+  margin-bottom: 0.45rem;
+}
+.office-footnote {
+  font-size: 0.78rem;
+  opacity: 0.6;
+  margin: 0 0 0.4rem;
+}
+.office-poll-opt-row {
+  display: flex;
+  gap: 0.4rem;
+  align-items: flex-start;
+  margin-bottom: 0.45rem;
+}
+.office-poll-opt-input {
+  flex: 1;
+  width: auto;
+  margin-bottom: 0;
+}
+.office-poll-opt-del {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  padding: 0.15rem 0.4rem;
+  opacity: 0.6;
+}
+.office-poll-add {
+  margin-bottom: 0.6rem;
+  font-size: 0.78rem;
+}
+.office-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  margin-bottom: 0.9rem;
+}
+.office-btn-compact { font-size: 0.8rem; }
+.office-modal-intro {
+  font-size: 0.85rem;
+  opacity: 0.7;
+  margin: 0 0 0.5rem;
+}
+.office-member-pick {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.3rem 0;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.office-btn-modal { font-size: 0.85rem; }
+
+/* ---- Office call panel (office_call_panel / office_call_room_row) ---- */
+.office-call-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.office-call-card {
+  background: var(--surface, #fff);
+  color: inherit;
+  border-radius: 12px;
+  padding: 1.25rem 1.5rem;
+  width: min(480px, 92vw);
+  max-height: 85vh;
+  overflow-y: auto;
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.3);
+}
+.office-call-title {
+  font-size: 1rem;
+  margin: 0 0 0.75rem;
+}
+.office-call-sub {
+  font-size: 0.82rem;
+  opacity: 0.65;
+  margin: 0 0 0.75rem;
+}
+.office-call-empty {
+  font-size: 0.85rem;
+  opacity: 0.6;
+}
+.office-call-error {
+  font-size: 0.85rem;
+  color: crimson;
+}
+.office-call-room-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem 0.25rem;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.09);
+}
+.office-call-room-name {
+  flex: 1;
+  font-size: 0.9rem;
+}
+.office-call-bar {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
+  margin-top: 1rem;
+}
+.office-help-body {
+  font-size: 0.88rem;
+  line-height: 1.55;
+}
+.office-help-h3 {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  opacity: 0.65;
+  margin: 1rem 0 0.3rem;
+}
+.office-help-p { margin: 0.2rem 0; }
+
+/* ---- Office CSV import dialogs (ledger + subscribers) ---- */
+.office-import-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(30, 20, 12, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+}
+.office-import-card {
+  background: #f4f4f4;
+  color: #262626;
+  border-radius: 12px;
+  padding: 1.1rem 1.25rem;
+  width: min(560px, 92vw);
+  max-height: 84vh;
+  overflow-y: auto;
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.3);
+}
+.office-import-title {
+  font-size: 1rem;
+  font-weight: 700;
+  margin-bottom: 0.7rem;
+}
+.office-import-label {
+  font-size: 0.72rem;
+  opacity: 0.6;
+  margin: 0.4rem 0 0.1rem;
+}
+.office-import-select {
+  width: 100%;
+  margin-bottom: 0.15rem;
+}
+.office-import-kind { margin-bottom: 0.5rem; }
+.office-import-check {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  font-size: 0.8rem;
+  margin-bottom: 0.6rem;
+}
+.office-import-preview {
+  font-size: 0.75rem;
+  opacity: 0.7;
+  margin: 0.7rem 0;
+  max-height: 110px;
+  overflow-y: auto;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 8px;
+  padding: 0.5rem;
+}
+.office-import-status {
+  font-size: 0.8rem;
+  min-height: 1.1em;
+  margin-bottom: 0.5rem;
+}
+.office-import-btnrow {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+.office-import-line { padding: 0.1rem 0; }
+
+/* ---- Office image/amenity field helpers (venue add modal) ---- */
+.office-img-row {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 0.2rem;
+}
+.office-img-input { flex: 1; }
+.office-img-upload {
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+.office-img-upload--block { margin-top: 0.3rem; }
+.office-amenity-row {
+  display: flex;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+  margin-top: 0.25rem;
+}
+.office-amenity-label {
+  display: flex;
+  gap: 0.3rem;
+  align-items: center;
+  cursor: pointer;
+}
 
 /* ---- Office flatplan print/PDF export ----
    The office app injects a .flatplan-print area at body level when the
@@ -4784,6 +5772,13 @@ a.node-card:hover {
 @media print {
   body * { visibility: hidden; }
   .flatplan-print, .flatplan-print * { visibility: visible; }
+  /* Browsers drop CSS backgrounds when printing unless asked to
+     keep them — without this, shape fills and frame bg colors
+     silently vanish from the printed flatplan. */
+  .flatplan-print, .flatplan-print * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
   .flatplan-print {
     display: block !important;
     position: absolute;
@@ -4825,7 +5820,7 @@ a.node-card:hover {
     max-height: 38vh;
     flex-shrink: 0;
     border-right: none !important;
-    border-bottom: 1px solid rgba(112,86,60,0.2);
+    border-bottom: 1px solid rgba(0,0,0,0.12);
   }
 }
 .office-tabs { overflow-x: auto; flex-wrap: nowrap; }
@@ -4834,79 +5829,248 @@ a.node-card:hover {
 /* OpaImagePicker — media library modal (upload + pick). Used by the
    Office flatplan asset frames; vars remapped to the warm palette. */
 .opa-picker {
-  --surface: #fffdf8;
-  --border: rgba(112, 86, 60, 0.35);
-  --text: #2b2118;
-  --text-muted: rgba(43, 33, 24, 0.6);
-  --color-muted: rgba(43, 33, 24, 0.55);
-  --accent: #7a4a21;
-  --background: #f5efe3;
+  --surface: #ffffff;
+  --border: rgba(0, 0, 0, 0.18);
+  --text: #262626;
+  --text-muted: rgba(0, 0, 0, 0.55);
+  --color-muted: rgba(0, 0, 0, 0.50);
+  --accent: #3f3f46;
+  --background: #f4f4f2;
   --danger-text: #8c2f2f;
 }
 .opa-btn {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 8px 16px; border-radius: 7px; font-size: 0.82rem; font-weight: 600;
-  border: 1px solid var(--border, rgba(112,86,60,0.35));
-  background: rgba(255, 252, 244, 0.75); color: var(--text, #2b2118);
+  border: 1px solid var(--border, rgba(0,0,0,0.18));
+  background: rgba(255, 255, 255, 0.80); color: var(--text, #262626);
   cursor: pointer; transition: border-color .15s, background .15s;
 }
-.opa-btn:hover { border-color: var(--accent, #7a4a21); }
+.opa-btn:hover { border-color: var(--accent, #3f3f46); }
 .opa-btn:disabled { opacity: .5; cursor: not-allowed; }
-.opa-btn-primary { background: var(--accent, #7a4a21); border-color: var(--accent, #7a4a21); color: #fff8ee; }
+.opa-btn-primary { background: var(--accent, #3f3f46); border-color: var(--accent, #3f3f46); color: #fafafa; }
 .opa-btn-primary:hover { filter: brightness(1.1); }
 .opa-btn-sm { padding: 4px 10px; font-size: 0.75rem; }
 .opa-input {
   width: 100%; padding: 9px 12px; border-radius: 7px; font-size: 0.85rem;
-  border: 1px solid var(--border, rgba(112,86,60,0.35));
-  background: rgba(255, 252, 244, 0.75); color: var(--text, #2b2118);
+  border: 1px solid var(--border, rgba(0,0,0,0.18));
+  background: rgba(255, 255, 255, 0.80); color: var(--text, #262626);
   box-sizing: border-box;
 }
-.opa-input:focus { outline: none; border-color: var(--accent, #7a4a21); }
+.opa-input:focus { outline: none; border-color: var(--accent, #3f3f46); }
 .opa-input--invalid { border-color: var(--danger-text) !important; }
 .opa-picker-backdrop {
   position: fixed; inset: 0; z-index: 10001;
-  background: rgba(30, 22, 14, 0.55); display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center;
   padding: 20px;
 }
 .opa-picker {
   width: 100%; max-width: 720px; max-height: 85vh; display: flex; flex-direction: column;
-  background: var(--surface, #fffdf8); border: 1px solid var(--border, rgba(112,86,60,0.35));
-  border-radius: 12px; box-shadow: 0 16px 48px rgba(30,22,14,0.35);
+  background: var(--surface, #ffffff); border: 1px solid var(--border, rgba(0,0,0,0.18));
+  border-radius: 12px; box-shadow: 0 16px 48px rgba(0,0,0,0.35);
   padding: 16px 18px; gap: 12px; overflow: hidden;
 }
 .opa-picker-header { display: flex; justify-content: space-between; align-items: center; }
-.opa-picker-header h3 { margin: 0; font-size: 1rem; color: var(--text, #2b2118); }
+.opa-picker-header h3 { margin: 0; font-size: 1rem; color: var(--text, #262626); }
 .opa-picker-upload { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .opa-picker-upload .opa-input { flex: 1; min-width: 200px; }
-.opa-picker-status { font-size: 0.75rem; color: var(--text-muted, rgba(43,33,24,0.6)); }
+.opa-picker-status { font-size: 0.75rem; color: var(--text-muted, rgba(0,0,0,0.55)); }
 .opa-picker-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
   gap: 10px; overflow-y: auto; padding: 4px;
 }
 .opa-picker-tile {
   padding: 4px; border-radius: 8px; cursor: pointer;
-  border: 1px solid var(--border, rgba(112,86,60,0.35)); background: transparent;
+  border: 1px solid var(--border, rgba(0,0,0,0.18)); background: transparent;
   transition: border-color .15s;
 }
-.opa-picker-tile:hover { border-color: var(--accent, #7a4a21); }
+.opa-picker-tile:hover { border-color: var(--accent, #3f3f46); }
 .opa-picker-tile img { width: 100%; height: 84px; object-fit: cover; border-radius: 5px; display: block; }
 .opa-picker-tile-empty {
-  width: 100%; height: 84px; border-radius: 5px; background: var(--background, #f5efe3);
+  width: 100%; height: 84px; border-radius: 5px; background: var(--background, #f4f4f2);
 }
 .opa-picker-tile-file {
   width: 100%; height: 84px; border-radius: 5px;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 6px;
-  background: var(--background, #f5efe3);
+  background: var(--background, #f4f4f2);
 }
 .opa-picker-tile-type {
-  font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; color: var(--accent, #7a4a21);
+  font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; color: var(--accent, #3f3f46);
 }
 .opa-picker-tile-name {
-  font-size: 0.7rem; color: var(--color-muted, rgba(43,33,24,0.55));
+  font-size: 0.7rem; color: var(--color-muted, rgba(0,0,0,0.50));
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .opa-modal-close {
-  background: transparent; border: none; color: var(--text-muted, rgba(43,33,24,0.6));
+  background: transparent; border: none; color: var(--text-muted, rgba(0,0,0,0.55));
   font-size: 1.4rem; cursor: pointer; line-height: 1;
 }
-.opa-modal-close:hover { color: var(--text, #2b2118); }
+.opa-modal-close:hover { color: var(--text, #262626); }
+
+/* ==========================================================================
+   Office accessibility pass (I.8) — visible focus, keyboard affordances,
+   reduced motion. Scoped to .office-shell; .opa-picker portaled modals
+   get the same focus ring.
+   ========================================================================== */
+.office-shell :focus-visible {
+  outline: 2px solid #3f3f46;
+  outline-offset: 2px;
+}
+.office-shell .tendrilmesh-btn:focus-visible { outline-offset: 1px; }
+.office-shell .office-conv-row:hover { background: rgba(0, 0, 0, 0.05); }
+.office-shell .office-conv-row-active:hover { background: rgba(0, 0, 0, 0.08); }
+
+/* Inputs that suppress the default ring still need a visible one. */
+.opa-input:focus-visible {
+  outline: 2px solid var(--accent, #3f3f46);
+  outline-offset: 1px;
+}
+.opa-picker :focus-visible {
+  outline: 2px solid var(--accent, #3f3f46);
+  outline-offset: 1px;
+}
+.login-modal-body input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+/* BindService list targets: the empty-state hint appears only after
+   the first applied payload confirms the list is genuinely empty —
+   never while the first fetch is still in flight. */
+.office-bind-empty {
+  display: none;
+}
+.office-bind-list.tendrilmesh-bind-loaded:empty + .office-bind-empty {
+  display: block;
+}
+
+/* BindService: brief highlight on elements whose bound data changed */
+.tendrilmesh-bind-flash {
+  animation: tendrilmesh-bind-flash 4s ease-out;
+}
+@keyframes tendrilmesh-bind-flash {
+  0% {
+    background-color: color-mix(in srgb, var(--accent, #3f3f46) 22%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .office-shell *,
+  .office-shell *::before,
+  .office-shell *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Circle cases (J.2) — restorative workflow cards in the community space */
+.circle-cases { display: flex; flex-direction: column; gap: 0.6rem; margin-bottom: 1rem; }
+.circle-cases-title { margin: 0.25rem 0; }
+.circle-case-card {
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  border-radius: 10px;
+  padding: 0.6rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.circle-case-head { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.circle-status-screening { border-color: #c9a86a; color: #e0c184; }
+.circle-status-consent { border-color: #8fb4d9; color: #a9cdec; }
+.circle-status-active, .circle-status-followup { border-color: #7fae7f; color: #9fd09f; }
+.circle-status-closed { border-color: #9a9a9a; color: #c8c8c8; }
+.circle-status-declined, .circle-status-redirected { border-color: #b97f7f; color: #dba9a9; }
+.circle-case-summary { margin: 0; opacity: 0.9; }
+.circle-case-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  border-top: 1px dashed rgba(128, 128, 128, 0.25);
+  padding-top: 0.5rem;
+}
+.circle-case-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 0.3rem;
+}
+.circle-note-input { max-width: 16rem; }
+.circle-agreement, .circle-session { font-size: 0.9rem; opacity: 0.9; }
+.circle-respondent-select { max-width: 12rem; }
+
+/* ── Bulletin board + organizations widgets (Workstream O.4) ────── */
+.bulletin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+.bulletin-controls { display: flex; align-items: center; gap: 0.4rem; }
+.bulletin-chips { display: flex; gap: 0.25rem; flex-wrap: wrap; }
+.bulletin-chip-active {
+  border-color: rgba(120, 140, 200, 0.7) !important;
+  color: inherit;
+}
+.bulletin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.6rem;
+  margin-bottom: 0.6rem;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 6px;
+}
+.bulletin-form .social-input { width: 100%; box-sizing: border-box; }
+.bulletin-post { position: relative; }
+.bulletin-meta { font-size: 0.82rem; opacity: 0.75; margin: 0.2rem 0 0; }
+.bulletin-status-draft { opacity: 0.65; }
+.bulletin-status-paused,
+.bulletin-status-claimed,
+.bulletin-status-resolved,
+.bulletin-status-expired,
+.bulletin-status-removed { opacity: 0.75; }
+.bulletin-status-removed { border-color: rgba(180, 90, 90, 0.5); }
+
+.orgs-section-title {
+  margin: 0.8rem 0 0.3rem;
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.8;
+}
+.orgs-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.45rem 0.2rem;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.15);
+}
+.orgs-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  padding: 0;
+  flex: 1;
+  color: inherit;
+  font: inherit;
+}
+.orgs-row-meta { font-size: 0.8rem; opacity: 0.7; }
+.orgs-row-desc {
+  font-size: 0.85rem;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: -webkit-box;
+}

@@ -21,7 +21,7 @@
   --danger: #b3452f;
   --danger-text: #a03a26;
   --warn-text: #7d5c00;
-  /* Aliases — trellis.css + widget templates reference --bg/--bg-secondary;
+  /* Aliases — tendrilmesh.css + widget templates reference --bg/--bg-secondary;
      bind them to the chrome vars so they follow the theme. */
   --bg: var(--background);
   --bg-secondary: var(--surface-alt);
@@ -63,7 +63,7 @@ body {
 
 #app {
   min-height: 100vh;
-  background-image: url('trellistech.png');
+  background-image: url('tendrilmeshbrand.png');
   background-size: 80% auto;
   background-position: center;
   background-repeat: no-repeat;
@@ -1025,7 +1025,7 @@ body {
 /* Widget chrome follows the dashboard theme — the phosphor viewports
    (2D/3D/cockpit) re-pin the dark console look locally below, and OPA
    widget cards inherit these neutral colors. */
-.trellis-widget-card {
+.tendrilmesh-widget-card {
   display: flex;
   flex-direction: column;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
@@ -1035,7 +1035,7 @@ body {
   background: var(--surface, #f4f2ed);
 }
 
-.trellis-widget-header {
+.tendrilmesh-widget-header {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border, #c9c4b8);
   font-family: monospace;
@@ -1044,7 +1044,15 @@ body {
   color: var(--text, #2b2924);
 }
 
-.trellis-widget-content {
+.tendrilmesh-widget-subtitle {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--text-muted, #8a867c);
+}
+
+.tendrilmesh-widget-content {
   flex: 1;
   overflow-y: auto;
   padding: 12px;
@@ -1052,21 +1060,21 @@ body {
 }
 
 /* Phosphor console identity inside the widget-stage viewports. */
-.div2d-viewport .trellis-widget-card,
-.div3d-viewport-stage .trellis-widget-card,
-.cockpit-viewport .trellis-widget-card {
+.div2d-viewport .tendrilmesh-widget-card,
+.div3d-viewport-stage .tendrilmesh-widget-card,
+.cockpit-viewport .tendrilmesh-widget-card {
   border: 2px solid #4AF626;
   box-shadow: 0 10px 30px rgba(0,0,0,0.5);
 }
-.div2d-viewport .trellis-widget-header,
-.div3d-viewport-stage .trellis-widget-header,
-.cockpit-viewport .trellis-widget-header {
+.div2d-viewport .tendrilmesh-widget-header,
+.div3d-viewport-stage .tendrilmesh-widget-header,
+.cockpit-viewport .tendrilmesh-widget-header {
   color: #ffffff;
   border-bottom: 1px solid rgba(74, 246, 38, 0.2);
 }
-.div2d-viewport .trellis-widget-content,
-.div3d-viewport-stage .trellis-widget-content,
-.cockpit-viewport .trellis-widget-content {
+.div2d-viewport .tendrilmesh-widget-content,
+.div3d-viewport-stage .tendrilmesh-widget-content,
+.cockpit-viewport .tendrilmesh-widget-content {
   background-color: #6a6868c0;
 }
 
@@ -1282,7 +1290,7 @@ body.layout-mobile [id^="widget-render-"] {
 }
 
 /* Hide per-widget maximize control on mobile (cards are already full width). */
-body.layout-mobile .trellis-widget-control-btn.maximize {
+body.layout-mobile .tendrilmesh-widget-control-btn.maximize {
   display: none;
 }
 
@@ -1555,6 +1563,79 @@ body.layout-mobile .div2d-dropdown-drawer {
   transition: opacity 0.25s ease, filter 0.25s ease;
 }
 
+/* X.6 tile-first cockpit: grid children are small tiles; each app's
+   widget element lives in a .cockpit-stage overlay opened on click. */
+.cockpit-stage {
+  display: none;
+}
+
+.cockpit-stage--open {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  padding: 1rem;
+  background: rgba(10, 12, 16, 0.97);
+}
+
+.cockpit-stage--open > [id^="widget-render-"] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+}
+
+.cockpit-tile {
+  cursor: pointer;
+  min-height: 140px;
+  border-radius: 14px;
+  border: 1px solid rgba(74, 246, 38, 0.25);
+  background: linear-gradient(165deg, #23262d 0%, #17191e 55%, #121317 100%);
+  padding: 0.75rem;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.15s ease;
+}
+
+.cockpit-tile:hover {
+  border-color: rgba(74, 246, 38, 0.55);
+  transform: translateY(-2px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5), 0 0 14px rgba(74, 246, 38, 0.08);
+}
+
+.cockpit-tile .opa-rep-card {
+  height: 100%;
+}
+
+.cockpit-tile--plain {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+}
+
+.cockpit-tile-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 1rem;
+  color: #d7f5d0;
+}
+
+.cockpit-tile-head .widget-header-icon {
+  font-size: 1.4rem;
+}
+
+.cockpit-tile-hint {
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(215, 245, 208, 0.55);
+}
+
 .cockpit-item--dimmed {
   opacity: 0.35;
   filter: grayscale(0.6);
@@ -1568,7 +1649,7 @@ body.layout-mobile .div2d-dropdown-drawer {
 /* Armored molded card look — cockpit only. Rounded shell, layered
    shadows for molded depth, phosphor-tinted header band, and clipped
    content corners. Internal panes keep their own scroll. */
-.cockpit-viewport .trellis-widget-card {
+.cockpit-viewport .tendrilmesh-widget-card {
   border: 1px solid rgba(74, 246, 38, 0.35);
   border-radius: 18px;
   overflow: hidden;
@@ -1581,7 +1662,7 @@ body.layout-mobile .div2d-dropdown-drawer {
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
-.cockpit-viewport .trellis-widget-card:hover {
+.cockpit-viewport .tendrilmesh-widget-card:hover {
   border-color: rgba(74, 246, 38, 0.55);
   box-shadow:
     0 0 0 1px rgba(0, 0, 0, 0.65),
@@ -1591,18 +1672,18 @@ body.layout-mobile .div2d-dropdown-drawer {
     inset 0 -10px 22px rgba(0, 0, 0, 0.4);
 }
 
-.cockpit-viewport .trellis-widget-header {
+.cockpit-viewport .tendrilmesh-widget-header {
   border-radius: 18px 18px 0 0;
   background: linear-gradient(180deg, rgba(74, 246, 38, 0.14), rgba(74, 246, 38, 0.04));
   border-bottom: 1px solid rgba(74, 246, 38, 0.22);
   letter-spacing: 0.04em;
 }
 
-.cockpit-viewport .trellis-widget-content {
+.cockpit-viewport .tendrilmesh-widget-content {
   border-radius: 0 0 18px 18px;
 }
 
-/* OPA-view widget cards have no trellis-widget-header — round the
+/* OPA-view widget cards have no tendrilmesh-widget-header — round the
    viewport shell to match the molded card. */
 .cockpit-viewport .opa-view-card .opa-view-widget {
   border-radius: 0 0 18px 18px;
@@ -1630,7 +1711,7 @@ body.layout-mobile .div2d-dropdown-drawer {
   white-space: nowrap;
 }
 
-.trellis-widget-control-btn {
+.tendrilmesh-widget-control-btn {
   flex: 0 0 auto;
   padding: 2px 8px;
   background: transparent;
@@ -1643,7 +1724,7 @@ body.layout-mobile .div2d-dropdown-drawer {
   cursor: pointer;
 }
 
-.trellis-widget-control-btn:hover {
+.tendrilmesh-widget-control-btn:hover {
   background: rgba(74, 246, 38, 0.2);
 }
 
@@ -2431,8 +2512,8 @@ body.layout-mobile .cockpit-dropdown-drawer {
    stretching it. Per-widget config.height overrides via the
    --widget-content-max custom property; cockpit-maximized widgets are
    exempt so fullscreen isn't capped. */
-.div2d-category-grid [id^="widget-render-"] .trellis-widget-content,
-.cockpit-viewport [id^="widget-render-"]:not(.cockpit-item--maximized) .trellis-widget-content {
+.div2d-category-grid [id^="widget-render-"] .tendrilmesh-widget-content,
+.cockpit-viewport [id^="widget-render-"]:not(.cockpit-item--maximized) .tendrilmesh-widget-content {
   max-height: min(var(--widget-content-max, min(520px, 70vh)), 1000px);
 }
 
@@ -2673,7 +2754,7 @@ body.layout-mobile .cockpit-dropdown-drawer {
    --------------------------------------------------------------------------
    The widget-stage layouts (2D / 3D / Cockpit) keep their phosphor-console
    identity regardless of the chrome theme: their control bars and
-   viewports pin the dark palette locally and sit on the Trellis brand
+   viewports pin the dark palette locally and sit on the TendrilMesh brand
    backdrop. OPA and the page chrome follow data-dashboard-theme.
    ========================================================================== */
 

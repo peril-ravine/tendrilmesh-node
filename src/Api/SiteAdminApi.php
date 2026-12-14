@@ -2,17 +2,17 @@
 
 declare(strict_types=1);
 
-namespace Trellis\Node\Api;
+namespace TendrilMesh\Node\Api;
 
 use stdClass;
-use Trellis\Node\Content\ContentStore;
-use Trellis\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Site\SiteConfigStore;
 
 /**
  * Admin site-management API backing the dashboard site_configurator widget,
  * plus the section-content CMS endpoints (/api/content).
  *
- * Mirrors trellis-control's SiteConfigController + ContentController
+ * Mirrors tendrilmesh-control's SiteConfigController + ContentController
  * contracts: config mutations run against the object-preserving site
  * definition tree and persist back to the domain's JSON file, so empty
  * objects ({}) survive edits. Section content lives in the
@@ -379,7 +379,7 @@ final class SiteAdminApi
 
     /**
      * POST /api/wizard/submit — public, rate-limited to 5/hour per IP
-     * (counted via the request log, mirroring trellis-control's limiter).
+     * (counted via the request log, mirroring tendrilmesh-control's limiter).
      *
      * @param  array<string, mixed>  $input
      * @return array{status: int, body: mixed}
