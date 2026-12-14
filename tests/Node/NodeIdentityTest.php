@@ -1,0 +1,92 @@
+<?php
+
+declare(strict_types=1);
+
+use TendrilMesh\Core\Identity\PeerAttestation;
+use TendrilMesh\Core\Identity\PeerSigningKey;
+use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Tests\Support\KernelFactory;
+
+function identityStorage(): string
+{
+    return sys_get_temp_dir().'/tendrilmesh-identity-'.getmypid().'-'.bin2hex(random_bytes(4));
+}
+
+it('provisions an identity once and reloads the same keys', function () {
+    $storage = identityStorage();
+
+    $first = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+    $second = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+
+    expect($first->peerId())->toBe($second->peerId())
+        ->and($first->peerId())->toStartWith('pk:ed25519:')
+        ->and($first->boxKey()->keyId())->toStartWith('x25519:');
+});
+
+it('stores secret key material with 0600 permissions outside web root', function () {
+    $storage = identityStorage();
+    NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+
+    $file = $storage.'/identity/peer-identity.json';
+    expect(is_file($file))->toBeTrue()
+        ->and(fileperms($file) & 0777)->toBe(0600)
+        ->and(decoct(fileperms($file) & 0777));
+});
+
+it('regenerates when the key file is corrupt', function () {
+    $storage = identityStorage();
+    mkdir($storage.'/identity', 0700, true);
+    file_put_contents($storage.'/identity/peer-identity.json', '{"v":1,"signing_secret":"garbage"}');
+
+    $identity = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+    $reloaded = NodeIdentity::loadOrCreate($storage, 'node-a', 'http://a.test');
+
+    // Corrupt file was replaced by a working identity that persists.
+    expect($identity->peerId())->toStartWith('pk:ed25519:')
+        ->and($reloaded->peerId())->toBe($identity->peerId());
+});
+
+it('public document exposes key ids and claims but no secret material', function () {
+    $identity = NodeIdentity::loadOrCreate(identityStorage(), 'node-a', 'http://a.test');
+    $doc = $identity->publicDocument();
+
+    expect($doc['peer_id'])->toBe($identity->peerId())
+        ->and($doc['signing'])->toBe($identity->peerId())
+        ->and($doc['encryption'])->toStartWith('x25519:')
+        ->and($doc['node_id'])->toBe('node-a')
+        ->and($doc['endpoint'])->toBe('http://a.test')
+        ->and(json_encode($doc))->not->toContain('secret');
+});
+
+it('self-issued attestation verifies and binds peer to node and endpoint', function () {
+    $identity = NodeIdentity::loadOrCreate(identityStorage(), 'node-a', 'http://a.test');
+    $attestation = $identity->attestation(['tm.gossip/1', 'tm.mailbox/1']);
+
+    $result = PeerAttestation::verify($attestation);
+
+    expect($result['valid'])->toBeTrue()
+        ->and($result['claims']['peer_id'])->toBe($identity->peerId())
+        ->and($result['claims']['node_id'])->toBe('node-a')
+        ->and($result['claims']['caps'])->toBe(['tm.gossip/1', 'tm.mailbox/1']);
+});
+
+it('signs verifiably with the peer key and rejects tampering', function () {
+    $identity = NodeIdentity::loadOrCreate(identityStorage(), 'node-a', 'http://a.test');
+    $bytes = 'mesh-envelope-bytes';
+    $signature = PeerSigningKey::base64UrlDecode($identity->sign($bytes));
+
+    $publicKey = PeerSigningKey::publicKeyFromKeyId($identity->peerId());
+    expect(PeerSigningKey::verify($bytes, $signature, $publicKey))->toBeTrue()
+        ->and(PeerSigningKey::verify($bytes.'tampered', $signature, $publicKey))->toBeFalse();
+});
+
+it('serves the identity document and attestation at /api/p2p/identity', function () {
+    [$kernel, , , , $identity] = KernelFactory::make('p2pident');
+
+    $response = $kernel->handle('GET', '/api/p2p/identity', '', 'p2pident.test');
+    $body = json_decode($response->body, true);
+
+    expect($response->status)->toBe(200)
+        ->and($body['identity']['peer_id'])->toBe($identity->peerId())
+        ->and($body['attestation']['peer_id'])->toBe($identity->peerId());
+});

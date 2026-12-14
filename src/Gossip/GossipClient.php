@@ -11,6 +11,7 @@ use Psr\Log\LoggerInterface;
 use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Gossip\GossipValidator;
 use TendrilMesh\Node\Config\NodeConfig;
+use TendrilMesh\Node\Identity\NodeIdentity;
 
 /**
  * Node-side gossip participation. Uses the framework-agnostic tendrilmesh-core
@@ -33,6 +34,7 @@ final class GossipClient
         private readonly Client $http,
         private readonly LoggerInterface $logger,
         private readonly ?GossipStore $store = null,
+        private readonly ?NodeIdentity $identity = null,
     ) {
         $this->validator = new GossipValidator($config->signingKey);
     }
@@ -61,13 +63,23 @@ final class GossipClient
             bin2hex(random_bytes(8))
         );
 
+        $payload = [
+            'location' => $this->config->address,
+            'known_peers' => $knownPeerIds,
+            'reputation_score' => $reputationScore,
+            'trusted_peers' => $trustedPeers,
+        ];
+        // W.1: advertise this node's per-peer identity (public key ids +
+        // attestation claims only — never secret material).
+        if ($this->identity !== null) {
+            $payload['identity'] = $this->identity->publicDocument();
+            $payload['attestation'] = $this->identity->attestation();
+        }
+
         $message = GossipMessage::create(
             GossipMessage::TYPE_PEER_DISCOVERY,
             $this->config->publicKey,
-            ['location' => $this->config->address,
-                'known_peers' => $knownPeerIds,
-                'reputation_score' => $reputationScore,
-                'trusted_peers' => $trustedPeers],
+            $payload,
             $timestamp,
             $id,
             $reputationToken

@@ -60,6 +60,7 @@ use TendrilMesh\Node\Content\ContentStore;
 use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Mail\Mailer;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 use TendrilMesh\Node\Reporting\ControlClient;
@@ -81,6 +82,8 @@ final class Bootstrap
     public GossipClient $gossip;
 
     public GossipStore $gossipStore;
+
+    public NodeIdentity $identity;
 
     public ControlClient $control;
 
@@ -197,7 +200,15 @@ final class Bootstrap
         $this->gossipStore = new GossipStore(
             rtrim($this->config->storagePath, '/').'/gossip.sqlite'
         );
-        $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore);
+        // W.1: per-peer mesh identity — ed25519 signing + X25519 box keys,
+        // provisioned once under storage/identity/ (0600). peer_id is the
+        // signing key id; distinct from the control-plane publicKey.
+        $this->identity = NodeIdentity::loadOrCreate(
+            $this->config->storagePath,
+            $this->config->publicKey !== '' ? $this->config->publicKey : $this->config->displayName,
+            $this->config->address
+        );
+        $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identity);
         $this->control = new ControlClient($this->config, $http, $this->logger);
         $this->sites = new SiteConfigStore($this->config);
         $encryptor = FieldEncryptor::fromEnv();
@@ -316,6 +327,7 @@ final class Bootstrap
             $this->stripe,
             $this->domicile,
             $this->orgs,
+            $this->identity,
         );
     }
 }

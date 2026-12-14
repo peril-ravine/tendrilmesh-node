@@ -55,6 +55,7 @@ use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Content\ContentMerger;
 use TendrilMesh\Node\Content\ContentStore;
 use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\RateLimiter;
@@ -122,6 +123,7 @@ final class Kernel
         private readonly ?StripeApi $stripe = null,
         private readonly ?DomicileApi $domicile = null,
         private readonly ?OrgsApi $orgs = null,
+        private readonly ?NodeIdentity $identity = null,
     ) {
         Response::setCorsOrigins($config->corsOrigins);
     }
@@ -426,6 +428,19 @@ final class Kernel
             && str_starts_with($path, '/api/')
             && ! $this->stealthApiAllowed($path)) {
             return Response::json(['error' => 'Authentication required'], 401);
+        }
+
+        // Peer identity (W.1): public key ids + self-issued attestation.
+        // Public by nature — safe for any mesh peer or operator to fetch.
+        if ($method === 'GET' && $path === '/api/p2p/identity') {
+            if ($this->identity === null) {
+                return Response::json(['error' => 'Peer identity not provisioned'], 503);
+            }
+
+            return Response::json([
+                'identity' => $this->identity->publicDocument(),
+                'attestation' => $this->identity->attestation(),
+            ]);
         }
 
         // Inbound gossip

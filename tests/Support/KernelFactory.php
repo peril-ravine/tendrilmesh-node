@@ -57,6 +57,7 @@ use TendrilMesh\Node\Content\ContentMerger;
 use TendrilMesh\Node\Content\ContentStore;
 use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Http\Kernel;
+use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Stripe\StripeClient;
@@ -70,7 +71,7 @@ final class KernelFactory
     /**
      * @param  \Closure(): StripeClient|null  $stripeClientFactory
      *                                                              test hook for StripeApi's HTTP layer (MockHandler queues)
-     * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig}
+     * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig, 4: NodeIdentity}
      */
     public static function make(string $tag, ?\Closure $stripeClientFactory = null, array $turn = [], array $siteFlags = [], ?bool $meshEnabled = null): array
     {
@@ -102,6 +103,13 @@ final class KernelFactory
         $logger = new Logger('test', [new NullHandler]);
         $sites = new SiteConfigStore($config);
         $assets = new AssetServer($config);
+        // W.1 parity with Bootstrap: every test kernel gets a real
+        // provisioned peer identity (persisted under the test storage).
+        $identity = NodeIdentity::loadOrCreate(
+            $storage,
+            $config->publicKey !== '' ? $config->publicKey : $config->displayName,
+            $config->address
+        );
         $encryptor = new FieldEncryptor('test-vault-key-0123456789abcdef0123456789abcdef');
         $webhooks = new WebhooksApi($store);
         $domicile = new DomicileApi(
@@ -169,8 +177,9 @@ final class KernelFactory
             new StripeApi($store, $encryptor, $stripeClientFactory),
             $domicile,
             new OrgsApi($store),
+            $identity,
         );
 
-        return [$kernel, $store, $sites, $config];
+        return [$kernel, $store, $sites, $config, $identity];
     }
 }
