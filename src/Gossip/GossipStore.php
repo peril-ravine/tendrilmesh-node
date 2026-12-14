@@ -1,0 +1,296 @@
+<?php
+
+declare(strict_types=1);
+
+namespace TendrilMesh\Node\Gossip;
+
+use PDO;
+
+/**
+ * Durable store-and-forward state for gossip (W.2).
+ *
+ * Owns its own SQLite database (sibling of content.sqlite) so queue
+ * durability is independent of the content schema lifecycle. Three
+ * tables:
+ *
+ * - gossip_seen: persistent message-id dedup — replaces the old
+ *   in-memory set so replay protection survives restarts (§6 replay).
+ * - gossip_outbound: one row per (message, target peer). Delivery
+ *   state machine per MeshRuntime §4.3: queued → delivered |
+ *   dead-letter. Retry uses exponential backoff; TTL expiry or
+ *   exhausted attempts move the row to dead-letter, never silent drop.
+ * - gossip_quarantine: inbound messages that failed validation,
+ *   bounded, for operator review (poison-message handling).
+ */
+final class GossipStore
+{
+    private PDO $db;
+
+    /** Backoff ceiling — a peer unreachable for an hour is effectively gone. */
+    private const MAX_BACKOFF_SECONDS = 3600;
+
+    /** Base retry delay; attempt N waits base * 2^N. */
+    private const BASE_BACKOFF_SECONDS = 30;
+
+    /** Quarantine retention — poison forensics, not an archive. */
+    private const QUARANTINE_LIMIT = 500;
+
+    public function __construct(string $dbPath)
+    {
+        $dir = dirname($dbPath);
+        if (! is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+
+        $this->db = new PDO('sqlite:'.$dbPath, null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        ]);
+        $this->ensureSchema();
+    }
+
+    private function ensureSchema(): void
+    {
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_seen (
+                message_id TEXT PRIMARY KEY,
+                from_peer TEXT,
+                received_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gossip_seen_expiry ON gossip_seen (expires_at)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_outbound (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                next_attempt_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 8,
+                state TEXT NOT NULL DEFAULT 'queued',
+                last_error TEXT,
+                delivered_at INTEGER,
+                UNIQUE (message_id, target_url)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gossip_outbound_due ON gossip_outbound (state, next_attempt_at)');
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_quarantine (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT,
+                reason TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                received_at INTEGER NOT NULL
+            )
+        SQL);
+    }
+
+    // ---- dedup (replay protection) -------------------------------------
+
+    public function isSeen(string $messageId): bool
+    {
+        $this->pruneSeen();
+
+        $stmt = $this->db->prepare('SELECT 1 FROM gossip_seen WHERE message_id = ?');
+        $stmt->execute([$messageId]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    public function markSeen(string $messageId, ?string $fromPeer = null, int $ttlSeconds = 3600): void
+    {
+        $now = time();
+        $stmt = $this->db->prepare(
+            'INSERT OR IGNORE INTO gossip_seen (message_id, from_peer, received_at, expires_at)
+             VALUES (?, ?, ?, ?)'
+        );
+        $stmt->execute([$messageId, $fromPeer, $now, $now + $ttlSeconds]);
+    }
+
+    public function pruneSeen(): int
+    {
+        $stmt = $this->db->prepare('DELETE FROM gossip_seen WHERE expires_at < ?');
+        $stmt->execute([time()]);
+
+        return $stmt->rowCount();
+    }
+
+    // ---- outbound queue --------------------------------------------------
+
+    /**
+     * Enqueue one delivery obligation per target. Idempotent on
+     * (message_id, target_url) — re-announcing the same message to the
+     * same peer does not duplicate work.
+     *
+     * @param  array<string, mixed>  $message  signed envelope
+     * @param  array<int, string>  $targetUrls
+     * @return int rows newly queued
+     */
+    public function enqueue(array $message, array $targetUrls, int $maxAttempts = 8): int
+    {
+        $messageId = (string) ($message['message_id'] ?? '');
+        if ($messageId === '' || $targetUrls === []) {
+            return 0;
+        }
+        $payload = json_encode($message);
+        if ($payload === false) {
+            return 0;
+        }
+
+        $now = time();
+        $stmt = $this->db->prepare(
+            'INSERT OR IGNORE INTO gossip_outbound
+                (message_id, target_url, payload, created_at, next_attempt_at, max_attempts)
+             VALUES (?, ?, ?, ?, ?, ?)'
+        );
+        $queued = 0;
+        foreach (array_slice($targetUrls, 0, 64) as $url) {
+            $stmt->execute([$messageId, $url, $payload, $now, $now, $maxAttempts]);
+            $queued += $stmt->rowCount();
+        }
+
+        return $queued;
+    }
+
+    /**
+     * Rows due for a delivery attempt.
+     *
+     * @return array<int, array{id: int, message_id: string, target_url: string, payload: string, attempts: int, max_attempts: int, created_at: int}>
+     */
+    public function dueForDelivery(int $limit = 25): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT id, message_id, target_url, payload, attempts, max_attempts, created_at
+             FROM gossip_outbound
+             WHERE state = 'queued' AND next_attempt_at <= ?
+             ORDER BY id LIMIT ?"
+        );
+        $stmt->bindValue(1, time(), PDO::PARAM_INT);
+        $stmt->bindValue(2, $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    public function markDelivered(int $id): void
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE gossip_outbound SET state = 'delivered', delivered_at = ?, last_error = NULL
+             WHERE id = ?"
+        );
+        $stmt->execute([time(), $id]);
+    }
+
+    /**
+     * Record a failed attempt: exponential backoff, or dead-letter when
+     * the retry budget is exhausted or the message TTL has elapsed.
+     */
+    public function markFailed(int $id, string $error, int $messageTtl, int $messageTimestamp): void
+    {
+        $stmt = $this->db->prepare('SELECT attempts, max_attempts, created_at FROM gossip_outbound WHERE id = ?');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return;
+        }
+
+        $attempts = (int) $row['attempts'] + 1;
+        $expired = (time() - (int) $messageTimestamp) > $messageTtl;
+        $exhausted = $attempts >= (int) $row['max_attempts'];
+
+        if ($expired || $exhausted) {
+            $this->db->prepare(
+                "UPDATE gossip_outbound SET state = 'dead-letter', attempts = ?, last_error = ?
+                 WHERE id = ?"
+            )->execute([$attempts, $error, $id]);
+
+            return;
+        }
+
+        $backoff = min(self::BASE_BACKOFF_SECONDS * (2 ** min($attempts, 10)), self::MAX_BACKOFF_SECONDS);
+        $this->db->prepare(
+            'UPDATE gossip_outbound SET attempts = ?, next_attempt_at = ?, last_error = ?
+             WHERE id = ?'
+        )->execute([$attempts, time() + $backoff, $error, $id]);
+    }
+
+    /** Terminal failure without consuming retry budget (hop limit, corrupt payload). */
+    public function markDeadLetter(int $id, string $reason): void
+    {
+        $this->db->prepare(
+            "UPDATE gossip_outbound SET state = 'dead-letter', last_error = ? WHERE id = ?"
+        )->execute([$reason, $id]);
+    }
+
+    /**
+     * Queue health snapshot for observability/operator surfaces.
+     *
+     * @return array{queued: int, due: int, delivered: int, dead_letter: int, oldest_queued_at: ?int}
+     */
+    public function stats(): array
+    {
+        $counts = $this->db->query(
+            'SELECT state, COUNT(*) AS n FROM gossip_outbound GROUP BY state'
+        )->fetchAll(PDO::FETCH_KEY_PAIR) ?: [];
+        $due = (int) $this->db->query(
+            "SELECT COUNT(*) FROM gossip_outbound WHERE state = 'queued' AND next_attempt_at <= ".time()
+        )->fetchColumn();
+        $oldest = $this->db->query(
+            "SELECT MIN(created_at) FROM gossip_outbound WHERE state = 'queued'"
+        )->fetchColumn();
+
+        return [
+            'queued' => (int) ($counts['queued'] ?? 0),
+            'due' => $due,
+            'delivered' => (int) ($counts['delivered'] ?? 0),
+            'dead_letter' => (int) ($counts['dead-letter'] ?? 0),
+            'oldest_queued_at' => $oldest === false || $oldest === null ? null : (int) $oldest,
+        ];
+    }
+
+    /**
+     * Bound retention on terminal rows — delivered history is kept for
+     * audit but capped; dead-letter rows are kept for operator action.
+     */
+    public function pruneDelivered(int $keep = 1000): int
+    {
+        $stmt = $this->db->prepare(
+            "DELETE FROM gossip_outbound WHERE state = 'delivered' AND id NOT IN (
+                SELECT id FROM gossip_outbound WHERE state = 'delivered'
+                ORDER BY delivered_at DESC LIMIT ?
+            )"
+        );
+        $stmt->bindValue(1, $keep, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->rowCount();
+    }
+
+    public function quarantineCount(): int
+    {
+        return (int) $this->db->query('SELECT COUNT(*) FROM gossip_quarantine')->fetchColumn();
+    }
+
+    // ---- quarantine --------------------------------------------------------
+
+    public function quarantine(array $message, string $reason): void
+    {
+        $this->db->prepare(
+            'INSERT INTO gossip_quarantine (message_id, reason, payload, received_at)
+             VALUES (?, ?, ?, ?)'
+        )->execute([
+            isset($message['message_id']) ? (string) $message['message_id'] : null,
+            $reason,
+            json_encode($message) ?: '',
+            time(),
+        ]);
+        // Bound the table — oldest poison drops first.
+        $this->db->exec(
+            'DELETE FROM gossip_quarantine WHERE id NOT IN (
+                SELECT id FROM gossip_quarantine ORDER BY id DESC LIMIT '.self::QUARANTINE_LIMIT.'
+            )'
+        );
+    }
+}

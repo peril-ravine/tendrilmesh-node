@@ -58,6 +58,7 @@ use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Content\ContentMerger;
 use TendrilMesh\Node\Content\ContentStore;
 use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Http\Kernel;
 use TendrilMesh\Node\Mail\Mailer;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
@@ -78,6 +79,8 @@ final class Bootstrap
     public AssetServer $assets;
 
     public GossipClient $gossip;
+
+    public GossipStore $gossipStore;
 
     public ControlClient $control;
 
@@ -189,7 +192,12 @@ final class Bootstrap
         $http = new Client;
 
         $this->assets = new AssetServer($this->config);
-        $this->gossip = new GossipClient($this->config, $http, $this->logger);
+        // W.2: durable gossip queues/dedup — gossip.sqlite is a sibling of
+        // content.sqlite so queue state survives restarts independently.
+        $this->gossipStore = new GossipStore(
+            rtrim($this->config->storagePath, '/').'/gossip.sqlite'
+        );
+        $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore);
         $this->control = new ControlClient($this->config, $http, $this->logger);
         $this->sites = new SiteConfigStore($this->config);
         $encryptor = FieldEncryptor::fromEnv();

@@ -17,20 +17,22 @@ use TendrilMesh\Node\Config\NodeConfig;
  * GossipMessage + GossipValidator for message shape/signing/validation, and
  * Guzzle for the actual peer HTTP transport.
  *
- * The node keeps an in-memory (or file-backed) set of seen message IDs for
- * deduplication rather than a database.
+ * Dedup and outbound delivery state live in GossipStore (W.2) when one is
+ * configured — durable across restarts. Without a store the client falls
+ * back to an in-memory seen-set and fire-and-forget fan-out (test mode).
  */
 final class GossipClient
 {
     private GossipValidator $validator;
 
-    /** @var array<string, int> messageId => expiry timestamp */
+    /** @var array<string, int> messageId => expiry timestamp (fallback only) */
     private array $seen = [];
 
     public function __construct(
         private readonly NodeConfig $config,
         private readonly Client $http,
         private readonly LoggerInterface $logger,
+        private readonly ?GossipStore $store = null,
     ) {
         $this->validator = new GossipValidator($config->signingKey);
     }
@@ -72,6 +74,14 @@ final class GossipClient
         );
         $message['signature'] = $this->validator->sign($message);
 
+        if ($this->store !== null) {
+            // Durable path: enqueue per-target obligations, then attempt
+            // immediate delivery. Unreachable peers retry via drainOutbound.
+            $this->store->enqueue($message, $peerUrls);
+
+            return $this->drainOutbound();
+        }
+
         return $this->fanOut($message, $peerUrls);
     }
 
@@ -94,12 +104,74 @@ final class GossipClient
         );
 
         if (! $result['valid']) {
+            // Poison-message handling: quarantine for operator review —
+            // except routine replays, which are expected traffic, not poison.
+            $reason = (string) ($result['error'] ?? 'invalid');
+            if (! str_starts_with($reason, 'Duplicate')) {
+                $this->store?->quarantine($message, $reason);
+            }
+
             return ['accepted' => false, 'reason' => $result['error']];
         }
 
-        $this->markSeen((string) $message['message_id']);
+        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
 
         return ['accepted' => true, 'reason' => null];
+    }
+
+    /**
+     * Drain due outbound queue rows. Returns the number of peers that
+     * accepted (relay-accepted/delivered — see MeshRuntime §4.3; this is
+     * transport acceptance, not application delivery).
+     */
+    public function drainOutbound(int $limit = 25): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null) {
+            return 0;
+        }
+
+        $stats = ['delivered' => 0, 'retried' => 0, 'dead_lettered' => 0];
+        foreach ($this->store->dueForDelivery($limit) as $row) {
+            $message = json_decode($row['payload'], true);
+            if (! is_array($message)) {
+                $this->store->markDeadLetter($row['id'], 'corrupt_payload');
+                $stats['dead_lettered']++;
+
+                continue;
+            }
+
+            try {
+                $forwarded = $this->forwardedPayload($message);
+                if ($forwarded === null) {
+                    $this->store->markDeadLetter($row['id'], 'hop_limit');
+                    $stats['dead_lettered']++;
+
+                    continue;
+                }
+                $response = $this->http->post(
+                    "{$row['target_url']}/api/p2p/gossip",
+                    [
+                        'json' => $forwarded,
+                        'timeout' => 3,
+                        'connect_timeout' => 2,
+                    ]
+                );
+                $body = json_decode((string) $response->getBody(), true);
+                if ($response->getStatusCode() < 400 && ($body['accepted'] ?? false)) {
+                    $this->store->markDelivered($row['id']);
+                    $stats['delivered']++;
+                } else {
+                    $this->store->markFailed($row['id'], 'rejected:'.($body['reason'] ?? 'unknown'), (int) ($message['ttl'] ?? GossipMessage::TTL), (int) ($message['timestamp'] ?? time()));
+                    $stats['retried']++;
+                }
+            } catch (\Throwable $e) {
+                $this->store->markFailed($row['id'], $e->getMessage(), (int) ($message['ttl'] ?? GossipMessage::TTL), (int) ($message['timestamp'] ?? time()));
+                $stats['retried']++;
+            }
+        }
+        $this->store->pruneDelivered();
+
+        return $stats['delivered'];
     }
 
     /**
@@ -108,13 +180,10 @@ final class GossipClient
      */
     public function fanOut(array $message, array $peerUrls): int
     {
-        if ((int) $message['hop_count'] >= GossipMessage::MAX_HOPS) {
+        $forwarded = $this->forwardedPayload($message);
+        if ($forwarded === null) {
             return 0;
         }
-
-        $forwarded = $message;
-        $forwarded['hop_count'] = (int) $message['hop_count'] + 1;
-        $forwarded['signature'] = $this->validator->sign($forwarded);
 
         // Fan out in parallel — a dead peer must not serialize 10s
         // timeouts across FAN_OUT peers inside a request handler.
@@ -140,15 +209,42 @@ final class GossipClient
         return $contacted;
     }
 
+    /**
+     * Hop-increment + re-sign for forwarding. Returns null at MAX_HOPS.
+     *
+     * @param  array<string, mixed>  $message
+     * @return array<string, mixed>|null
+     */
+    private function forwardedPayload(array $message): ?array
+    {
+        if ((int) ($message['hop_count'] ?? 0) >= GossipMessage::MAX_HOPS) {
+            return null;
+        }
+
+        $forwarded = $message;
+        $forwarded['hop_count'] = (int) $message['hop_count'] + 1;
+        $forwarded['signature'] = $this->validator->sign($forwarded);
+
+        return $forwarded;
+    }
+
     private function isSeen(string $id): bool
     {
+        if ($this->store !== null) {
+            return $this->store->isSeen($id);
+        }
         $this->prune();
 
         return isset($this->seen[$id]);
     }
 
-    private function markSeen(string $id): void
+    private function markSeen(string $id, ?string $fromPeer = null): void
     {
+        if ($this->store !== null) {
+            $this->store->markSeen($id, $fromPeer, GossipMessage::TTL);
+
+            return;
+        }
         $this->seen[$id] = time() + GossipMessage::TTL;
     }
 

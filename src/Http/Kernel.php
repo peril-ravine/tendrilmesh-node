@@ -246,6 +246,13 @@ final class Kernel
      */
     public function tickGossip(): void
     {
+        // W.2: drain durable outbound queue first (retries/dead-letters),
+        // then the opportunistic announce heartbeat.
+        try {
+            $this->gossip->drainOutbound();
+        } catch (\Throwable) {
+            // Queue drain is best-effort — never break the tick.
+        }
         $this->maybeGossipHeartbeat(force: true);
     }
 
