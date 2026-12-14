@@ -96,6 +96,26 @@ final class GossipStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_outbound_due ON mailbox_outbound (state, next_attempt_at)');
+        // W.4 state-sync outbound queue — same durable delivery
+        // contract as gossip/mailbox; inbound merges straight into
+        // the replication store so no inbox table is needed.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS state_outbound (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                next_attempt_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 8,
+                state TEXT NOT NULL DEFAULT 'queued',
+                last_error TEXT,
+                delivered_at INTEGER,
+                UNIQUE (message_id, target_url)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_state_outbound_due ON state_outbound (state, next_attempt_at)');
         // W.3 reachability evidence: per-target delivery health. Feeds
         // stale-peer detection (sustained failure ⇒ stale) and future
         // route preference — bounded learning, never authorization.
@@ -204,19 +224,7 @@ final class GossipStore
             return 0;
         }
 
-        $now = time();
-        $stmt = $this->db->prepare(
-            'INSERT OR IGNORE INTO gossip_outbound
-                (message_id, target_url, payload, created_at, next_attempt_at, max_attempts)
-             VALUES (?, ?, ?, ?, ?, ?)'
-        );
-        $queued = 0;
-        foreach (array_slice($targetUrls, 0, 64) as $url) {
-            $stmt->execute([$messageId, $url, $payload, $now, $now, $maxAttempts]);
-            $queued += $stmt->rowCount();
-        }
-
-        return $queued;
+        return $this->enqueueOutbound('gossip_outbound', $message, $targetUrls, $maxAttempts, 64);
     }
 
     /**
@@ -226,26 +234,13 @@ final class GossipStore
      */
     public function dueForDelivery(int $limit = 25): array
     {
-        $stmt = $this->db->prepare(
-            "SELECT id, message_id, target_url, payload, attempts, max_attempts, created_at
-             FROM gossip_outbound
-             WHERE state = 'queued' AND next_attempt_at <= ?
-             ORDER BY id LIMIT ?"
-        );
-        $stmt->bindValue(1, time(), PDO::PARAM_INT);
-        $stmt->bindValue(2, $limit, PDO::PARAM_INT);
-        $stmt->execute();
-
-        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        return $this->dueOutbound('gossip_outbound', $limit);
     }
 
     public function markDelivered(int $id): void
     {
         $now = time();
-        $this->db->prepare(
-            "UPDATE gossip_outbound SET state = 'delivered', delivered_at = ?, last_error = NULL
-             WHERE id = ?"
-        )->execute([$now, $id]);
+        $this->markOutboundDelivered('gossip_outbound', $id, $now);
         $this->recordTargetSuccess($id, $now);
     }
 
@@ -313,42 +308,14 @@ final class GossipStore
      */
     public function markFailed(int $id, string $error, int $messageTtl, int $messageTimestamp): void
     {
-        $stmt = $this->db->prepare('SELECT attempts, max_attempts, created_at FROM gossip_outbound WHERE id = ?');
-        $stmt->execute([$id]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($row === false) {
-            return;
-        }
-
-        $attempts = (int) $row['attempts'] + 1;
-        $expired = (time() - (int) $messageTimestamp) > $messageTtl;
-        $exhausted = $attempts >= (int) $row['max_attempts'];
-        $deadLetter = $expired || $exhausted;
-        $now = time();
-        $this->recordTargetFailure($id, $deadLetter, $now);
-
-        if ($deadLetter) {
-            $this->db->prepare(
-                "UPDATE gossip_outbound SET state = 'dead-letter', attempts = ?, last_error = ?
-                 WHERE id = ?"
-            )->execute([$attempts, $error, $id]);
-
-            return;
-        }
-
-        $backoff = min(self::BASE_BACKOFF_SECONDS * (2 ** min($attempts, 10)), self::MAX_BACKOFF_SECONDS);
-        $this->db->prepare(
-            'UPDATE gossip_outbound SET attempts = ?, next_attempt_at = ?, last_error = ?
-             WHERE id = ?'
-        )->execute([$attempts, $now + $backoff, $error, $id]);
+        $deadLetter = $this->markOutboundFailed('gossip_outbound', $id, $error, $messageTtl, $messageTimestamp);
+        $this->recordTargetFailure($id, $deadLetter, time());
     }
 
     /** Terminal failure without consuming retry budget (hop limit, corrupt payload). */
     public function markDeadLetter(int $id, string $reason): void
     {
-        $this->db->prepare(
-            "UPDATE gossip_outbound SET state = 'dead-letter', last_error = ? WHERE id = ?"
-        )->execute([$reason, $id]);
+        $this->markOutboundDeadLetter('gossip_outbound', $id, $reason);
         $this->recordTargetFailure($id, true, time());
     }
 
@@ -419,76 +386,28 @@ final class GossipStore
             return 0;
         }
 
-        $now = time();
-        $stmt = $this->db->prepare(
-            'INSERT OR IGNORE INTO mailbox_outbound
-                (message_id, target_url, payload, created_at, next_attempt_at, max_attempts)
-             VALUES (?, ?, ?, ?, ?, ?)'
-        );
-        $queued = 0;
-        foreach (array_slice($targetUrls, 0, 16) as $url) {
-            $stmt->execute([$messageId, $url, $payload, $now, $now, $maxAttempts]);
-            $queued += $stmt->rowCount();
-        }
-
-        return $queued;
+        return $this->enqueueOutbound('mailbox_outbound', $message, $targetUrls, $maxAttempts, 16);
     }
 
     /** @return array<int, array<string, mixed>> */
     public function dueMailbox(int $limit = 25): array
     {
-        $stmt = $this->db->prepare(
-            "SELECT id, message_id, target_url, payload, attempts, max_attempts
-             FROM mailbox_outbound
-             WHERE state = 'queued' AND next_attempt_at <= ?
-             ORDER BY id LIMIT ?"
-        );
-        $stmt->bindValue(1, time(), PDO::PARAM_INT);
-        $stmt->bindValue(2, $limit, PDO::PARAM_INT);
-        $stmt->execute();
-
-        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        return $this->dueOutbound('mailbox_outbound', $limit);
     }
 
     public function markMailboxDelivered(int $id): void
     {
-        $this->db->prepare(
-            "UPDATE mailbox_outbound SET state = 'delivered', delivered_at = ?, last_error = NULL WHERE id = ?"
-        )->execute([time(), $id]);
+        $this->markOutboundDelivered('mailbox_outbound', $id, time());
     }
 
     public function markMailboxFailed(int $id, string $error, int $messageTtl, int $messageTimestamp): void
     {
-        $stmt = $this->db->prepare('SELECT attempts, max_attempts FROM mailbox_outbound WHERE id = ?');
-        $stmt->execute([$id]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($row === false) {
-            return;
-        }
-
-        $attempts = (int) $row['attempts'] + 1;
-        $expired = (time() - (int) $messageTimestamp) > $messageTtl;
-        $exhausted = $attempts >= (int) $row['max_attempts'];
-
-        if ($expired || $exhausted) {
-            $this->db->prepare(
-                "UPDATE mailbox_outbound SET state = 'dead-letter', attempts = ?, last_error = ? WHERE id = ?"
-            )->execute([$attempts, $error, $id]);
-
-            return;
-        }
-
-        $backoff = min(self::BASE_BACKOFF_SECONDS * (2 ** min($attempts, 10)), self::MAX_BACKOFF_SECONDS);
-        $this->db->prepare(
-            'UPDATE mailbox_outbound SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?'
-        )->execute([$attempts, time() + $backoff, $error, $id]);
+        $this->markOutboundFailed('mailbox_outbound', $id, $error, $messageTtl, $messageTimestamp);
     }
 
     public function markMailboxDeadLetter(int $id, string $reason): void
     {
-        $this->db->prepare(
-            "UPDATE mailbox_outbound SET state = 'dead-letter', last_error = ? WHERE id = ?"
-        )->execute([$reason, $id]);
+        $this->markOutboundDeadLetter('mailbox_outbound', $id, $reason);
     }
 
     /**
@@ -554,6 +473,129 @@ final class GossipStore
             'outbound_dead_letter' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'dead-letter'")->fetchColumn(),
             'inbox_new' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
         ];
+    }
+
+    // ---- state-sync transport (W.4) ----------------------------------------
+    // Same durable delivery contract as gossip/mailbox. Inbound state-sync
+    // messages merge directly into the replication store — no inbox table.
+
+    /** @param array<string, mixed> $message @param array<int, string> $targetUrls */
+    public function enqueueStateSync(array $message, array $targetUrls, int $maxAttempts = 8): int
+    {
+        return $this->enqueueOutbound('state_outbound', $message, $targetUrls, $maxAttempts, 16);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function dueStateSync(int $limit = 25): array
+    {
+        return $this->dueOutbound('state_outbound', $limit);
+    }
+
+    public function markStateSyncDelivered(int $id): void
+    {
+        $this->markOutboundDelivered('state_outbound', $id, time());
+    }
+
+    public function markStateSyncFailed(int $id, string $error, int $messageTtl, int $messageTimestamp): void
+    {
+        $this->markOutboundFailed('state_outbound', $id, $error, $messageTtl, $messageTimestamp);
+    }
+
+    public function markStateSyncDeadLetter(int $id, string $reason): void
+    {
+        $this->markOutboundDeadLetter('state_outbound', $id, $reason);
+    }
+
+    // ---- generic outbound delivery engine ----------------------------------
+    // One queue implementation behind gossip_outbound, mailbox_outbound,
+    // and state_outbound — same dedup, backoff, TTL/dead-letter contract.
+
+    /** @param array<int, string> $targetUrls */
+    private function enqueueOutbound(string $table, array $message, array $targetUrls, int $maxAttempts, int $urlCap): int
+    {
+        $messageId = (string) ($message['message_id'] ?? '');
+        if ($messageId === '' || $targetUrls === []) {
+            return 0;
+        }
+        $payload = json_encode($message);
+        if ($payload === false) {
+            return 0;
+        }
+
+        $now = time();
+        $stmt = $this->db->prepare(
+            "INSERT OR IGNORE INTO {$table}
+                (message_id, target_url, payload, created_at, next_attempt_at, max_attempts)
+             VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        $queued = 0;
+        foreach (array_slice($targetUrls, 0, $urlCap) as $url) {
+            $stmt->execute([$messageId, $url, $payload, $now, $now, $maxAttempts]);
+            $queued += $stmt->rowCount();
+        }
+
+        return $queued;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function dueOutbound(string $table, int $limit): array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT id, message_id, target_url, payload, attempts, max_attempts
+             FROM {$table}
+             WHERE state = 'queued' AND next_attempt_at <= ?
+             ORDER BY id LIMIT ?"
+        );
+        $stmt->bindValue(1, time(), PDO::PARAM_INT);
+        $stmt->bindValue(2, $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    private function markOutboundDelivered(string $table, int $id, int $now): void
+    {
+        $this->db->prepare(
+            "UPDATE {$table} SET state = 'delivered', delivered_at = ?, last_error = NULL WHERE id = ?"
+        )->execute([$now, $id]);
+    }
+
+    /** @return bool true when the failure dead-lettered the row */
+    private function markOutboundFailed(string $table, int $id, string $error, int $messageTtl, int $messageTimestamp): bool
+    {
+        $stmt = $this->db->prepare("SELECT attempts, max_attempts FROM {$table} WHERE id = ?");
+        $stmt->execute([$id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return false;
+        }
+
+        $attempts = (int) $row['attempts'] + 1;
+        $expired = (time() - (int) $messageTimestamp) > $messageTtl;
+        $exhausted = $attempts >= (int) $row['max_attempts'];
+        $now = time();
+
+        if ($expired || $exhausted) {
+            $this->db->prepare(
+                "UPDATE {$table} SET state = 'dead-letter', attempts = ?, last_error = ? WHERE id = ?"
+            )->execute([$attempts, $error, $id]);
+
+            return true;
+        }
+
+        $backoff = min(self::BASE_BACKOFF_SECONDS * (2 ** min($attempts, 10)), self::MAX_BACKOFF_SECONDS);
+        $this->db->prepare(
+            "UPDATE {$table} SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?"
+        )->execute([$attempts, $now + $backoff, $error, $id]);
+
+        return false;
+    }
+
+    private function markOutboundDeadLetter(string $table, int $id, string $reason): void
+    {
+        $this->db->prepare(
+            "UPDATE {$table} SET state = 'dead-letter', last_error = ? WHERE id = ?"
+        )->execute([$reason, $id]);
     }
 
     // ---- peer key evidence (W.1) -----------------------------------------

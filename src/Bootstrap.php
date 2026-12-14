@@ -64,6 +64,7 @@ use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Mail\Mailer;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
@@ -88,6 +89,9 @@ final class Bootstrap
 
     /** Shared swappable identity reference — rotates via /api/p2p/identity/rotate. */
     public PeerIdentityRegistry $identityRegistry;
+
+    /** W.4 replicated state store (replication.sqlite). */
+    public ReplicationStore $replication;
 
     public ControlClient $control;
 
@@ -213,6 +217,13 @@ final class Bootstrap
             $this->config->address
         );
         $this->identityRegistry = new PeerIdentityRegistry($this->identity);
+        // W.4: replicated state — own sqlite, merge policies default to
+        // deterministic LWW with conflicts always surfaced for review.
+        $this->replication = new ReplicationStore(
+            rtrim($this->config->storagePath, '/').'/replication.sqlite',
+            [],
+            $this->identity->peerId()
+        );
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
         $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
         $this->sites = new SiteConfigStore($this->config);
@@ -333,6 +344,7 @@ final class Bootstrap
             $this->domicile,
             $this->orgs,
             $this->identityRegistry,
+            $this->replication,
         );
     }
 }

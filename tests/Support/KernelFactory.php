@@ -60,6 +60,7 @@ use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Http\Kernel;
 use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Identity\PeerIdentityRegistry;
+use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Stripe\StripeClient;
@@ -130,6 +131,10 @@ final class KernelFactory
             $config, new Client, $logger,
             new GossipStore($storage.'/gossip.sqlite'), $identityRegistry
         );
+        // W.4 parity with Bootstrap: replicated-state store per kernel.
+        $replication = new ReplicationStore(
+            $storage.'/replication.sqlite', [], $identity->peerId()
+        );
 
         $kernel = new Kernel(
             $config,
@@ -187,6 +192,7 @@ final class KernelFactory
             $domicile,
             new OrgsApi($store),
             $identityRegistry,
+            $replication,
         );
 
         return [$kernel, $store, $sites, $config, $identity, $gossipClient];

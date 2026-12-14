@@ -58,6 +58,7 @@ use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
+use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\RateLimiter;
 use TendrilMesh\Node\Site\SiteConfigStore;
@@ -125,6 +126,7 @@ final class Kernel
         private readonly ?DomicileApi $domicile = null,
         private readonly ?OrgsApi $orgs = null,
         private readonly NodeIdentity|PeerIdentityRegistry|null $identity = null,
+        private readonly ?ReplicationStore $replication = null,
     ) {
         Response::setCorsOrigins($config->corsOrigins);
     }
@@ -254,6 +256,7 @@ final class Kernel
         try {
             $this->gossip->drainOutbound();
             $this->gossip->drainMailbox();
+            $this->gossip->drainStateSync();
         } catch (\Throwable) {
             // Queue drain is best-effort — never break the tick.
         }
@@ -559,6 +562,124 @@ final class Kernel
             }
 
             return Response::json($this->gossip->receiveMailbox($message));
+        }
+
+        // State-sync transport (W.4): verified envelope → merge engine.
+        // Transport accepts the batch; per-record outcomes come from
+        // the replication store's causality merge, never silent wins.
+        if ($method === 'POST' && $path === '/api/p2p/state-sync') {
+            $message = json_decode($rawBody, true);
+            if (! is_array($message)) {
+                return Response::json(['error' => 'Invalid JSON'], 400);
+            }
+            $result = $this->gossip->receiveStateSync($message);
+            if (! $result['accepted'] || $this->replication === null) {
+                return Response::json($result, ($result['accepted'] ?? false) ? 200 : 200);
+            }
+
+            $outcomes = [];
+            foreach ($result['records'] as $record) {
+                $outcomes[] = $this->replication->applyRemote($record);
+            }
+
+            return Response::json([
+                'accepted' => true,
+                'records' => count($result['records']),
+                'outcomes' => $outcomes,
+                'peer_signature' => $result['peer_signature'] ?? null,
+            ]);
+        }
+
+        // ---- replicated state API (W.4, admin-only) -------------------------
+
+        // Local write: stamp + store a record that opts into replication.
+        if ($method === 'POST' && $path === '/api/p2p/state/write') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->replication === null) {
+                return Response::json(['error' => 'Replication store not configured'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            $type = is_array($input) ? ($input['record_type'] ?? null) : null;
+            $id = is_array($input) ? ($input['record_id'] ?? null) : null;
+            $payload = is_array($input) ? ($input['payload'] ?? null) : null;
+            if (! is_string($type) || $type === '' || ! is_string($id) || $id === '' || ! is_array($payload)) {
+                return Response::json(['error' => 'record_type, record_id, and payload (object) are required'], 422);
+            }
+            $expiresAt = isset($input['expires_at']) && is_numeric($input['expires_at']) ? (int) $input['expires_at'] : null;
+            $record = $this->replication->writeLocal(
+                $type, $id, $payload,
+                (bool) ($input['tombstone'] ?? false),
+                isset($input['owner']) && is_string($input['owner']) ? $input['owner'] : null,
+                $expiresAt
+            );
+
+            return Response::json(['record' => $record->toArray()], 201);
+        }
+
+        if ($method === 'GET' && $path === '/api/p2p/state/records') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->replication === null) {
+                return Response::json(['error' => 'Replication store not configured'], 503);
+            }
+            $type = $query['type'] ?? null;
+            if (! is_string($type) || $type === '') {
+                return Response::json(['error' => 'type query param is required'], 422);
+            }
+
+            return Response::json(['records' => $this->replication->records($type)]);
+        }
+
+        if ($method === 'GET' && $path === '/api/p2p/state/conflicts') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->replication === null) {
+                return Response::json(['error' => 'Replication store not configured'], 503);
+            }
+
+            return Response::json([
+                'conflicts' => $this->replication->conflicts(),
+                'total' => $this->replication->conflictCount(),
+            ]);
+        }
+
+        // Push pending records of a type to explicit peer URLs.
+        if ($method === 'POST' && $path === '/api/p2p/state-sync/send') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->replication === null || $this->gossip === null) {
+                return Response::json(['error' => 'Replication not configured'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            $type = is_array($input) ? ($input['record_type'] ?? null) : null;
+            $targets = is_array($input) ? ($input['targets'] ?? null) : null;
+            if (! is_string($type) || $type === '' || ! is_array($targets)) {
+                return Response::json(['error' => 'record_type and targets (array) are required'], 422);
+            }
+            $urls = array_values(array_filter(array_map(
+                static fn ($u) => is_string($u) ? rtrim($u, '/') : null, $targets
+            )));
+            if ($urls === []) {
+                return Response::json(['error' => 'No valid target URLs'], 422);
+            }
+            $records = $this->replication->pendingSync($type);
+            if ($records === []) {
+                return Response::json(['delivered' => 0, 'records' => 0]);
+            }
+
+            return Response::json([
+                'delivered' => $this->gossip->sendStateSync($records, $urls),
+                'records' => count($records),
+            ]);
         }
 
         if ($method === 'GET' && $path === '/api/p2p/mailbox/inbox') {
@@ -1837,6 +1958,18 @@ final class Kernel
         return $this->identity instanceof PeerIdentityRegistry
             ? $this->identity->get()
             : $this->identity;
+    }
+
+    /** Admin gate for mesh-plane mutation endpoints; null = allowed. */
+    private function requireMeshAdmin(?string $authorization, ?array $proxyActor): ?Response
+    {
+        $actor = $this->resolveActor($authorization, $proxyActor);
+        if ($actor === null
+            || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+            return Response::json(['error' => 'Unauthenticated'], 401);
+        }
+
+        return null;
     }
 
     private function stealthApiAllowed(string $path): bool

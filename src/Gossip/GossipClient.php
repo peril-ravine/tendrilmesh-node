@@ -15,6 +15,7 @@ use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Identity\PeerIdentityRegistry;
+use TendrilMesh\Node\Replication\ReplicatedRecord;
 
 /**
  * Node-side gossip participation. Uses the framework-agnostic tendrilmesh-core
@@ -303,6 +304,130 @@ final class GossipClient
     public function targetHealth(): array
     {
         return $this->store?->targetHealth() ?? [];
+    }
+
+    // ---- state-sync transport (W.4) ----------------------------------------
+
+    /**
+     * Queue + attempt delivery of a state-sync batch (replicated record
+     * updates) to the given peer base URLs. Transport only — the merge
+     * engine on the receiving node decides what applies.
+     *
+     * @param  array<int, array<string, mixed>>  $records  ReplicatedRecord::toArray() rows
+     * @param  array<int, string>  $targetUrls
+     * @return int peers that accepted the batch
+     */
+    public function sendStateSync(array $records, array $targetUrls): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null || $targetUrls === []) {
+            return 0;
+        }
+
+        $timestamp = time();
+        $id = GossipMessage::generateId(
+            GossipMessage::TYPE_STATE_SYNC,
+            $this->config->publicKey,
+            $timestamp,
+            bin2hex(random_bytes(8))
+        );
+
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_STATE_SYNC,
+            $this->config->publicKey,
+            ['records' => array_values($records)],
+            $timestamp,
+            $id,
+            ''
+        );
+        $message['ttl'] = GossipMessage::STATE_SYNC_TTL;
+        if (($identity = $this->identity()) !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($identity->signingKey(), $message);
+        }
+        $message['signature'] = $this->validator->sign($message);
+
+        $this->store->enqueueStateSync($message, $targetUrls);
+
+        return $this->drainStateSync();
+    }
+
+    /** Drain due state-sync deliveries. */
+    public function drainStateSync(int $limit = 25): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null) {
+            return 0;
+        }
+
+        $delivered = 0;
+        foreach ($this->store->dueStateSync($limit) as $row) {
+            $message = json_decode($row['payload'], true);
+            if (! is_array($message)) {
+                $this->store->markStateSyncDeadLetter($row['id'], 'corrupt_payload');
+
+                continue;
+            }
+            try {
+                $response = $this->http->post(
+                    "{$row['target_url']}/api/p2p/state-sync",
+                    ['json' => $message, 'timeout' => 10, 'connect_timeout' => 3]
+                );
+                $body = json_decode((string) $response->getBody(), true);
+                if ($response->getStatusCode() < 400 && ($body['accepted'] ?? false)) {
+                    $this->store->markStateSyncDelivered($row['id']);
+                    $delivered++;
+                } else {
+                    $this->store->markStateSyncFailed($row['id'], 'rejected:'.($body['reason'] ?? 'unknown'), (int) ($message['ttl'] ?? GossipMessage::STATE_SYNC_TTL), (int) ($message['timestamp'] ?? time()));
+                }
+            } catch (\Throwable $e) {
+                $this->store->markStateSyncFailed($row['id'], $e->getMessage(), (int) ($message['ttl'] ?? GossipMessage::STATE_SYNC_TTL), (int) ($message['timestamp'] ?? time()));
+            }
+        }
+
+        return $delivered;
+    }
+
+    /**
+     * Verify + parse an inbound state-sync envelope. Returns the decoded
+     * ReplicatedRecord list for the caller's merge engine — transport
+     * never decides what applies.
+     *
+     * @param  array<string, mixed>  $message
+     * @return array{accepted: bool, reason: ?string, records: array<int, ReplicatedRecord>, peer_signature?: string}
+     */
+    public function receiveStateSync(array $message): array
+    {
+        if (! $this->config->meshEnabled) {
+            return ['accepted' => false, 'reason' => 'mesh_disabled', 'records' => []];
+        }
+        if ($this->store === null) {
+            return ['accepted' => false, 'reason' => 'state_sync_unavailable', 'records' => []];
+        }
+
+        $check = $this->checkEnvelope($message);
+        if (! $check['ok']) {
+            return ['accepted' => false, 'reason' => $check['reason'], 'records' => [], 'peer_signature' => $check['peer_signature']];
+        }
+
+        $raw = $message['payload']['records'] ?? null;
+        if (! is_array($raw) || $raw === [] || count($raw) > 200) {
+            $this->store->quarantine($message, 'state_sync_bad_payload');
+
+            return ['accepted' => false, 'reason' => 'Invalid records payload', 'records' => [], 'peer_signature' => $check['peer_signature']];
+        }
+
+        $records = [];
+        foreach ($raw as $row) {
+            $record = is_array($row) ? ReplicatedRecord::fromArray($row) : null;
+            if ($record === null) {
+                $this->store->quarantine($message, 'state_sync_bad_record');
+
+                return ['accepted' => false, 'reason' => 'Invalid record in batch', 'records' => [], 'peer_signature' => $check['peer_signature']];
+            }
+            $records[] = $record;
+        }
+
+        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+
+        return ['accepted' => true, 'reason' => null, 'records' => $records, 'peer_signature' => $check['peer_signature']];
     }
 
     /**
