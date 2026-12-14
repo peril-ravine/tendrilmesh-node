@@ -96,6 +96,20 @@ final class GossipStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_outbound_due ON mailbox_outbound (state, next_attempt_at)');
+        // W.3 reachability evidence: per-target delivery health. Feeds
+        // stale-peer detection (sustained failure ⇒ stale) and future
+        // route preference — bounded learning, never authorization.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_peer_health (
+                target_url TEXT PRIMARY KEY,
+                delivered INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                dead_letters INTEGER NOT NULL DEFAULT 0,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                last_success_at INTEGER,
+                last_failure_at INTEGER
+            )
+        SQL);
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS mailbox_inbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -227,11 +241,70 @@ final class GossipStore
 
     public function markDelivered(int $id): void
     {
-        $stmt = $this->db->prepare(
+        $now = time();
+        $this->db->prepare(
             "UPDATE gossip_outbound SET state = 'delivered', delivered_at = ?, last_error = NULL
              WHERE id = ?"
-        );
-        $stmt->execute([time(), $id]);
+        )->execute([$now, $id]);
+        $this->recordTargetSuccess($id, $now);
+    }
+
+    /**
+     * W.3 route learning: bump per-target health on a successful
+     * delivery. Resolves target_url from the outbound row itself.
+     */
+    private function recordTargetSuccess(int $id, int $now): void
+    {
+        $this->db->prepare(
+            'INSERT INTO gossip_peer_health
+                (target_url, delivered, consecutive_failures, last_success_at)
+             SELECT target_url, 1, 0, :now FROM gossip_outbound WHERE id = :id
+             ON CONFLICT(target_url) DO UPDATE SET
+                delivered = delivered + 1,
+                consecutive_failures = 0,
+                last_success_at = :now2'
+        )->execute(['now' => $now, 'now2' => $now, 'id' => $id]);
+    }
+
+    /**
+     * W.3 route learning: record a failed attempt against the target.
+     */
+    private function recordTargetFailure(int $id, bool $deadLetter, int $now): void
+    {
+        $this->db->prepare(
+            'INSERT INTO gossip_peer_health
+                (target_url, failed, dead_letters, consecutive_failures, last_failure_at)
+             SELECT target_url, 1, :dl, 1, :now FROM gossip_outbound WHERE id = :id
+             ON CONFLICT(target_url) DO UPDATE SET
+                failed = failed + 1,
+                dead_letters = dead_letters + :dl2,
+                consecutive_failures = consecutive_failures + 1,
+                last_failure_at = :now2'
+        )->execute(['dl' => $deadLetter ? 1 : 0, 'dl2' => $deadLetter ? 1 : 0, 'now' => $now, 'now2' => $now, 'id' => $id]);
+    }
+
+    /**
+     * Per-target delivery health for reachability evidence and route
+     * preference (W.3). Keyed by target_url.
+     *
+     * @return array<string, array{delivered: int, failed: int, dead_letters: int, consecutive_failures: int, last_success_at: ?int, last_failure_at: ?int}>
+     */
+    public function targetHealth(): array
+    {
+        $rows = $this->db->query('SELECT * FROM gossip_peer_health')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $out = [];
+        foreach ($rows as $row) {
+            $out[(string) $row['target_url']] = [
+                'delivered' => (int) $row['delivered'],
+                'failed' => (int) $row['failed'],
+                'dead_letters' => (int) $row['dead_letters'],
+                'consecutive_failures' => (int) $row['consecutive_failures'],
+                'last_success_at' => $row['last_success_at'] === null ? null : (int) $row['last_success_at'],
+                'last_failure_at' => $row['last_failure_at'] === null ? null : (int) $row['last_failure_at'],
+            ];
+        }
+
+        return $out;
     }
 
     /**
@@ -250,8 +323,11 @@ final class GossipStore
         $attempts = (int) $row['attempts'] + 1;
         $expired = (time() - (int) $messageTimestamp) > $messageTtl;
         $exhausted = $attempts >= (int) $row['max_attempts'];
+        $deadLetter = $expired || $exhausted;
+        $now = time();
+        $this->recordTargetFailure($id, $deadLetter, $now);
 
-        if ($expired || $exhausted) {
+        if ($deadLetter) {
             $this->db->prepare(
                 "UPDATE gossip_outbound SET state = 'dead-letter', attempts = ?, last_error = ?
                  WHERE id = ?"
@@ -264,7 +340,7 @@ final class GossipStore
         $this->db->prepare(
             'UPDATE gossip_outbound SET attempts = ?, next_attempt_at = ?, last_error = ?
              WHERE id = ?'
-        )->execute([$attempts, time() + $backoff, $error, $id]);
+        )->execute([$attempts, $now + $backoff, $error, $id]);
     }
 
     /** Terminal failure without consuming retry budget (hop limit, corrupt payload). */
@@ -273,6 +349,7 @@ final class GossipStore
         $this->db->prepare(
             "UPDATE gossip_outbound SET state = 'dead-letter', last_error = ? WHERE id = ?"
         )->execute([$reason, $id]);
+        $this->recordTargetFailure($id, true, time());
     }
 
     /**

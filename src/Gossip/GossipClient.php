@@ -295,6 +295,17 @@ final class GossipClient
     }
 
     /**
+     * W.3 reachability evidence: per-target delivery health learned
+     * from outbound queue outcomes. Keyed by target_url.
+     *
+     * @return array<string, array{delivered: int, failed: int, dead_letters: int, consecutive_failures: int, last_success_at: ?int, last_failure_at: ?int}>
+     */
+    public function targetHealth(): array
+    {
+        return $this->store?->targetHealth() ?? [];
+    }
+
+    /**
      * Shared envelope verification for gossip + mailbox: structure,
      * signature, TTL/hops, dedup, and dual-sign peer_sig checks.
      * Does NOT markSeen — callers do that only on acceptance.

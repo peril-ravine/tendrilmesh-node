@@ -294,6 +294,7 @@ final class Kernel
             // heartbeat — cheap UPDATE, and contact since the last
             // sweep has already cleared flags via upsertPeer.
             $this->contentStore->markStalePeers(self::PEER_STALE_SECONDS);
+            $this->markPeersStaleByDeliveryEvidence();
             $peerUrls = [];
             $knownPeerIds = [];
             foreach ($this->contentStore->peers() as $peer) {
@@ -339,6 +340,30 @@ final class Kernel
             $this->gossip->announce($peerUrls, $knownPeerIds, $token, $this->tokenScore($token), $trustedPeers);
         } catch (\Throwable) {
             // Heartbeats are best-effort — never break request handling.
+        }
+    }
+
+    /**
+     * W.3 reachability evidence: a peer whose gossip deliveries keep
+     * dead-lettering is stale faster than the silence window — sustained
+     * transport failure IS evidence of unreachability. Thresholds are
+     * deliberately conservative: ≥3 consecutive failures, ≥1 dead-letter,
+     * and no successful delivery in 7 days. Any success resets
+     * consecutive_failures, so a flaky-but-alive peer is never marked.
+     */
+    private function markPeersStaleByDeliveryEvidence(): void
+    {
+        if ($this->gossip === null || $this->contentStore === null) {
+            return;
+        }
+        $weekAgo = time() - 7 * 86400;
+        foreach ($this->gossip->targetHealth() as $target => $h) {
+            $recentSuccess = $h['last_success_at'] !== null && $h['last_success_at'] >= $weekAgo;
+            if ($h['consecutive_failures'] >= 3
+                && $h['dead_letters'] >= 1
+                && ! $recentSuccess) {
+                $this->contentStore->markPeerStaleByAddress((string) $target);
+            }
         }
     }
 

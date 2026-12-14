@@ -4070,6 +4070,22 @@ final class ContentStore
     }
 
     /**
+     * W.3: mark a single peer stale by its stored address — used when
+     * delivery evidence (dead-lettered gossip) indicts a peer faster
+     * than the silence-based sweep. Contact via upsertPeer() clears it.
+     */
+    public function markPeerStaleByAddress(string $address): bool
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE peers SET stale = 1
+             WHERE stale = 0 AND rtrim(address, '/') = :address"
+        );
+        $stmt->execute(['address' => rtrim($address, '/')]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
      * Bootstrap trust: used for the control plane, which every node
      * trusts by default. Not subject to the automatic threshold rule.
      */

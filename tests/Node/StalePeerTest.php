@@ -9,6 +9,7 @@ use Monolog\Handler\NullHandler;
 use Monolog\Logger;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 it('marks peers stale by age and clears the flag on contact', function () {
@@ -84,4 +85,87 @@ it('heartbeat skips stale peers for gossip fan-out but keeps them routable', fun
     expect($peer)->not->toBeNull()
         ->and((int) $peer['stale'])->toBe(1)
         ->and($peer['address'])->toBe('http://stale-peer.test:3000');
+});
+
+it('learns per-target delivery health from queue outcomes', function () {
+    $storage = sys_get_temp_dir().'/tendrilmesh-health-'.getmypid().'-'.bin2hex(random_bytes(4));
+    $store = new GossipStore($storage.'/gossip.sqlite');
+
+    $message = [
+        'v' => 1, 'type' => 'peer_discovery', 'message_id' => 'm-'.bin2hex(random_bytes(4)),
+        'from_peer_id' => 'p1', 'ts' => time(), 'ttl' => 3600, 'hop_count' => 0,
+        'payload' => [], 'signature' => 'x',
+    ];
+
+    // One success, two dead-letters against the same target.
+    $store->enqueue(array_merge($message, ['message_id' => 'm-ok-'.bin2hex(random_bytes(3))]), ['http://t.test:3000'], 1);
+    $due = $store->dueForDelivery();
+    $store->markDelivered($due[0]['id']);
+
+    foreach (['a', 'b'] as $suffix) {
+        $store->enqueue(array_merge($message, ['message_id' => 'm-dl-'.$suffix.bin2hex(random_bytes(3))]), ['http://t.test:3000'], 1);
+        $due = $store->dueForDelivery();
+        $store->markFailed(end($due)['id'], 'connection refused', 3600, time());
+    }
+
+    $health = $store->targetHealth();
+    expect($health['http://t.test:3000']['delivered'])->toBe(1)
+        ->and($health['http://t.test:3000']['dead_letters'])->toBe(2)
+        // Failures landed after the success — streak is live.
+        ->and($health['http://t.test:3000']['consecutive_failures'])->toBe(2)
+        ->and($health['http://t.test:3000']['last_success_at'])->not->toBeNull();
+
+    // A subsequent success resets the streak — flaky-but-alive peers
+    // are never indicted by stale-evidence marking.
+    $store->enqueue(array_merge($message, ['message_id' => 'm-ok2-'.bin2hex(random_bytes(3))]), ['http://t.test:3000'], 1);
+    $due = $store->dueForDelivery();
+    $store->markDelivered(end($due)['id']);
+    expect($store->targetHealth()['http://t.test:3000']['consecutive_failures'])->toBe(0);
+});
+
+it('marks a peer stale on sustained delivery failure, skipping it for fan-out', function () {
+    $storage = sys_get_temp_dir().'/tendrilmesh-evk-'.getmypid();
+    $gossipStore = new GossipStore($storage.'/gossip.sqlite');
+    $gossipConfig = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'evk-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://evk-node.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: $storage,
+        meshEnabled: true,
+    );
+    // One mock response: control only — the doomed peer must be stale
+    // by the time fan-out builds its target list.
+    $mock = new MockHandler([new Response(200, [], '{"accepted":true}')]);
+    $gossip = new GossipClient(
+        $gossipConfig,
+        new Client(['handler' => $mock]),
+        new Logger('test', [new NullHandler]),
+        $gossipStore
+    );
+
+    [$kernel, $store] = KernelFactory::make('evkick', gossip: $gossip);
+    $store->upsertPeer('doomed-peer', 'http://doomed.test:3000', 10.0);
+
+    // Three dead-lettered deliveries → consecutive_failures=3,
+    // dead_letters=3, no success ever.
+    foreach (['x', 'y', 'z'] as $suffix) {
+        $gossipStore->enqueue([
+            'v' => 1, 'type' => 'peer_discovery', 'message_id' => 'ev-'.$suffix.bin2hex(random_bytes(3)),
+            'from_peer_id' => 'evk-node', 'ts' => time(), 'ttl' => 3600,
+            'hop_count' => 0, 'payload' => [], 'signature' => 'x',
+        ], ['http://doomed.test:3000'], 1);
+        $due = $gossipStore->dueForDelivery();
+        $gossipStore->markFailed(end($due)['id'], 'connection refused', 3600, time());
+    }
+
+    $kernel->tickGossip();
+
+    $peer = collect($store->peers())->firstWhere('peer_id', 'doomed-peer');
+    expect((int) $peer['stale'])->toBe(1);
+    // Fan-out went to control only — mock fully consumed.
+    expect($mock->count())->toBe(0);
 });
