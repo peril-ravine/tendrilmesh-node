@@ -73,7 +73,7 @@ final class KernelFactory
      *                                                              test hook for StripeApi's HTTP layer (MockHandler queues)
      * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig, 4: NodeIdentity}
      */
-    public static function make(string $tag, ?\Closure $stripeClientFactory = null, array $turn = [], array $siteFlags = [], ?bool $meshEnabled = null): array
+    public static function make(string $tag, ?\Closure $stripeClientFactory = null, array $turn = [], array $siteFlags = [], ?bool $meshEnabled = null, ?GossipClient $gossip = null, array $configOverrides = []): array
     {
         $pid = getmypid();
         $dbPath = sys_get_temp_dir()."/tendrilmesh-node-{$tag}-test-{$pid}.sqlite";
@@ -98,6 +98,7 @@ final class KernelFactory
             meshEnabled: $meshEnabled ?? true,
             turnUrls: $turn['urls'] ?? null,
             turnAuthSecret: $turn['secret'] ?? null,
+            meshSeeds: $configOverrides['meshSeeds'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);
@@ -125,7 +126,7 @@ final class KernelFactory
         $kernel = new Kernel(
             $config,
             $assets,
-            new GossipClient($config, new Client, $logger),
+            $gossip ?? new GossipClient($config, new Client, $logger),
             $logger,
             $sites,
             new ContentMerger($store),

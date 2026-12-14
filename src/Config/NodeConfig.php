@@ -37,6 +37,11 @@ final class NodeConfig
         // peer federation pulls). Default on; opt out with
         // TENDRILMESH_MESH=false or "mesh": false in a site definition.
         public readonly bool $meshEnabled = true,
+        // Bootstrap peers (W.3): well-known node base URLs the node
+        // gossips discovery to even when it knows no peers and Control
+        // is unreachable. TENDRILMESH_MESH_SEEDS (comma-separated) wins;
+        // otherwise site definitions may carry "mesh_seeds": [...].
+        public readonly array $meshSeeds = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -85,6 +90,7 @@ final class NodeConfig
         $remoteAdmin = self::envFlag('TENDRILMESH_REMOTE_ADMIN') || self::remoteAdminEnabled($storagePath);
         $meshEnabled = self::meshEnabled($storagePath);
         $village = self::villageEnabled($storagePath);
+        $meshSeeds = self::meshSeeds($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -104,6 +110,7 @@ final class NodeConfig
             villageHubUrl: ($hub = $env('TENDRILMESH_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
             remoteAdmin: $remoteAdmin,
             meshEnabled: $meshEnabled,
+            meshSeeds: $meshSeeds,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -176,6 +183,41 @@ final class NodeConfig
         }
 
         return false;
+    }
+
+    /**
+     * Mesh bootstrap seeds (W.3): TENDRILMESH_MESH_SEEDS comma-separated
+     * list wins; otherwise "mesh_seeds" arrays across site definitions
+     * are merged. Established operation never depends on these — they
+     * only seed the initial peer set.
+     *
+     * @return array<int, string>
+     */
+    private static function meshSeeds(string $storagePath): array
+    {
+        $env = $_ENV['TENDRILMESH_MESH_SEEDS'] ?? $_SERVER['TENDRILMESH_MESH_SEEDS'] ?? getenv('TENDRILMESH_MESH_SEEDS');
+        if (is_string($env) && $env !== '') {
+            return array_values(array_filter(array_map(
+                static fn (string $s) => rtrim(trim($s), '/'),
+                explode(',', $env)
+            )));
+        }
+
+        $seeds = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $list = is_array($def) ? ($def['mesh_seeds'] ?? null) : null;
+            if (is_array($list)) {
+                foreach ($list as $seed) {
+                    if (is_string($seed) && trim($seed) !== '') {
+                        $seeds[] = rtrim(trim($seed), '/');
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($seeds));
     }
 
     /**

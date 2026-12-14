@@ -290,6 +290,14 @@ final class Kernel
                     $knownPeerIds[] = (string) $peer['peer_id'];
                 }
             }
+            // W.3 bootstrap independence: configured seeds are always
+            // announce targets, so a node with zero known peers (or an
+            // unreachable Control) still gossips discovery outward.
+            foreach ($this->config->meshSeeds as $seed) {
+                if (! in_array($seed, $peerUrls, true)) {
+                    $peerUrls[] = $seed;
+                }
+            }
             if ($peerUrls === []) {
                 return;
             }
@@ -456,10 +464,14 @@ final class Kernel
                 if (is_string($peerId) && $peerId !== '') {
                     $location = $message['payload']['location'] ?? null;
                     $score = $message['payload']['reputation_score'] ?? null;
+                    // W.3 capability discovery: attested caps are
+                    // evidence for routing, never authorization.
+                    $caps = $message['payload']['attestation']['caps'] ?? null;
                     $this->contentStore->upsertPeer(
                         $peerId,
                         is_string($location) ? $location : null,
-                        is_numeric($score) ? (float) $score : 0.0
+                        is_numeric($score) ? (float) $score : 0.0,
+                        is_array($caps) ? array_values(array_filter($caps, 'is_string')) : null
                     );
                 }
             }

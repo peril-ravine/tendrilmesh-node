@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 47;
+    private const SCHEMA_VERSION = 48;
 
     public function __construct(
         string $dbPath,
@@ -190,6 +190,7 @@ final class ContentStore
             'trust_level' => 'REAL NOT NULL DEFAULT 0',
             'trust_source' => 'TEXT',
             'trusted_at' => 'TEXT',
+            'caps' => 'TEXT',
         ] as $col => $type) {
             if (! in_array($col, $peerColumns, true)) {
                 $this->db->exec("ALTER TABLE peers ADD COLUMN {$col} {$type}");
@@ -4021,19 +4022,25 @@ final class ContentStore
      */
     public const PEER_TRUST_THRESHOLD = 5.0;
 
-    public function upsertPeer(string $peerId, ?string $address = null, float $reputationScore = 0.0): void
+    /**
+     * @param  array<int, string>|null  $caps  capability ids advertised by
+     *                                         the peer (W.3 discovery), stored as JSON
+     */
+    public function upsertPeer(string $peerId, ?string $address = null, float $reputationScore = 0.0, ?array $caps = null): void
     {
         $this->db->prepare(
-            "INSERT INTO peers (peer_id, address, reputation_score, last_seen)
-             VALUES (:peer_id, :address, :reputation, datetime('now'))
+            "INSERT INTO peers (peer_id, address, reputation_score, caps, last_seen)
+             VALUES (:peer_id, :address, :reputation, :caps, datetime('now'))
              ON CONFLICT(peer_id) DO UPDATE SET
                 address = COALESCE(excluded.address, peers.address),
                 reputation_score = MAX(peers.reputation_score, excluded.reputation_score),
+                caps = COALESCE(excluded.caps, peers.caps),
                 last_seen = datetime('now')"
         )->execute([
             'peer_id' => $peerId,
             'address' => $address,
             'reputation' => $reputationScore,
+            'caps' => $caps === null ? null : json_encode(array_values($caps)),
         ]);
 
         $this->evaluatePeerTrust($peerId);
@@ -4091,7 +4098,7 @@ final class ContentStore
     public function peers(): array
     {
         return $this->db->query(
-            'SELECT peer_id, address, reputation_score, trust_level, trust_source, trusted_at, first_seen, last_seen FROM peers ORDER BY last_seen DESC'
+            'SELECT peer_id, address, reputation_score, trust_level, trust_source, trusted_at, first_seen, last_seen, caps FROM peers ORDER BY last_seen DESC'
         )->fetchAll(PDO::FETCH_ASSOC);
     }
 
