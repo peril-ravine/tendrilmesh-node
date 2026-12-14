@@ -214,7 +214,7 @@ final class Bootstrap
         );
         $this->identityRegistry = new PeerIdentityRegistry($this->identity);
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
-        $this->control = new ControlClient($this->config, $http, $this->logger);
+        $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
         $this->sites = new SiteConfigStore($this->config);
         $encryptor = FieldEncryptor::fromEnv();
         $this->content = new ContentStore(

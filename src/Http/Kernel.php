@@ -632,8 +632,12 @@ final class Kernel
                     if (is_string($address) && $address !== '') {
                         $peerUrls[] = rtrim($address, '/');
                     }
-                    if (isset($peer['id'])) {
-                        $knownPeerIds[] = (string) $peer['id'];
+                    // W.3: prefer the mesh peer_id (pk:ed25519:…) over
+                    // Control's internal node id — knownPeerIds feeds
+                    // gossip dedup which speaks the mesh namespace.
+                    $peerKey = $peer['peer_id'] ?? $peer['id'] ?? null;
+                    if (isset($peerKey)) {
+                        $knownPeerIds[] = (string) $peerKey;
                     }
                 }
                 $announced = $this->gossip->announce(

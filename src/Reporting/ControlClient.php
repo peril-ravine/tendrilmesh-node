@@ -9,6 +9,8 @@ use GuzzleHttp\Exception\GuzzleException;
 use Psr\Log\LoggerInterface;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Content\ContentStore;
+use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 
 /**
  * Talks to the TendrilMesh control server: node registration (hello), peer
@@ -23,6 +25,7 @@ final class ControlClient
         private readonly NodeConfig $config,
         private readonly Client $http,
         private readonly LoggerInterface $logger,
+        private readonly NodeIdentity|PeerIdentityRegistry|null $identity = null,
     ) {}
 
     /**
@@ -32,6 +35,14 @@ final class ControlClient
     public function setStore(ContentStore $store): void
     {
         $this->store = $store;
+    }
+
+    /** Resolve the current peer identity (rotation-aware). */
+    private function currentIdentity(): ?NodeIdentity
+    {
+        return $this->identity instanceof PeerIdentityRegistry
+            ? $this->identity->get()
+            : $this->identity;
     }
 
     private function credential(): ?string
@@ -67,6 +78,11 @@ final class ControlClient
             $response = $this->http->post("{$this->config->controlUrl}/api/p2p/hello", [
                 'json' => [
                     'public_key' => $this->config->publicKey,
+                    // W.3: advertise the mesh peer identity so Control's
+                    // peer directory can bind peer_id ↔ address. Control
+                    // relays but does not verify — binding is proven
+                    // peer-to-peer via /api/p2p/identity.
+                    'peer_id' => $this->currentIdentity()?->peerId(),
                     'address' => $this->config->address,
                     'signed_timestamp' => time(),
                     'nonce' => $nonce,

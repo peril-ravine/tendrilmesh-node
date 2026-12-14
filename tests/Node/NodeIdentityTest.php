@@ -2,9 +2,19 @@
 
 declare(strict_types=1);
 
+use GuzzleHttp\Client;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Response;
+use Monolog\Handler\NullHandler;
+use Monolog\Logger;
 use TendrilMesh\Core\Identity\PeerAttestation;
 use TendrilMesh\Core\Identity\PeerSigningKey;
+use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Identity\PeerIdentityRegistry;
+use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Tests\Support\KernelFactory;
 
 function identityStorage(): string
@@ -186,4 +196,37 @@ it('zero-grace rotate via endpoint revokes the previous key immediately', functi
 
     $doc = json_decode($kernel->handle('GET', '/api/p2p/identity', '', 'rotzero.test')->body, true);
     expect($doc['identity']['signing_prev'] ?? null)->toBeNull();
+});
+
+it('control hello advertises the mesh peer_id', function () {
+    $storage = identityStorage();
+    $identity = NodeIdentity::loadOrCreate($storage, 'node-hello', 'http://hello.test');
+    $registry = new PeerIdentityRegistry($identity);
+
+    $history = [];
+    $mock = new MockHandler([
+        new Response(200, [], json_encode(['peers' => [], 'node' => ['id' => 'n1']])),
+    ]);
+    $stack = HandlerStack::create($mock);
+    $stack->push(Middleware::history($history));
+    $http = new Client(['handler' => $stack]);
+
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'ctrl-pubkey',
+        displayName: 'hello-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://hello.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: $storage,
+        defaultSite: 'hello.test',
+    );
+    $control = new ControlClient($config, $http, new Logger('test', [new NullHandler]), $registry);
+
+    $result = $control->hello('reputation-token');
+
+    expect($result['ok'])->toBeTrue();
+    $sent = json_decode((string) $history[0]['request']->getBody(), true);
+    expect($sent['peer_id'])->toBe($identity->peerId());
 });
