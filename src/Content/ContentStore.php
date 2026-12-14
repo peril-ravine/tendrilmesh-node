@@ -27,7 +27,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 48;
+    private const SCHEMA_VERSION = 49;
 
     public function __construct(
         string $dbPath,
@@ -191,6 +191,7 @@ final class ContentStore
             'trust_source' => 'TEXT',
             'trusted_at' => 'TEXT',
             'caps' => 'TEXT',
+            'stale' => 'INTEGER NOT NULL DEFAULT 0',
         ] as $col => $type) {
             if (! in_array($col, $peerColumns, true)) {
                 $this->db->exec("ALTER TABLE peers ADD COLUMN {$col} {$type}");
@@ -4035,6 +4036,7 @@ final class ContentStore
                 address = COALESCE(excluded.address, peers.address),
                 reputation_score = MAX(peers.reputation_score, excluded.reputation_score),
                 caps = COALESCE(excluded.caps, peers.caps),
+                stale = 0,
                 last_seen = datetime('now')"
         )->execute([
             'peer_id' => $peerId,
@@ -4044,6 +4046,27 @@ final class ContentStore
         ]);
 
         $this->evaluatePeerTrust($peerId);
+    }
+
+    /**
+     * W.3 stale-peer detection: flag peers whose last_seen evidence is
+     * older than $olderThanSeconds. Stale peers are skipped for gossip
+     * fan-out but remain routable for mailbox store-and-forward —
+     * silence is not death. Any subsequent upsertPeer() (gossip contact,
+     * discovery) clears the flag via the ON CONFLICT clause.
+     *
+     * @return int number of peers newly marked stale
+     */
+    public function markStalePeers(int $olderThanSeconds): int
+    {
+        $cutoff = gmdate('Y-m-d H:i:s', time() - $olderThanSeconds);
+        $stmt = $this->db->prepare(
+            'UPDATE peers SET stale = 1
+             WHERE stale = 0 AND last_seen < :cutoff'
+        );
+        $stmt->execute(['cutoff' => $cutoff]);
+
+        return $stmt->rowCount();
     }
 
     /**
@@ -4098,7 +4121,7 @@ final class ContentStore
     public function peers(): array
     {
         return $this->db->query(
-            'SELECT peer_id, address, reputation_score, trust_level, trust_source, trusted_at, first_seen, last_seen, caps FROM peers ORDER BY last_seen DESC'
+            'SELECT peer_id, address, reputation_score, trust_level, trust_source, trusted_at, first_seen, last_seen, caps, stale FROM peers ORDER BY last_seen DESC'
         )->fetchAll(PDO::FETCH_ASSOC);
     }
 

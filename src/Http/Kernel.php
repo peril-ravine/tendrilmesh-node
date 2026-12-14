@@ -265,6 +265,15 @@ final class Kernel
     private const CONTROL_SEEN_SECONDS = 1800;
 
     /**
+     * W.3: a peer with no gossip/contact evidence for this long is
+     * marked stale and skipped for gossip fan-out. Silence is not
+     * death — stale peers stay mailbox-routable and any contact
+     * clears the flag. 48h sits between Control's 24h directory
+     * window and the 7d mailbox TTL.
+     */
+    private const PEER_STALE_SECONDS = 172800;
+
+    /**
      * Fan a peer_discovery heartbeat out to all known peers when the last
      * one is older than GOSSIP_HEARTBEAT_SECONDS. Timestamp lives in
      * node_kv because php -S rebuilds the app per request.
@@ -281,11 +290,19 @@ final class Kernel
             }
             $this->ensureControlTrust();
             $this->maybeControlSeen();
+            // W.3: refresh stale flags on the same throttle as the
+            // heartbeat — cheap UPDATE, and contact since the last
+            // sweep has already cleared flags via upsertPeer.
+            $this->contentStore->markStalePeers(self::PEER_STALE_SECONDS);
             $peerUrls = [];
             $knownPeerIds = [];
             foreach ($this->contentStore->peers() as $peer) {
                 $address = $peer['address'] ?? null;
-                if (is_string($address) && $address !== '') {
+                // Stale peers are skipped as gossip targets — announcing
+                // discovery to a silent peer wastes retries; they remain
+                // knownPeerIds entries (dedup) and mailbox-routable.
+                if ((int) ($peer['stale'] ?? 0) === 0
+                    && is_string($address) && $address !== '') {
                     $peerUrls[] = rtrim($address, '/');
                 }
                 if (isset($peer['peer_id'])) {
