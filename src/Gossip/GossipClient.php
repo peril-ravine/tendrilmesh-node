@@ -14,6 +14,7 @@ use TendrilMesh\Core\Identity\PeerBoxKey;
 use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 
 /**
  * Node-side gossip participation. Uses the framework-agnostic tendrilmesh-core
@@ -36,7 +37,7 @@ final class GossipClient
         private readonly Client $http,
         private readonly LoggerInterface $logger,
         private readonly ?GossipStore $store = null,
-        private readonly ?NodeIdentity $identity = null,
+        private readonly NodeIdentity|PeerIdentityRegistry|null $identity = null,
     ) {
         $this->validator = new GossipValidator($config->signingKey);
     }
@@ -73,9 +74,9 @@ final class GossipClient
         ];
         // W.1: advertise this node's per-peer identity (public key ids +
         // attestation claims only — never secret material).
-        if ($this->identity !== null) {
-            $payload['identity'] = $this->identity->publicDocument();
-            $payload['attestation'] = $this->identity->attestation();
+        if ($this->identity() !== null) {
+            $payload['identity'] = $this->identity()?->publicDocument();
+            $payload['attestation'] = $this->identity()?->attestation();
         }
 
         $message = GossipMessage::create(
@@ -89,8 +90,8 @@ final class GossipClient
         // W.1 dual-sign: per-peer ed25519 signature first (covers origin
         // content, not hop bookkeeping), then the shared HMAC covers the
         // whole envelope including peer_sig — legacy peers still verify.
-        if ($this->identity !== null) {
-            $message['peer_sig'] = GossipValidator::signPeer($this->identity->signingKey(), $message);
+        if (($identity = $this->identity()) !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($identity->signingKey(), $message);
         }
         $message['signature'] = $this->validator->sign($message);
 
@@ -224,8 +225,8 @@ final class GossipClient
             ''
         );
         $message['ttl'] = GossipMessage::MAILBOX_TTL;
-        if ($this->identity !== null) {
-            $message['peer_sig'] = GossipValidator::signPeer($this->identity->signingKey(), $message);
+        if (($identity = $this->identity()) !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($identity->signingKey(), $message);
         }
         $message['signature'] = $this->validator->sign($message);
 
@@ -381,7 +382,7 @@ final class GossipClient
      */
     private function openSealedBody(array $body): ?array
     {
-        if ($this->identity === null) {
+        if ($this->identity() === null) {
             return null;
         }
         $ciphertext = PeerSigningKey::base64UrlDecode((string) ($body['ciphertext'] ?? ''));
@@ -389,7 +390,7 @@ final class GossipClient
             return null;
         }
         try {
-            $opened = $this->identity->boxKey()->open($ciphertext);
+            $opened = $this->identity()?->boxKey()->open($ciphertext);
         } catch (\Throwable) {
             return null;
         }
@@ -407,7 +408,7 @@ final class GossipClient
     {
         if ($to === $this->config->publicKey
             || $to === $this->config->address
-            || ($this->identity !== null && $to === $this->identity->peerId())) {
+            || ($this->identity() !== null && $to === $this->identity()?->peerId())) {
             return true;
         }
 
@@ -525,6 +526,14 @@ final class GossipClient
         $forwarded['signature'] = $this->validator->sign($forwarded);
 
         return $forwarded;
+    }
+
+    /** Resolve the current identity — registry-aware so rotations apply live. */
+    private function identity(): ?NodeIdentity
+    {
+        return $this->identity instanceof PeerIdentityRegistry
+            ? $this->identity->get()
+            : $this->identity;
     }
 
     private function isSeen(string $id): bool

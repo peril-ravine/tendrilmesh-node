@@ -56,6 +56,7 @@ use TendrilMesh\Node\Content\ContentMerger;
 use TendrilMesh\Node\Content\ContentStore;
 use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\RateLimiter;
@@ -123,7 +124,7 @@ final class Kernel
         private readonly ?StripeApi $stripe = null,
         private readonly ?DomicileApi $domicile = null,
         private readonly ?OrgsApi $orgs = null,
-        private readonly ?NodeIdentity $identity = null,
+        private readonly NodeIdentity|PeerIdentityRegistry|null $identity = null,
     ) {
         Response::setCorsOrigins($config->corsOrigins);
     }
@@ -442,13 +443,39 @@ final class Kernel
         // Peer identity (W.1): public key ids + self-issued attestation.
         // Public by nature — safe for any mesh peer or operator to fetch.
         if ($method === 'GET' && $path === '/api/p2p/identity') {
-            if ($this->identity === null) {
+            $identity = $this->currentIdentity();
+            if ($identity === null) {
                 return Response::json(['error' => 'Peer identity not provisioned'], 503);
             }
 
             return Response::json([
-                'identity' => $this->identity->publicDocument(),
-                'attestation' => $this->identity->attestation(),
+                'identity' => $identity->publicDocument(),
+                'attestation' => $identity->attestation(),
+            ]);
+        }
+
+        // W.1 key rotation — operator-only (admin session required).
+        // The previous signing key stays valid for its advertised grace
+        // window; pass grace_seconds=0 for immediate revocation.
+        if ($method === 'POST' && $path === '/api/p2p/identity/rotate') {
+            $actor = $this->resolveActor($authorization, $proxyActor);
+            if ($actor === null
+                || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {
+                return Response::json(['error' => 'Unauthenticated'], 401);
+            }
+            $registry = $this->identity instanceof PeerIdentityRegistry ? $this->identity : null;
+            if ($registry === null) {
+                return Response::json(['error' => 'Peer identity not provisioned'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            $grace = max(0, (int) (is_array($input) ? ($input['grace_seconds'] ?? NodeIdentity::DEFAULT_GRACE_SECONDS) : NodeIdentity::DEFAULT_GRACE_SECONDS));
+            $new = $registry->rotate($grace);
+
+            return Response::json([
+                'rotated' => true,
+                'peer_id' => $new->peerId(),
+                'signing' => $new->signingKey()->keyId(),
+                'grace_seconds' => $grace,
             ]);
         }
 
@@ -1758,6 +1785,14 @@ final class Kernel
      * surface (hash-addressed resources, gossip tokens) and auth is
      * obviously required for members to sign in at all.
      */
+    /** Resolve the current peer identity (rotation-aware). */
+    private function currentIdentity(): ?NodeIdentity
+    {
+        return $this->identity instanceof PeerIdentityRegistry
+            ? $this->identity->get()
+            : $this->identity;
+    }
+
     private function stealthApiAllowed(string $path): bool
     {
         return $path === '/api/site-config'

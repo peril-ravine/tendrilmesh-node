@@ -59,6 +59,7 @@ use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Http\Kernel;
 use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Stripe\StripeClient;
@@ -112,6 +113,7 @@ final class KernelFactory
             $config->publicKey !== '' ? $config->publicKey : $config->displayName,
             $config->address
         );
+        $identityRegistry = new PeerIdentityRegistry($identity);
         $encryptor = new FieldEncryptor('test-vault-key-0123456789abcdef0123456789abcdef');
         $webhooks = new WebhooksApi($store);
         $domicile = new DomicileApi(
@@ -126,7 +128,7 @@ final class KernelFactory
 
         $gossipClient = $gossip ?? new GossipClient(
             $config, new Client, $logger,
-            new GossipStore($storage.'/gossip.sqlite'), $identity
+            new GossipStore($storage.'/gossip.sqlite'), $identityRegistry
         );
 
         $kernel = new Kernel(
@@ -184,7 +186,7 @@ final class KernelFactory
             new StripeApi($store, $encryptor, $stripeClientFactory),
             $domicile,
             new OrgsApi($store),
-            $identity,
+            $identityRegistry,
         );
 
         return [$kernel, $store, $sites, $config, $identity, $gossipClient];

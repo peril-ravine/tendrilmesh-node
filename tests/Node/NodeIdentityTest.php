@@ -134,3 +134,56 @@ it('serves the identity document and attestation at /api/p2p/identity', function
         ->and($body['identity']['peer_id'])->toBe($identity->peerId())
         ->and($body['attestation']['peer_id'])->toBe($identity->peerId());
 });
+
+it('rotate endpoint requires admin authentication', function () {
+    [$kernel] = KernelFactory::make('rotunauth');
+
+    $response = $kernel->handle('POST', '/api/p2p/identity/rotate', '{}', 'rotunauth.test');
+
+    expect($response->status)->toBe(401);
+});
+
+it('admin rotate endpoint swaps the live identity and advertises the grace key', function () {
+    [$kernel, , , , $identity] = KernelFactory::make('rotadmin');
+    $oldPeerId = $identity->peerId();
+
+    // First registered user is the site admin.
+    $register = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'Root', 'email' => 'root@rotadmin.test', 'password' => 'password123']),
+        'rotadmin.test');
+    $adminToken = 'Bearer '.json_decode($register->body, true)['token'];
+
+    $response = $kernel->handle('POST', '/api/p2p/identity/rotate',
+        json_encode(['grace_seconds' => 3600]), 'rotadmin.test', [], null, $adminToken);
+    $body = json_decode($response->body, true);
+
+    expect($response->status)->toBe(200)
+        ->and($body['rotated'])->toBeTrue()
+        ->and($body['peer_id'])->not->toBe($oldPeerId);
+
+    // The public document now advertises the new key + previous-key grace.
+    $doc = $kernel->handle('GET', '/api/p2p/identity', '', 'rotadmin.test');
+    $identityBody = json_decode($doc->body, true);
+    expect($identityBody['identity']['peer_id'])->toBe($body['peer_id'])
+        ->and($identityBody['identity']['signing_prev']['key_id'] ?? null)->toBe($oldPeerId);
+});
+
+it('zero-grace rotate via endpoint revokes the previous key immediately', function () {
+    [$kernel, , , , $identity] = KernelFactory::make('rotzero');
+    $oldPeerId = $identity->peerId();
+
+    $register = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'Root', 'email' => 'root@rotzero.test', 'password' => 'password123']),
+        'rotzero.test');
+    $adminToken = 'Bearer '.json_decode($register->body, true)['token'];
+
+    $response = $kernel->handle('POST', '/api/p2p/identity/rotate',
+        json_encode(['grace_seconds' => 0]), 'rotzero.test', [], null, $adminToken);
+    $body = json_decode($response->body, true);
+
+    expect($response->status)->toBe(200)
+        ->and($body['peer_id'])->not->toBe($oldPeerId);
+
+    $doc = json_decode($kernel->handle('GET', '/api/p2p/identity', '', 'rotzero.test')->body, true);
+    expect($doc['identity']['signing_prev'] ?? null)->toBeNull();
+});

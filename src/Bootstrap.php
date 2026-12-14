@@ -61,6 +61,7 @@ use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Http\Kernel;
 use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Mail\Mailer;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 use TendrilMesh\Node\Reporting\ControlClient;
@@ -84,6 +85,9 @@ final class Bootstrap
     public GossipStore $gossipStore;
 
     public NodeIdentity $identity;
+
+    /** Shared swappable identity reference — rotates via /api/p2p/identity/rotate. */
+    public PeerIdentityRegistry $identityRegistry;
 
     public ControlClient $control;
 
@@ -208,7 +212,8 @@ final class Bootstrap
             $this->config->publicKey !== '' ? $this->config->publicKey : $this->config->displayName,
             $this->config->address
         );
-        $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identity);
+        $this->identityRegistry = new PeerIdentityRegistry($this->identity);
+        $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
         $this->control = new ControlClient($this->config, $http, $this->logger);
         $this->sites = new SiteConfigStore($this->config);
         $encryptor = FieldEncryptor::fromEnv();
@@ -327,7 +332,7 @@ final class Bootstrap
             $this->stripe,
             $this->domicile,
             $this->orgs,
-            $this->identity,
+            $this->identityRegistry,
         );
     }
 }
