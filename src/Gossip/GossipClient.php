@@ -10,6 +10,7 @@ use GuzzleHttp\Promise\Utils;
 use Psr\Log\LoggerInterface;
 use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Gossip\GossipValidator;
+use TendrilMesh\Core\Identity\PeerBoxKey;
 use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Identity\NodeIdentity;
@@ -156,6 +157,19 @@ final class GossipClient
             return ['accepted' => false, 'reason' => 'Not addressed to this node', 'peer_signature' => $check['peer_signature']];
         }
 
+        // Open sealed bodies before they reach the inbox — the durable
+        // store holds plaintext for the local application only.
+        $body = $message['payload']['body'] ?? null;
+        if (is_array($body) && ($body['encoding'] ?? null) === 'sealed') {
+            $opened = $this->openSealedBody($body);
+            if ($opened === null) {
+                $this->store->quarantine($message, 'mailbox_undecryptable');
+
+                return ['accepted' => false, 'reason' => 'Undecryptable mailbox body', 'peer_signature' => $check['peer_signature']];
+            }
+            $message['payload']['body'] = $opened;
+        }
+
         $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
         $stored = $this->store->inboxStore($message);
 
@@ -186,10 +200,25 @@ final class GossipClient
             $timestamp,
             bin2hex(random_bytes(8))
         );
+        // Recipient-only encryption (W.1): when the peer's advertised
+        // X25519 box key is known, seal the body — relays and inbox
+        // stores see ciphertext, never plaintext (MeshRuntime §5).
+        $bodyPayload = $body;
+        $boxKeyId = $this->store?->boxKeyForPeer($to);
+        $boxPublicKey = is_string($boxKeyId) ? PeerBoxKey::publicKeyFromKeyId($boxKeyId) : null;
+        if ($boxPublicKey !== null) {
+            $sealed = PeerBoxKey::sealTo((string) json_encode($body, JSON_THROW_ON_ERROR), $boxPublicKey);
+            $bodyPayload = [
+                'encoding' => 'sealed',
+                'box_key_id' => $boxKeyId,
+                'ciphertext' => PeerSigningKey::base64UrlEncode($sealed),
+            ];
+        }
+
         $message = GossipMessage::create(
             GossipMessage::TYPE_MAILBOX,
             $this->config->publicKey,
-            ['to' => $to, 'body' => $body],
+            ['to' => $to, 'body' => $bodyPayload],
             $timestamp,
             $id,
             ''
@@ -313,13 +342,43 @@ final class GossipClient
         }
         $publicKey = PeerSigningKey::publicKeyFromKeyId((string) $sigKeyId);
         if ($publicKey !== null) {
+            // Also capture the advertised X25519 box key — mailbox payload
+            // encryption (W.1) seals to it when known.
+            $boxKeyId = $message['payload']['identity']['encryption'] ?? null;
             $this->store?->recordPeerKey(
                 (string) $sigKeyId, $publicKey,
-                isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null
+                isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null,
+                is_string($boxKeyId) ? $boxKeyId : null
             );
         }
 
         return ['ok' => true, 'reason' => null, 'peer_signature' => 'verified'];
+    }
+
+    /**
+     * Open a sealed mailbox body with this node's box key. Returns the
+     * decoded body array, or null when the box key is absent/undecryptable.
+     *
+     * @param  array<string, mixed>  $body
+     * @return array<string, mixed>|null
+     */
+    private function openSealedBody(array $body): ?array
+    {
+        if ($this->identity === null) {
+            return null;
+        }
+        $ciphertext = PeerSigningKey::base64UrlDecode((string) ($body['ciphertext'] ?? ''));
+        if ($ciphertext === null) {
+            return null;
+        }
+        try {
+            $opened = $this->identity->boxKey()->open($ciphertext);
+        } catch (\Throwable) {
+            return null;
+        }
+        $decoded = json_decode($opened, true);
+
+        return is_array($decoded) ? $decoded : null;
     }
 
     /**

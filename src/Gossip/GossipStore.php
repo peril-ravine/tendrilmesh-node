@@ -113,11 +113,20 @@ final class GossipStore
             CREATE TABLE IF NOT EXISTS gossip_peer_keys (
                 key_id TEXT PRIMARY KEY,
                 public_key TEXT NOT NULL,
+                box_key_id TEXT,
                 from_peer TEXT,
                 first_seen INTEGER NOT NULL,
                 last_seen INTEGER NOT NULL
             )
         SQL);
+        // Migrate pre-box-key databases.
+        $keyCols = array_column(
+            $this->db->query('PRAGMA table_info(gossip_peer_keys)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('box_key_id', $keyCols, true)) {
+            $this->db->exec('ALTER TABLE gossip_peer_keys ADD COLUMN box_key_id TEXT');
+        }
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -477,15 +486,30 @@ final class GossipStore
      * evidence only — possession proof, not ownership trust; the
      * peer-trust model arbitrates what the key may do.
      */
-    public function recordPeerKey(string $keyId, string $publicKey, ?string $fromPeer = null): void
+    public function recordPeerKey(string $keyId, string $publicKey, ?string $fromPeer = null, ?string $boxKeyId = null): void
     {
         $now = time();
         $this->db->prepare(
-            'INSERT INTO gossip_peer_keys (key_id, public_key, from_peer, first_seen, last_seen)
-             VALUES (?, ?, ?, ?, ?)
+            'INSERT INTO gossip_peer_keys (key_id, public_key, box_key_id, from_peer, first_seen, last_seen)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(key_id) DO UPDATE SET last_seen = excluded.last_seen,
+                 box_key_id = COALESCE(excluded.box_key_id, gossip_peer_keys.box_key_id),
                  from_peer = COALESCE(excluded.from_peer, gossip_peer_keys.from_peer)'
-        )->execute([$keyId, $publicKey, $fromPeer, $now, $now]);
+        )->execute([$keyId, $publicKey, $boxKeyId, $fromPeer, $now, $now]);
+    }
+
+    /** Look up a peer's advertised X25519 box key id by peer identifier. */
+    public function boxKeyForPeer(string $peer): ?string
+    {
+        $stmt = $this->db->prepare(
+            'SELECT box_key_id FROM gossip_peer_keys
+             WHERE (from_peer = ? OR key_id = ?) AND box_key_id IS NOT NULL
+             ORDER BY last_seen DESC LIMIT 1'
+        );
+        $stmt->execute([$peer, $peer]);
+        $value = $stmt->fetchColumn();
+
+        return $value === false || $value === null ? null : (string) $value;
     }
 
     /** @return array{key_id: string, public_key: string, from_peer: ?string}|null */
