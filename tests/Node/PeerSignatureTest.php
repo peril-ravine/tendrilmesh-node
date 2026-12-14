@@ -224,3 +224,62 @@ it('dual-signed announce carries peer_sig end to end', function () {
     expect($payload['peer_sig']['key_id'] ?? null)->toBe($identity->peerId())
         ->and($payload['payload']['identity']['peer_id'] ?? null)->toBe($identity->peerId());
 });
+
+it('rejects unsigned-peer envelopes when requirePeerSig is enabled', function () {
+    $store = peerSigStore();
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'sig-node',
+        signingKey: PEER_SIG_HMAC_KEY,
+        address: 'http://sig.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: peerSigConfig()->storagePath,
+        requirePeerSig: true,
+    );
+    $client = new GossipClient($config, new Client, new Logger('test', [new NullHandler]), $store);
+
+    // Legacy HMAC-only message — valid HMAC, no peer_sig.
+    $legacy = GossipMessage::create(
+        GossipMessage::TYPE_PEER_DISCOVERY,
+        'legacy-peer',
+        ['location' => 'http://legacy.test'],
+        time(),
+        'rps-'.bin2hex(random_bytes(4)),
+        ''
+    );
+    $legacy['signature'] = (new GossipValidator(PEER_SIG_HMAC_KEY))->sign($legacy);
+
+    $result = $client->receive($legacy);
+
+    expect($result['accepted'])->toBeFalse()
+        ->and($result['reason'])->toBe('Missing peer signature')
+        ->and($result['peer_signature'])->toBe('absent')
+        // Not quarantined — unsigned transition traffic is expected noise.
+        ->and($store->quarantineCount())->toBe(0);
+});
+
+it('accepts dual-signed envelopes when requirePeerSig is enabled', function () {
+    $store = peerSigStore();
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'sig-node',
+        signingKey: PEER_SIG_HMAC_KEY,
+        address: 'http://sig.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: peerSigConfig()->storagePath,
+        requirePeerSig: true,
+    );
+    $client = new GossipClient($config, new Client, new Logger('test', [new NullHandler]), $store);
+    $identity = peerSigIdentity();
+
+    $message = dualSignedMessage($identity, 'rps-ok-'.bin2hex(random_bytes(4)));
+
+    $result = $client->receive($message);
+
+    expect($result['accepted'])->toBeTrue()
+        ->and($result['peer_signature'])->toBe('verified');
+});

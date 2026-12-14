@@ -36,6 +36,7 @@ function meshFromEnv(string $storagePath, array $extra = []): NodeConfig
     meshSetEnv('TENDRILMESH_STORAGE_PATH', $storagePath);
     meshSetEnv('TENDRILMESH_MESH', $extra['TENDRILMESH_MESH'] ?? null);
     meshSetEnv('TENDRILMESH_REMOTE_ADMIN', $extra['TENDRILMESH_REMOTE_ADMIN'] ?? null);
+    meshSetEnv('TENDRILMESH_REQUIRE_PEER_SIG', $extra['TENDRILMESH_REQUIRE_PEER_SIG'] ?? null);
     meshSetEnv('TENDRILMESH_NODE_PUBLIC_KEY', 'test-pubkey');
 
     return NodeConfig::fromEnv();
@@ -56,6 +57,7 @@ afterEach(function () {
     meshSetEnv('TENDRILMESH_STORAGE_PATH', null);
     meshSetEnv('TENDRILMESH_MESH', null);
     meshSetEnv('TENDRILMESH_REMOTE_ADMIN', null);
+    meshSetEnv('TENDRILMESH_REQUIRE_PEER_SIG', null);
     meshSetEnv('TENDRILMESH_NODE_PUBLIC_KEY', null);
 });
 
@@ -161,4 +163,17 @@ test('heartbeat does not bootstrap control trust when mesh is disabled', functio
     [$kernelOn, $storeOn] = KernelFactory::make('meshonbeat');
     $kernelOn->handle('GET', '/api/site-config', '', 'meshonbeat.test');
     expect(collect($storeOn->peers())->firstWhere('peer_id', 'control'))->not->toBeNull();
+});
+
+test('requirePeerSig defaults off and resolves from env and site-defs', function () {
+    $plain = meshFromEnv(sys_get_temp_dir().'/tendrilmesh-rps-'.getmypid().'-a');
+    expect($plain->requirePeerSig)->toBeFalse();
+
+    $env = meshFromEnv(sys_get_temp_dir().'/tendrilmesh-rps-'.getmypid().'-b', [
+        'TENDRILMESH_REQUIRE_PEER_SIG' => 'true',
+    ]);
+    expect($env->requirePeerSig)->toBeTrue();
+
+    $site = meshFromEnv(meshStorageWithSiteDef('rpsite', ['require_peer_sig' => true]));
+    expect($site->requirePeerSig)->toBeTrue();
 });

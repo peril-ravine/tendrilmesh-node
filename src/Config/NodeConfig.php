@@ -37,6 +37,12 @@ final class NodeConfig
         // peer federation pulls). Default on; opt out with
         // TENDRILMESH_MESH=false or "mesh": false in a site definition.
         public readonly bool $meshEnabled = true,
+        // W.1 cutover: require a valid ed25519 peer_sig on every gossip/
+        // mailbox envelope. Default off during the HMAC transition —
+        // shared-key peers keep working. Enable per-node once the mesh
+        // has converged on peer-signed traffic; the shared HMAC remains
+        // as a compatibility signature until the final removal step.
+        public readonly bool $requirePeerSig = false,
         // Bootstrap peers (W.3): well-known node base URLs the node
         // gossips discovery to even when it knows no peers and Control
         // is unreachable. TENDRILMESH_MESH_SEEDS (comma-separated) wins;
@@ -89,6 +95,8 @@ final class NodeConfig
         $storagePath = (string) $env('TENDRILMESH_STORAGE_PATH', dirname(__DIR__, 2).'/storage');
         $remoteAdmin = self::envFlag('TENDRILMESH_REMOTE_ADMIN') || self::remoteAdminEnabled($storagePath);
         $meshEnabled = self::meshEnabled($storagePath);
+        $requirePeerSig = self::envFlag('TENDRILMESH_REQUIRE_PEER_SIG')
+            || self::requirePeerSigEnabled($storagePath);
         $village = self::villageEnabled($storagePath);
         $meshSeeds = self::meshSeeds($storagePath);
 
@@ -110,6 +118,7 @@ final class NodeConfig
             villageHubUrl: ($hub = $env('TENDRILMESH_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
             remoteAdmin: $remoteAdmin,
             meshEnabled: $meshEnabled,
+            requirePeerSig: $requirePeerSig,
             meshSeeds: $meshSeeds,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
@@ -231,6 +240,26 @@ final class NodeConfig
         foreach (glob($dir.'/*.json') ?: [] as $file) {
             $json = (string) @file_get_contents($file);
             if (preg_match('/"village"\s*:\s*true/', $json) === 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * W.1 peer-signature requirement opt-in: any site definition in
+     * storage/site-definitions carrying `"require_peer_sig": true`
+     * makes this node reject gossip/mailbox envelopes that lack a
+     * valid ed25519 peer_sig. Env TENDRILMESH_REQUIRE_PEER_SIG wins
+     * when set (checked by the caller).
+     */
+    private static function requirePeerSigEnabled(string $storagePath): bool
+    {
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $json = (string) @file_get_contents($file);
+            if (preg_match('/"require_peer_sig"\s*:\s*true/', $json) === 1) {
                 return true;
             }
         }

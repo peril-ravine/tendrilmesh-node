@@ -325,6 +325,14 @@ final class GossipClient
         // HMAC transition, but when present it MUST verify — a bad
         // ed25519 signature is tamper evidence, not a legacy message.
         if (! isset($message['peer_sig'])) {
+            // W.1 cutover: nodes that opted into require_peer_sig reject
+            // unsigned-peer envelopes outright. Not quarantined — unsigned
+            // traffic from not-yet-cutover peers is expected transition
+            // noise, not poison.
+            if ($this->config->requirePeerSig) {
+                return ['ok' => false, 'reason' => 'Missing peer signature', 'peer_signature' => 'absent'];
+            }
+
             return ['ok' => true, 'reason' => null, 'peer_signature' => 'absent'];
         }
         if (! GossipValidator::verifyPeer($message)) {
