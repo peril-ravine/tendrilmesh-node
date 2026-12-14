@@ -16,6 +16,7 @@ use Trellis\Node\Realtime\ReverbBroadcaster;
  *   GET  /api/conversations[?status]
  *   POST /api/conversations              {type?, subject?, participant_ids?[]}
  *   GET  /api/conversations/{id}
+ *   PUT  /api/conversations/{id}        {subject} — rename (participant)
  *   POST /api/conversations/{id}/messages {body, message_type?}
  *   POST /api/conversations/{id}/read
  *   GET  /api/notifications[?unread=1]
@@ -67,6 +68,7 @@ final class MessagingApi
                 || str_starts_with($path, '/api/notifications')
                 || str_starts_with($path, '/api/notification-preferences')
                 || str_starts_with($path, '/api/members')
+                || str_starts_with($path, '/api/e2ee')
                 || str_starts_with($path, '/api/presence')
                 ? $this->error('Unauthenticated', 401)
                 : null;
@@ -77,6 +79,8 @@ final class MessagingApi
             $method === 'GET' && $path === '/api/conversations' => $this->conversationList($userId, $query),
             $method === 'POST' && $path === '/api/conversations' => $this->conversationCreate($input, $userId),
             $method === 'GET' && preg_match('#^/api/conversations/(\d+)$#', $path, $m) === 1 => $this->conversationDetail((int) $m[1], $userId),
+            $method === 'PUT' && preg_match('#^/api/conversations/(\d+)$#', $path, $m) === 1 => $this->conversationUpdate((int) $m[1], $input, $userId),
+            $method === 'PUT' && preg_match('#^/api/conversations/(\d+)/key-envelopes$#', $path, $m) === 1 => $this->keyEnvelopesPut((int) $m[1], $input, $userId),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages$#', $path, $m) === 1 => $this->messageCreate((int) $m[1], $input, $userId, $path),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages/(\d+)/vote$#', $path, $m) === 1 => $this->pollVote((int) $m[1], (int) $m[2], $input, $userId),
             $method === 'POST' && preg_match('#^/api/conversations/(\d+)/messages/(\d+)/react$#', $path, $m) === 1 => $this->reactionToggle((int) $m[1], (int) $m[2], $input, $userId),
@@ -91,6 +95,8 @@ final class MessagingApi
             ]),
             $method === 'POST' && preg_match('#^/api/notifications/(\d+)/read$#', $path, $m) === 1 => $this->notificationRead((int) $m[1], $userId),
             $method === 'GET' && $path === '/api/members' => $this->ok(['data' => $this->memberDirectory()]),
+            $method === 'PUT' && $path === '/api/e2ee/key' => $this->e2eeKeyPut($input, $userId),
+            $method === 'GET' && $path === '/api/e2ee/keys' => $this->e2eeKeys($query),
             $method === 'GET' && $path === '/api/notification-preferences' => $this->ok([
                 'preferences' => $this->publicPreferences($this->store->notificationPreferences($userId)),
             ]),
@@ -101,6 +107,87 @@ final class MessagingApi
             ]),
             default => null,
         };
+    }
+
+    // ------------------------------------------------------------------
+    // E2EE identity keys
+    // ------------------------------------------------------------------
+
+    /**
+     * PUT /api/e2ee/key — register this device's public key.
+     * The node stores public keys only; private keys never leave the
+     * client. Re-registering rotates the key for that device.
+     *
+     * Algorithm agility (X.10): bare base64url stays the canonical
+     * 32-byte X25519 form; `scheme:base64url` carries any other KEM
+     * suite's public key (e.g. a future ML-KEM key ~1-2KB). The node
+     * treats the payload as opaque — clients pick the wrap suite from
+     * the tag.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function e2eeKeyPut(array $input, int $userId): array
+    {
+        $deviceId = trim((string) ($input['device_id'] ?? ''));
+        $publicKey = trim((string) ($input['public_key'] ?? ''));
+        if ($deviceId === '' || strlen($deviceId) > 64
+            || preg_match('/^[A-Za-z0-9_-]+$/', $deviceId) !== 1) {
+            return $this->error('device_id is required (1-64 chars, [A-Za-z0-9_-]).', 422);
+        }
+        // Optional `scheme:` prefix selects the KEM suite; untagged is x25519.
+        $scheme = 'x25519';
+        $keyMaterial = $publicKey;
+        if (preg_match('/^([a-z0-9][a-z0-9-]{1,31}):(.+)$/', $publicKey, $km) === 1) {
+            $scheme = $km[1];
+            $keyMaterial = $km[2];
+        }
+        $raw = base64_decode(strtr($keyMaterial, '-_', '+/'), true);
+        $maxBytes = $scheme === 'x25519' ? 32 : 8192;
+        if ($raw === false || strlen($raw) < 1 || strlen($raw) > $maxBytes
+            || ($scheme === 'x25519' && strlen($raw) !== 32)) {
+            return $this->error(
+                'public_key must be a base64url-encoded 32-byte X25519 key '
+                .'or a scheme-tagged key (scheme:base64url, ≤8KB).', 422);
+        }
+        $canonical = rtrim(strtr(base64_encode($raw), '+/', '-_'), '=');
+        // x25519 keys canonicalize to the bare form even when tagged;
+        // other schemes keep their prefix.
+        $stored = $scheme === 'x25519' ? $canonical : $scheme.':'.$canonical;
+        $this->store->upsertE2eeKey($userId, $deviceId, $stored);
+
+        return $this->ok(['ok' => true, 'device_id' => $deviceId]);
+    }
+
+    /**
+     * GET /api/e2ee/keys?user_ids=1,2,3 — public keys for the given
+     * users (all their devices). Public keys are not secret; clients
+     * need them to wrap conversation keys for every participant device.
+     *
+     * @param  array<string, mixed>  $query
+     */
+    private function e2eeKeys(array $query): array
+    {
+        $ids = [];
+        foreach (preg_split('/[\s,]+/', (string) ($query['user_ids'] ?? '')) ?: [] as $piece) {
+            if ($piece !== '' && ctype_digit($piece)) {
+                $ids[] = (int) $piece;
+            }
+        }
+        $ids = array_slice(array_unique($ids), 0, 100);
+        if ($ids === []) {
+            return $this->error('user_ids is required.', 422);
+        }
+
+        return $this->ok([
+            'keys' => array_map(
+                fn (array $k) => [
+                    'user_id' => (int) $k['user_id'],
+                    'device_id' => (string) $k['device_id'],
+                    'public_key' => (string) $k['public_key'],
+                ],
+                $this->store->e2eeKeysForUsers($ids)
+            ),
+        ]);
     }
 
     // ------------------------------------------------------------------
@@ -127,6 +214,17 @@ final class MessagingApi
                         break;
                     }
                 }
+            } else {
+                // Group/support threads carry a member roster so list
+                // UIs can show who's in the room without a detail fetch.
+                $pub['members'] = array_map(
+                    fn (array $p) => [
+                        'user_id' => (int) $p['user_id'],
+                        'name' => $this->displayName((string) ($p['name'] ?? ''), $p['preferences'] ?? null),
+                        'avatar_url' => $p['avatar_path'] ?? null,
+                        'is_online' => $this->isOnline($p['last_activity'] ?? null),
+                    ],
+                    $this->store->conversationParticipants((int) $c['id']));
             }
             $out[] = $pub;
         }
@@ -148,16 +246,50 @@ final class MessagingApi
             return $this->error('participant_ids is required', 422);
         }
 
+        // E2EE: the client generates the conversation key and wraps it
+        // per participant device; the node only ever sees ciphertext.
+        // key_envelopes maps "{user_id}:{device_id}" => base64url blob.
+        // Optional at create — envelopes can also be uploaded after the
+        // fact via PUT /api/conversations/{id}/key-envelopes (the wrap
+        // AAD binds the conversation id, which doesn't exist yet).
+        $e2ee = ! empty($input['e2ee']);
+        $envelopes = $input['key_envelopes'] ?? null;
+        if ($e2ee && $envelopes !== null && ! is_array($envelopes)) {
+            return $this->error('key_envelopes must be an object', 422);
+        }
+        $allMemberIds = array_merge([$userId], $participantIds);
+        if ($e2ee && is_array($envelopes)) {
+            foreach ($envelopes as $target => $blob) {
+                if (! is_string($target) || ! preg_match('/^(\d+):(.{1,64})$/', $target, $tm)
+                    || ! in_array((int) $tm[1], $allMemberIds, true)
+                    || ! is_string($blob) || $blob === '' || strlen($blob) > 16384) {
+                    return $this->error('Invalid key_envelope entry.', 422);
+                }
+            }
+        }
+
         $conversation = $this->store->createConversation([
             'subject' => $input['subject'] ?? null,
             'type' => $type,
             'created_by' => $userId,
+            'e2ee' => $e2ee,
         ]);
         $id = (int) $conversation['id'];
         $this->store->addParticipant($id, $userId);
         foreach ($participantIds as $pid) {
             if ($this->store->findUser($pid) !== null) {
                 $this->store->addParticipant($id, $pid);
+            }
+        }
+
+        if ($e2ee && is_array($envelopes)) {
+            $wrappingDevice = isset($input['e2ee_device_id'])
+                ? substr((string) $input['e2ee_device_id'], 0, 64) : null;
+            foreach ($envelopes as $target => $blob) {
+                [$tuid, $tdid] = explode(':', (string) $target, 2);
+                $this->store->putConversationKeyEnvelope(
+                    $id, (int) $tuid, $tdid, $userId, $wrappingDevice, (string) $blob
+                );
             }
         }
 
@@ -174,6 +306,28 @@ final class MessagingApi
         return $this->ok($this->publicConversationDetail($id, $userId));
     }
 
+    /**
+     * PUT /api/conversations/{id} — {subject}. Any participant may
+     * rename the conversation; empty string clears the subject back
+     * to the member-derived title.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function conversationUpdate(int $id, array $input, int $userId): array
+    {
+        $conversation = $this->store->findConversation($id);
+        if ($conversation === null || ! $this->store->isParticipant($id, $userId)) {
+            return $this->error('Conversation not found', 404);
+        }
+        if (! array_key_exists('subject', $input)) {
+            return $this->error('subject is required', 422);
+        }
+        $subject = mb_substr(trim((string) $input['subject']), 0, 120);
+        $this->store->updateConversation($id, ['subject' => $subject === '' ? null : $subject]);
+
+        return $this->ok(['ok' => true, 'conversation' => $this->publicConversationDetail($id, $userId)]);
+    }
+
     /** @param array<string, mixed> $input */
     private function messageCreate(int $conversationId, array $input, int $userId, string $path): array
     {
@@ -188,10 +342,25 @@ final class MessagingApi
             return $this->error('Too many messages — please try again later', 429);
         }
 
+        $e2ee = (int) ($conversation['e2ee'] ?? 0) === 1;
         $body = trim((string) ($input['body'] ?? ''));
         $type = (string) ($input['message_type'] ?? 'text');
         if (! in_array($type, self::MESSAGE_TYPES, true)) {
             return $this->error('message_type must be one of: '.implode(', ', self::MESSAGE_TYPES), 422);
+        }
+        // E2EE bodies are opaque 'e2ee:' ciphertext blobs — accept them
+        // only in e2ee conversations, and sanity-check the envelope so
+        // the column can't be used as an arbitrary blob store.
+        $isEncBody = str_starts_with($body, 'e2ee:');
+        if ($isEncBody && ! $e2ee) {
+            return $this->error('Encrypted bodies require an e2ee conversation', 422);
+        }
+        if ($isEncBody) {
+            $blob = substr($body, 5);
+            if (strlen($blob) > 40000
+                || preg_match('/^[A-Za-z0-9_-]+$/', $blob) !== 1) {
+                return $this->error('Malformed encrypted body', 422);
+            }
         }
 
         // Reply target must be a message in this same conversation.
@@ -217,14 +386,19 @@ final class MessagingApi
             $attachmentType = in_array($type, ['image', 'video'], true) ? $type : 'image';
         }
 
-        // Poll options (message_type 'poll'): 2–10 short labels.
+        // Poll options (message_type 'poll'): 2–10 short labels. In
+        // e2ee conversations labels arrive as 'e2ee:' ciphertext —
+        // stored opaquely, decrypted client-side.
         $pollOptions = [];
         if ($type === 'poll') {
             foreach ((array) ($input['poll_options'] ?? []) as $label) {
                 $label = trim((string) $label);
-                if ($label !== '') {
-                    $pollOptions[] = mb_substr($label, 0, 200);
+                if ($label === '') {
+                    continue;
                 }
+                $pollOptions[] = str_starts_with($label, 'e2ee:')
+                    ? mb_substr($label, 0, 4000)
+                    : mb_substr($label, 0, 200);
             }
             $pollOptions = array_values(array_unique($pollOptions));
             if (count($pollOptions) < 2) {
@@ -241,7 +415,7 @@ final class MessagingApi
         if (in_array($type, ['image', 'video'], true) && $attachmentUrl === null) {
             return $this->error('image/video messages need attachment_url', 422);
         }
-        if (mb_strlen($body) > 10000) {
+        if (mb_strlen($body) > ($e2ee ? 40000 : 10000)) {
             return $this->error('Message is too long', 422);
         }
 
@@ -259,7 +433,7 @@ final class MessagingApi
         // Re-fetch enriched so reply_to/poll serialize in the response.
         $message = $this->store->findConversationMessage((int) $message['id']) ?? $message;
 
-        $this->notifyParticipants($conversationId, $userId, $body);
+        $this->notifyParticipants($conversationId, $userId, $body, $e2ee);
         $this->broadcastMessage($conversationId);
 
         return $this->ok(['ok' => true, 'message' => $this->publicMessage($message, $userId, [])], 201);
@@ -452,7 +626,10 @@ final class MessagingApi
             'body' => $body,
             'message_type' => 'text',
         ]);
-        $this->notifyParticipants($conversationId, $senderId, $body);
+        $this->notifyParticipants(
+            $conversationId, $senderId, $body,
+            (int) ($conversation['e2ee'] ?? 0) === 1
+        );
 
         return $this->ok(['ok' => true, 'message' => $this->publicMessage($message)], 201);
     }
@@ -461,7 +638,7 @@ final class MessagingApi
      * Notify conversation participants (except the sender) about a new
      * message, respecting their notification preferences.
      */
-    private function notifyParticipants(int $conversationId, int $senderId, string $body): void
+    private function notifyParticipants(int $conversationId, int $senderId, string $body, bool $e2ee = false): void
     {
         $sender = $senderId > 0 ? $this->store->findUser($senderId) : null;
         foreach ($this->store->conversationParticipants($conversationId) as $p) {
@@ -476,7 +653,9 @@ final class MessagingApi
             $this->store->createNotification($pid, 'message.new', [
                 'conversation_id' => $conversationId,
                 'sender_name' => $sender['name'] ?? 'The team',
-                'preview' => mb_substr($body, 0, 140),
+                // E2EE bodies are ciphertext — never leak even a
+                // prefix into notification stores.
+                'preview' => $e2ee ? null : mb_substr($body, 0, 140),
             ]);
         }
     }
@@ -515,6 +694,7 @@ final class MessagingApi
             'last_message_at' => $c['last_message_at'] ?? null,
             'unread_count' => isset($c['unread_count']) ? (int) $c['unread_count'] : null,
             'participant_count' => isset($c['participant_count']) ? (int) $c['participant_count'] : null,
+            'e2ee' => (int) ($c['e2ee'] ?? 0) === 1,
             'created_at' => $c['created_at'],
         ];
     }
@@ -523,6 +703,22 @@ final class MessagingApi
     {
         $conversation = $this->store->findConversation($id);
         $detail = $this->publicConversation($conversation);
+        // E2EE: hand the requester only THEIR wrapped key envelopes —
+        // the blobs are per-device ciphertext anyway, but scoping the
+        // read keeps the surface minimal.
+        if ($detail['e2ee'] && $userId !== null) {
+            $detail['key_envelopes'] = array_map(
+                fn (array $e) => [
+                    'device_id' => (string) $e['target_device_id'],
+                    'wrapped_by_user_id' => (int) $e['wrapped_by_user_id'],
+                    'wrapped_by_device_id' => $e['wrapped_by_device_id'],
+                    'wrapped_key' => (string) $e['wrapped_key'],
+                    'created_at' => $e['created_at'],
+                    'epoch' => (int) ($e['epoch'] ?? 0),
+                ],
+                $this->store->keyEnvelopesForUser($id, $userId)
+            );
+        }
         $detail['participants'] = array_map(
             fn (array $p) => [
                 'user_id' => (int) $p['user_id'],
@@ -548,6 +744,67 @@ final class MessagingApi
         );
 
         return $detail;
+    }
+
+    /**
+     * PUT /api/conversations/{id}/key-envelopes — upload wrapped
+     * conversation keys after creation (the wrap AAD binds the conv id,
+     * which doesn't exist until the conversation is created).
+     *
+     * Authorization: the creator may write envelopes for anyone; other
+     * participants may only write envelopes addressed to themselves
+     * (e.g. registering a new device later).
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function keyEnvelopesPut(int $id, array $input, int $userId): array
+    {
+        $conversation = $this->store->findConversation($id);
+        if ($conversation === null || ! $this->store->isParticipant($id, $userId)) {
+            return $this->error('Conversation not found', 404);
+        }
+        if ((int) ($conversation['e2ee'] ?? 0) !== 1) {
+            return $this->error('Conversation is not e2ee', 422);
+        }
+        $envelopes = $input['key_envelopes'] ?? null;
+        if (! is_array($envelopes) || $envelopes === []) {
+            return $this->error('key_envelopes must be a non-empty object', 422);
+        }
+        $isCreator = (int) ($conversation['created_by'] ?? 0) === $userId;
+        $wrappingDevice = isset($input['e2ee_device_id'])
+            ? substr((string) $input['e2ee_device_id'], 0, 64) : null;
+        $epoch = max(0, min(1000000, (int) ($input['epoch'] ?? 0)));
+        // Epochs advance sequentially (creator rotates +1 at a time) —
+        // reject jumps so the table can't be bloated with arbitrary
+        // epoch rows by a self-targeted writer.
+        if ($epoch > $this->store->maxConversationKeyEnvelopeEpoch($id) + 1) {
+            return $this->error('epoch may not exceed the current epoch + 1', 422);
+        }
+
+        $memberIds = array_map(
+            fn (array $p) => (int) $p['user_id'],
+            $this->store->conversationParticipants($id)
+        );
+        foreach ($envelopes as $target => $blob) {
+            if (! is_string($target)
+                || ! preg_match('/^(\d+):(.{1,64})$/', $target, $tm)
+                || ! in_array((int) $tm[1], $memberIds, true)
+                || ! is_string($blob) || $blob === '' || strlen($blob) > 16384) {
+                return $this->error('Invalid key_envelope entry.', 422);
+            }
+            if (! $isCreator && (int) $tm[1] !== $userId) {
+                return $this->error(
+                    'Participants may only write envelopes addressed to themselves.', 403);
+            }
+        }
+        foreach ($envelopes as $target => $blob) {
+            [$tuid, $tdid] = explode(':', (string) $target, 2);
+            $this->store->putConversationKeyEnvelope(
+                $id, (int) $tuid, $tdid, $userId, $wrappingDevice, (string) $blob, $epoch
+            );
+        }
+
+        return $this->ok(['ok' => true, 'stored' => count($envelopes)]);
     }
 
     /**
@@ -631,7 +888,7 @@ final class MessagingApi
 
     /**
      * @param  array<int, array{user_id: int, emoji: string}>|null  $reactionRows
-     *        null = reactions not loaded (omitted); [] = loaded, none.
+     *                                                                             null = reactions not loaded (omitted); [] = loaded, none.
      */
     private function publicMessage(array $m, ?int $userId = null, ?array $reactionRows = null): array
     {
@@ -654,6 +911,7 @@ final class MessagingApi
         if (! empty($m['reply_to_id'])) {
             $out['reply_to'] = [
                 'id' => (int) $m['reply_to_id'],
+                'sender_id' => (int) ($m['reply_sender_id'] ?? 0),
                 'sender_name' => $this->displayName(
                     (string) ($m['reply_sender_name'] ?? ''),
                     $m['reply_sender_preferences'] ?? null
