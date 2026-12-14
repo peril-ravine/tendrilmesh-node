@@ -16,6 +16,7 @@ use Trellis\Node\Api\CredentialsApi;
 use Trellis\Node\Api\DashboardApi;
 use Trellis\Node\Api\DiagnosticsApi;
 use Trellis\Node\Api\DigitalCommonsApi;
+use Trellis\Node\Api\DomicileApi;
 use Trellis\Node\Api\EventsApi;
 use Trellis\Node\Api\GeoApi;
 use Trellis\Node\Api\GovernanceApi;
@@ -26,6 +27,7 @@ use Trellis\Node\Api\MediaApi;
 use Trellis\Node\Api\MessagingApi;
 use Trellis\Node\Api\MusicApi;
 use Trellis\Node\Api\ObservabilityApi;
+use Trellis\Node\Api\OrgsApi;
 use Trellis\Node\Api\PencraftApi;
 use Trellis\Node\Api\ProjectsApi;
 use Trellis\Node\Api\QrApi;
@@ -37,6 +39,7 @@ use Trellis\Node\Api\SeriesApi;
 use Trellis\Node\Api\SiteAdminApi;
 use Trellis\Node\Api\SocialApi;
 use Trellis\Node\Api\StorefrontApi;
+use Trellis\Node\Api\StripeApi;
 use Trellis\Node\Api\StudioApi;
 use Trellis\Node\Api\TelemetryApi;
 use Trellis\Node\Api\TenancyApi;
@@ -56,6 +59,7 @@ use Trellis\Node\Gossip\GossipClient;
 use Trellis\Node\Http\Kernel;
 use Trellis\Node\Security\FieldEncryptor;
 use Trellis\Node\Site\SiteConfigStore;
+use Trellis\Node\Stripe\StripeClient;
 
 /**
  * Canonical test-kernel factory — mirrors Bootstrap wiring so every
@@ -64,9 +68,11 @@ use Trellis\Node\Site\SiteConfigStore;
 final class KernelFactory
 {
     /**
+     * @param  \Closure(): StripeClient|null  $stripeClientFactory
+     *                                                              test hook for StripeApi's HTTP layer (MockHandler queues)
      * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig}
      */
-    public static function make(string $tag): array
+    public static function make(string $tag, ?\Closure $stripeClientFactory = null, array $turn = [], array $siteFlags = [], ?bool $meshEnabled = null): array
     {
         $pid = getmypid();
         $dbPath = sys_get_temp_dir()."/trellis-node-{$tag}-test-{$pid}.sqlite";
@@ -77,7 +83,7 @@ final class KernelFactory
             'site' => ['title' => ucfirst($tag).' Site'],
             'pages' => [['id' => 'home', 'title' => 'Home']],
             'sections' => [['id' => 'hero', 'type' => 'hero']],
-        ]));
+        ] + $siteFlags));
 
         $config = new NodeConfig(
             controlUrl: 'http://control.test',
@@ -88,6 +94,9 @@ final class KernelFactory
             port: 3000,
             region: 'us-east',
             storagePath: $storage,
+            meshEnabled: $meshEnabled ?? true,
+            turnUrls: $turn['urls'] ?? null,
+            turnAuthSecret: $turn['secret'] ?? null,
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);
@@ -95,6 +104,15 @@ final class KernelFactory
         $assets = new AssetServer($config);
         $encryptor = new FieldEncryptor('test-vault-key-0123456789abcdef0123456789abcdef');
         $webhooks = new WebhooksApi($store);
+        $domicile = new DomicileApi(
+            $store, $sites,
+            new DashboardApi($store, $config),
+            new MessagingApi($store),
+            new BookingApi($store, $sites),
+            new StorefrontApi($store, null, $webhooks),
+            new SocialApi($store, null, $config, null, $sites),
+            new VillageApi($store, $config, null, null),
+        );
 
         $kernel = new Kernel(
             $config,
@@ -123,7 +141,7 @@ final class KernelFactory
             null, // control
             new VillageApi($store, $config, null, null),
             new BookingApi($store, $sites),
-            new SocialApi($store),
+            new SocialApi($store, null, $config, null, $sites),
             null, // templates
             new WorkflowsApi($store, null, $webhooks),
             new SchedulingApi($store),
@@ -148,6 +166,9 @@ final class KernelFactory
             new PencraftApi($store),
             new StudioApi($store),
             new VideoApi($store),
+            new StripeApi($store, $encryptor, $stripeClientFactory),
+            $domicile,
+            new OrgsApi($store),
         );
 
         return [$kernel, $store, $sites, $config];

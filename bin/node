@@ -10,6 +10,8 @@ declare(strict_types=1);
  *   register       — announce this node to the control server (POST /p2p/hello)
  *   gossip:tick    — fetch peers and fan a peer_discovery message (run on a timer)
  *   peers          — print the current peer list from the control server
+ *   backup         — snapshot content DB (VACUUM INTO) + archive
+ *                    site-definitions/templates into storage/backups/
  */
 
 use Dotenv\Dotenv;
@@ -32,6 +34,10 @@ $reputationToken = $tokenSvc->generate($app->config->publicKey, 50.0);
 
 switch ($command) {
     case 'register':
+        if (! $app->config->meshEnabled) {
+            echo "Mesh participation is disabled (TRELLIS_MESH / site-def \"mesh\": false) — not registering.\n";
+            exit(1);
+        }
         $result = $app->control->hello($reputationToken);
         echo $result['ok']
             ? "Registered. Known peers: ".count($result['peers'])."\n"
@@ -39,6 +45,10 @@ switch ($command) {
         exit($result['ok'] ? 0 : 1);
 
     case 'gossip:tick':
+        if (! $app->config->meshEnabled) {
+            echo "Mesh participation is disabled — gossip:tick skipped.\n";
+            exit(0);
+        }
         $peers = $app->control->fetchPeers();
         $peerUrls = array_column($peers, 'address');
         $peerIds = array_map(static fn ($p) => (string) $p['id'], $peers);
@@ -47,6 +57,10 @@ switch ($command) {
         exit(0);
 
     case 'peers':
+        if (! $app->config->meshEnabled) {
+            echo "Mesh participation is disabled — no peer list.\n";
+            exit(0);
+        }
         foreach ($app->control->fetchPeers() as $peer) {
             printf("%-40s rep=%.1f  %s\n", $peer['address'] ?? '?', $peer['reputation_score'] ?? 0, $peer['geographic_region'] ?? '');
         }
@@ -61,9 +75,61 @@ switch ($command) {
     case 'village:decay':
         // Erode village reputation for inactivity (see ContentStore::
         // decayVillageReputations). Safe to run on a timer; VillageApi
-        // also sweeps lazily at most once per hour.
+        // also sweeps lazily at most once per hour. Skipped on nodes
+        // without the village runtime (Workstream J opt-in).
+        $vhost = (string) ($app->config->defaultSite ?? 'localhost');
+        $vcfg = $app->sites->objectForDomain($vhost);
+        if (($vcfg->village ?? null) !== true) {
+            echo "Village runtime not enabled on this node — skipping.\n";
+            exit(0);
+        }
         $changed = $app->content->decayVillageReputations();
         echo "Village decay: adjusted {$changed} membership(s).\n";
+        exit(0);
+
+    case 'backup':
+        // Consistent online DB snapshot + a tarball of the file-backed
+        // state (site-definitions, templates). Restore = copy the .sqlite
+        // back over content.sqlite and untar storage/. Prune to the
+        // newest 14 snapshots.
+        $storage = rtrim($app->config->storagePath, '/');
+        $destDir = $storage.'/backups';
+        if (! is_dir($destDir)) {
+            mkdir($destDir, 0750, true);
+        }
+        $stamp = gmdate('Ymd-His');
+        $dbDest = "{$destDir}/content-{$stamp}.sqlite";
+        $app->content->backupTo($dbDest);
+
+        $archive = '';
+        $subdirs = array_filter(
+            ['site-definitions', 'templates', 'uploads'],
+            static fn (string $d) => is_dir("{$storage}/{$d}"));
+        if ($subdirs !== []) {
+            $archive = "{$destDir}/storage-{$stamp}.tar.gz";
+            $tar = new PharData("{$destDir}/storage-{$stamp}.tar");
+            foreach ($subdirs as $sub) {
+                $base = "{$storage}/{$sub}";
+                $it = new RecursiveIteratorIterator(
+                    new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS));
+                foreach ($it as $file) {
+                    $tar->addFile($file->getPathname(), "{$sub}/".substr($file->getPathname(), strlen($base) + 1));
+                }
+            }
+            $tar->compress(Phar::GZ);
+            unset($tar);
+            @unlink("{$destDir}/storage-{$stamp}.tar");
+        }
+        echo "Backup: {$dbDest}".($archive !== '' ? " + {$archive}" : '')."\n";
+
+        // Keep the newest 14 of each kind.
+        foreach (['content-*.sqlite', 'storage-*.tar.gz'] as $pattern) {
+            $files = glob("{$destDir}/{$pattern}") ?: [];
+            sort($files);
+            while (count($files) > 14) {
+                @unlink(array_shift($files));
+            }
+        }
         exit(0);
 
     case 'content:import':
@@ -89,6 +155,7 @@ switch ($command) {
         echo "  gossip:tick     Fetch peers and fan a discovery message\n";
         echo "  peers           List known peers\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
+        echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";
         echo "  token:create    Issue an API token for content writes\n";
         exit($command === 'help' ? 0 : 1);

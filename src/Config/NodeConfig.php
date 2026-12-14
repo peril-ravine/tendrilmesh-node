@@ -29,8 +29,14 @@ final class NodeConfig
         // / Hub node that collates village gap reports (The Village).
         public readonly ?string $villageHubUrl = null,
         // Opt-in to remote administration from Trellis-Control — set by
-        // any site definition carrying "remote_admin": true.
+        // TRELLIS_REMOTE_ADMIN or any site definition carrying
+        // "remote_admin": true. Default off: a node is only controllable
+        // from Control when it explicitly opts in.
         public readonly bool $remoteAdmin = false,
+        // Mesh participation (gossip fan-out, control-plane registration,
+        // peer federation pulls). Default on; opt out with
+        // TRELLIS_MESH=false or "mesh": false in a site definition.
+        public readonly bool $meshEnabled = true,
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -39,6 +45,17 @@ final class NodeConfig
         // re-assert the caller's identity when forwarding admin calls
         // to the village hub.
         public readonly ?string $proxySecret = null,
+        // CORS origin allowlist (TRELLIS_CORS_ORIGINS, comma-separated).
+        // Null keeps the historical permissive `*` for standalone/dev
+        // nodes; production nodes should pin this to their frontends.
+        public readonly ?array $corsOrigins = null,
+        // TURN relay for video calls (coturn `use-auth-secret` mode):
+        // TRELLIS_TURN_URLS is a comma-separated list of turn:/turns:
+        // URLs; TRELLIS_TURN_AUTH_SECRET is the shared secret coturn
+        // verifies ephemeral credentials against. Both must be set —
+        // credentials are minted per site-config request and expire.
+        public readonly ?array $turnUrls = null,
+        public readonly ?string $turnAuthSecret = null,
     ) {}
 
     public static function fromEnv(): self
@@ -51,7 +68,8 @@ final class NodeConfig
         }
 
         $storagePath = (string) $env('TRELLIS_STORAGE_PATH', dirname(__DIR__, 2).'/storage');
-        $remoteAdmin = self::remoteAdminEnabled($storagePath);
+        $remoteAdmin = self::envFlag('TRELLIS_REMOTE_ADMIN') || self::remoteAdminEnabled($storagePath);
+        $meshEnabled = self::meshEnabled($storagePath);
         $village = self::villageEnabled($storagePath);
 
         return new self(
@@ -71,9 +89,51 @@ final class NodeConfig
             publicPath: (string) $env('TRELLIS_PUBLIC_PATH', dirname(__DIR__, 2).'/public'),
             villageHubUrl: ($hub = $env('TRELLIS_VILLAGE_HUB_URL')) ? rtrim((string) $hub, '/') : null,
             remoteAdmin: $remoteAdmin,
+            meshEnabled: $meshEnabled,
             village: $village,
             proxySecret: ($proxy = $env('TRELLIS_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
+            corsOrigins: ($cors = $env('TRELLIS_CORS_ORIGINS'))
+                ? array_values(array_filter(array_map('trim', explode(',', (string) $cors))))
+                : null,
+            turnUrls: ($turn = $env('TRELLIS_TURN_URLS'))
+                ? array_values(array_filter(array_map('trim', explode(',', (string) $turn))))
+                : null,
+            turnAuthSecret: ($ts = $env('TRELLIS_TURN_AUTH_SECRET')) ? (string) $ts : null,
         );
+    }
+
+    /**
+     * Truthy env flag (1/true/yes/on). Used for opt-in booleans like
+     * TRELLIS_REMOTE_ADMIN.
+     */
+    private static function envFlag(string $key): bool
+    {
+        $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
+
+        return is_string($value) && in_array(strtolower($value), ['1', 'true', 'yes', 'on'], true);
+    }
+
+    /**
+     * Mesh participation: on by default. TRELLIS_MESH (when set) wins;
+     * otherwise any site definition carrying `"mesh": false` opts the
+     * whole node out of gossip, control registration, and peer pulls.
+     */
+    private static function meshEnabled(string $storagePath): bool
+    {
+        $env = $_ENV['TRELLIS_MESH'] ?? $_SERVER['TRELLIS_MESH'] ?? getenv('TRELLIS_MESH');
+        if (is_string($env) && $env !== '') {
+            return ! in_array(strtolower($env), ['0', 'false', 'no', 'off'], true);
+        }
+
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $json = (string) @file_get_contents($file);
+            if (preg_match('/"mesh"\s*:\s*false/', $json) === 1) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

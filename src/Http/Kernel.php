@@ -260,7 +260,7 @@ final class Kernel
      */
     private function maybeGossipHeartbeat(bool $force = false): void
     {
-        if ($this->contentStore === null) {
+        if (! $this->config->meshEnabled || $this->contentStore === null) {
             return;
         }
         try {
@@ -449,6 +449,9 @@ final class Kernel
         // receive the peer list, then gossip peer_discovery to peers.
         // Admin-only — joining the mesh is an operator action.
         if ($method === 'POST' && $path === '/api/p2p/join') {
+            if (! $this->config->meshEnabled) {
+                return Response::json(['error' => 'Mesh participation is disabled on this node'], 403);
+            }
             $actor = $this->resolveActor($authorization, $proxyActor);
             if ($actor === null
                 || ! in_array($actor['role'] ?? '', ['admin', 'superAdmin'], true)) {

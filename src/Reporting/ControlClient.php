@@ -57,6 +57,10 @@ final class ControlClient
      */
     public function hello(string $reputationToken): array
     {
+        if (! $this->config->meshEnabled) {
+            return ['ok' => false, 'peers' => [], 'error' => 'Mesh participation is disabled on this node.'];
+        }
+
         $nonce = bin2hex(random_bytes(16));
 
         try {
@@ -121,6 +125,10 @@ final class ControlClient
      */
     public function markSeen(): bool
     {
+        if (! $this->config->meshEnabled) {
+            return false;
+        }
+
         try {
             $this->http->post("{$this->config->controlUrl}/api/p2p/seen", [
                 'json' => [
@@ -308,6 +316,10 @@ final class ControlClient
      */
     public function fetchPeers(bool $regionScoped = true): array
     {
+        if (! $this->config->meshEnabled) {
+            return [];
+        }
+
         try {
             $response = $this->http->get("{$this->config->controlUrl}/api/p2p/peers", [
                 'query' => $regionScoped && $this->config->region

@@ -1,0 +1,164 @@
+<?php
+
+declare(strict_types=1);
+
+use GuzzleHttp\Client;
+use Monolog\Handler\NullHandler;
+use Monolog\Logger;
+use Trellis\Node\Config\NodeConfig;
+use Trellis\Node\Gossip\GossipClient;
+use Trellis\Node\Reporting\ControlClient;
+use Trellis\Node\Tests\Support\KernelFactory;
+
+/**
+ * Mesh participation + remote-admin opt-in flags (NodeConfig).
+ *
+ * meshEnabled defaults on; TRELLIS_MESH=false or a site-def
+ * `"mesh": false` opts out. remoteAdmin defaults off;
+ * TRELLIS_REMOTE_ADMIN or a site-def `"remote_admin": true` opts in.
+ */
+function meshSetEnv(string $key, ?string $value): void
+{
+    if ($value === null) {
+        putenv($key);
+        unset($_ENV[$key], $_SERVER[$key]);
+
+        return;
+    }
+    putenv("{$key}={$value}");
+    $_ENV[$key] = $value;
+    $_SERVER[$key] = $value;
+}
+
+function meshFromEnv(string $storagePath, array $extra = []): NodeConfig
+{
+    meshSetEnv('TRELLIS_SIGNING_KEY', 'test-signing-key');
+    meshSetEnv('TRELLIS_STORAGE_PATH', $storagePath);
+    meshSetEnv('TRELLIS_MESH', $extra['TRELLIS_MESH'] ?? null);
+    meshSetEnv('TRELLIS_REMOTE_ADMIN', $extra['TRELLIS_REMOTE_ADMIN'] ?? null);
+    meshSetEnv('TRELLIS_NODE_PUBLIC_KEY', 'test-pubkey');
+
+    return NodeConfig::fromEnv();
+}
+
+function meshStorageWithSiteDef(string $tag, array $flags): string
+{
+    $dir = sys_get_temp_dir()."/trellis-mesh-{$tag}-".getmypid();
+    $siteDir = "{$dir}/site-definitions";
+    is_dir($siteDir) or mkdir($siteDir, 0755, true);
+    file_put_contents("{$siteDir}/{$tag}.test.json", json_encode($flags));
+
+    return $dir;
+}
+
+afterEach(function () {
+    meshSetEnv('TRELLIS_SIGNING_KEY', null);
+    meshSetEnv('TRELLIS_STORAGE_PATH', null);
+    meshSetEnv('TRELLIS_MESH', null);
+    meshSetEnv('TRELLIS_REMOTE_ADMIN', null);
+    meshSetEnv('TRELLIS_NODE_PUBLIC_KEY', null);
+});
+
+test('mesh is enabled and remote admin off by default', function () {
+    $config = meshFromEnv(sys_get_temp_dir().'/trellis-mesh-empty-'.getmypid());
+
+    expect($config->meshEnabled)->toBeTrue()
+        ->and($config->remoteAdmin)->toBeFalse();
+});
+
+test('TRELLIS_MESH=false disables mesh participation', function (string $value) {
+    $config = meshFromEnv(sys_get_temp_dir().'/trellis-mesh-env-'.getmypid(), ['TRELLIS_MESH' => $value]);
+
+    expect($config->meshEnabled)->toBeFalse();
+})->with(['false', '0', 'off', 'no']);
+
+test('site-def "mesh": false opts the node out of the mesh', function () {
+    $storage = meshStorageWithSiteDef('meshoff', ['mesh' => false]);
+    $config = meshFromEnv($storage);
+
+    expect($config->meshEnabled)->toBeFalse();
+});
+
+test('TRELLIS_MESH env overrides the site-def opt-out', function () {
+    $storage = meshStorageWithSiteDef('meshenv', ['mesh' => false]);
+    $config = meshFromEnv($storage, ['TRELLIS_MESH' => 'true']);
+
+    expect($config->meshEnabled)->toBeTrue();
+});
+
+test('TRELLIS_REMOTE_ADMIN opts the node into control remote admin', function () {
+    $config = meshFromEnv(sys_get_temp_dir().'/trellis-mesh-ra-'.getmypid(), ['TRELLIS_REMOTE_ADMIN' => 'true']);
+
+    expect($config->remoteAdmin)->toBeTrue();
+});
+
+test('site-def "remote_admin": true still opts in without the env var', function () {
+    $storage = meshStorageWithSiteDef('meshra', ['remote_admin' => true]);
+    $config = meshFromEnv($storage);
+
+    expect($config->remoteAdmin)->toBeTrue()
+        ->and($config->meshEnabled)->toBeTrue();
+});
+
+test('gossip announce and receive are inert when mesh is disabled', function () {
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'mesh-off-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://mesh-off.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir(),
+        meshEnabled: false,
+    );
+    $gossip = new GossipClient($config, new Client, new Logger('test', [new NullHandler]));
+
+    expect($gossip->announce(['http://peer.test'], ['peer-1'], 'token'))->toBe(0)
+        ->and($gossip->receive(['message_id' => 'x']))->toBe(['accepted' => false, 'reason' => 'mesh_disabled']);
+});
+
+test('control client refuses mesh calls when mesh is disabled', function () {
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'test-pubkey',
+        displayName: 'mesh-off-node',
+        signingKey: 'shared-signing-key',
+        address: 'http://mesh-off.test:3000',
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir(),
+        meshEnabled: false,
+    );
+    $control = new ControlClient($config, new Client, new Logger('test', [new NullHandler]));
+
+    expect($control->fetchPeers())->toBe([])
+        ->and($control->markSeen())->toBeFalse()
+        ->and($control->hello('token')['ok'])->toBeFalse();
+});
+
+test('p2p join is rejected when mesh is disabled', function () {
+    [$kernel] = KernelFactory::make('meshoffjoin', meshEnabled: false);
+
+    $r = $kernel->handle('POST', '/api/p2p/join', '{"reputation_token":"x"}', 'meshoffjoin.test');
+
+    expect($r->status)->toBe(403);
+});
+
+test('mesh-enabled node still reaches the auth check on p2p join', function () {
+    [$kernel] = KernelFactory::make('meshonjoin');
+
+    $r = $kernel->handle('POST', '/api/p2p/join', '{"reputation_token":"x"}', 'meshonjoin.test');
+
+    expect($r->status)->toBe(401);
+});
+
+test('heartbeat does not bootstrap control trust when mesh is disabled', function () {
+    [$kernelOff, $storeOff] = KernelFactory::make('meshhoffbeat', meshEnabled: false);
+    $kernelOff->handle('GET', '/api/site-config', '', 'meshhoffbeat.test');
+    expect(collect($storeOff->peers())->firstWhere('peer_id', 'control'))->toBeNull();
+
+    [$kernelOn, $storeOn] = KernelFactory::make('meshonbeat');
+    $kernelOn->handle('GET', '/api/site-config', '', 'meshonbeat.test');
+    expect(collect($storeOn->peers())->firstWhere('peer_id', 'control'))->not->toBeNull();
+});

@@ -47,6 +47,10 @@ final class GossipClient
      */
     public function announce(array $peerUrls, array $knownPeerIds, string $reputationToken, float $reputationScore = 0.0, array $trustedPeers = []): int
     {
+        if (! $this->config->meshEnabled) {
+            return 0;
+        }
+
         $timestamp = time();
         $id = GossipMessage::generateId(
             GossipMessage::TYPE_PEER_DISCOVERY,
@@ -79,6 +83,10 @@ final class GossipClient
      */
     public function receive(array $message): array
     {
+        if (! $this->config->meshEnabled) {
+            return ['accepted' => false, 'reason' => 'mesh_disabled'];
+        }
+
         $result = $this->validator->validate(
             $message,
             reputationCheck: null, // node trusts control-server-issued tokens; full check optional
