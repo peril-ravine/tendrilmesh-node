@@ -471,6 +471,80 @@ switch ($command) {
         echo "removed {$id} — collected {$gc} orphaned blob(s)\n";
         exit(0);
 
+    case 'peer:revoke':
+    case 'peer:unrevoke':
+    case 'peer:revocations':
+    case 'governance:self-revoke':
+    case 'governance:claim-revocation':
+        // W.7.0 revocation substrate. peer:revoke/unrevoke are
+        // operator-local (sovereign, never gossiped); the two
+        // governance:* commands broadcast signed claims mesh-wide.
+        $keyId = null;
+        $reason = '';
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--key-id=')) {
+                $keyId = substr($arg, 8);
+            } elseif (str_starts_with($arg, '--reason=')) {
+                $reason = substr($arg, 9);
+            }
+        }
+        if ($command === 'peer:revocations') {
+            $list = $app->gossip->revocations();
+            if ($list === []) {
+                echo "no revocations\n";
+                exit(0);
+            }
+            foreach ($list as $r) {
+                printf("%s  %-8s  %-20s  %s  %s\n",
+                    $r['key_id'], $r['source'], $r['issuer'] ?? '-',
+                    $r['reason'] ?? '', date('Y-m-d H:i:s', (int) $r['revoked_at']));
+            }
+            exit(0);
+        }
+        if ($keyId === null || $keyId === '') {
+            echo "Usage: bin/node {$command} --key-id=<pk:ed25519:...> [--reason=...]\n";
+            exit(1);
+        }
+        if ($command === 'peer:revoke') {
+            $app->gossip->revokePeerKeyLocal($keyId, $reason);
+            echo "revoked {$keyId} locally (operator)\n";
+            exit(0);
+        }
+        if ($command === 'peer:unrevoke') {
+            $lifted = $app->gossip->unrevokePeerKeyLocal($keyId);
+            echo $lifted ? "unrevoked {$keyId}\n" : "no revocation for {$keyId}\n";
+            exit($lifted ? 0 : 1);
+        }
+        // Broadcast paths need live peer URLs — local peer directory
+        // (Control-independent) + configured seeds.
+        $peerUrls = [];
+        foreach ($app->content->peers() as $peer) {
+            $address = $peer['address'] ?? null;
+            if ((int) ($peer['stale'] ?? 0) === 0 && is_string($address) && $address !== '') {
+                $peerUrls[] = rtrim($address, '/');
+            }
+        }
+        foreach ($app->config->meshSeeds as $seed) {
+            if (! in_array($seed, $peerUrls, true)) {
+                $peerUrls[] = $seed;
+            }
+        }
+        if ($peerUrls === []) {
+            echo "no known peers to notify — claim recorded locally only\n";
+        }
+        if ($command === 'governance:self-revoke') {
+            $result = $app->gossip->retireOwnKey($keyId, $reason, $peerUrls);
+            if (! ($result['ok'] ?? false)) {
+                echo "self-revoke failed: ".($result['error'] ?? 'unknown')."\n";
+                exit(1);
+            }
+            echo "self-revoked {$keyId} — claim sent to ".($result['sent'] ?? 0)." peer(s)\n";
+            exit(0);
+        }
+        $sent = $app->gossip->sendKeyRevocation($keyId, $reason, $peerUrls);
+        echo "revocation claim for {$keyId} queued to {$sent} peer(s)\n";
+        exit(0);
+
     default:
         echo "TendrilMesh Node CLI\n\nUsage: bin/node <command>\n\n";
         echo "  register        Announce this node to the control server\n";
@@ -484,6 +558,11 @@ switch ($command) {
         echo "  resource:fetch    Fetch + verify a resource from a peer\n";
         echo "  resource:pull     Pull a verified replica into the local store\n";
         echo "  resource:remove   Remove a resource + GC unreferenced blobs\n";
+        echo "  peer:revoke       Locally revoke a peer key (operator)\n";
+        echo "  peer:unrevoke     Lift a local revocation\n";
+        echo "  peer:revocations  List the revocation registry\n";
+        echo "  governance:self-revoke      Retire own key mesh-wide\n";
+        echo "  governance:claim-revocation Broadcast an authority claim\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";

@@ -307,6 +307,189 @@ final class GossipClient
         return $this->store?->peerKey($keyId);
     }
 
+    // ---- governance / revocations (W.7.0) ---------------------------------
+
+    /**
+     * Operator revocation — a sovereign local decision. Enforced here,
+     * never accepted from the wire, and deliberately NOT gossiped:
+     * each node decides which keys it refuses to trust.
+     */
+    public function revokePeerKeyLocal(string $keyId, string $reason = ''): void
+    {
+        $this->store?->revokeKey($keyId, null, $reason !== '' ? $reason : null, 'operator');
+    }
+
+    /** Operator correction path — lift a local revocation. */
+    public function unrevokePeerKeyLocal(string $keyId): bool
+    {
+        return $this->store !== null && $this->store->unrevokeKey($keyId);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function revocations(): array
+    {
+        return $this->store?->revocations() ?? [];
+    }
+
+    /**
+     * Broadcast a key-revocation claim on the governance carrier
+     * (config_update + payload.governance, schema mesh.governance/1).
+     * The claim is honored by receivers only when self-authenticating
+     * (target == signing key) or when the signing key is one of their
+     * configured governance authorities.
+     *
+     * @param  array<int, string>  $peerUrls
+     * @return int peers the claim was queued/delivered to
+     */
+    public function sendKeyRevocation(string $targetKeyId, string $reason, array $peerUrls, ?PeerSigningKey $signingKey = null): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null || $peerUrls === []) {
+            return 0;
+        }
+        $identity = $this->identity();
+        if ($identity === null) {
+            return 0;
+        }
+        $signing = $signingKey ?? $identity->signingKey();
+
+        $timestamp = time();
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_CONFIG_UPDATE,
+            $this->config->publicKey,
+            ['governance' => [
+                'schema' => 'mesh.governance/1',
+                'action' => 'revoke_key',
+                'key_id' => $targetKeyId,
+                'reason' => $reason,
+                'issuer' => $signing->keyId(),
+            ]],
+            $timestamp,
+            GossipMessage::generateId(
+                GossipMessage::TYPE_CONFIG_UPDATE,
+                $this->config->publicKey,
+                $timestamp,
+                bin2hex(random_bytes(8))
+            ),
+            ''
+        );
+        // Revocations should outlive routine gossip — a key retired
+        // today must stay dead across the mesh's multi-day partitions.
+        $message['ttl'] = 2592000;
+        $message['peer_sig'] = GossipValidator::signPeer($signing, $message);
+        $message['signature'] = $this->validator->sign($message);
+        $this->markSeen((string) $message['message_id'], $this->config->publicKey);
+
+        $this->store->enqueue($message, $peerUrls);
+
+        return $this->drainOutbound();
+    }
+
+    /**
+     * Retire one of this node's own signing keys mesh-wide: the key
+     * itself signs the claim (proof of possession — covers the
+     * rotation grace window, where the outgoing key can still sign).
+     * Applied locally first so our own envelopes die immediately.
+     *
+     * @param  array<int, string>  $peerUrls
+     * @return array{ok: bool, sent?: int, error?: string}
+     */
+    public function retireOwnKey(string $keyId, string $reason, array $peerUrls): array
+    {
+        $identity = $this->identity();
+        $signing = $identity?->signingKeyFor($keyId);
+        if ($identity === null || $signing === null) {
+            return ['ok' => false, 'error' => 'not_own_key'];
+        }
+        $this->store?->revokeKey($keyId, $identity->peerId(), $reason !== '' ? $reason : null, 'self', $signing->keyId());
+        $sent = $this->sendKeyRevocation($keyId, $reason, $peerUrls, $signing);
+
+        return ['ok' => true, 'sent' => $sent];
+    }
+
+    /**
+     * Receive a governance claim (config_update carrying
+     * payload.governance). Envelope checks are identical to gossip —
+     * a claim from a revoked key never lands. Honored claims
+     * (self-revocation or configured-authority) apply to the durable
+     * revocation list and relay onward; unauthorized claims are
+     * accepted-but-ignored and never amplified.
+     *
+     * @param  array<string, mixed>  $message
+     * @param  array<int, string>  $relayUrls  peers to re-enqueue honored claims to
+     * @return array{accepted: bool, reason: ?string, applied: bool, detail?: string, peer_signature?: string}
+     */
+    public function receiveGovernance(array $message, array $relayUrls = []): array
+    {
+        if (! $this->config->meshEnabled) {
+            return ['accepted' => false, 'reason' => 'mesh_disabled', 'applied' => false];
+        }
+        if ($this->store === null) {
+            return ['accepted' => false, 'reason' => 'governance_unavailable', 'applied' => false];
+        }
+
+        $check = $this->checkEnvelope($message);
+        if (! $check['ok']) {
+            return ['accepted' => false, 'reason' => $check['reason'], 'applied' => false, 'peer_signature' => $check['peer_signature']];
+        }
+        $this->markSeen(
+            (string) $message['message_id'],
+            isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null
+        );
+
+        $sigKeyId = (string) ($message['peer_sig']['key_id'] ?? '');
+        $gov = $message['payload']['governance'] ?? null;
+        $applied = false;
+        $detail = 'ignored';
+
+        if (is_array($gov)
+            && ($gov['schema'] ?? null) === 'mesh.governance/1'
+            && ($gov['action'] ?? null) === 'revoke_key'
+            && is_string($gov['key_id'] ?? null) && $gov['key_id'] !== ''
+            && $sigKeyId !== ''
+            && ($gov['issuer'] ?? null) === $sigKeyId) {
+            $target = $gov['key_id'];
+            $source = null;
+            if ($target === $sigKeyId) {
+                // Self-revocation: the key proves possession by signing.
+                $source = 'self';
+            } elseif (in_array($sigKeyId, $this->config->governanceAuthorities, true)) {
+                // Authority claim: direct issuer only — a relayed copy
+                // keeps the original peer_sig, so multi-hop claims are
+                // honored wherever the issuer is trusted, never
+                // re-attributed to the forwarder.
+                $source = 'authority';
+            }
+            if ($source !== null) {
+                $this->store->revokeKey(
+                    $target,
+                    $sigKeyId,
+                    isset($gov['reason']) && is_string($gov['reason']) ? $gov['reason'] : null,
+                    $source,
+                    $sigKeyId
+                );
+                $applied = true;
+                $detail = $source;
+            } else {
+                $detail = 'unauthorized';
+            }
+        }
+
+        // Relay honored claims only — unauthorized claims must not
+        // amplify. The original message re-enqueues raw; drainOutbound
+        // applies hop+1 and re-signs the HMAC at send time.
+        if ($applied && $relayUrls !== []) {
+            $this->store->enqueue($message, $relayUrls);
+        }
+
+        return [
+            'accepted' => true,
+            'reason' => null,
+            'applied' => $applied,
+            'detail' => $detail,
+            'peer_signature' => $check['peer_signature'],
+        ];
+    }
+
     /**
      * W.3 reachability evidence: per-target delivery health learned
      * from outbound queue outcomes. Keyed by target_url.
@@ -1030,6 +1213,13 @@ final class GossipClient
                     return ['ok' => false, 'reason' => 'Previous signing key grace expired', 'peer_signature' => 'invalid'];
                 }
             }
+        }
+        // W.7.0 revocation: a revoked peer key stops being trusted at
+        // processing time (MeshRuntime §6). Not quarantined — traffic
+        // from a just-revoked key is expected transition noise, and
+        // the revoked key leaves no new evidence behind.
+        if ($this->store !== null && $this->store->isKeyRevoked((string) $sigKeyId)) {
+            return ['ok' => false, 'reason' => 'Revoked peer key', 'peer_signature' => 'revoked'];
         }
         $publicKey = PeerSigningKey::publicKeyFromKeyId((string) $sigKeyId);
         if ($publicKey !== null) {

@@ -190,6 +190,20 @@ final class GossipStore
                 received_at INTEGER NOT NULL
             )
         SQL);
+        // W.7.0 revocation substrate: durable per-key revocation list.
+        // source: 'self' (key revoked itself), 'authority' (trusted
+        // governance key), 'operator' (local admin — sovereign, never
+        // wire-accepted, never auto-gossiped).
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_revocations (
+                key_id TEXT PRIMARY KEY,
+                peer_id TEXT,
+                reason TEXT,
+                source TEXT NOT NULL,
+                issuer TEXT,
+                revoked_at INTEGER NOT NULL
+            )
+        SQL);
     }
 
     // ---- dedup (replay protection) -------------------------------------
@@ -671,10 +685,14 @@ final class GossipStore
     /** Look up a peer's advertised X25519 box key id by peer identifier. */
     public function boxKeyForPeer(string $peer): ?string
     {
+        // Revoked signing keys take their box keys with them — a
+        // revoked identity must not remain reachable for sealed mail.
         $stmt = $this->db->prepare(
-            'SELECT box_key_id FROM gossip_peer_keys
-             WHERE (from_peer = ? OR key_id = ?) AND box_key_id IS NOT NULL
-             ORDER BY last_seen DESC LIMIT 1'
+            'SELECT k.box_key_id FROM gossip_peer_keys k
+             LEFT JOIN gossip_revocations r ON r.key_id = k.key_id
+             WHERE (k.from_peer = ? OR k.key_id = ?) AND k.box_key_id IS NOT NULL
+               AND r.key_id IS NULL
+             ORDER BY k.last_seen DESC LIMIT 1'
         );
         $stmt->execute([$peer, $peer]);
         $value = $stmt->fetchColumn();
@@ -685,11 +703,62 @@ final class GossipStore
     /** @return array{key_id: string, public_key: string, from_peer: ?string}|null */
     public function peerKey(string $keyId): ?array
     {
+        // A revoked key is dead evidence — callers (result
+        // verification, capability checks) must see it as unknown.
+        if ($this->isKeyRevoked($keyId)) {
+            return null;
+        }
         $stmt = $this->db->prepare('SELECT key_id, public_key, from_peer FROM gossip_peer_keys WHERE key_id = ?');
         $stmt->execute([$keyId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         return $row === false ? null : $row;
+    }
+
+    // ---- revocations (W.7.0) ----------------------------------------------
+
+    /**
+     * Record a key revocation. 'operator' outranks wire sources —
+     * a sovereign local decision can't be downgraded by a later
+     * self/authority claim; other duplicates keep the first record.
+     */
+    public function revokeKey(string $keyId, ?string $peerId, ?string $reason, string $source, ?string $issuer = null): void
+    {
+        $this->db->prepare(
+            "INSERT INTO gossip_revocations (key_id, peer_id, reason, source, issuer, revoked_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(key_id) DO UPDATE SET
+                 source = CASE WHEN gossip_revocations.source != 'operator' AND excluded.source = 'operator'
+                               THEN 'operator' ELSE gossip_revocations.source END,
+                 reason = COALESCE(gossip_revocations.reason, excluded.reason),
+                 revoked_at = MIN(gossip_revocations.revoked_at, excluded.revoked_at)"
+        )->execute([$keyId, $peerId, $reason, $source, $issuer, time()]);
+    }
+
+    public function isKeyRevoked(string $keyId): bool
+    {
+        $stmt = $this->db->prepare('SELECT 1 FROM gossip_revocations WHERE key_id = ?');
+        $stmt->execute([$keyId]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** Operator correction path — lift a revocation. */
+    public function unrevokeKey(string $keyId): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM gossip_revocations WHERE key_id = ?');
+        $stmt->execute([$keyId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function revocations(): array
+    {
+        return $this->db->query(
+            'SELECT key_id, peer_id, reason, source, issuer, revoked_at
+             FROM gossip_revocations ORDER BY revoked_at DESC'
+        )->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
 
     // ---- quarantine --------------------------------------------------------

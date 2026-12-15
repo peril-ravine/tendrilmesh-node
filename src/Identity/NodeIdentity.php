@@ -93,6 +93,23 @@ final class NodeIdentity
     }
 
     /**
+     * Resolve a signing key this node can still sign with: the current
+     * key, or the previous key inside its grace window. Used by W.7.0
+     * self-revocation — a retiring key signs its own retirement.
+     */
+    public function signingKeyFor(string $keyId): ?PeerSigningKey
+    {
+        if ($this->signing->keyId() === $keyId) {
+            return $this->signing;
+        }
+        if ($this->previousKeyId() !== null && $this->previousSigning?->keyId() === $keyId) {
+            return $this->previousSigning;
+        }
+
+        return null;
+    }
+
+    /**
      * Signing key ids this node currently accepts on inbound envelopes:
      * the current key plus the previous key inside its grace window.
      *

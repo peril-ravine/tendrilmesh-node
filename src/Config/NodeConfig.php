@@ -90,6 +90,14 @@ final class NodeConfig
         // TENDRILMESH_RESOURCE_CACHE JSON wins; site-def
         // "resource_cache" merges when env is unset.
         public readonly array $resourceCache = [],
+        // W.7.0 governance authorities: peer signing key_ids
+        // ('pk:ed25519:...') whose signed revocation claims this node
+        // honors mesh-wide. Self-revocations (a key revoking itself)
+        // are always honored; third-party claims from non-authority
+        // keys are ignored. TENDRILMESH_GOVERNANCE_AUTHORITIES
+        // (comma-separated) wins; site-def
+        // "governance_authorities" merges when env is unset.
+        public readonly array $governanceAuthorities = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -147,6 +155,7 @@ final class NodeConfig
         $workloadApproval = self::workloadApproval($storagePath);
         $workloadSandbox = self::workloadSandbox($storagePath);
         $resourceCache = self::resourceCache($storagePath);
+        $governanceAuthorities = self::governanceAuthorities($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -174,6 +183,7 @@ final class NodeConfig
             workloadApproval: $workloadApproval,
             workloadSandbox: $workloadSandbox,
             resourceCache: $resourceCache,
+            governanceAuthorities: $governanceAuthorities,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -587,6 +597,41 @@ final class NodeConfig
         }
 
         return $merged;
+    }
+
+    /**
+     * W.7.0 governance authorities: TENDRILMESH_GOVERNANCE_AUTHORITIES
+     * as a comma-separated list of peer signing key_ids wins;
+     * otherwise "governance_authorities" arrays across site
+     * definitions merge. Entries are opaque key-id strings.
+     *
+     * @return list<string>
+     */
+    private static function governanceAuthorities(string $storagePath): array
+    {
+        $env = $_ENV['TENDRILMESH_GOVERNANCE_AUTHORITIES'] ?? $_SERVER['TENDRILMESH_GOVERNANCE_AUTHORITIES'] ?? getenv('TENDRILMESH_GOVERNANCE_AUTHORITIES');
+        if (is_string($env) && $env !== '') {
+            return array_values(array_unique(array_filter(array_map(
+                static fn (string $s) => trim($s),
+                explode(',', $env)
+            ))));
+        }
+
+        $keys = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $list = is_array($def) ? ($def['governance_authorities'] ?? null) : null;
+            if (is_array($list)) {
+                foreach ($list as $keyId) {
+                    if (is_string($keyId) && trim($keyId) !== '') {
+                        $keys[] = trim($keyId);
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($keys));
     }
 
     /**

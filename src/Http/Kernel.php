@@ -540,6 +540,16 @@ final class Kernel
             if (! is_array($message)) {
                 return Response::json(['error' => 'Invalid JSON'], 400);
             }
+            // W.7.0: governance claims ride config_update (spec maps it
+            // to the governance class) — dispatch to the revocation
+            // handler, which applies honored claims and relays them.
+            // Not peer-upsert traffic, so it returns before that block.
+            if (($message['type'] ?? null) === 'config_update'
+                && isset($message['payload']['governance'])) {
+                return Response::json(
+                    $this->gossip->receiveGovernance($message, $this->meshPeerUrls())
+                );
+            }
             $result = $this->gossip->receive($message);
 
             if ($result['accepted'] && $this->contentStore !== null) {
@@ -910,6 +920,95 @@ final class Kernel
             $gc = $removed ? $this->resources->gcBlobs() : 0;
 
             return Response::json(['removed' => $removed, 'gc_blobs' => $gc], $removed ? 200 : 404);
+        }
+
+        // ---- governance / revocations (W.7.0, admin-only) -------------------
+        // Operator revocations are sovereign and local — never
+        // wire-accepted, never auto-gossiped. self-revoke and
+        // claim-revocation broadcast signed claims mesh-wide.
+
+        if ($method === 'GET' && $path === '/api/p2p/governance/revocations') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+
+            return Response::json(['revocations' => $this->gossip?->revocations() ?? []]);
+        }
+
+        if ($method === 'POST' && $path === '/api/p2p/governance/revoke') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $keyId = is_array($input) ? trim((string) ($input['key_id'] ?? '')) : '';
+            if ($keyId === '') {
+                return Response::json(['error' => 'key_id is required'], 422);
+            }
+            $this->gossip?->revokePeerKeyLocal($keyId, is_array($input) ? (string) ($input['reason'] ?? '') : '');
+
+            return Response::json(['revoked' => true, 'key_id' => $keyId]);
+        }
+
+        if ($method === 'POST' && $path === '/api/p2p/governance/unrevoke') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $keyId = is_array($input) ? trim((string) ($input['key_id'] ?? '')) : '';
+            if ($keyId === '') {
+                return Response::json(['error' => 'key_id is required'], 422);
+            }
+            $lifted = $this->gossip?->unrevokePeerKeyLocal($keyId) ?? false;
+
+            return Response::json(['unrevoked' => $lifted, 'key_id' => $keyId], $lifted ? 200 : 404);
+        }
+
+        // Retire one of this node's own keys: the key itself signs the
+        // claim (works inside the rotation grace window), applied
+        // locally first, then broadcast to all known peers.
+        if ($method === 'POST' && $path === '/api/p2p/governance/self-revoke') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $keyId = is_array($input) ? trim((string) ($input['key_id'] ?? '')) : '';
+            if ($keyId === '') {
+                return Response::json(['error' => 'key_id is required'], 422);
+            }
+            $result = $this->gossip?->retireOwnKey(
+                $keyId,
+                is_array($input) ? (string) ($input['reason'] ?? '') : '',
+                $this->meshPeerUrls()
+            ) ?? ['ok' => false, 'error' => 'governance_unavailable'];
+
+            return Response::json($result, ($result['ok'] ?? false) ? 200 : 422);
+        }
+
+        // Authority-style revocation claim: signed by this node's
+        // current key. Honored only by peers that list this key in
+        // their governance_authorities — for nodes operating as a
+        // mesh governance authority.
+        if ($method === 'POST' && $path === '/api/p2p/governance/claim-revocation') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $keyId = is_array($input) ? trim((string) ($input['key_id'] ?? '')) : '';
+            if ($keyId === '') {
+                return Response::json(['error' => 'key_id is required'], 422);
+            }
+            $sent = $this->gossip?->sendKeyRevocation(
+                $keyId,
+                is_array($input) ? (string) ($input['reason'] ?? '') : '',
+                $this->meshPeerUrls()
+            ) ?? 0;
+
+            return Response::json(['queued' => $sent, 'key_id' => $keyId]);
         }
 
         // Admin: pull a resource replica from a peer — manifest +
@@ -2526,6 +2625,34 @@ final class Kernel
         }
 
         return null;
+    }
+
+    /**
+     * W.7.0: gossip/revocation fan-out targets — non-stale known peers
+     * plus configured seeds (bootstrap independence, same rule as the
+     * discovery heartbeat).
+     *
+     * @return array<int, string>
+     */
+    private function meshPeerUrls(): array
+    {
+        $urls = [];
+        if ($this->contentStore !== null) {
+            foreach ($this->contentStore->peers() as $peer) {
+                $address = $peer['address'] ?? null;
+                if ((int) ($peer['stale'] ?? 0) === 0
+                    && is_string($address) && $address !== '') {
+                    $urls[] = rtrim($address, '/');
+                }
+            }
+        }
+        foreach ($this->config->meshSeeds as $seed) {
+            if (! in_array($seed, $urls, true)) {
+                $urls[] = $seed;
+            }
+        }
+
+        return $urls;
     }
 
     private function stealthApiAllowed(string $path): bool
