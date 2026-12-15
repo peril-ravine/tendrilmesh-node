@@ -206,3 +206,70 @@ it('capability discovery resolves submit targets from advertised caps', function
 
     expect($sub['targets'])->toBe(1);
 });
+
+it('accepting a mesh.ping offer executes the handler and stores the result', function () {
+    [$kernel] = KernelFactory::make('wlexec');
+    $token = wlAdminToken($kernel, 'wlexec');
+
+    // Seed a mesh.ping offer via a signed envelope.
+    $storageX = wlStorage('wlex');
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        wlConfig('x', $storageX), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageX.'/gossip.sqlite')
+    );
+    $clientX->sendWorkload([
+        'capability' => 'mesh.ping', 'deadline' => time() + 600,
+        'payload' => ['echo' => 'hello'],
+    ], ['http://wlexec.test:3000']);
+    $wire = json_decode((string) $history[0]['request']->getBody(), true);
+    $kernel->handle('POST', '/api/p2p/workload', json_encode($wire), 'wlexec.test');
+
+    $list = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlexec.test', ['status' => 'offered'], null, $token)->body, true);
+    $offerId = $list['offers'][0]['id'];
+
+    $dec = json_decode($kernel->handle('POST', '/api/p2p/workloads/decide',
+        json_encode(['id' => $offerId, 'decision' => 'accept']),
+        'wlexec.test', [], null, $token)->body, true);
+
+    expect($dec['decided'])->toBeTrue()
+        ->and($dec['execution']['ran'])->toBeTrue()
+        ->and($dec['execution']['result']['pong'])->toBeTrue()
+        ->and($dec['execution']['result']['echo'])->toBe('hello');
+
+    // Offer is completed with the result stored.
+    $after = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlexec.test', ['status' => 'completed'], null, $token)->body, true);
+    expect($after['offers'])->toHaveCount(1)
+        ->and($after['offers'][0]['result']['pong'])->toBeTrue();
+});
+
+it('accepting a capability with no handler stays accepted', function () {
+    [$kernel] = KernelFactory::make('wlnohandler');
+    $token = wlAdminToken($kernel, 'wlnohandler');
+
+    $storageX = wlStorage('wlnh');
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        wlConfig('x', $storageX), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageX.'/gossip.sqlite')
+    );
+    $clientX->sendWorkload(['capability' => 'unimplemented.thing', 'deadline' => time() + 600], ['http://wlnohandler.test:3000']);
+    $wire = json_decode((string) $history[0]['request']->getBody(), true);
+    $kernel->handle('POST', '/api/p2p/workload', json_encode($wire), 'wlnohandler.test');
+
+    $list = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlnohandler.test', [], null, $token)->body, true);
+    $dec = json_decode($kernel->handle('POST', '/api/p2p/workloads/decide',
+        json_encode(['id' => $list['offers'][0]['id'], 'decision' => 'accept']),
+        'wlnohandler.test', [], null, $token)->body, true);
+
+    expect($dec['execution']['ran'])->toBeFalse()
+        ->and($dec['execution']['reason'])->toBe('no_handler');
+
+    // Still accepted — not silently completed or dropped.
+    $after = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlnohandler.test', ['status' => 'accepted'], null, $token)->body, true);
+    expect($after['offers'])->toHaveCount(1);
+});

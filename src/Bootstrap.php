@@ -68,6 +68,8 @@ use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Workload\Handlers\PingHandler;
+use TendrilMesh\Node\Workload\WorkloadRegistry;
 use TendrilMesh\Node\Workload\WorkloadStore;
 
 /**
@@ -96,6 +98,9 @@ final class Bootstrap
 
     /** W.5 workload offer lifecycle store (workloads.sqlite). */
     public WorkloadStore $workloads;
+
+    /** W.5.1 capability → execution handler registry. */
+    public WorkloadRegistry $workloadRegistry;
 
     public ControlClient $control;
 
@@ -232,6 +237,13 @@ final class Bootstrap
         $this->workloads = new WorkloadStore(
             rtrim($this->config->storagePath, '/').'/workloads.sqlite'
         );
+        // W.5.1: capability → handler registry. mesh.ping is the
+        // built-in proof handler; real capabilities register here.
+        $this->workloadRegistry = new WorkloadRegistry;
+        $this->workloadRegistry->register('mesh.ping', new PingHandler(
+            $this->identityRegistry->get()->peerId(),
+            $this->identityRegistry->get()->nodeId,
+        ));
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
         $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
         $this->sites = new SiteConfigStore($this->config);
@@ -354,6 +366,7 @@ final class Bootstrap
             $this->identityRegistry,
             $this->replication,
             $this->workloads,
+            $this->workloadRegistry,
         );
     }
 }

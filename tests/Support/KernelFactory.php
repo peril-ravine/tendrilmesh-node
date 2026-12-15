@@ -64,6 +64,8 @@ use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Stripe\StripeClient;
+use TendrilMesh\Node\Workload\Handlers\PingHandler;
+use TendrilMesh\Node\Workload\WorkloadRegistry;
 use TendrilMesh\Node\Workload\WorkloadStore;
 
 /**
@@ -140,6 +142,12 @@ final class KernelFactory
         );
         // W.5 parity: workload offer store per kernel.
         $workloads = new WorkloadStore($storage.'/workloads.sqlite');
+        // W.5.1 parity: capability handler registry (mesh.ping built-in).
+        $workloadRegistry = new WorkloadRegistry;
+        $workloadRegistry->register('mesh.ping', new PingHandler(
+            $identityRegistry->get()->peerId(),
+            $identityRegistry->get()->nodeId,
+        ));
 
         $kernel = new Kernel(
             $config,
@@ -199,6 +207,7 @@ final class KernelFactory
             $identityRegistry,
             $replication,
             $workloads,
+            $workloadRegistry,
         );
 
         return [$kernel, $store, $sites, $config, $identity, $gossipClient];

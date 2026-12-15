@@ -60,11 +60,18 @@ final class WorkloadStore
                 status TEXT NOT NULL DEFAULT 'offered',
                 received_at INTEGER NOT NULL,
                 decided_at INTEGER,
-                decided_by TEXT
+                decided_by TEXT,
+                result TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_workload_status ON workload_offers(status, deadline);
             CREATE INDEX IF NOT EXISTS idx_workload_capability ON workload_offers(capability, status);
         SQL);
+        // W.5.1: result column for executed workloads — CREATE TABLE
+        // IF NOT EXISTS won't retrofit existing workloads.sqlite.
+        $cols = $this->db->query('PRAGMA table_info(workload_offers)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
+        if (! in_array('result', $cols, true)) {
+            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN result TEXT');
+        }
     }
 
     /**
@@ -153,6 +160,31 @@ final class WorkloadStore
     }
 
     /**
+     * Record an execution result and mark the offer completed.
+     * Only callable from 'accepted' — execution is the accepted
+     * state's sole exit besides cancel/expiry.
+     *
+     * @param  array<string, mixed>  $result
+     */
+    public function completeOffer(string $id, array $result): bool
+    {
+        $offer = $this->getOffer($id);
+        if ($offer === null || $offer['status'] !== self::STATUS_ACCEPTED) {
+            return false;
+        }
+        $this->db->prepare(
+            'UPDATE workload_offers SET status = ?, decided_at = ?, result = ? WHERE id = ?'
+        )->execute([
+            self::STATUS_COMPLETED,
+            time(),
+            json_encode($result, JSON_UNESCAPED_SLASHES),
+            $id,
+        ]);
+
+        return true;
+    }
+
+    /**
      * Deadline sweep: offered/accepted work past its deadline is dead
      * — mark expired so operators see the true state, never silently
      * drop it.
@@ -195,6 +227,9 @@ final class WorkloadStore
             'received_at' => (int) $row['received_at'],
             'decided_at' => $row['decided_at'] === null ? null : (int) $row['decided_at'],
             'decided_by' => $row['decided_by'],
+            'result' => isset($row['result']) && $row['result'] !== null
+                ? (json_decode((string) $row['result'], true) ?: [])
+                : null,
         ];
     }
 }

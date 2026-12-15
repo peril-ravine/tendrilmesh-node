@@ -62,6 +62,7 @@ use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\RateLimiter;
 use TendrilMesh\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Workload\WorkloadRegistry;
 use TendrilMesh\Node\Workload\WorkloadStore;
 
 /**
@@ -129,6 +130,7 @@ final class Kernel
         private readonly NodeIdentity|PeerIdentityRegistry|null $identity = null,
         private readonly ?ReplicationStore $replication = null,
         private readonly ?WorkloadStore $workloads = null,
+        private readonly ?WorkloadRegistry $workloadRegistry = null,
     ) {
         Response::setCorsOrigins($config->corsOrigins);
     }
@@ -776,8 +778,41 @@ final class Kernel
             }
             $actor = $this->resolveActor($authorization, $proxyActor);
             $ok = $this->workloads->decide($id, $status, is_array($actor) ? (string) ($actor['email'] ?? $actor['id'] ?? 'admin') : 'admin');
+            if (! $ok) {
+                return Response::json(['decided' => false], 409);
+            }
 
-            return Response::json(['decided' => $ok], $ok ? 200 : 409);
+            // W.5.1: accepting commits to execution — if a handler is
+            // registered for the offer's capability, run it now and
+            // store the result. No handler → stays 'accepted' (the
+            // capability isn't implemented on this node yet).
+            $execution = null;
+            if ($status === WorkloadStore::STATUS_ACCEPTED && $this->workloadRegistry !== null) {
+                $offer = $this->workloads->getOffer($id);
+                $handler = $offer !== null ? $this->workloadRegistry->handlerFor($offer['capability']) : null;
+                if ($offer !== null && $handler !== null) {
+                    try {
+                        $result = $handler->execute($offer['payload'], [
+                            'offer_id' => $offer['id'],
+                            'from_peer_id' => $offer['from_peer_id'],
+                            'deadline' => $offer['deadline'],
+                            'lease_seconds' => $offer['lease_seconds'],
+                        ]);
+                        $this->workloads->completeOffer($id, $result);
+                        $execution = ['ran' => true, 'result' => $result];
+                    } catch (\Throwable $e) {
+                        // Execution failure is data, not a transport
+                        // error — record it as the offer's result.
+                        $err = ['error' => $e->getMessage()];
+                        $this->workloads->completeOffer($id, $err);
+                        $execution = ['ran' => true, 'result' => $err];
+                    }
+                } else {
+                    $execution = ['ran' => false, 'reason' => 'no_handler'];
+                }
+            }
+
+            return Response::json(['decided' => true, 'execution' => $execution]);
         }
 
         // Admin: submit a workload offer — explicit targets, or
@@ -855,7 +890,10 @@ final class Kernel
             }
 
             return Response::json([
-                'services' => $this->config->meshCapabilities,
+                'services' => array_values(array_unique(array_merge(
+                    $this->config->meshCapabilities,
+                    $this->workloadRegistry?->capabilities() ?? []
+                ))),
                 'peers' => $peers,
             ]);
         }
