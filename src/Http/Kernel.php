@@ -62,6 +62,7 @@ use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\RateLimiter;
 use TendrilMesh\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Workload\WorkloadStore;
 
 /**
  * Minimal front-controller kernel. No framework — just enough routing for a
@@ -127,6 +128,7 @@ final class Kernel
         private readonly ?OrgsApi $orgs = null,
         private readonly NodeIdentity|PeerIdentityRegistry|null $identity = null,
         private readonly ?ReplicationStore $replication = null,
+        private readonly ?WorkloadStore $workloads = null,
     ) {
         Response::setCorsOrigins($config->corsOrigins);
     }
@@ -257,6 +259,7 @@ final class Kernel
             $this->gossip->drainOutbound();
             $this->gossip->drainMailbox();
             $this->gossip->drainStateSync();
+            $this->gossip->drainWorkload();
         } catch (\Throwable) {
             // Queue drain is best-effort — never break the tick.
         }
@@ -706,6 +709,154 @@ final class Kernel
             return Response::json([
                 'delivered' => $this->gossip->sendStateSync($records, $urls, $digestRequest),
                 'records' => count($records),
+            ]);
+        }
+
+        // W.5 workload transport: verified envelope → durable offer.
+        // Transport accepts the offer; scheduling/execution is an
+        // operator decision, never automatic.
+        if ($method === 'POST' && $path === '/api/p2p/workload') {
+            $message = json_decode($rawBody, true);
+            if (! is_array($message)) {
+                return Response::json(['error' => 'Invalid JSON'], 400);
+            }
+            $result = $this->gossip->receiveWorkload($message);
+            if (! ($result['accepted'] ?? false) || $result['offer'] === null || $this->workloads === null) {
+                return Response::json($result);
+            }
+            $this->workloads->expireStale();
+            $stored = $this->workloads->recordOffer($result['offer']);
+
+            return Response::json([
+                'accepted' => true,
+                'stored' => $stored,
+                'offer_id' => $result['offer']['id'],
+                'peer_signature' => $result['peer_signature'] ?? null,
+            ]);
+        }
+
+        // Admin: list workload offers (?status=, ?limit=).
+        if ($method === 'GET' && $path === '/api/p2p/workloads') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->workloads === null) {
+                return Response::json(['error' => 'Workload store not configured'], 503);
+            }
+            $status = isset($query['status']) && is_string($query['status']) ? $query['status'] : null;
+
+            return Response::json([
+                'offers' => $this->workloads->listOffers($status, isset($query['limit']) ? (int) $query['limit'] : 100),
+                'counts' => $this->workloads->countsByStatus(),
+            ]);
+        }
+
+        // Admin: operator decision on an offer — accept|reject|cancel|complete.
+        if ($method === 'POST' && $path === '/api/p2p/workloads/decide') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->workloads === null) {
+                return Response::json(['error' => 'Workload store not configured'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            $id = is_array($input) ? ($input['id'] ?? null) : null;
+            $decision = is_array($input) ? ($input['decision'] ?? null) : null;
+            $map = [
+                'accept' => WorkloadStore::STATUS_ACCEPTED,
+                'reject' => WorkloadStore::STATUS_REJECTED,
+                'cancel' => WorkloadStore::STATUS_CANCELLED,
+                'complete' => WorkloadStore::STATUS_COMPLETED,
+            ];
+            $status = is_string($decision) ? ($map[$decision] ?? null) : null;
+            if (! is_string($id) || $id === '' || $status === null) {
+                return Response::json(['error' => 'id and decision (accept|reject|cancel|complete) are required'], 422);
+            }
+            $actor = $this->resolveActor($authorization, $proxyActor);
+            $ok = $this->workloads->decide($id, $status, is_array($actor) ? (string) ($actor['email'] ?? $actor['id'] ?? 'admin') : 'admin');
+
+            return Response::json(['decided' => $ok], $ok ? 200 : 409);
+        }
+
+        // Admin: submit a workload offer — explicit targets, or
+        // capability discovery resolves peer addresses for us.
+        if ($method === 'POST' && $path === '/api/p2p/workloads/submit') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->gossip === null) {
+                return Response::json(['error' => 'Gossip not configured'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            if (! is_array($input)) {
+                return Response::json(['error' => 'Invalid JSON'], 400);
+            }
+            $capability = $input['capability'] ?? null;
+            if (! is_string($capability) || $capability === '') {
+                return Response::json(['error' => 'capability is required'], 422);
+            }
+            $deadline = isset($input['deadline']) && is_numeric($input['deadline'])
+                ? (int) $input['deadline']
+                : time() + 3600;
+            if ($deadline <= time()) {
+                return Response::json(['error' => 'deadline must be in the future'], 422);
+            }
+
+            // Explicit targets win; otherwise discover peers by capability.
+            $urls = [];
+            if (isset($input['targets']) && is_array($input['targets'])) {
+                $urls = array_values(array_filter(array_map(
+                    static fn ($u) => is_string($u) ? rtrim($u, '/') : null, $input['targets']
+                )));
+            } elseif ($this->contentStore !== null) {
+                foreach ($this->contentStore->peersByCapability($capability) as $peer) {
+                    if (is_string($peer['address'] ?? null) && $peer['address'] !== '') {
+                        $urls[] = rtrim($peer['address'], '/');
+                    }
+                }
+            }
+            if ($urls === []) {
+                return Response::json(['error' => 'No targets — pass targets[] or advertise the capability on a known peer'], 422);
+            }
+
+            $delivered = $this->gossip->sendWorkload([
+                'capability' => $capability,
+                'deadline' => $deadline,
+                'lease_seconds' => (int) ($input['lease_seconds'] ?? 0),
+                'payload' => is_array($input['payload'] ?? null) ? $input['payload'] : [],
+            ], $urls);
+
+            return Response::json(['delivered' => $delivered, 'targets' => count($urls)]);
+        }
+
+        // Admin: capability view — what this node offers + what known
+        // peers advertise (attested caps evidence, not authorization).
+        if ($method === 'GET' && $path === '/api/p2p/capabilities') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $peers = [];
+            if ($this->contentStore !== null) {
+                foreach ($this->contentStore->peers() as $peer) {
+                    $caps = json_decode((string) ($peer['caps'] ?? ''), true);
+                    if (is_array($caps) && $caps !== []) {
+                        $peers[] = [
+                            'peer_id' => $peer['peer_id'],
+                            'address' => $peer['address'],
+                            'caps' => $caps,
+                            'stale' => (bool) ($peer['stale'] ?? false),
+                        ];
+                    }
+                }
+            }
+
+            return Response::json([
+                'services' => $this->config->meshCapabilities,
+                'peers' => $peers,
             ]);
         }
 

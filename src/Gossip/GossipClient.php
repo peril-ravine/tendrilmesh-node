@@ -77,7 +77,12 @@ final class GossipClient
         // attestation claims only — never secret material).
         if ($this->identity() !== null) {
             $payload['identity'] = $this->identity()?->publicDocument();
-            $payload['attestation'] = $this->identity()?->attestation();
+            // W.5: service capabilities ride the signed attestation —
+            // capability discovery is evidence for routing, and the
+            // signature binds the claim to this peer_id.
+            $payload['attestation'] = $this->identity()?->attestation(
+                array_values(array_unique(array_merge(['tm.gossip/1'], $this->config->meshCapabilities)))
+            );
         }
 
         $message = GossipMessage::create(
@@ -550,6 +555,144 @@ final class GossipClient
         } catch (\Throwable $e) {
             return ['ok' => false, 'error' => $e->getMessage()];
         }
+    }
+
+    // ---- workload transport (W.5) ------------------------------------------
+
+    /**
+     * Queue + attempt delivery of a capability workload offer to peer
+     * base URLs. Workloads are scheduled by capability, addressed to
+     * a peer endpoint — transport never executes anything.
+     *
+     * @param  array{capability: string, deadline: int, lease_seconds?: int, payload?: array<string, mixed>}  $work
+     * @param  array<int, string>  $targetUrls
+     * @return int peers that accepted the offer
+     */
+    public function sendWorkload(array $work, array $targetUrls): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null || $targetUrls === []) {
+            return 0;
+        }
+
+        $timestamp = time();
+        $id = GossipMessage::generateId(
+            GossipMessage::TYPE_WORKLOAD,
+            $this->config->publicKey,
+            $timestamp,
+            bin2hex(random_bytes(8))
+        );
+
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_WORKLOAD,
+            $this->config->publicKey,
+            [
+                'workload' => [
+                    'schema' => 'workload.offer/1',
+                    'capability' => $work['capability'],
+                    'deadline' => (int) $work['deadline'],
+                    'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
+                    'payload' => $work['payload'] ?? [],
+                ],
+            ],
+            $timestamp,
+            $id,
+            ''
+        );
+        $message['ttl'] = GossipMessage::WORKLOAD_TTL;
+        if (($identity = $this->identity()) !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($identity->signingKey(), $message);
+        }
+        $message['signature'] = $this->validator->sign($message);
+
+        $this->store->enqueueWorkload($message, $targetUrls);
+
+        return $this->drainWorkload();
+    }
+
+    /** Drain due workload outbound deliveries to /api/p2p/workload. */
+    public function drainWorkload(int $limit = 25): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null) {
+            return 0;
+        }
+
+        $delivered = 0;
+        foreach ($this->store->dueWorkload($limit) as $row) {
+            $message = json_decode($row['payload'], true);
+            if (! is_array($message)) {
+                $this->store->markWorkloadDeadLetter($row['id'], 'corrupt_payload');
+
+                continue;
+            }
+            try {
+                $response = $this->http->post(
+                    "{$row['target_url']}/api/p2p/workload",
+                    ['json' => $message, 'timeout' => 10, 'connect_timeout' => 3]
+                );
+                $body = json_decode((string) $response->getBody(), true);
+                if ($response->getStatusCode() < 400 && ($body['accepted'] ?? false)) {
+                    $this->store->markWorkloadDelivered($row['id']);
+                    $delivered++;
+                } else {
+                    $this->store->markWorkloadFailed($row['id'], 'rejected:'.($body['reason'] ?? 'unknown'), (int) ($message['ttl'] ?? GossipMessage::WORKLOAD_TTL), (int) ($message['timestamp'] ?? time()));
+                }
+            } catch (\Throwable $e) {
+                $this->store->markWorkloadFailed($row['id'], $e->getMessage(), (int) ($message['ttl'] ?? GossipMessage::WORKLOAD_TTL), (int) ($message['timestamp'] ?? time()));
+            }
+        }
+
+        return $delivered;
+    }
+
+    /**
+     * Verify + parse an inbound workload envelope. Returns the decoded
+     * offer for the caller's WorkloadStore — transport never decides
+     * acceptance, scheduling, or execution.
+     *
+     * @param  array<string, mixed>  $message
+     * @return array{accepted: bool, reason: ?string, offer: ?array<string, mixed>, peer_signature?: string}
+     */
+    public function receiveWorkload(array $message): array
+    {
+        if (! $this->config->meshEnabled) {
+            return ['accepted' => false, 'reason' => 'mesh_disabled', 'offer' => null];
+        }
+        if ($this->store === null) {
+            return ['accepted' => false, 'reason' => 'workload_unavailable', 'offer' => null];
+        }
+
+        $check = $this->checkEnvelope($message);
+        if (! $check['ok']) {
+            return ['accepted' => false, 'reason' => $check['reason'], 'offer' => null, 'peer_signature' => $check['peer_signature']];
+        }
+
+        $work = $message['payload']['workload'] ?? null;
+        if (! is_array($work)
+            || ($work['schema'] ?? null) !== 'workload.offer/1'
+            || ! is_string($work['capability'] ?? null) || $work['capability'] === ''
+            || ! isset($work['deadline']) || ! is_numeric($work['deadline'])
+            || (int) $work['deadline'] <= time()) {
+            $this->store->quarantine($message, 'workload_bad_payload');
+
+            return ['accepted' => false, 'reason' => 'Invalid workload offer', 'offer' => null, 'peer_signature' => $check['peer_signature']];
+        }
+
+        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+
+        return [
+            'accepted' => true,
+            'reason' => null,
+            'offer' => [
+                'id' => (string) $message['message_id'],
+                'capability' => $work['capability'],
+                'from_peer_id' => isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : '',
+                'schema' => 'workload.offer/1',
+                'deadline' => (int) $work['deadline'],
+                'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
+                'payload' => is_array($work['payload'] ?? null) ? $work['payload'] : [],
+            ],
+            'peer_signature' => $check['peer_signature'],
+        ];
     }
 
     /**

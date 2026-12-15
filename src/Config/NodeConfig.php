@@ -53,6 +53,13 @@ final class NodeConfig
         // JSON object wins; otherwise site definitions may carry
         // "replication_policies": {...} which are merged.
         public readonly array $replicationPolicies = [],
+        // W.5 service capabilities this node offers to the mesh
+        // (e.g. "village.presence", "bulletin.federated") — advertised
+        // in gossip attestations so peers can discover us by
+        // capability rather than fixed endpoint. Env
+        // TENDRILMESH_MESH_CAPABILITIES (comma-separated) wins;
+        // otherwise site definitions' "mesh_capabilities" merge.
+        public readonly array $meshCapabilities = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -105,6 +112,7 @@ final class NodeConfig
         $village = self::villageEnabled($storagePath);
         $meshSeeds = self::meshSeeds($storagePath);
         $replicationPolicies = self::replicationPolicies($storagePath);
+        $meshCapabilities = self::meshCapabilities($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -127,6 +135,7 @@ final class NodeConfig
             requirePeerSig: $requirePeerSig,
             meshSeeds: $meshSeeds,
             replicationPolicies: $replicationPolicies,
+            meshCapabilities: $meshCapabilities,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -279,6 +288,41 @@ final class NodeConfig
         }
 
         return $policies;
+    }
+
+    /**
+     * W.5 service capabilities: TENDRILMESH_MESH_CAPABILITIES
+     * (comma-separated) wins; otherwise "mesh_capabilities" arrays
+     * across site definitions merge. Advertised via gossip attestation
+     * caps — evidence for capability routing, never authorization.
+     *
+     * @return array<int, string>
+     */
+    private static function meshCapabilities(string $storagePath): array
+    {
+        $env = $_ENV['TENDRILMESH_MESH_CAPABILITIES'] ?? $_SERVER['TENDRILMESH_MESH_CAPABILITIES'] ?? getenv('TENDRILMESH_MESH_CAPABILITIES');
+        if (is_string($env) && $env !== '') {
+            return array_values(array_unique(array_filter(array_map(
+                static fn (string $s) => trim($s),
+                explode(',', $env)
+            ))));
+        }
+
+        $caps = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $list = is_array($def) ? ($def['mesh_capabilities'] ?? null) : null;
+            if (is_array($list)) {
+                foreach ($list as $cap) {
+                    if (is_string($cap) && trim($cap) !== '') {
+                        $caps[] = trim($cap);
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($caps));
     }
 
     /**

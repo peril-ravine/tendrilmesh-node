@@ -116,6 +116,26 @@ final class GossipStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_state_outbound_due ON state_outbound (state, next_attempt_at)');
+        // W.5 workload outbound queue — offers are lease/deadline
+        // bounded, so store-and-forward only makes sense inside that
+        // window; the payload deadline governs, TTL covers transit.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS workload_outbound (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                next_attempt_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 8,
+                state TEXT NOT NULL DEFAULT 'queued',
+                last_error TEXT,
+                delivered_at INTEGER,
+                UNIQUE (message_id, target_url)
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_workload_outbound_due ON workload_outbound (state, next_attempt_at)');
         // W.3 reachability evidence: per-target delivery health. Feeds
         // stale-peer detection (sustained failure ⇒ stale) and future
         // route preference — bounded learning, never authorization.
@@ -504,6 +524,37 @@ final class GossipStore
     public function markStateSyncDeadLetter(int $id, string $reason): void
     {
         $this->markOutboundDeadLetter('state_outbound', $id, $reason);
+    }
+
+    // ---- workload transport (W.5) ------------------------------------------
+    // Same durable delivery contract; inbound offers land in
+    // WorkloadStore, never an inbox table here.
+
+    /** @param array<string, mixed> $message @param array<int, string> $targetUrls */
+    public function enqueueWorkload(array $message, array $targetUrls, int $maxAttempts = 8): int
+    {
+        return $this->enqueueOutbound('workload_outbound', $message, $targetUrls, $maxAttempts, 16);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function dueWorkload(int $limit = 25): array
+    {
+        return $this->dueOutbound('workload_outbound', $limit);
+    }
+
+    public function markWorkloadDelivered(int $id): void
+    {
+        $this->markOutboundDelivered('workload_outbound', $id, time());
+    }
+
+    public function markWorkloadFailed(int $id, string $error, int $messageTtl, int $messageTimestamp): void
+    {
+        $this->markOutboundFailed('workload_outbound', $id, $error, $messageTtl, $messageTimestamp);
+    }
+
+    public function markWorkloadDeadLetter(int $id, string $reason): void
+    {
+        $this->markOutboundDeadLetter('workload_outbound', $id, $reason);
     }
 
     // ---- generic outbound delivery engine ----------------------------------

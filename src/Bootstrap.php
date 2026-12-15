@@ -68,6 +68,7 @@ use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
+use TendrilMesh\Node\Workload\WorkloadStore;
 
 /**
  * Wires the node's collaborators together. Deliberately tiny — no container,
@@ -92,6 +93,9 @@ final class Bootstrap
 
     /** W.4 replicated state store (replication.sqlite). */
     public ReplicationStore $replication;
+
+    /** W.5 workload offer lifecycle store (workloads.sqlite). */
+    public WorkloadStore $workloads;
 
     public ControlClient $control;
 
@@ -224,6 +228,10 @@ final class Bootstrap
             $this->config->replicationPolicies,
             $this->identity->peerId()
         );
+        // W.5: inbound workload offers — durable lifecycle store.
+        $this->workloads = new WorkloadStore(
+            rtrim($this->config->storagePath, '/').'/workloads.sqlite'
+        );
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
         $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
         $this->sites = new SiteConfigStore($this->config);
@@ -345,6 +353,7 @@ final class Bootstrap
             $this->orgs,
             $this->identityRegistry,
             $this->replication,
+            $this->workloads,
         );
     }
 }

@@ -64,6 +64,7 @@ use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Stripe\StripeClient;
+use TendrilMesh\Node\Workload\WorkloadStore;
 
 /**
  * Canonical test-kernel factory — mirrors Bootstrap wiring so every
@@ -103,6 +104,7 @@ final class KernelFactory
             turnAuthSecret: $turn['secret'] ?? null,
             meshSeeds: $configOverrides['meshSeeds'] ?? [],
             replicationPolicies: $configOverrides['replicationPolicies'] ?? [],
+            meshCapabilities: $configOverrides['meshCapabilities'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);
@@ -136,6 +138,8 @@ final class KernelFactory
         $replication = new ReplicationStore(
             $storage.'/replication.sqlite', $config->replicationPolicies, $identity->peerId()
         );
+        // W.5 parity: workload offer store per kernel.
+        $workloads = new WorkloadStore($storage.'/workloads.sqlite');
 
         $kernel = new Kernel(
             $config,
@@ -194,6 +198,7 @@ final class KernelFactory
             new OrgsApi($store),
             $identityRegistry,
             $replication,
+            $workloads,
         );
 
         return [$kernel, $store, $sites, $config, $identity, $gossipClient];

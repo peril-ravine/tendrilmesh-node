@@ -4142,6 +4142,29 @@ final class ContentStore
     }
 
     /**
+     * W.5 capability discovery: peers advertising a service capability
+     * (attested caps evidence — routing hint, never authorization).
+     * Stale peers excluded: dead endpoints can't take workloads.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function peersByCapability(string $capability): array
+    {
+        $out = [];
+        foreach ($this->peers() as $peer) {
+            if (! empty($peer['stale'])) {
+                continue;
+            }
+            $caps = json_decode((string) ($peer['caps'] ?? ''), true);
+            if (is_array($caps) && in_array($capability, $caps, true)) {
+                $out[] = $peer;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
      * Tiny KV store for node-local state that must survive across
      * requests (php -S bootstraps the app per request, so in-memory
      * state does not persist). Used for the gossip heartbeat timestamp
