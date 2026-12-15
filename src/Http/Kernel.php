@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace TendrilMesh\Node\Http;
 
 use Psr\Log\LoggerInterface;
+use TendrilMesh\Core\Identity\CanonicalJson;
+use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Api\BookingApi;
 use TendrilMesh\Node\Api\CapabilitiesApi;
 use TendrilMesh\Node\Api\ClaimsApi;
@@ -730,11 +732,36 @@ final class Kernel
             // W.5.2: result notices resolve a sent offer — no offer
             // row is created for them.
             if (($result['result'] ?? null) !== null && $this->workloads !== null) {
-                $resolved = $this->workloads->resolveSent($result['result']);
+                // W.5.3 result integrity: verify the executor's
+                // signature over the result claims when its key is
+                // known (recorded as peer evidence during envelope
+                // verification). Unknown key → null, never assumed.
+                $verified = null;
+                $executor = $result['result']['executor'] ?? null;
+                if (is_array($executor)
+                    && isset($executor['peer_id'], $executor['sig'])
+                    && is_string($executor['peer_id']) && is_string($executor['sig'])) {
+                    $key = $this->gossip->peerKey($executor['peer_id']);
+                    $sig = PeerSigningKey::base64UrlDecode($executor['sig']);
+                    if ($key !== null && $sig !== null) {
+                        $claims = [
+                            'offer_id' => $result['result']['offer_id'],
+                            'ref' => $result['result']['ref'],
+                            'status' => $result['result']['status'],
+                            'result' => $result['result']['result'],
+                            'completed_at' => $result['result']['completed_at'],
+                        ];
+                        $verified = PeerSigningKey::verify(
+                            CanonicalJson::encode($claims), $sig, (string) $key['public_key']
+                        );
+                    }
+                }
+                $resolved = $this->workloads->resolveSent($result['result'], $verified);
 
                 return Response::json([
                     'accepted' => true,
                     'resolved' => $resolved,
+                    'verified' => $verified,
                     'peer_signature' => $result['peer_signature'] ?? null,
                 ]);
             }

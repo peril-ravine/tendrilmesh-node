@@ -10,6 +10,7 @@ use GuzzleHttp\Promise\Utils;
 use Psr\Log\LoggerInterface;
 use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Gossip\GossipValidator;
+use TendrilMesh\Core\Identity\CanonicalJson;
 use TendrilMesh\Core\Identity\PeerBoxKey;
 use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Config\NodeConfig;
@@ -298,6 +299,12 @@ final class GossipClient
     public function mailboxStats(): array
     {
         return $this->store?->mailboxStats() ?? ['outbound_queued' => 0, 'outbound_dead_letter' => 0, 'inbox_new' => 0];
+    }
+
+    /** Look up recorded peer key evidence by peer signing key id. */
+    public function peerKey(string $keyId): ?array
+    {
+        return $this->store?->peerKey($keyId);
     }
 
     /**
@@ -692,6 +699,7 @@ final class GossipClient
                     'status' => $work['status'],
                     'result' => is_array($work['result'] ?? null) ? $work['result'] : [],
                     'completed_at' => isset($work['completed_at']) ? (int) $work['completed_at'] : null,
+                    'executor' => is_array($work['executor'] ?? null) ? $work['executor'] : null,
                 ],
                 'peer_signature' => $check['peer_signature'],
             ];
@@ -741,17 +749,41 @@ final class GossipClient
         }
 
         $timestamp = time();
+        $completedAt = time();
+        $claims = [
+            'offer_id' => $resultMsg['offer_id'] ?? null,
+            'ref' => $resultMsg['ref'] ?? null,
+            'status' => $resultMsg['status'],
+            'result' => $resultMsg['result'],
+            'completed_at' => $completedAt,
+        ];
+
+        // W.5.3 result integrity: the executor signs the result claims
+        // with its peer key — a result can't be transplanted onto a
+        // different offer or forged by a relay. The envelope peer_sig
+        // proves transport origin; this binds outcome → offer.
+        $executor = null;
+        if (($identity = $this->identity()) !== null) {
+            $executor = [
+                'peer_id' => $identity->peerId(),
+                'sig' => PeerSigningKey::base64UrlEncode(
+                    $identity->signingKey()->sign(CanonicalJson::encode($claims))
+                ),
+            ];
+        }
+
         $message = GossipMessage::create(
             GossipMessage::TYPE_WORKLOAD,
             $this->config->publicKey,
             [
                 'workload' => [
                     'schema' => 'workload.result/1',
-                    'offer_id' => $resultMsg['offer_id'] ?? null,
-                    'ref' => $resultMsg['ref'] ?? null,
-                    'status' => $resultMsg['status'],
-                    'result' => $resultMsg['result'],
-                    'completed_at' => time(),
+                    'offer_id' => $claims['offer_id'],
+                    'ref' => $claims['ref'],
+                    'status' => $claims['status'],
+                    'result' => $claims['result'],
+                    'completed_at' => $completedAt,
+                    'executor' => $executor,
                 ],
             ],
             $timestamp,

@@ -14,6 +14,8 @@ use TendrilMesh\Core\Gossip\GossipValidator;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Gossip\GossipStore;
+use TendrilMesh\Node\Identity\NodeIdentity;
+use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Tests\Support\KernelFactory;
 use TendrilMesh\Node\Workload\WorkloadStore;
 
@@ -288,7 +290,14 @@ it('sent-offer tracking resolves when a workload.result arrives', function () {
 
     // offer_id fallback correlation.
     $store->recordSent('ref-2', 'mesh.ping', ['http://b.test:3000'], 'offer-2', ['deadline' => time() + 600]);
-    expect($store->resolveSent(['offer_id' => 'offer-2', 'status' => 'completed', 'result' => ['pong' => true]]))->toBeTrue();
+    expect($store->resolveSent(['offer_id' => 'offer-2', 'status' => 'completed', 'result' => ['pong' => true]], verified: true))->toBeTrue();
+
+    // W.5.3: verification outcome persists — true/false/null distinct.
+    $store->recordSent('ref-2b', 'mesh.ping', ['http://b.test:3000'], 'offer-2b', ['deadline' => time() + 600]);
+    $store->resolveSent(['ref' => 'ref-2b', 'status' => 'completed', 'result' => []], verified: false);
+    $sent = collect($store->listSent())->keyBy('ref');
+    expect($sent['ref-2']['verified'])->toBeTrue()
+        ->and($sent['ref-2b']['verified'])->toBeFalse();
 
     // Expiry: awaiting_result past deadline+grace → expired.
     $store->recordSent('ref-3', 'mesh.ping', ['http://b.test:3000'], null, ['deadline' => time() - 700]);
@@ -306,7 +315,13 @@ it('workload.result round-trips: executor pushes, submitter resolves', function 
     // enough generic acceptances.
     $stackB = HandlerStack::create(new MockHandler(array_fill(0, 8, new Response(200, [], '{"accepted":true,"resolved":true}'))));
     $stackB->push(Middleware::history($historyB));
-    $gossipB = new GossipClient($configB, new Client(['handler' => $stackB]), new Logger('t', [new NullHandler]), new GossipStore($storageB.'/gossip.sqlite'));
+    // Real identity so results carry peer_sig + the W.5.3 executor
+    // signature block — the submitter can then verify them.
+    $identityB = NodeIdentity::loadOrCreate($storageB, 'resb', 'http://resb.test:3000');
+    $gossipB = new GossipClient(
+        $configB, new Client(['handler' => $stackB]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageB.'/gossip.sqlite'), new PeerIdentityRegistry($identityB)
+    );
     [$kernelB, $storeB] = KernelFactory::make('resb', null, [], [], null, $gossipB);
 
     // Submitter kernel A — real gossip client; submit records the sent offer.
@@ -361,14 +376,17 @@ it('workload.result round-trips: executor pushes, submitter resolves', function 
     }
     expect($resultWire)->not->toBeNull()
         ->and($resultWire['payload']['workload']['ref'])->toBe($ref)
-        ->and($resultWire['payload']['workload']['result']['pong'])->toBeTrue();
+        ->and($resultWire['payload']['workload']['result']['pong'])->toBeTrue()
+        ->and($resultWire['payload']['workload']['executor']['peer_id'])->toBe($identityB->peerId());
 
     $rxA = json_decode($kernelA->handle('POST', '/api/p2p/workload', json_encode($resultWire), 'resa.test')->body, true);
-    expect($rxA['accepted'])->toBeTrue()->and($rxA['resolved'])->toBeTrue();
+    expect($rxA['accepted'])->toBeTrue()->and($rxA['resolved'])->toBeTrue()
+        ->and($rxA['verified'])->toBeTrue();
 
-    // A's sent-offer view shows the resolved result.
+    // A's sent-offer view shows the resolved, verified result.
     $sentA = json_decode($kernelA->handle('GET', '/api/p2p/workloads/sent', '', 'resa.test', ['status' => 'resolved'], null, $tokenA)->body, true);
     expect($sentA['sent'])->toHaveCount(1)
         ->and($sentA['sent'][0]['ref'])->toBe($ref)
+        ->and($sentA['sent'][0]['verified'])->toBeTrue()
         ->and($sentA['sent'][0]['result']['result']['pong'])->toBeTrue();
 });

@@ -78,7 +78,8 @@ final class WorkloadStore
                 status TEXT NOT NULL DEFAULT 'awaiting_result',
                 result TEXT,
                 sent_at INTEGER NOT NULL,
-                resolved_at INTEGER
+                resolved_at INTEGER,
+                verified INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_workload_sent_status ON workload_sent(status, sent_at);
         SQL);
@@ -90,6 +91,11 @@ final class WorkloadStore
         }
         if (! in_array('ref', $cols, true)) {
             $this->db->exec('ALTER TABLE workload_offers ADD COLUMN ref TEXT');
+        }
+        // workload_sent gets its own retrofit check.
+        $sentCols = $this->db->query('PRAGMA table_info(workload_sent)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
+        if (! in_array('verified', $sentCols, true)) {
+            $this->db->exec('ALTER TABLE workload_sent ADD COLUMN verified INTEGER');
         }
     }
 
@@ -262,8 +268,11 @@ final class WorkloadStore
      * on ref first, offer_id second (executor may only echo one).
      *
      * @param  array<string, mixed>  $result
+     * @param  bool|null  $verified  executor signature check outcome —
+     *                               null = unverifiable (no executor block
+     *                               or unknown key), never silently true
      */
-    public function resolveSent(array $result): bool
+    public function resolveSent(array $result, ?bool $verified = null): bool
     {
         $ref = isset($result['ref']) && is_string($result['ref']) ? $result['ref'] : null;
         $offerId = isset($result['offer_id']) && is_string($result['offer_id']) ? $result['offer_id'] : null;
@@ -284,8 +293,13 @@ final class WorkloadStore
         }
 
         $this->db->prepare(
-            "UPDATE workload_sent SET status = 'resolved', result = ?, resolved_at = ? WHERE ref = ?"
-        )->execute([json_encode($result, JSON_UNESCAPED_SLASHES), time(), $row['ref']]);
+            "UPDATE workload_sent SET status = 'resolved', result = ?, resolved_at = ?, verified = ? WHERE ref = ?"
+        )->execute([
+            json_encode($result, JSON_UNESCAPED_SLASHES),
+            time(),
+            $verified === null ? null : ($verified ? 1 : 0),
+            $row['ref'],
+        ]);
 
         return true;
     }
@@ -344,6 +358,7 @@ final class WorkloadStore
                 'payload' => json_decode((string) $row['payload'], true) ?: [],
                 'status' => $row['status'],
                 'result' => $row['result'] === null ? null : (json_decode((string) $row['result'], true) ?: []),
+                'verified' => $row['verified'] === null ? null : (bool) $row['verified'],
                 'sent_at' => (int) $row['sent_at'],
                 'resolved_at' => $row['resolved_at'] === null ? null : (int) $row['resolved_at'],
             ];
