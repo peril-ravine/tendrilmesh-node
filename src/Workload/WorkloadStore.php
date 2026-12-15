@@ -37,6 +37,14 @@ final class WorkloadStore
         'per_peer_offers_24h' => 50,  // inbound offers per peer per day (spam bound)
     ];
 
+    /**
+     * W.5.5 lease defaults: an accepted offer holds its capacity slot
+     * for lease_seconds (submitter-requested) or this default when 0,
+     * always bounded by the offer deadline. Silence past the lease
+     * fences the work — it can no longer complete.
+     */
+    private const DEFAULT_LEASE_SECONDS = 300;
+
     private PDO $db;
 
     /** @var array<string, int> */
@@ -103,6 +111,11 @@ final class WorkloadStore
         }
         if (! in_array('ref', $cols, true)) {
             $this->db->exec('ALTER TABLE workload_offers ADD COLUMN ref TEXT');
+        }
+        // W.5.5: lease fencing — accepted offers carry an expiry the
+        // executor must heartbeat to keep alive.
+        if (! in_array('lease_expires_at', $cols, true)) {
+            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN lease_expires_at INTEGER');
         }
         // workload_sent gets its own retrofit check.
         $sentCols = $this->db->query('PRAGMA table_info(workload_sent)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
@@ -207,6 +220,54 @@ final class WorkloadStore
             'UPDATE workload_offers SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?'
         )->execute([$status, time(), $decidedBy, $id]);
 
+        // W.5.5: accepting arms the lease — the executor must
+        // heartbeat before lease_expires_at or the work is fenced.
+        if ($status === self::STATUS_ACCEPTED) {
+            $this->db->prepare(
+                'UPDATE workload_offers SET lease_expires_at = ? WHERE id = ?'
+            )->execute([$this->leaseExpiry($offer, time()), $id]);
+        }
+
+        return true;
+    }
+
+    /**
+     * Lease duration for an offer: the submitter-requested
+     * lease_seconds, or the default when unset/0.
+     */
+    private function leaseDuration(array $offer): int
+    {
+        $requested = (int) ($offer['lease_seconds'] ?? 0);
+
+        return $requested > 0 ? $requested : self::DEFAULT_LEASE_SECONDS;
+    }
+
+    /** Lease expiry is always bounded by the offer deadline. */
+    private function leaseExpiry(array $offer, int $now): int
+    {
+        return min($now + $this->leaseDuration($offer), (int) $offer['deadline']);
+    }
+
+    /**
+     * W.5.5 executor heartbeat: renews the lease on accepted work.
+     * Fenced work (lease already lapsed) cannot be revived — the
+     * sweep or completion path owns the transition to expired.
+     */
+    public function heartbeatOffer(string $id, ?int $now = null): bool
+    {
+        $now ??= time();
+        $offer = $this->getOffer($id);
+        if ($offer === null
+            || $offer['status'] !== self::STATUS_ACCEPTED
+            || $offer['lease_expires_at'] === null
+            || (int) $offer['lease_expires_at'] <= $now) {
+            return false;
+        }
+
+        $this->db->prepare(
+            'UPDATE workload_offers SET lease_expires_at = ? WHERE id = ?'
+        )->execute([$this->leaseExpiry($offer, $now), $id]);
+
         return true;
     }
 
@@ -221,6 +282,16 @@ final class WorkloadStore
     {
         $offer = $this->getOffer($id);
         if ($offer === null || $offer['status'] !== self::STATUS_ACCEPTED) {
+            return false;
+        }
+        // W.5.5 fencing: a lapsed lease means the executor lost the
+        // right to complete — expire the offer, never accept the
+        // result silently.
+        if ($offer['lease_expires_at'] !== null && (int) $offer['lease_expires_at'] < time()) {
+            $this->db->prepare(
+                'UPDATE workload_offers SET status = ?, decided_at = ? WHERE id = ?'
+            )->execute([self::STATUS_EXPIRED, time(), $id]);
+
             return false;
         }
         $this->db->prepare(
@@ -248,8 +319,19 @@ final class WorkloadStore
              WHERE status IN (?, ?) AND deadline < ?'
         );
         $stmt->execute([self::STATUS_EXPIRED, $now, self::STATUS_OFFERED, self::STATUS_ACCEPTED, $now]);
+        $expired = $stmt->rowCount();
 
-        return $stmt->rowCount();
+        // W.5.5 lease sweep: accepted work whose lease lapsed is
+        // fenced — silence forfeits the right to complete. Offers
+        // accepted before leases existed (NULL) are deadline-bound
+        // only.
+        $stmt = $this->db->prepare(
+            'UPDATE workload_offers SET status = ?, decided_at = ?
+             WHERE status = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?'
+        );
+        $stmt->execute([self::STATUS_EXPIRED, $now, self::STATUS_ACCEPTED, $now]);
+
+        return $expired + $stmt->rowCount();
     }
 
     /**
@@ -443,6 +525,9 @@ final class WorkloadStore
             'decided_at' => $row['decided_at'] === null ? null : (int) $row['decided_at'],
             'decided_by' => $row['decided_by'],
             'ref' => $row['ref'] ?? null,
+            'lease_expires_at' => isset($row['lease_expires_at']) && $row['lease_expires_at'] !== null
+                ? (int) $row['lease_expires_at']
+                : null,
             'result' => isset($row['result']) && $row['result'] !== null
                 ? (json_decode((string) $row['result'], true) ?: [])
                 : null,

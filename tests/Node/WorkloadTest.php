@@ -483,3 +483,95 @@ it('decide accept enforces per-peer concurrency limit over the admin API', funct
         'wllimit.test', [], null, $token)->body, true);
     expect($rej['decided'])->toBeTrue();
 });
+
+it('workload leases: accept arms, heartbeat renews bounded by deadline, lapse fences', function () {
+    $store = new WorkloadStore(wlStorage('lease').'/workloads.sqlite');
+    $now = time();
+
+    $mk = fn (string $id, int $lease, int $deadline) => [
+        'id' => $id, 'capability' => 'x.y', 'from_peer_id' => 'pk:lessee',
+        'schema' => 'workload.offer/1', 'deadline' => $deadline, 'lease_seconds' => $lease,
+    ];
+
+    // lease_seconds=0 → 300s default; explicit 60 honoured.
+    $store->recordOffer($mk('l1', 0, $now + 600));
+    $store->recordOffer($mk('l2', 60, $now + 600));
+    // Deadline caps the lease: 1000s request, 100s deadline.
+    $store->recordOffer($mk('l3', 1000, $now + 100));
+    foreach (['l1', 'l2', 'l3'] as $id) {
+        $store->decide($id, WorkloadStore::STATUS_ACCEPTED);
+    }
+
+    $l1 = $store->getOffer('l1');
+    $l2 = $store->getOffer('l2');
+    $l3 = $store->getOffer('l3');
+    expect($l1['lease_expires_at'])->toBeGreaterThan($now + 250)
+        ->toBeLessThanOrEqual($now + 310)
+        ->and($l2['lease_expires_at'])->toBeLessThanOrEqual($now + 70)
+        ->and($l3['lease_expires_at'])->toBe($now + 100); // deadline-bound
+
+    // Heartbeat renews from now — l2's expiry moves forward.
+    $before = $l2['lease_expires_at'];
+    expect($store->heartbeatOffer('l2'))->toBeTrue();
+    $l2b = $store->getOffer('l2');
+    expect($l2b['lease_expires_at'])->toBeGreaterThanOrEqual($before);
+
+    // Heartbeat refused on non-accepted work.
+    $store->recordOffer($mk('l4', 60, $now + 600));
+    expect($store->heartbeatOffer('l4'))->toBeFalse()
+        ->and($store->heartbeatOffer('nope'))->toBeFalse();
+
+    // Fencing: 1s lease lapses, deadline still valid → expired,
+    // completion refused, heartbeat cannot revive.
+    $store->recordOffer($mk('l5', 1, $now + 600));
+    $store->decide('l5', WorkloadStore::STATUS_ACCEPTED);
+    sleep(2);
+    expect($store->expireStale())->toBe(1)
+        ->and($store->getOffer('l5')['status'])->toBe(WorkloadStore::STATUS_EXPIRED)
+        ->and($store->completeOffer('l5', ['late' => true]))->toBeFalse()
+        ->and($store->heartbeatOffer('l5'))->toBeFalse();
+});
+
+it('heartbeat endpoint renews accepted offers and rejects fenced work', function () {
+    [$kernel] = KernelFactory::make('wllease');
+    $token = wlAdminToken($kernel, 'wllease');
+
+    // Seed an offer with no handler so accept holds the lease.
+    $storageX = wlStorage('wlleasex');
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        wlConfig('x', $storageX), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageX.'/gossip.sqlite')
+    );
+    $clientX->sendWorkload([
+        'capability' => 'unimplemented.thing', 'deadline' => time() + 600,
+        'lease_seconds' => 120, 'payload' => [],
+    ], ['http://wllease.test:3000']);
+    $wire = json_decode((string) $history[0]['request']->getBody(), true);
+    $kernel->handle('POST', '/api/p2p/workload', json_encode($wire), 'wllease.test');
+
+    $list = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wllease.test', ['status' => 'offered'], null, $token)->body, true);
+    $offerId = $list['offers'][0]['id'];
+
+    // Heartbeat before accept → 409 (nothing to renew).
+    $early = $kernel->handle('POST', '/api/p2p/workloads/heartbeat',
+        json_encode(['id' => $offerId]), 'wllease.test', [], null, $token);
+    expect($early->status)->toBe(409);
+
+    $kernel->handle('POST', '/api/p2p/workloads/decide',
+        json_encode(['id' => $offerId, 'decision' => 'accept']), 'wllease.test', [], null, $token);
+
+    $hb = json_decode($kernel->handle('POST', '/api/p2p/workloads/heartbeat',
+        json_encode(['id' => $offerId]), 'wllease.test', [], null, $token)->body, true);
+    expect($hb['heartbeated'])->toBeTrue()
+        ->and($hb['lease_expires_at'])->toBeGreaterThan(time());
+
+    // Unknown id → 409; unauthenticated → 401.
+    $miss = $kernel->handle('POST', '/api/p2p/workloads/heartbeat',
+        json_encode(['id' => 'nope']), 'wllease.test', [], null, $token);
+    expect($miss->status)->toBe(409);
+    expect($kernel->handle('POST', '/api/p2p/workloads/heartbeat',
+        json_encode(['id' => $offerId]), 'wllease.test')->status)->toBe(401);
+});

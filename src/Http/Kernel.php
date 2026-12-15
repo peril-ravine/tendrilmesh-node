@@ -875,6 +875,7 @@ final class Kernel
                 $offer = $this->workloads->getOffer($id);
                 $handler = $offer !== null ? $this->workloadRegistry->handlerFor($offer['capability']) : null;
                 if ($offer !== null && $handler !== null) {
+                    $resultStored = false;
                     try {
                         $result = $handler->execute($offer['payload'], [
                             'offer_id' => $offer['id'],
@@ -882,21 +883,27 @@ final class Kernel
                             'deadline' => $offer['deadline'],
                             'lease_seconds' => $offer['lease_seconds'],
                         ]);
-                        $this->workloads->completeOffer($id, $result);
+                        $resultStored = $this->workloads->completeOffer($id, $result);
                         $execution = ['ran' => true, 'result' => $result];
                     } catch (\Throwable $e) {
                         // Execution failure is data, not a transport
                         // error — record it as the offer's result.
                         $err = ['error' => $e->getMessage()];
-                        $this->workloads->completeOffer($id, $err);
+                        $resultStored = $this->workloads->completeOffer($id, $err);
                         $execution = ['ran' => true, 'result' => $err];
+                    }
+                    // W.5.5 fencing: the lease may have lapsed during
+                    // execution — completeOffer then expires the offer
+                    // and the result must not be pushed as authoritative.
+                    if (! $resultStored) {
+                        $execution['fenced'] = true;
                     }
 
                     // W.5.2: push the result back to the submitter —
                     // resolve from_peer_id → address via the peer
                     // directory (best-effort; a missing peer just
                     // means the result stays local until they sync).
-                    if ($execution !== null && $this->contentStore !== null && $offer['from_peer_id'] !== '') {
+                    if ($execution !== null && $resultStored && $this->contentStore !== null && $offer['from_peer_id'] !== '') {
                         foreach ($this->contentStore->peers() as $peer) {
                             if (($peer['peer_id'] ?? null) === $offer['from_peer_id']
                                 && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
@@ -922,6 +929,33 @@ final class Kernel
             }
 
             return Response::json(['decided' => true, 'execution' => $execution]);
+        }
+
+        // Admin: executor heartbeat — renews an accepted offer's
+        // lease. Fenced work (lapsed lease) returns 409; it cannot
+        // be revived, only resubmitted.
+        if ($method === 'POST' && $path === '/api/p2p/workloads/heartbeat') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->workloads === null) {
+                return Response::json(['error' => 'Workload store not configured'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            $id = is_array($input) ? ($input['id'] ?? null) : null;
+            if (! is_string($id) || $id === '') {
+                return Response::json(['error' => 'id is required'], 422);
+            }
+            if (! $this->workloads->heartbeatOffer($id)) {
+                return Response::json(['heartbeated' => false], 409);
+            }
+            $offer = $this->workloads->getOffer($id);
+
+            return Response::json([
+                'heartbeated' => true,
+                'lease_expires_at' => $offer['lease_expires_at'] ?? null,
+            ]);
         }
 
         // Admin: submit a workload offer — explicit targets, or
