@@ -48,6 +48,11 @@ final class NodeConfig
         // is unreachable. TENDRILMESH_MESH_SEEDS (comma-separated) wins;
         // otherwise site definitions may carry "mesh_seeds": [...].
         public readonly array $meshSeeds = [],
+        // W.4 replicated-state merge policies: record_type → 'lww'|'reject'
+        // ('*' sets the default). TENDRILMESH_REPLICATION_POLICIES as a
+        // JSON object wins; otherwise site definitions may carry
+        // "replication_policies": {...} which are merged.
+        public readonly array $replicationPolicies = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -99,6 +104,7 @@ final class NodeConfig
             || self::requirePeerSigEnabled($storagePath);
         $village = self::villageEnabled($storagePath);
         $meshSeeds = self::meshSeeds($storagePath);
+        $replicationPolicies = self::replicationPolicies($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -120,6 +126,7 @@ final class NodeConfig
             meshEnabled: $meshEnabled,
             requirePeerSig: $requirePeerSig,
             meshSeeds: $meshSeeds,
+            replicationPolicies: $replicationPolicies,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -227,6 +234,51 @@ final class NodeConfig
         }
 
         return array_values(array_unique($seeds));
+    }
+
+    /**
+     * W.4 merge-policy map: TENDRILMESH_REPLICATION_POLICIES as a JSON
+     * object ({"note":"reject","*":"lww"}) wins; otherwise
+     * "replication_policies" objects across site definitions merge.
+     * Only 'lww'/'reject' values are kept — anything else falls back
+     * to the store's LWW default.
+     *
+     * @return array<string, string>
+     */
+    private static function replicationPolicies(string $storagePath): array
+    {
+        $valid = static fn (string $v): bool => in_array($v, ['lww', 'reject'], true);
+
+        $env = $_ENV['TENDRILMESH_REPLICATION_POLICIES'] ?? $_SERVER['TENDRILMESH_REPLICATION_POLICIES'] ?? getenv('TENDRILMESH_REPLICATION_POLICIES');
+        if (is_string($env) && $env !== '') {
+            $decoded = json_decode($env, true);
+            if (is_array($decoded)) {
+                $out = [];
+                foreach ($decoded as $type => $policy) {
+                    if (is_string($type) && is_string($policy) && $valid($policy)) {
+                        $out[$type] = $policy;
+                    }
+                }
+
+                return $out;
+            }
+        }
+
+        $policies = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $map = is_array($def) ? ($def['replication_policies'] ?? null) : null;
+            if (is_array($map)) {
+                foreach ($map as $type => $policy) {
+                    if (is_string($type) && is_string($policy) && $valid($policy)) {
+                        $policies[$type] = $policy;
+                    }
+                }
+            }
+        }
+
+        return $policies;
     }
 
     /**

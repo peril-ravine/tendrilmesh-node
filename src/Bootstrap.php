@@ -221,7 +221,7 @@ final class Bootstrap
         // deterministic LWW with conflicts always surfaced for review.
         $this->replication = new ReplicationStore(
             rtrim($this->config->storagePath, '/').'/replication.sqlite',
-            [],
+            $this->config->replicationPolicies,
             $this->identity->peerId()
         );
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);

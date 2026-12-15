@@ -102,6 +102,7 @@ final class KernelFactory
             turnUrls: $turn['urls'] ?? null,
             turnAuthSecret: $turn['secret'] ?? null,
             meshSeeds: $configOverrides['meshSeeds'] ?? [],
+            replicationPolicies: $configOverrides['replicationPolicies'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);
@@ -133,7 +134,7 @@ final class KernelFactory
         );
         // W.4 parity with Bootstrap: replicated-state store per kernel.
         $replication = new ReplicationStore(
-            $storage.'/replication.sqlite', [], $identity->peerId()
+            $storage.'/replication.sqlite', $config->replicationPolicies, $identity->peerId()
         );
 
         $kernel = new Kernel(
