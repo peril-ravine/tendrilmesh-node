@@ -65,6 +65,7 @@ use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Stripe\StripeClient;
 use TendrilMesh\Node\Workload\Handlers\PingHandler;
+use TendrilMesh\Node\Workload\Handlers\WasmWorkloadHandler;
 use TendrilMesh\Node\Workload\WorkloadRegistry;
 use TendrilMesh\Node\Workload\WorkloadStore;
 
@@ -109,6 +110,7 @@ final class KernelFactory
             meshCapabilities: $configOverrides['meshCapabilities'] ?? [],
             workloadLimits: $configOverrides['workloadLimits'] ?? [],
             workloadApproval: $configOverrides['workloadApproval'] ?? [],
+            workloadSandbox: $configOverrides['workloadSandbox'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);
@@ -150,6 +152,16 @@ final class KernelFactory
             $identityRegistry->get()->peerId(),
             $identityRegistry->get()->nodeId,
         ));
+        // W.5.8 parity: WASM-sandboxed capabilities from config.
+        $sandbox = $config->workloadSandbox;
+        foreach (($sandbox['modules'] ?? []) as $capability => $modulePath) {
+            $workloadRegistry->register($capability, new WasmWorkloadHandler(
+                $sandbox['runtime'] ?? [],
+                (string) $modulePath,
+                (int) ($sandbox['timeout_seconds'] ?? 5),
+                (int) ($sandbox['max_output_bytes'] ?? 65536),
+            ));
+        }
 
         $kernel = new Kernel(
             $config,

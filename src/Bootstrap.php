@@ -69,6 +69,7 @@ use TendrilMesh\Node\Reporting\ControlClient;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Workload\Handlers\PingHandler;
+use TendrilMesh\Node\Workload\Handlers\WasmWorkloadHandler;
 use TendrilMesh\Node\Workload\WorkloadRegistry;
 use TendrilMesh\Node\Workload\WorkloadStore;
 
@@ -245,6 +246,23 @@ final class Bootstrap
             $this->identityRegistry->get()->peerId(),
             $this->identityRegistry->get()->nodeId,
         ));
+        // W.5.8: WASM-sandboxed capabilities — each configured module
+        // runs in a subprocess via the operator's runtime template.
+        $sandbox = $this->config->workloadSandbox;
+        foreach (($sandbox['modules'] ?? []) as $capability => $modulePath) {
+            $runtime = $sandbox['runtime'] ?? [];
+            if ($runtime === []) {
+                throw new \RuntimeException(
+                    "workload_sandbox module '{$capability}' configured without a runtime command"
+                );
+            }
+            $this->workloadRegistry->register($capability, new WasmWorkloadHandler(
+                $runtime,
+                (string) $modulePath,
+                (int) ($sandbox['timeout_seconds'] ?? 5),
+                (int) ($sandbox['max_output_bytes'] ?? 65536),
+            ));
+        }
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
         $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
         $this->sites = new SiteConfigStore($this->config);
