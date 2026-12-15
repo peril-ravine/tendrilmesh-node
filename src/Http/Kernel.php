@@ -62,6 +62,7 @@ use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Resource\ResourceStore;
 use TendrilMesh\Node\Security\RateLimiter;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Workload\WorkloadRegistry;
@@ -133,6 +134,7 @@ final class Kernel
         private readonly ?ReplicationStore $replication = null,
         private readonly ?WorkloadStore $workloads = null,
         private readonly ?WorkloadRegistry $workloadRegistry = null,
+        private readonly ?ResourceStore $resources = null,
     ) {
         Response::setCorsOrigins($config->corsOrigins);
     }
@@ -813,6 +815,84 @@ final class Kernel
                 'offer_id' => $result['offer']['id'],
                 'peer_signature' => $result['peer_signature'] ?? null,
             ]);
+        }
+
+        // W.6 resource transfer: verified-envelope requests for a
+        // resource manifest or a single chunk. Content hashes in the
+        // manifest are the integrity boundary — responses need no
+        // signature of their own.
+        if ($method === 'POST' && $path === '/api/p2p/resource') {
+            $message = json_decode($rawBody, true);
+            if (! is_array($message)) {
+                return Response::json(['error' => 'Invalid JSON'], 400);
+            }
+            $result = $this->gossip->receiveResourceRequest($message);
+            if (! ($result['accepted'] ?? false)) {
+                return Response::json($result);
+            }
+            if ($this->resources === null) {
+                return Response::json(['accepted' => false, 'reason' => 'resource_unavailable']);
+            }
+            $request = $result['request'];
+            if ($request['kind'] === 'manifest') {
+                $manifest = $this->resources->manifest($request['resource_id']);
+                if ($manifest === null) {
+                    return Response::json(['accepted' => false, 'reason' => 'not_found']);
+                }
+
+                return Response::json([
+                    'accepted' => true,
+                    'manifest' => $manifest,
+                    'peer_signature' => $result['peer_signature'] ?? null,
+                ]);
+            }
+            $chunk = $this->resources->chunk($request['resource_id'], (int) $request['index']);
+            if ($chunk === null) {
+                return Response::json(['accepted' => false, 'reason' => 'not_found']);
+            }
+
+            return Response::json([
+                'accepted' => true,
+                'chunk' => [
+                    'index' => $chunk['index'],
+                    'sha256' => $chunk['sha256'],
+                    'size' => $chunk['size'],
+                    'data' => base64_encode($chunk['data']),
+                ],
+                'peer_signature' => $result['peer_signature'] ?? null,
+            ]);
+        }
+
+        // Admin: list published mesh resources.
+        if ($method === 'GET' && $path === '/api/p2p/resources') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->resources === null) {
+                return Response::json(['error' => 'Resource store not configured'], 503);
+            }
+
+            return Response::json([
+                'resources' => $this->resources->listResources(isset($query['limit']) ? (int) $query['limit'] : 100),
+            ]);
+        }
+
+        // Admin: full manifest for a locally published resource.
+        if ($method === 'GET' && preg_match('#^/api/p2p/resources/([0-9a-f]{64})$#', $path, $m) === 1) {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->resources === null) {
+                return Response::json(['error' => 'Resource store not configured'], 503);
+            }
+            $manifest = $this->resources->manifest($m[1]);
+            if ($manifest === null) {
+                return Response::json(['error' => 'Not found'], 404);
+            }
+
+            return Response::json(['manifest' => $manifest]);
         }
 
         // Admin: list workload offers (?status=, ?limit=).

@@ -17,6 +17,8 @@ declare(strict_types=1);
  *   state:sync     — anti-entropy digest probe + push/pull vs a peer
  *   state:export   — dump replicated causal state to JSON
  *   state:import   — restore a snapshot through the merge engine
+ *   resource:publish — publish a file as a mesh resource (manifest + chunks)
+ *   resource:fetch   — fetch + hash-verify a resource from a peer
  */
 
 use Dotenv\Dotenv;
@@ -279,6 +281,143 @@ switch ($command) {
         echo "state:sync complete — {$pushed} peer(s) accepted pushes.\n";
         exit(0);
 
+    case 'resource:publish':
+        // W.6: publish a local file as a mesh resource — content-
+        // addressed manifest + chunks in the blob store.
+        $file = $name = $license = $mime = null;
+        $permission = 'public';
+        $expires = null;
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--file=')) {
+                $file = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--name=')) {
+                $name = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--license=')) {
+                $license = substr($arg, 9);
+            } elseif (str_starts_with($arg, '--permission=')) {
+                $permission = substr($arg, 14);
+            } elseif (str_starts_with($arg, '--expires=')) {
+                $ts = strtotime(substr($arg, 10));
+                $expires = $ts === false ? null : $ts;
+            } elseif (str_starts_with($arg, '--mime=')) {
+                $mime = substr($arg, 7);
+            }
+        }
+        if ($file === null || $file === '') {
+            echo "Usage: bin/node resource:publish --file=<path> [--name=] [--license=] [--permission=public|members|private] [--expires=<date>] [--mime=]\n";
+            exit(1);
+        }
+        try {
+            $manifest = $app->resources->publish($file, [
+                'name' => $name,
+                'mime' => $mime,
+                'license' => $license,
+                'permission' => $permission,
+                'expires_at' => $expires,
+            ], $app->identityRegistry->get()->peerId());
+        } catch (\Throwable $e) {
+            echo "publish failed: {$e->getMessage()}\n";
+            exit(1);
+        }
+        // Persist the manifest beside the registry so peers can be
+        // pointed at it out-of-band.
+        $manifestDir = rtrim($app->config->storagePath, '/').'/manifests';
+        if (! is_dir($manifestDir)) {
+            mkdir($manifestDir, 0755, true);
+        }
+        $manifestPath = $manifestDir.'/'.$manifest['id'].'.json';
+        file_put_contents($manifestPath, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        echo "published {$manifest['name']} ({$manifest['size']} bytes, {$manifest['chunk_count']} chunks)\n";
+        echo "  id:       {$manifest['id']}\n";
+        echo "  sha256:   {$manifest['sha256']}\n";
+        echo "  manifest: {$manifestPath}\n";
+        exit(0);
+
+    case 'resource:fetch':
+        // W.6: fetch a resource from a peer — manifest probe, then
+        // verified chunk pulls. Every chunk hash and the assembled
+        // file hash are checked against the manifest; a corrupt or
+        // truncated transfer aborts before anything is written.
+        if (! $app->config->meshEnabled) {
+            echo "Mesh participation is disabled — resource:fetch skipped.\n";
+            exit(1);
+        }
+        $peer = $id = $out = null;
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--peer=')) {
+                $peer = rtrim(substr($arg, 7), '/');
+            } elseif (str_starts_with($arg, '--id=')) {
+                $id = substr($arg, 5);
+            } elseif (str_starts_with($arg, '--out=')) {
+                $out = substr($arg, 6);
+            }
+        }
+        if ($peer === null || $peer === '' || $id === null || $id === '') {
+            echo "Usage: bin/node resource:fetch --peer=<base-url> --id=<resource-id> [--out=<file>]\n";
+            exit(1);
+        }
+
+        $probe = $app->gossip->requestResourceManifest($peer, $id);
+        if (! $probe['ok']) {
+            echo "manifest request failed: {$probe['error']}\n";
+            exit(1);
+        }
+        $manifest = $probe['manifest'];
+        if (($manifest['id'] ?? null) !== $id) {
+            echo "manifest id mismatch — refusing unverified content\n";
+            exit(1);
+        }
+        $chunkCount = (int) ($manifest['chunk_count'] ?? 0);
+        $expected = $manifest['chunks'] ?? [];
+        if ($chunkCount <= 0 || count($expected) !== $chunkCount) {
+            echo "manifest chunk table inconsistent\n";
+            exit(1);
+        }
+
+        $parts = [];
+        for ($i = 0; $i < $chunkCount; $i++) {
+            $want = $expected[$i];
+            $res = $app->gossip->requestResourceChunk($peer, $id, $i);
+            if (! $res['ok']) {
+                echo "chunk {$i} failed: {$res['error']}\n";
+                exit(1);
+            }
+            $chunk = $res['chunk'];
+            $data = base64_decode((string) ($chunk['data'] ?? ''), true);
+            if ($data === false
+                || hash('sha256', $data) !== ($chunk['sha256'] ?? null)
+                || hash('sha256', $data) !== ($want['sha256'] ?? null)
+                || strlen($data) !== (int) ($want['length'] ?? -1)) {
+                echo "chunk {$i} hash mismatch — transfer aborted\n";
+                exit(1);
+            }
+            $parts[] = $data;
+            if (($i % 16) === 0 || $i === $chunkCount - 1) {
+                echo "  chunk {$i}/{$chunkCount}\n";
+            }
+        }
+
+        $assembled = implode('', $parts);
+        if (strlen($assembled) !== (int) $manifest['size']
+            || hash('sha256', $assembled) !== $manifest['sha256']) {
+            echo "assembled file hash mismatch — transfer aborted\n";
+            exit(1);
+        }
+
+        $dest = $out !== null && $out !== ''
+            ? $out
+            : rtrim($app->config->storagePath, '/').'/fetched/'.$id;
+        $destDir = dirname($dest);
+        if (! is_dir($destDir)) {
+            mkdir($destDir, 0755, true);
+        }
+        // Write-then-rename: a partial fetch never looks complete.
+        $tmp = $dest.'.part';
+        file_put_contents($tmp, $assembled, LOCK_EX);
+        rename($tmp, $dest);
+        echo "fetched {$manifest['name']} → {$dest} ({$manifest['size']} bytes, verified)\n";
+        exit(0);
+
     default:
         echo "TendrilMesh Node CLI\n\nUsage: bin/node <command>\n\n";
         echo "  register        Announce this node to the control server\n";
@@ -288,6 +427,8 @@ switch ($command) {
         echo "                  (bin/node state:sync --peer=<url> [--type=<t>]...)\n";
         echo "  state:export    Snapshot replicated state to JSON\n";
         echo "  state:import    Restore a state:export snapshot (merge-resolved)\n";
+        echo "  resource:publish  Publish a file as a mesh resource\n";
+        echo "  resource:fetch    Fetch + verify a resource from a peer\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";

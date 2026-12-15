@@ -61,6 +61,7 @@ use TendrilMesh\Node\Http\Kernel;
 use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Replication\ReplicationStore;
+use TendrilMesh\Node\Resource\ResourceStore;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Stripe\StripeClient;
@@ -78,7 +79,7 @@ final class KernelFactory
     /**
      * @param  \Closure(): StripeClient|null  $stripeClientFactory
      *                                                              test hook for StripeApi's HTTP layer (MockHandler queues)
-     * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig, 4: NodeIdentity, 5: GossipClient}
+     * @return array{0: Kernel, 1: ContentStore, 2: SiteConfigStore, 3: NodeConfig, 4: NodeIdentity, 5: GossipClient, 6: ResourceStore}
      */
     public static function make(string $tag, ?\Closure $stripeClientFactory = null, array $turn = [], array $siteFlags = [], ?bool $meshEnabled = null, ?GossipClient $gossip = null, array $configOverrides = []): array
     {
@@ -163,6 +164,9 @@ final class KernelFactory
             ));
         }
 
+        // W.6 parity: mesh resource store per kernel.
+        $resources = new ResourceStore($storage.'/resources.sqlite', $storage.'/blobs');
+
         $kernel = new Kernel(
             $config,
             $assets,
@@ -222,8 +226,9 @@ final class KernelFactory
             $replication,
             $workloads,
             $workloadRegistry,
+            $resources,
         );
 
-        return [$kernel, $store, $sites, $config, $identity, $gossipClient];
+        return [$kernel, $store, $sites, $config, $identity, $gossipClient, $resources];
     }
 }

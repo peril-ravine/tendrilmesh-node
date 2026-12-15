@@ -744,6 +744,150 @@ final class GossipClient
     }
 
     /**
+     * W.6 resource transfer: verify an inbound resource_request
+     * envelope and decode the request. Two schemas:
+     *   resource.manifest_request/1 {resource_id}
+     *   resource.chunk_request/1    {resource_id, index}
+     * Responses are plain authenticated-channel JSON — chunk and
+     * manifest integrity is guaranteed by content hashes, not by
+     * response signing.
+     *
+     * @param  array<string, mixed>  $message
+     * @return array{accepted: bool, reason: ?string, request: ?array{kind: string, resource_id: string, index: ?int}, peer_signature?: string}
+     */
+    public function receiveResourceRequest(array $message): array
+    {
+        if (! $this->config->meshEnabled) {
+            return ['accepted' => false, 'reason' => 'mesh_disabled', 'request' => null];
+        }
+        if ($this->store === null) {
+            return ['accepted' => false, 'reason' => 'resource_unavailable', 'request' => null];
+        }
+
+        $check = $this->checkEnvelope($message);
+        if (! $check['ok']) {
+            return ['accepted' => false, 'reason' => $check['reason'], 'request' => null, 'peer_signature' => $check['peer_signature']];
+        }
+
+        $res = $message['payload']['resource'] ?? null;
+        $schema = is_array($res) ? ($res['schema'] ?? null) : null;
+        $resourceId = is_array($res) ? ($res['resource_id'] ?? null) : null;
+
+        $request = null;
+        if ($schema === 'resource.manifest_request/1' && is_string($resourceId) && $resourceId !== '') {
+            $request = ['kind' => 'manifest', 'resource_id' => $resourceId, 'index' => null];
+        } elseif ($schema === 'resource.chunk_request/1'
+            && is_string($resourceId) && $resourceId !== ''
+            && isset($res['index']) && is_numeric($res['index'])) {
+            $request = ['kind' => 'chunk', 'resource_id' => $resourceId, 'index' => (int) $res['index']];
+        }
+
+        if ($request === null) {
+            $this->store->quarantine($message, 'resource_bad_payload');
+
+            return ['accepted' => false, 'reason' => 'Invalid resource request', 'request' => null, 'peer_signature' => $check['peer_signature']];
+        }
+
+        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+
+        return ['accepted' => true, 'reason' => null, 'request' => $request, 'peer_signature' => $check['peer_signature']];
+    }
+
+    /**
+     * W.6 fetch side: request a resource manifest from a peer.
+     *
+     * @return array{ok: bool, manifest?: array<string, mixed>, error?: string}
+     */
+    public function requestResourceManifest(string $peerUrl, string $resourceId): array
+    {
+        $res = $this->postResourceProbe($peerUrl, [
+            'schema' => 'resource.manifest_request/1',
+            'resource_id' => $resourceId,
+        ]);
+        if (! $res['ok']) {
+            return $res;
+        }
+        $manifest = $res['body']['manifest'] ?? null;
+        if (! is_array($manifest)) {
+            return ['ok' => false, 'error' => 'no_manifest'];
+        }
+
+        return ['ok' => true, 'manifest' => $manifest];
+    }
+
+    /**
+     * W.6 fetch side: request one chunk from a peer.
+     *
+     * @return array{ok: bool, chunk?: array{index: int, sha256: string, size: int, data: string}, error?: string}
+     */
+    public function requestResourceChunk(string $peerUrl, string $resourceId, int $index): array
+    {
+        $res = $this->postResourceProbe($peerUrl, [
+            'schema' => 'resource.chunk_request/1',
+            'resource_id' => $resourceId,
+            'index' => $index,
+        ]);
+        if (! $res['ok']) {
+            return $res;
+        }
+        $chunk = $res['body']['chunk'] ?? null;
+        if (! is_array($chunk) || ! isset($chunk['data']) || ! is_string($chunk['data'])) {
+            return ['ok' => false, 'error' => 'no_chunk'];
+        }
+
+        return ['ok' => true, 'chunk' => $chunk];
+    }
+
+    /**
+     * Signed resource_request probe POST — synchronous, like the
+     * state-sync probes: request/response, never queued.
+     *
+     * @param  array<string, mixed>  $resource
+     * @return array{ok: bool, body?: array<string, mixed>, error?: string}
+     */
+    private function postResourceProbe(string $peerUrl, array $resource): array
+    {
+        if (! $this->config->meshEnabled || $this->store === null) {
+            return ['ok' => false, 'error' => 'resource_unavailable'];
+        }
+
+        $timestamp = time();
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_RESOURCE_REQUEST,
+            $this->config->publicKey,
+            ['resource' => $resource],
+            $timestamp,
+            GossipMessage::generateId(
+                GossipMessage::TYPE_RESOURCE_REQUEST,
+                $this->config->publicKey,
+                $timestamp,
+                bin2hex(random_bytes(8))
+            ),
+            ''
+        );
+        $message['ttl'] = GossipMessage::TTL;
+        if (($identity = $this->identity()) !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($identity->signingKey(), $message);
+        }
+        $message['signature'] = $this->validator->sign($message);
+
+        try {
+            $response = $this->http->post(
+                rtrim($peerUrl, '/').'/api/p2p/resource',
+                ['json' => $message, 'timeout' => 15, 'connect_timeout' => 3]
+            );
+            $body = json_decode((string) $response->getBody(), true);
+            if (! is_array($body) || ($body['accepted'] ?? false) !== true) {
+                return ['ok' => false, 'error' => 'rejected:'.($body['reason'] ?? 'bad_response')];
+            }
+
+            return ['ok' => true, 'body' => $body];
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
      * W.5.2 result return: send a workload.result/1 notice back to
      * the offer's origin peer. Same durable queue — results are small
      * and deadline-adjacent, so they share the offer TTL budget.

@@ -66,6 +66,7 @@ use TendrilMesh\Node\Mail\Mailer;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Resource\ResourceStore;
 use TendrilMesh\Node\Security\FieldEncryptor;
 use TendrilMesh\Node\Site\SiteConfigStore;
 use TendrilMesh\Node\Workload\Handlers\PingHandler;
@@ -102,6 +103,9 @@ final class Bootstrap
 
     /** W.5.1 capability → execution handler registry. */
     public WorkloadRegistry $workloadRegistry;
+
+    /** W.6 mesh resource registry (resources.sqlite + blob store). */
+    public ResourceStore $resources;
 
     public ControlClient $control;
 
@@ -263,6 +267,12 @@ final class Bootstrap
                 (int) ($sandbox['max_output_bytes'] ?? 65536),
             ));
         }
+        // W.6: mesh resource registry — manifests + content-addressed
+        // chunk blobs (dedup is free: identical chunks share a hash).
+        $this->resources = new ResourceStore(
+            rtrim($this->config->storagePath, '/').'/resources.sqlite',
+            rtrim($this->config->storagePath, '/').'/blobs'
+        );
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
         $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
         $this->sites = new SiteConfigStore($this->config);
@@ -386,6 +396,7 @@ final class Bootstrap
             $this->replication,
             $this->workloads,
             $this->workloadRegistry,
+            $this->resources,
         );
     }
 }
