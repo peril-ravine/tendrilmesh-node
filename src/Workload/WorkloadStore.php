@@ -61,10 +61,26 @@ final class WorkloadStore
                 received_at INTEGER NOT NULL,
                 decided_at INTEGER,
                 decided_by TEXT,
-                result TEXT
+                result TEXT,
+                ref TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_workload_status ON workload_offers(status, deadline);
             CREATE INDEX IF NOT EXISTS idx_workload_capability ON workload_offers(capability, status);
+            -- W.5.2: outbound offers this node submitted — result
+            -- correlation lives here until a workload.result arrives
+            -- or the deadline passes.
+            CREATE TABLE IF NOT EXISTS workload_sent (
+                ref TEXT PRIMARY KEY,
+                capability TEXT NOT NULL,
+                target_urls TEXT NOT NULL,
+                offer_id TEXT,
+                payload TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'awaiting_result',
+                result TEXT,
+                sent_at INTEGER NOT NULL,
+                resolved_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_workload_sent_status ON workload_sent(status, sent_at);
         SQL);
         // W.5.1: result column for executed workloads — CREATE TABLE
         // IF NOT EXISTS won't retrofit existing workloads.sqlite.
@@ -72,21 +88,24 @@ final class WorkloadStore
         if (! in_array('result', $cols, true)) {
             $this->db->exec('ALTER TABLE workload_offers ADD COLUMN result TEXT');
         }
+        if (! in_array('ref', $cols, true)) {
+            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN ref TEXT');
+        }
     }
 
     /**
      * Record an inbound offer. Idempotent on offer id — at-least-once
      * transport redelivery must not fork the lifecycle.
      *
-     * @param  array{id: string, capability: string, from_peer_id: string, schema: string, deadline: int, lease_seconds?: int, payload?: array<string, mixed>}  $offer
+     * @param  array{id: string, capability: string, from_peer_id: string, schema: string, deadline: int, lease_seconds?: int, ref?: ?string, payload?: array<string, mixed>}  $offer
      * @return 'recorded'|'duplicate'
      */
     public function recordOffer(array $offer): string
     {
         $stmt = $this->db->prepare(
             'INSERT OR IGNORE INTO workload_offers
-             (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+             (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at, ref)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         $stmt->execute([
             $offer['id'],
@@ -98,6 +117,7 @@ final class WorkloadStore
             json_encode($offer['payload'] ?? [], JSON_UNESCAPED_SLASHES),
             self::STATUS_OFFERED,
             time(),
+            $offer['ref'] ?? null,
         ]);
 
         return $stmt->rowCount() > 0 ? 'recorded' : 'duplicate';
@@ -212,6 +232,124 @@ final class WorkloadStore
         return $out;
     }
 
+    // ---- outbound offer tracking (W.5.2) ------------------------------------
+
+    /**
+     * Record a submitted offer awaiting its result. ref is the
+     * caller-generated correlation id echoed back in workload.result.
+     *
+     * @param  array<int, string>  $targetUrls
+     * @param  array<string, mixed>  $payload
+     */
+    public function recordSent(string $ref, string $capability, array $targetUrls, ?string $offerId, array $payload): void
+    {
+        $this->db->prepare(
+            'INSERT OR IGNORE INTO workload_sent (ref, capability, target_urls, offer_id, payload, status, sent_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )->execute([
+            $ref,
+            $capability,
+            json_encode($targetUrls, JSON_UNESCAPED_SLASHES),
+            $offerId,
+            json_encode($payload, JSON_UNESCAPED_SLASHES),
+            'awaiting_result',
+            time(),
+        ]);
+    }
+
+    /**
+     * Resolve a sent offer with an inbound workload.result. Matches
+     * on ref first, offer_id second (executor may only echo one).
+     *
+     * @param  array<string, mixed>  $result
+     */
+    public function resolveSent(array $result): bool
+    {
+        $ref = isset($result['ref']) && is_string($result['ref']) ? $result['ref'] : null;
+        $offerId = isset($result['offer_id']) && is_string($result['offer_id']) ? $result['offer_id'] : null;
+
+        $row = null;
+        if ($ref !== null) {
+            $stmt = $this->db->prepare('SELECT ref, status FROM workload_sent WHERE ref = ?');
+            $stmt->execute([$ref]);
+            $row = $stmt->fetch() ?: null;
+        }
+        if ($row === null && $offerId !== null) {
+            $stmt = $this->db->prepare('SELECT ref, status FROM workload_sent WHERE offer_id = ?');
+            $stmt->execute([$offerId]);
+            $row = $stmt->fetch() ?: null;
+        }
+        if ($row === null || $row['status'] !== 'awaiting_result') {
+            return false;
+        }
+
+        $this->db->prepare(
+            "UPDATE workload_sent SET status = 'resolved', result = ?, resolved_at = ? WHERE ref = ?"
+        )->execute([json_encode($result, JSON_UNESCAPED_SLASHES), time(), $row['ref']]);
+
+        return true;
+    }
+
+    /** Sent offers still awaiting a result. */
+    public function sentAwaiting(int $limit = 100): array
+    {
+        return $this->db->query(
+            "SELECT * FROM workload_sent WHERE status = 'awaiting_result' ORDER BY sent_at ASC LIMIT ".min($limit, 500)
+        )->fetchAll() ?: [];
+    }
+
+    /**
+     * Deadline sweep for sent offers: awaiting_result past its
+     * payload deadline (+grace) means the result never came — mark
+     * expired rather than pretending success.
+     */
+    public function expireSentStale(): int
+    {
+        $now = time();
+        $count = 0;
+        foreach ($this->sentAwaiting(500) as $row) {
+            $payload = json_decode((string) $row['payload'], true) ?: [];
+            $deadline = (int) ($payload['deadline'] ?? 0);
+            // 10-minute grace for transit + execution overrun.
+            if ($deadline > 0 && $now > $deadline + 600) {
+                $this->db->prepare(
+                    "UPDATE workload_sent SET status = 'expired', resolved_at = ? WHERE ref = ?"
+                )->execute([$now, $row['ref']]);
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function listSent(?string $status = null, int $limit = 100): array
+    {
+        $limit = max(1, min($limit, 500));
+        if ($status !== null) {
+            $stmt = $this->db->prepare('SELECT * FROM workload_sent WHERE status = ? ORDER BY sent_at DESC LIMIT ?');
+            $stmt->bindValue(1, $status);
+            $stmt->bindValue(2, $limit, PDO::PARAM_INT);
+            $stmt->execute();
+        } else {
+            $stmt = $this->db->query('SELECT * FROM workload_sent ORDER BY sent_at DESC LIMIT '.$limit);
+        }
+
+        return array_map(static function (array $row): array {
+            return [
+                'ref' => $row['ref'],
+                'capability' => $row['capability'],
+                'target_urls' => json_decode((string) $row['target_urls'], true) ?: [],
+                'offer_id' => $row['offer_id'],
+                'payload' => json_decode((string) $row['payload'], true) ?: [],
+                'status' => $row['status'],
+                'result' => $row['result'] === null ? null : (json_decode((string) $row['result'], true) ?: []),
+                'sent_at' => (int) $row['sent_at'],
+                'resolved_at' => $row['resolved_at'] === null ? null : (int) $row['resolved_at'],
+            ];
+        }, $stmt->fetchAll() ?: []);
+    }
+
     /** @param array<string, mixed> $row */
     private static function rowToOffer(array $row): array
     {
@@ -227,6 +365,7 @@ final class WorkloadStore
             'received_at' => (int) $row['received_at'],
             'decided_at' => $row['decided_at'] === null ? null : (int) $row['decided_at'],
             'decided_by' => $row['decided_by'],
+            'ref' => $row['ref'] ?? null,
             'result' => isset($row['result']) && $row['result'] !== null
                 ? (json_decode((string) $row['result'], true) ?: [])
                 : null,

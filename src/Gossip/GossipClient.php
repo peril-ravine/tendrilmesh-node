@@ -591,6 +591,7 @@ final class GossipClient
                     'capability' => $work['capability'],
                     'deadline' => (int) $work['deadline'],
                     'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
+                    'ref' => isset($work['ref']) && is_string($work['ref']) ? $work['ref'] : null,
                     'payload' => $work['payload'] ?? [],
                 ],
             ],
@@ -650,7 +651,7 @@ final class GossipClient
      * acceptance, scheduling, or execution.
      *
      * @param  array<string, mixed>  $message
-     * @return array{accepted: bool, reason: ?string, offer: ?array<string, mixed>, peer_signature?: string}
+     * @return array{accepted: bool, reason: ?string, offer: ?array<string, mixed>, result?: ?array<string, mixed>, peer_signature?: string}
      */
     public function receiveWorkload(array $message): array
     {
@@ -667,8 +668,37 @@ final class GossipClient
         }
 
         $work = $message['payload']['workload'] ?? null;
+        $schema = is_array($work) ? ($work['schema'] ?? null) : null;
+
+        // W.5.2: result notices correlate back to a sent offer —
+        // transport verifies, the caller's store resolves.
+        if ($schema === 'workload.result/1') {
+            $hasRef = isset($work['ref']) && is_string($work['ref']) && $work['ref'] !== '';
+            $hasOfferId = isset($work['offer_id']) && is_string($work['offer_id']) && $work['offer_id'] !== '';
+            if ((! $hasRef && ! $hasOfferId) || ! isset($work['status']) || ! is_string($work['status'])) {
+                $this->store->quarantine($message, 'workload_bad_result');
+
+                return ['accepted' => false, 'reason' => 'Invalid workload result', 'offer' => null, 'peer_signature' => $check['peer_signature']];
+            }
+            $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+
+            return [
+                'accepted' => true,
+                'reason' => null,
+                'offer' => null,
+                'result' => [
+                    'offer_id' => $hasOfferId ? $work['offer_id'] : null,
+                    'ref' => $hasRef ? $work['ref'] : null,
+                    'status' => $work['status'],
+                    'result' => is_array($work['result'] ?? null) ? $work['result'] : [],
+                    'completed_at' => isset($work['completed_at']) ? (int) $work['completed_at'] : null,
+                ],
+                'peer_signature' => $check['peer_signature'],
+            ];
+        }
+
         if (! is_array($work)
-            || ($work['schema'] ?? null) !== 'workload.offer/1'
+            || $schema !== 'workload.offer/1'
             || ! is_string($work['capability'] ?? null) || $work['capability'] === ''
             || ! isset($work['deadline']) || ! is_numeric($work['deadline'])
             || (int) $work['deadline'] <= time()) {
@@ -689,10 +719,59 @@ final class GossipClient
                 'schema' => 'workload.offer/1',
                 'deadline' => (int) $work['deadline'],
                 'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
+                'ref' => isset($work['ref']) && is_string($work['ref']) ? $work['ref'] : null,
                 'payload' => is_array($work['payload'] ?? null) ? $work['payload'] : [],
             ],
             'peer_signature' => $check['peer_signature'],
         ];
+    }
+
+    /**
+     * W.5.2 result return: send a workload.result/1 notice back to
+     * the offer's origin peer. Same durable queue — results are small
+     * and deadline-adjacent, so they share the offer TTL budget.
+     *
+     * @param  array{offer_id?: string, ref?: string, status: string, result: array<string, mixed>}  $resultMsg
+     * @return int peers that accepted
+     */
+    public function sendWorkloadResult(array $resultMsg, string $targetUrl): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null || $targetUrl === '') {
+            return 0;
+        }
+
+        $timestamp = time();
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_WORKLOAD,
+            $this->config->publicKey,
+            [
+                'workload' => [
+                    'schema' => 'workload.result/1',
+                    'offer_id' => $resultMsg['offer_id'] ?? null,
+                    'ref' => $resultMsg['ref'] ?? null,
+                    'status' => $resultMsg['status'],
+                    'result' => $resultMsg['result'],
+                    'completed_at' => time(),
+                ],
+            ],
+            $timestamp,
+            GossipMessage::generateId(
+                GossipMessage::TYPE_WORKLOAD,
+                $this->config->publicKey,
+                $timestamp,
+                bin2hex(random_bytes(8))
+            ),
+            ''
+        );
+        $message['ttl'] = GossipMessage::WORKLOAD_TTL;
+        if (($identity = $this->identity()) !== null) {
+            $message['peer_sig'] = GossipValidator::signPeer($identity->signingKey(), $message);
+        }
+        $message['signature'] = $this->validator->sign($message);
+
+        $this->store->enqueueWorkload($message, [$targetUrl]);
+
+        return $this->drainWorkload();
     }
 
     /**

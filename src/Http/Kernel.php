@@ -723,7 +723,23 @@ final class Kernel
                 return Response::json(['error' => 'Invalid JSON'], 400);
             }
             $result = $this->gossip->receiveWorkload($message);
-            if (! ($result['accepted'] ?? false) || $result['offer'] === null || $this->workloads === null) {
+            if (! ($result['accepted'] ?? false)) {
+                return Response::json($result);
+            }
+
+            // W.5.2: result notices resolve a sent offer — no offer
+            // row is created for them.
+            if (($result['result'] ?? null) !== null && $this->workloads !== null) {
+                $resolved = $this->workloads->resolveSent($result['result']);
+
+                return Response::json([
+                    'accepted' => true,
+                    'resolved' => $resolved,
+                    'peer_signature' => $result['peer_signature'] ?? null,
+                ]);
+            }
+
+            if ($result['offer'] === null || $this->workloads === null) {
                 return Response::json($result);
             }
             $this->workloads->expireStale();
@@ -751,6 +767,22 @@ final class Kernel
             return Response::json([
                 'offers' => $this->workloads->listOffers($status, isset($query['limit']) ? (int) $query['limit'] : 100),
                 'counts' => $this->workloads->countsByStatus(),
+            ]);
+        }
+
+        // Admin: outbound offers this node submitted + their results.
+        if ($method === 'GET' && $path === '/api/p2p/workloads/sent') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->workloads === null) {
+                return Response::json(['error' => 'Workload store not configured'], 503);
+            }
+            $status = isset($query['status']) && is_string($query['status']) ? $query['status'] : null;
+
+            return Response::json([
+                'sent' => $this->workloads->listSent($status, isset($query['limit']) ? (int) $query['limit'] : 100),
             ]);
         }
 
@@ -807,6 +839,31 @@ final class Kernel
                         $this->workloads->completeOffer($id, $err);
                         $execution = ['ran' => true, 'result' => $err];
                     }
+
+                    // W.5.2: push the result back to the submitter —
+                    // resolve from_peer_id → address via the peer
+                    // directory (best-effort; a missing peer just
+                    // means the result stays local until they sync).
+                    if ($execution !== null && $this->contentStore !== null && $offer['from_peer_id'] !== '') {
+                        foreach ($this->contentStore->peers() as $peer) {
+                            if (($peer['peer_id'] ?? null) === $offer['from_peer_id']
+                                && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
+                                try {
+                                    $this->gossip->sendWorkloadResult([
+                                        'offer_id' => $offer['id'],
+                                        'ref' => $offer['ref'] ?? null,
+                                        'status' => 'completed',
+                                        'result' => $execution['result'],
+                                    ], rtrim($peer['address'], '/'));
+                                } catch (\Throwable) {
+                                    // Result return is best-effort —
+                                    // the offer's stored result is
+                                    // authoritative locally.
+                                }
+                                break;
+                            }
+                        }
+                    }
                 } else {
                     $execution = ['ran' => false, 'reason' => 'no_handler'];
                 }
@@ -857,14 +914,27 @@ final class Kernel
                 return Response::json(['error' => 'No targets — pass targets[] or advertise the capability on a known peer'], 422);
             }
 
+            // W.5.2: caller-generated correlation ref echoed back in
+            // the workload.result — the sent-offer row resolves on it.
+            $ref = bin2hex(random_bytes(16));
             $delivered = $this->gossip->sendWorkload([
                 'capability' => $capability,
                 'deadline' => $deadline,
                 'lease_seconds' => (int) ($input['lease_seconds'] ?? 0),
+                'ref' => $ref,
                 'payload' => is_array($input['payload'] ?? null) ? $input['payload'] : [],
             ], $urls);
 
-            return Response::json(['delivered' => $delivered, 'targets' => count($urls)]);
+            if ($this->workloads !== null) {
+                $this->workloads->recordSent($ref, $capability, $urls, null, [
+                    'deadline' => $deadline,
+                    'lease_seconds' => (int) ($input['lease_seconds'] ?? 0),
+                    'payload' => is_array($input['payload'] ?? null) ? $input['payload'] : [],
+                ]);
+                $this->workloads->expireSentStale();
+            }
+
+            return Response::json(['delivered' => $delivered, 'targets' => count($urls), 'ref' => $ref]);
         }
 
         // Admin: capability view — what this node offers + what known

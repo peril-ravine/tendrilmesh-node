@@ -273,3 +273,102 @@ it('accepting a capability with no handler stays accepted', function () {
     $after = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlnohandler.test', ['status' => 'accepted'], null, $token)->body, true);
     expect($after['offers'])->toHaveCount(1);
 });
+
+it('sent-offer tracking resolves when a workload.result arrives', function () {
+    $store = new WorkloadStore(wlStorage('sent').'/workloads.sqlite');
+    $store->recordSent('ref-1', 'mesh.ping', ['http://b.test:3000'], 'offer-1', ['deadline' => time() + 600, 'payload' => []]);
+
+    expect($store->sentAwaiting())->toHaveCount(1)
+        ->and($store->resolveSent(['ref' => 'ref-1', 'offer_id' => 'offer-1', 'status' => 'completed', 'result' => ['pong' => true]]))->toBeTrue()
+        ->and($store->sentAwaiting())->toHaveCount(0);
+
+    // Unknown ref / already-resolved → false, never double-resolve.
+    expect($store->resolveSent(['ref' => 'nope', 'status' => 'completed', 'result' => []]))->toBeFalse()
+        ->and($store->resolveSent(['ref' => 'ref-1', 'status' => 'completed', 'result' => []]))->toBeFalse();
+
+    // offer_id fallback correlation.
+    $store->recordSent('ref-2', 'mesh.ping', ['http://b.test:3000'], 'offer-2', ['deadline' => time() + 600]);
+    expect($store->resolveSent(['offer_id' => 'offer-2', 'status' => 'completed', 'result' => ['pong' => true]]))->toBeTrue();
+
+    // Expiry: awaiting_result past deadline+grace → expired.
+    $store->recordSent('ref-3', 'mesh.ping', ['http://b.test:3000'], null, ['deadline' => time() - 700]);
+    expect($store->expireSentStale())->toBe(1)
+        ->and(collect($store->listSent('expired'))->pluck('ref')->all())->toContain('ref-3');
+});
+
+it('workload.result round-trips: executor pushes, submitter resolves', function () {
+    // Executor kernel B — gossip client captures outbound on a mock.
+    $storageB = wlStorage('resb');
+    $configB = wlConfig('resb', $storageB);
+    $historyB = [];
+    // Heartbeat announces fan out to every known peer (pk-x + the
+    // bootstrap 'control' peer) before the result push — queue
+    // enough generic acceptances.
+    $stackB = HandlerStack::create(new MockHandler(array_fill(0, 8, new Response(200, [], '{"accepted":true,"resolved":true}'))));
+    $stackB->push(Middleware::history($historyB));
+    $gossipB = new GossipClient($configB, new Client(['handler' => $stackB]), new Logger('t', [new NullHandler]), new GossipStore($storageB.'/gossip.sqlite'));
+    [$kernelB, $storeB] = KernelFactory::make('resb', null, [], [], null, $gossipB);
+
+    // Submitter kernel A — real gossip client; submit records the sent offer.
+    [$kernelA] = KernelFactory::make('resa');
+    $tokenA = wlAdminToken($kernelA, 'resa');
+    $sub = json_decode($kernelA->handle('POST', '/api/p2p/workloads/submit',
+        json_encode(['capability' => 'mesh.ping', 'targets' => ['http://resb.test:3000'], 'payload' => ['echo' => 'ping']]),
+        'resa.test', [], null, $tokenA)->body, true);
+    $ref = $sub['ref'];
+    expect($ref)->not->toBeEmpty();
+
+    // Craft the offer envelope the executor receives — ref echoes A's.
+    $storageX = wlStorage('resx');
+    $historyX = [];
+    $stackX = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stackX->push(Middleware::history($historyX));
+    $clientX = new GossipClient(
+        wlConfig('x', $storageX), new Client(['handler' => $stackX]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageX.'/gossip.sqlite')
+    );
+    $clientX->sendWorkload([
+        'capability' => 'mesh.ping', 'deadline' => time() + 600, 'ref' => $ref,
+        'payload' => ['echo' => 'ping'],
+    ], ['http://resb.test:3000']);
+    $offerWire = json_decode((string) $historyX[0]['request']->getBody(), true);
+    expect($offerWire['payload']['workload']['ref'])->toBe($ref);
+
+    // B's peer directory maps the submitter's peer_id → address so the
+    // result push has somewhere to go (mock captures it regardless).
+    $storeB->upsertPeer('pk-x', 'http://resa.test:3000', 50.0, ['mesh.ping']);
+
+    $rx = json_decode($kernelB->handle('POST', '/api/p2p/workload', json_encode($offerWire), 'resb.test')->body, true);
+    expect($rx['accepted'])->toBeTrue()->and($rx['stored'])->toBe('recorded');
+
+    // B accepts → mesh.ping executes → result pushed (captured by mock).
+    $tokenB = wlAdminToken($kernelB, 'resb');
+    $listB = json_decode($kernelB->handle('GET', '/api/p2p/workloads', '', 'resb.test', ['status' => 'offered'], null, $tokenB)->body, true);
+    $dec = json_decode($kernelB->handle('POST', '/api/p2p/workloads/decide',
+        json_encode(['id' => $listB['offers'][0]['id'], 'decision' => 'accept']),
+        'resb.test', [], null, $tokenB)->body, true);
+    expect($dec['execution']['result']['pong'])->toBeTrue();
+
+    // The result envelope on the wire → feed to A's receiver.
+    // (history also holds the heartbeat announce — scan for ours.)
+    $resultWire = null;
+    foreach ($historyB as $entry) {
+        $body = json_decode((string) $entry['request']->getBody(), true);
+        if (($body['payload']['workload']['schema'] ?? null) === 'workload.result/1') {
+            $resultWire = $body;
+            break;
+        }
+    }
+    expect($resultWire)->not->toBeNull()
+        ->and($resultWire['payload']['workload']['ref'])->toBe($ref)
+        ->and($resultWire['payload']['workload']['result']['pong'])->toBeTrue();
+
+    $rxA = json_decode($kernelA->handle('POST', '/api/p2p/workload', json_encode($resultWire), 'resa.test')->body, true);
+    expect($rxA['accepted'])->toBeTrue()->and($rxA['resolved'])->toBeTrue();
+
+    // A's sent-offer view shows the resolved result.
+    $sentA = json_decode($kernelA->handle('GET', '/api/p2p/workloads/sent', '', 'resa.test', ['status' => 'resolved'], null, $tokenA)->body, true);
+    expect($sentA['sent'])->toHaveCount(1)
+        ->and($sentA['sent'][0]['ref'])->toBe($ref)
+        ->and($sentA['sent'][0]['result']['result']['pong'])->toBeTrue();
+});
