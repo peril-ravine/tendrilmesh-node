@@ -589,6 +589,13 @@ final class GossipClient
             bin2hex(random_bytes(8))
         );
 
+        // W.5.7 retry semantics: at_least_once (default) retries the
+        // durable outbound row until TTL; at_most_once dead-letters
+        // on first failure — for work where a duplicate execution is
+        // worse than a lost offer.
+        $delivery = ($work['delivery'] ?? 'at_least_once') === 'at_most_once'
+            ? 'at_most_once' : 'at_least_once';
+
         $message = GossipMessage::create(
             GossipMessage::TYPE_WORKLOAD,
             $this->config->publicKey,
@@ -599,6 +606,7 @@ final class GossipClient
                     'deadline' => (int) $work['deadline'],
                     'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
                     'ref' => isset($work['ref']) && is_string($work['ref']) ? $work['ref'] : null,
+                    'delivery' => $delivery,
                     'payload' => $work['payload'] ?? [],
                 ],
             ],
@@ -612,7 +620,7 @@ final class GossipClient
         }
         $message['signature'] = $this->validator->sign($message);
 
-        $this->store->enqueueWorkload($message, $targetUrls);
+        $this->store->enqueueWorkload($message, $targetUrls, $delivery === 'at_most_once' ? 1 : 8);
 
         return $this->drainWorkload();
     }
@@ -728,6 +736,7 @@ final class GossipClient
                 'deadline' => (int) $work['deadline'],
                 'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
                 'ref' => isset($work['ref']) && is_string($work['ref']) ? $work['ref'] : null,
+                'delivery' => ($work['delivery'] ?? 'at_least_once') === 'at_most_once' ? 'at_most_once' : 'at_least_once',
                 'payload' => is_array($work['payload'] ?? null) ? $work['payload'] : [],
             ],
             'peer_signature' => $check['peer_signature'],

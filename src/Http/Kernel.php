@@ -951,11 +951,16 @@ final class Kernel
             // W.5.2: caller-generated correlation ref echoed back in
             // the workload.result — the sent-offer row resolves on it.
             $ref = bin2hex(random_bytes(16));
+            // W.5.7 retry semantics: at_least_once (default) retries
+            // till TTL; at_most_once dead-letters on first failure.
+            $delivery = ($input['delivery'] ?? 'at_least_once') === 'at_most_once'
+                ? 'at_most_once' : 'at_least_once';
             $delivered = $this->gossip->sendWorkload([
                 'capability' => $capability,
                 'deadline' => $deadline,
                 'lease_seconds' => (int) ($input['lease_seconds'] ?? 0),
                 'ref' => $ref,
+                'delivery' => $delivery,
                 'payload' => is_array($input['payload'] ?? null) ? $input['payload'] : [],
             ], $urls);
 
@@ -963,6 +968,7 @@ final class Kernel
                 $this->workloads->recordSent($ref, $capability, $urls, null, [
                     'deadline' => $deadline,
                     'lease_seconds' => (int) ($input['lease_seconds'] ?? 0),
+                    'delivery' => $delivery,
                     'payload' => is_array($input['payload'] ?? null) ? $input['payload'] : [],
                 ]);
                 $this->workloads->expireSentStale();

@@ -117,6 +117,11 @@ final class WorkloadStore
         if (! in_array('lease_expires_at', $cols, true)) {
             $this->db->exec('ALTER TABLE workload_offers ADD COLUMN lease_expires_at INTEGER');
         }
+        // W.5.7: delivery guarantee the submitter asked for —
+        // audit visibility; the sender's outbound row enforces it.
+        if (! in_array('delivery', $cols, true)) {
+            $this->db->exec("ALTER TABLE workload_offers ADD COLUMN delivery TEXT NOT NULL DEFAULT 'at_least_once'");
+        }
         // workload_sent gets its own retrofit check.
         $sentCols = $this->db->query('PRAGMA table_info(workload_sent)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
         if (! in_array('verified', $sentCols, true)) {
@@ -146,10 +151,15 @@ final class WorkloadStore
             }
         }
 
+        $delivery = $offer['delivery'] ?? 'at_least_once';
+        if (! in_array($delivery, ['at_least_once', 'at_most_once'], true)) {
+            $delivery = 'at_least_once';
+        }
+
         $stmt = $this->db->prepare(
             'INSERT OR IGNORE INTO workload_offers
-             (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at, ref)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+             (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at, ref, delivery)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         $stmt->execute([
             $offer['id'],
@@ -162,6 +172,7 @@ final class WorkloadStore
             self::STATUS_OFFERED,
             time(),
             $offer['ref'] ?? null,
+            $delivery,
         ]);
 
         return $stmt->rowCount() > 0 ? 'recorded' : 'duplicate';
@@ -528,6 +539,7 @@ final class WorkloadStore
             'lease_expires_at' => isset($row['lease_expires_at']) && $row['lease_expires_at'] !== null
                 ? (int) $row['lease_expires_at']
                 : null,
+            'delivery' => $row['delivery'] ?? 'at_least_once',
             'result' => isset($row['result']) && $row['result'] !== null
                 ? (json_decode((string) $row['result'], true) ?: [])
                 : null,

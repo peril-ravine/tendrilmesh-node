@@ -649,3 +649,70 @@ it('approval policy deny rejects on receipt; manual default waits for operator',
         ->and($off['offers'])->toHaveCount(1)
         ->and($off['offers'][0]['capability'])->toBe('manual.cap');
 });
+
+it('at_most_once delivery dead-letters on first failure; at_least_once retries', function () {
+    // at_most_once: one failed attempt exhausts the row immediately.
+    $storageA = wlStorage('amo');
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(500)]));
+    $stack->push(Middleware::history($history));
+    $clientA = new GossipClient(
+        wlConfig('amo', $storageA), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageA.'/gossip.sqlite')
+    );
+    $clientA->sendWorkload([
+        'capability' => 'x.y', 'deadline' => time() + 600, 'delivery' => 'at_most_once',
+    ], ['http://fail.test:3000']);
+
+    $wire = json_decode((string) $history[0]['request']->getBody(), true);
+    expect($wire['payload']['workload']['delivery'])->toBe('at_most_once');
+
+    $db = new PDO('sqlite:'.$storageA.'/gossip.sqlite');
+    $row = $db->query('SELECT state, attempts, max_attempts FROM workload_outbound')->fetch(PDO::FETCH_ASSOC);
+    expect($row['state'])->toBe('dead-letter')
+        ->and((int) $row['attempts'])->toBe(1)
+        ->and((int) $row['max_attempts'])->toBe(1);
+
+    // at_least_once (default): failure backs off, retry delivers.
+    $storageB = wlStorage('alo');
+    $stackB = HandlerStack::create(new MockHandler([
+        new Response(500),
+        new Response(200, [], '{"accepted":true}'),
+    ]));
+    $clientB = new GossipClient(
+        wlConfig('alo', $storageB), new Client(['handler' => $stackB]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageB.'/gossip.sqlite')
+    );
+    $clientB->sendWorkload(['capability' => 'x.y', 'deadline' => time() + 600], ['http://ok.test:3000']);
+
+    $dbB = new PDO('sqlite:'.$storageB.'/gossip.sqlite');
+    $rowB = $dbB->query('SELECT state, attempts, max_attempts FROM workload_outbound')->fetch(PDO::FETCH_ASSOC);
+    expect($rowB['state'])->toBe('queued')
+        ->and((int) $rowB['attempts'])->toBe(1)
+        ->and((int) $rowB['max_attempts'])->toBe(8);
+
+    // Rewind backoff and drain — the retry succeeds.
+    $dbB->exec('UPDATE workload_outbound SET next_attempt_at = '.time());
+    expect($clientB->drainWorkload())->toBe(1);
+    $rowB2 = $dbB->query('SELECT state FROM workload_outbound')->fetch(PDO::FETCH_ASSOC);
+    expect($rowB2['state'])->toBe('delivered');
+});
+
+it('submit accepts delivery semantics and records it on the sent offer', function () {
+    [$kernel] = KernelFactory::make('wldeliv');
+    $token = wlAdminToken($kernel, 'wldeliv');
+
+    $sub = json_decode($kernel->handle('POST', '/api/p2p/workloads/submit',
+        json_encode([
+            'capability' => 'x.y',
+            'targets' => ['http://unreachable.test:3000'],
+            'delivery' => 'at_most_once',
+            'payload' => [],
+        ]),
+        'wldeliv.test', [], null, $token)->body, true);
+    expect($sub['delivered'])->toBe(0) // unreachable target fails once → dead-letter
+        ->and($sub['ref'])->not->toBeEmpty();
+
+    $sent = json_decode($kernel->handle('GET', '/api/p2p/workloads/sent', '', 'wldeliv.test', [], null, $token)->body, true);
+    expect($sent['sent'][0]['payload']['delivery'])->toBe('at_most_once');
+});
