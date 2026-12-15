@@ -108,6 +108,7 @@ final class KernelFactory
             replicationPolicies: $configOverrides['replicationPolicies'] ?? [],
             meshCapabilities: $configOverrides['meshCapabilities'] ?? [],
             workloadLimits: $configOverrides['workloadLimits'] ?? [],
+            workloadApproval: $configOverrides['workloadApproval'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);

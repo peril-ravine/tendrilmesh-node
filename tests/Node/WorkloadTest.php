@@ -575,3 +575,77 @@ it('heartbeat endpoint renews accepted offers and rejects fenced work', function
     expect($kernel->handle('POST', '/api/p2p/workloads/heartbeat',
         json_encode(['id' => $offerId]), 'wllease.test')->status)->toBe(401);
 });
+
+it('approval policy auto accepts and executes mesh.ping on receipt', function () {
+    [$kernel] = KernelFactory::make('wlautop', null, [], [], null, null, [
+        'workloadApproval' => ['mesh.ping' => 'auto'],
+    ]);
+
+    $storageX = wlStorage('wlapx');
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        wlConfig('x', $storageX), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageX.'/gossip.sqlite')
+    );
+    $clientX->sendWorkload([
+        'capability' => 'mesh.ping', 'deadline' => time() + 600,
+        'payload' => ['echo' => 'auto'],
+    ], ['http://wlautop.test:3000']);
+    $wire = json_decode((string) $history[0]['request']->getBody(), true);
+
+    $rx = json_decode($kernel->handle('POST', '/api/p2p/workload', json_encode($wire), 'wlautop.test')->body, true);
+    expect($rx['accepted'])->toBeTrue()
+        ->and($rx['policy'])->toBe('auto')
+        ->and($rx['decided'])->toBeTrue()
+        ->and($rx['execution']['ran'])->toBeTrue()
+        ->and($rx['execution']['result']['pong'])->toBeTrue()
+        ->and($rx['execution']['result']['echo'])->toBe('auto');
+
+    // Completed without any operator decide call.
+    $token = wlAdminToken($kernel, 'wlautop');
+    $done = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlautop.test', ['status' => 'completed'], null, $token)->body, true);
+    expect($done['offers'])->toHaveCount(1);
+});
+
+it('approval policy deny rejects on receipt; manual default waits for operator', function () {
+    [$kernel] = KernelFactory::make('wlapdeny', null, [], [], null, null, [
+        'workloadApproval' => ['denied.cap' => 'deny', '*' => 'manual'],
+    ]);
+    $token = wlAdminToken($kernel, 'wlapdeny');
+
+    $storageX = wlStorage('wlapdx');
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([
+        new Response(200, [], '{"accepted":true}'),
+        new Response(200, [], '{"accepted":true}'),
+    ]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        wlConfig('x', $storageX), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageX.'/gossip.sqlite')
+    );
+    foreach (['denied.cap', 'manual.cap'] as $cap) {
+        $clientX->sendWorkload(['capability' => $cap, 'deadline' => time() + 600], ['http://wlapdeny.test:3000']);
+    }
+    $wires = array_map(fn ($h) => json_decode((string) $h['request']->getBody(), true), $history);
+
+    $rxDeny = json_decode($kernel->handle('POST', '/api/p2p/workload', json_encode($wires[0]), 'wlapdeny.test')->body, true);
+    expect($rxDeny['policy'])->toBe('deny')
+        ->and($rxDeny['decided'])->toBeTrue();
+
+    $rxManual = json_decode($kernel->handle('POST', '/api/p2p/workload', json_encode($wires[1]), 'wlapdeny.test')->body, true);
+    expect($rxManual['accepted'])->toBeTrue()
+        ->and($rxManual['stored'])->toBe('recorded')
+        ->and($rxManual['policy'] ?? 'manual')->toBe('manual');
+
+    // Deny stored a rejected offer for audit; manual still offered.
+    $rej = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlapdeny.test', ['status' => 'rejected'], null, $token)->body, true);
+    $off = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wlapdeny.test', ['status' => 'offered'], null, $token)->body, true);
+    expect($rej['offers'])->toHaveCount(1)
+        ->and($rej['offers'][0]['capability'])->toBe('denied.cap')
+        ->and($rej['offers'][0]['decided_by'])->toBe('policy:deny')
+        ->and($off['offers'])->toHaveCount(1)
+        ->and($off['offers'][0]['capability'])->toBe('manual.cap');
+});

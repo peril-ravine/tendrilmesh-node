@@ -781,6 +781,32 @@ final class Kernel
                 ]);
             }
 
+            // W.5.6 approval gate: capability policy decides without
+            // an operator round-trip. 'auto' runs the shared decision
+            // path (limits still apply, execution is synchronous in
+            // this request); 'deny' rejects for audit. Only on first
+            // record — duplicate redelivery must not re-execute.
+            if ($stored === 'recorded' && $this->workloads !== null) {
+                $policy = $this->workloadApprovalPolicy($result['offer']['capability']);
+                if ($policy !== 'manual') {
+                    $decision = $policy === 'auto'
+                        ? WorkloadStore::STATUS_ACCEPTED
+                        : WorkloadStore::STATUS_REJECTED;
+                    $auto = $this->workloadApplyDecision(
+                        $result['offer']['id'], $decision, 'policy:'.$policy
+                    );
+                    $autoPayload = json_decode((string) $auto->body, true) ?: [];
+
+                    return Response::json($autoPayload + [
+                        'accepted' => true,
+                        'stored' => $stored,
+                        'offer_id' => $result['offer']['id'],
+                        'policy' => $policy,
+                        'peer_signature' => $result['peer_signature'] ?? null,
+                    ], $auto->status);
+                }
+            }
+
             return Response::json([
                 'accepted' => true,
                 'stored' => $stored,
@@ -844,91 +870,13 @@ final class Kernel
             if (! is_string($id) || $id === '' || $status === null) {
                 return Response::json(['error' => 'id and decision (accept|reject|cancel|complete) are required'], 422);
             }
-            // W.5.4: accepting consumes execution capacity — enforce
-            // per-peer + global concurrency limits before the
-            // transition. 'accepted' is the only capacity-holding
-            // status; offered/rejected/cancelled offers are free.
-            if ($status === WorkloadStore::STATUS_ACCEPTED) {
-                $pending = $this->workloads->getOffer($id);
-                $limitReason = $pending !== null && $pending['status'] === WorkloadStore::STATUS_OFFERED
-                    ? $this->workloads->acceptLimitReason($pending['from_peer_id'])
-                    : null;
-                if ($limitReason !== null) {
-                    return Response::json([
-                        'decided' => false,
-                        'reason' => $limitReason,
-                    ], 429);
-                }
-            }
             $actor = $this->resolveActor($authorization, $proxyActor);
-            $ok = $this->workloads->decide($id, $status, is_array($actor) ? (string) ($actor['email'] ?? $actor['id'] ?? 'admin') : 'admin');
-            if (! $ok) {
-                return Response::json(['decided' => false], 409);
-            }
 
-            // W.5.1: accepting commits to execution — if a handler is
-            // registered for the offer's capability, run it now and
-            // store the result. No handler → stays 'accepted' (the
-            // capability isn't implemented on this node yet).
-            $execution = null;
-            if ($status === WorkloadStore::STATUS_ACCEPTED && $this->workloadRegistry !== null) {
-                $offer = $this->workloads->getOffer($id);
-                $handler = $offer !== null ? $this->workloadRegistry->handlerFor($offer['capability']) : null;
-                if ($offer !== null && $handler !== null) {
-                    $resultStored = false;
-                    try {
-                        $result = $handler->execute($offer['payload'], [
-                            'offer_id' => $offer['id'],
-                            'from_peer_id' => $offer['from_peer_id'],
-                            'deadline' => $offer['deadline'],
-                            'lease_seconds' => $offer['lease_seconds'],
-                        ]);
-                        $resultStored = $this->workloads->completeOffer($id, $result);
-                        $execution = ['ran' => true, 'result' => $result];
-                    } catch (\Throwable $e) {
-                        // Execution failure is data, not a transport
-                        // error — record it as the offer's result.
-                        $err = ['error' => $e->getMessage()];
-                        $resultStored = $this->workloads->completeOffer($id, $err);
-                        $execution = ['ran' => true, 'result' => $err];
-                    }
-                    // W.5.5 fencing: the lease may have lapsed during
-                    // execution — completeOffer then expires the offer
-                    // and the result must not be pushed as authoritative.
-                    if (! $resultStored) {
-                        $execution['fenced'] = true;
-                    }
-
-                    // W.5.2: push the result back to the submitter —
-                    // resolve from_peer_id → address via the peer
-                    // directory (best-effort; a missing peer just
-                    // means the result stays local until they sync).
-                    if ($execution !== null && $resultStored && $this->contentStore !== null && $offer['from_peer_id'] !== '') {
-                        foreach ($this->contentStore->peers() as $peer) {
-                            if (($peer['peer_id'] ?? null) === $offer['from_peer_id']
-                                && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
-                                try {
-                                    $this->gossip->sendWorkloadResult([
-                                        'offer_id' => $offer['id'],
-                                        'ref' => $offer['ref'] ?? null,
-                                        'status' => 'completed',
-                                        'result' => $execution['result'],
-                                    ], rtrim($peer['address'], '/'));
-                                } catch (\Throwable) {
-                                    // Result return is best-effort —
-                                    // the offer's stored result is
-                                    // authoritative locally.
-                                }
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    $execution = ['ran' => false, 'reason' => 'no_handler'];
-                }
-            }
-
-            return Response::json(['decided' => true, 'execution' => $execution]);
+            return $this->workloadApplyDecision(
+                $id,
+                $status,
+                is_array($actor) ? (string) ($actor['email'] ?? $actor['id'] ?? 'admin') : 'admin'
+            );
         }
 
         // Admin: executor heartbeat — renews an accepted offer's
@@ -2333,6 +2281,116 @@ final class Kernel
     }
 
     /** Admin gate for mesh-plane mutation endpoints; null = allowed. */
+    /**
+     * W.5.6 shared decision path — used by the operator decide route
+     * and by capability approval policy ('auto'/'deny') on receipt.
+     * Enforces admission limits, applies the lifecycle transition,
+     * executes registered handlers on accept, and pushes results.
+     */
+    private function workloadApplyDecision(string $id, string $status, string $actor): Response
+    {
+        if ($this->workloads === null) {
+            return Response::json(['error' => 'Workload store not configured'], 503);
+        }
+        // W.5.4: accepting consumes execution capacity — enforce
+        // per-peer + global concurrency limits before the
+        // transition. 'accepted' is the only capacity-holding
+        // status; offered/rejected/cancelled offers are free.
+        if ($status === WorkloadStore::STATUS_ACCEPTED) {
+            $pending = $this->workloads->getOffer($id);
+            $limitReason = $pending !== null && $pending['status'] === WorkloadStore::STATUS_OFFERED
+                ? $this->workloads->acceptLimitReason($pending['from_peer_id'])
+                : null;
+            if ($limitReason !== null) {
+                return Response::json([
+                    'decided' => false,
+                    'reason' => $limitReason,
+                ], 429);
+            }
+        }
+        $ok = $this->workloads->decide($id, $status, $actor);
+        if (! $ok) {
+            return Response::json(['decided' => false], 409);
+        }
+
+        // W.5.1: accepting commits to execution — if a handler is
+        // registered for the offer's capability, run it now and
+        // store the result. No handler → stays 'accepted' (the
+        // capability isn't implemented on this node yet).
+        $execution = null;
+        if ($status === WorkloadStore::STATUS_ACCEPTED && $this->workloadRegistry !== null) {
+            $offer = $this->workloads->getOffer($id);
+            $handler = $offer !== null ? $this->workloadRegistry->handlerFor($offer['capability']) : null;
+            if ($offer !== null && $handler !== null) {
+                $resultStored = false;
+                try {
+                    $result = $handler->execute($offer['payload'], [
+                        'offer_id' => $offer['id'],
+                        'from_peer_id' => $offer['from_peer_id'],
+                        'deadline' => $offer['deadline'],
+                        'lease_seconds' => $offer['lease_seconds'],
+                    ]);
+                    $resultStored = $this->workloads->completeOffer($id, $result);
+                    $execution = ['ran' => true, 'result' => $result];
+                } catch (\Throwable $e) {
+                    // Execution failure is data, not a transport
+                    // error — record it as the offer's result.
+                    $err = ['error' => $e->getMessage()];
+                    $resultStored = $this->workloads->completeOffer($id, $err);
+                    $execution = ['ran' => true, 'result' => $err];
+                }
+                // W.5.5 fencing: the lease may have lapsed during
+                // execution — completeOffer then expires the offer
+                // and the result must not be pushed as authoritative.
+                if (! $resultStored) {
+                    $execution['fenced'] = true;
+                }
+
+                // W.5.2: push the result back to the submitter —
+                // resolve from_peer_id → address via the peer
+                // directory (best-effort; a missing peer just
+                // means the result stays local until they sync).
+                if ($execution !== null && $resultStored && $this->contentStore !== null && $offer['from_peer_id'] !== '') {
+                    foreach ($this->contentStore->peers() as $peer) {
+                        if (($peer['peer_id'] ?? null) === $offer['from_peer_id']
+                            && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
+                            try {
+                                $this->gossip->sendWorkloadResult([
+                                    'offer_id' => $offer['id'],
+                                    'ref' => $offer['ref'] ?? null,
+                                    'status' => 'completed',
+                                    'result' => $execution['result'],
+                                ], rtrim($peer['address'], '/'));
+                            } catch (\Throwable) {
+                                // Result return is best-effort —
+                                // the offer's stored result is
+                                // authoritative locally.
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                $execution = ['ran' => false, 'reason' => 'no_handler'];
+            }
+        }
+
+        return Response::json(['decided' => true, 'execution' => $execution]);
+    }
+
+    /**
+     * W.5.6 capability approval policy for an inbound offer:
+     * 'auto' accepts+executes on receipt, 'deny' rejects on receipt,
+     * anything else waits for an operator decision.
+     */
+    private function workloadApprovalPolicy(string $capability): string
+    {
+        $map = $this->config->workloadApproval;
+        $policy = $map[$capability] ?? $map['*'] ?? 'manual';
+
+        return in_array($policy, ['auto', 'manual', 'deny'], true) ? $policy : 'manual';
+    }
+
     private function requireMeshAdmin(?string $authorization, ?array $proxyActor): ?Response
     {
         $actor = $this->resolveActor($authorization, $proxyActor);

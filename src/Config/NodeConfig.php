@@ -66,6 +66,13 @@ final class NodeConfig
         // TENDRILMESH_WORKLOAD_LIMITS as a JSON object wins;
         // otherwise site definitions' "workload_limits" merge.
         public readonly array $workloadLimits = [],
+        // W.5.6 approval gates: capability → 'auto'|'manual'|'deny'
+        // ('*' sets the default; absent = 'manual'). 'auto' accepts
+        // and executes on receipt without an operator decision;
+        // 'deny' rejects on receipt. Both still pass admission
+        // limits. TENDRILMESH_WORKLOAD_APPROVAL JSON wins;
+        // site-def "workload_approval" merges when env is unset.
+        public readonly array $workloadApproval = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -120,6 +127,7 @@ final class NodeConfig
         $replicationPolicies = self::replicationPolicies($storagePath);
         $meshCapabilities = self::meshCapabilities($storagePath);
         $workloadLimits = self::workloadLimits($storagePath);
+        $workloadApproval = self::workloadApproval($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -144,6 +152,7 @@ final class NodeConfig
             replicationPolicies: $replicationPolicies,
             meshCapabilities: $meshCapabilities,
             workloadLimits: $workloadLimits,
+            workloadApproval: $workloadApproval,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -378,6 +387,50 @@ final class NodeConfig
         }
 
         return $limits;
+    }
+
+    /**
+     * W.5.6 approval-gate policy: TENDRILMESH_WORKLOAD_APPROVAL as a
+     * JSON object ({"mesh.ping":"auto","*":"manual"}) wins;
+     * otherwise "workload_approval" objects across site definitions
+     * merge. Only 'auto'/'manual'/'deny' values are kept.
+     *
+     * @return array<string, string>
+     */
+    private static function workloadApproval(string $storagePath): array
+    {
+        $valid = static fn (string $v): bool => in_array($v, ['auto', 'manual', 'deny'], true);
+
+        $env = $_ENV['TENDRILMESH_WORKLOAD_APPROVAL'] ?? $_SERVER['TENDRILMESH_WORKLOAD_APPROVAL'] ?? getenv('TENDRILMESH_WORKLOAD_APPROVAL');
+        if (is_string($env) && $env !== '') {
+            $decoded = json_decode($env, true);
+            if (is_array($decoded)) {
+                $out = [];
+                foreach ($decoded as $cap => $policy) {
+                    if (is_string($cap) && is_string($policy) && $valid($policy)) {
+                        $out[$cap] = $policy;
+                    }
+                }
+
+                return $out;
+            }
+        }
+
+        $policies = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $map = is_array($def) ? ($def['workload_approval'] ?? null) : null;
+            if (is_array($map)) {
+                foreach ($map as $cap => $policy) {
+                    if (is_string($cap) && is_string($policy) && $valid($policy)) {
+                        $policies[$cap] = $policy;
+                    }
+                }
+            }
+        }
+
+        return $policies;
     }
 
     /**
