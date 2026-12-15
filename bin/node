@@ -418,6 +418,37 @@ switch ($command) {
         echo "fetched {$manifest['name']} → {$dest} ({$manifest['size']} bytes, verified)\n";
         exit(0);
 
+    case 'resource:pull':
+        // W.6.1: pull a resource replica into the local store —
+        // verified chunks land content-addressed and the resource
+        // becomes servable to other peers. Resumable on re-run.
+        if (! $app->config->meshEnabled) {
+            echo "Mesh participation is disabled — resource:pull skipped.\n";
+            exit(1);
+        }
+        $peer = $id = null;
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--peer=')) {
+                $peer = rtrim(substr($arg, 7), '/');
+            } elseif (str_starts_with($arg, '--id=')) {
+                $id = substr($arg, 5);
+            }
+        }
+        if ($peer === null || $peer === '' || $id === null || $id === '') {
+            echo "Usage: bin/node resource:pull --peer=<base-url> --id=<resource-id>\n";
+            exit(1);
+        }
+
+        $fetcher = new \TendrilMesh\Node\Resource\ResourceFetcher($app->gossip, $app->resources);
+        $result = $fetcher->fetch($peer, $id);
+        if (! ($result['ok'] ?? false)) {
+            echo "pull failed: ".($result['error'] ?? 'unknown')."\n";
+            exit(1);
+        }
+        echo "pulled {$result['resource_id']} — status={$result['status']}, ".
+            "{$result['chunks_fetched']} chunk(s) fetched of {$result['chunks_total']}\n";
+        exit(0);
+
     default:
         echo "TendrilMesh Node CLI\n\nUsage: bin/node <command>\n\n";
         echo "  register        Announce this node to the control server\n";
@@ -429,6 +460,7 @@ switch ($command) {
         echo "  state:import    Restore a state:export snapshot (merge-resolved)\n";
         echo "  resource:publish  Publish a file as a mesh resource\n";
         echo "  resource:fetch    Fetch + verify a resource from a peer\n";
+        echo "  resource:pull     Pull a verified replica into the local store\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";

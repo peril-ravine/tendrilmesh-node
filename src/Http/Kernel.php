@@ -62,6 +62,7 @@ use TendrilMesh\Node\Identity\PeerIdentityRegistry;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
 use TendrilMesh\Node\Replication\ReplicationStore;
 use TendrilMesh\Node\Reporting\ControlClient;
+use TendrilMesh\Node\Resource\ResourceFetcher;
 use TendrilMesh\Node\Resource\ResourceStore;
 use TendrilMesh\Node\Security\RateLimiter;
 use TendrilMesh\Node\Site\SiteConfigStore;
@@ -893,6 +894,29 @@ final class Kernel
             }
 
             return Response::json(['manifest' => $manifest]);
+        }
+
+        // Admin: pull a resource replica from a peer — manifest +
+        // hash-verified chunks land in the local store. Resumable:
+        // re-running skips chunks already held.
+        if ($method === 'POST' && $path === '/api/p2p/resources/pull') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->resources === null || $this->gossip === null) {
+                return Response::json(['error' => 'Resource transfer not configured'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            $peer = is_array($input) ? ($input['peer'] ?? null) : null;
+            $id = is_array($input) ? ($input['id'] ?? null) : null;
+            if (! is_string($peer) || $peer === '' || ! is_string($id) || $id === '') {
+                return Response::json(['error' => 'peer and id are required'], 422);
+            }
+            $fetcher = new ResourceFetcher($this->gossip, $this->resources);
+            $result = $fetcher->fetch(rtrim($peer, '/'), $id);
+
+            return Response::json($result, ($result['ok'] ?? false) ? 200 : 502);
         }
 
         // Admin: list workload offers (?status=, ?limit=).

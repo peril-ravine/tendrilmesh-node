@@ -11,6 +11,7 @@ use Monolog\Logger;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Gossip\GossipStore;
+use TendrilMesh\Node\Resource\ResourceFetcher;
 use TendrilMesh\Node\Resource\ResourceStore;
 use TendrilMesh\Node\Tests\Support\KernelFactory;
 
@@ -183,4 +184,137 @@ it('admin resources endpoint lists published resources', function () {
 
     $detail = json_decode($kernel->handle('GET', '/api/p2p/resources/'.$manifest['id'], '', 'reslist.test', [], null, $token)->body, true);
     expect($detail['manifest']['chunks'])->toHaveCount(1);
+});
+
+it('replica ingest verifies manifests, chunks, and completion', function () {
+    $dirA = resStorage('ingA');
+    $dirB = resStorage('ingB');
+    $storeA = new ResourceStore($dirA.'/resources.sqlite', $dirA.'/blobs');
+    $storeB = new ResourceStore($dirB.'/resources.sqlite', $dirB.'/blobs');
+
+    $content = random_bytes(300000);
+    $file = resResourceFile($dirA, 'data.bin', $content);
+    $manifest = $storeA->publish($file, ['name' => 'data.bin'], 'pk:origin');
+
+    // Tampered manifest → rejected before storage.
+    $tampered = $manifest;
+    $tampered['sha256'] = str_repeat('0', 64);
+    expect(fn () => $storeB->ingestManifest($tampered))->toThrow(InvalidArgumentException::class);
+    $badId = $manifest;
+    $badId['id'] = str_repeat('f', 64);
+    expect(fn () => $storeB->ingestManifest($badId))->toThrow(InvalidArgumentException::class);
+
+    // Honest manifest → replica registered, chunks pending.
+    $id = $storeB->ingestManifest($manifest);
+    expect($id)->toBe($manifest['id'])
+        ->and($storeB->chunkState($id, 0))->toBe('pending')
+        ->and($storeB->getResource($id)['status'])->toBe('partial')
+        ->and($storeB->getResource($id)['role'])->toBe('replica');
+
+    // Re-ingest is idempotent; partial stays partial.
+    expect($storeB->ingestManifest($manifest))->toBe($id)
+        ->and($storeB->completeIfReady($id))->toBe('partial');
+
+    // Corrupt chunk data rejected; verified data accepted.
+    $first = $manifest['chunks'][0];
+    expect($storeB->ingestChunk($id, 0, 'forged'))->toBeFalse();
+    // Serve the real chunk bytes from storeA.
+    $real = $storeA->chunk($id, 0);
+    expect($storeB->ingestChunk($id, 0, $real['data']))->toBeTrue()
+        ->and($storeB->chunkState($id, 0))->toBe('have');
+
+    // Remaining chunks → completion re-verifies whole-file hash.
+    foreach (array_slice($manifest['chunks'], 1) as $want) {
+        $chunk = $storeA->chunk($id, $want['index']);
+        expect($storeB->ingestChunk($id, $want['index'], $chunk['data']))->toBeTrue();
+    }
+    expect($storeB->completeIfReady($id))->toBe('complete')
+        ->and($storeB->getResource($id)['status'])->toBe('complete');
+
+    // Replica serves onward — manifest + chunks readable locally.
+    expect($storeB->manifest($id)['sha256'])->toBe($manifest['sha256'])
+        ->and($storeB->chunk($id, 1)['sha256'])->toBe($manifest['chunks'][1]['sha256']);
+});
+
+it('replica pull lands verified chunks via ResourceFetcher and re-run resumes', function () {
+    // Publisher kernel.
+    [$kernelB, , , , , , $resourcesB] = KernelFactory::make('pullpub');
+    $dirB = resStorage('pullpub-file');
+    $content = random_bytes(280000);
+    $fileB = resResourceFile($dirB, 'sync.bin', $content);
+    $manifest = $resourcesB->publish($fileB, ['name' => 'sync.bin'], 'pk:pub');
+
+    // Fetcher side: gossip client whose HTTP peer is kernelB.
+    $storageA = resStorage('pullfetch');
+    $responder = function ($request) use ($kernelB) {
+        $resp = $kernelB->handle('POST', '/api/p2p/resource', (string) $request->getBody(), 'pullpub.test');
+
+        return Create::promiseFor(
+            new GuzzleResponse($resp->status, ['Content-Type' => 'application/json'], $resp->body)
+        );
+    };
+    $configA = resConfig('pullfetch', $storageA);
+    $storeA = new ResourceStore($storageA.'/resources.sqlite', $storageA.'/blobs');
+    $clientA = new GossipClient(
+        $configA, new Client(['handler' => HandlerStack::create($responder)]),
+        new Logger('t', [new NullHandler]), new GossipStore($storageA.'/gossip.sqlite')
+    );
+    $fetcher = new ResourceFetcher($clientA, $storeA);
+
+    $result = $fetcher->fetch('http://pullpub.test:3000', $manifest['id']);
+    expect($result['ok'])->toBeTrue()
+        ->and($result['status'])->toBe('complete')
+        ->and($result['chunks_fetched'])->toBe(2);
+
+    // Replica is complete, role=replica, and servable.
+    $row = $storeA->getResource($manifest['id']);
+    expect($row['status'])->toBe('complete')
+        ->and($row['role'])->toBe('replica')
+        ->and($row['origin_peer_id'])->toBe('pk:pub');
+
+    // Re-run resumes: zero chunks re-fetched.
+    $again = $fetcher->fetch('http://pullpub.test:3000', $manifest['id']);
+    expect($again['ok'])->toBeTrue()
+        ->and($again['chunks_fetched'])->toBe(0);
+});
+
+it('admin resources/pull endpoint enforces auth and pulls replicas', function () {
+    // Publisher kernel with a resource.
+    [$kernelB, , , , , , $resourcesB] = KernelFactory::make('pullapiB');
+    $dirB = resStorage('pullapiB-file');
+    $fileB = resResourceFile($dirB, 'api.bin', random_bytes(1500));
+    $manifest = $resourcesB->publish($fileB, [], 'pk:pub');
+
+    // Puller kernel whose gossip client is wired to kernelB.
+    $storageA = resStorage('pullapiA');
+    $responder = function ($request) use ($kernelB) {
+        $resp = $kernelB->handle('POST', '/api/p2p/resource', (string) $request->getBody(), 'pullapiB.test');
+
+        return Create::promiseFor(
+            new GuzzleResponse($resp->status, ['Content-Type' => 'application/json'], $resp->body)
+        );
+    };
+    $configA = resConfig('pullapiA', $storageA);
+    $gossipA = new GossipClient(
+        $configA, new Client(['handler' => HandlerStack::create($responder)]),
+        new Logger('t', [new NullHandler]), new GossipStore($storageA.'/gossip.sqlite')
+    );
+    [$kernelA, , , , , , $resourcesA] = KernelFactory::make('pullapiA', null, [], [], null, $gossipA);
+
+    // Unauthenticated → 401.
+    expect($kernelA->handle('POST', '/api/p2p/resources/pull',
+        json_encode(['peer' => 'http://pullapiB.test:3000', 'id' => $manifest['id']]),
+        'pullapiA.test')->status)->toBe(401);
+
+    $register = $kernelA->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'Root', 'email' => 'root@pullapiA.test', 'password' => 'password123']),
+        'pullapiA.test');
+    $token = 'Bearer '.json_decode($register->body, true)['token'];
+
+    $pull = json_decode($kernelA->handle('POST', '/api/p2p/resources/pull',
+        json_encode(['peer' => 'http://pullapiB.test:3000', 'id' => $manifest['id']]),
+        'pullapiA.test', [], null, $token)->body, true);
+    expect($pull['ok'])->toBeTrue()
+        ->and($pull['status'])->toBe('complete');
+    expect($resourcesA->getResource($manifest['id'])['role'])->toBe('replica');
 });

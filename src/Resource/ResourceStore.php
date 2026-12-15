@@ -67,6 +67,7 @@ final class ResourceStore
                 path TEXT,
                 manifest TEXT NOT NULL,
                 origin_peer_id TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'origin',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -82,6 +83,13 @@ final class ResourceStore
                 PRIMARY KEY (resource_id, idx)
             );
         SQL);
+        // W.6.1: role distinguishes locally published ('origin')
+        // resources from fetched replicas — CREATE TABLE IF NOT
+        // EXISTS won't retrofit existing resources.sqlite.
+        $cols = $this->db->query('PRAGMA table_info(mesh_resources)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
+        if (! in_array('role', $cols, true)) {
+            $this->db->exec("ALTER TABLE mesh_resources ADD COLUMN role TEXT NOT NULL DEFAULT 'origin'");
+        }
     }
 
     /**
@@ -189,11 +197,11 @@ final class ResourceStore
         return $manifest;
     }
 
-    /** Full manifest for a resource, or null when unknown. */
+    /** Full manifest for a resource, or null when unknown/expired. */
     public function manifest(string $id): ?array
     {
         $resource = $this->getResource($id);
-        if ($resource === null) {
+        if ($resource === null || $this->isExpired($resource)) {
             return null;
         }
         // The stored canonical manifest is authoritative — it was
@@ -212,7 +220,8 @@ final class ResourceStore
     public function chunk(string $id, int $index): ?array
     {
         $resource = $this->getResource($id);
-        if ($resource === null || $index < 0 || $index >= (int) $resource['chunk_count']) {
+        if ($resource === null || $this->isExpired($resource)
+            || $index < 0 || $index >= (int) $resource['chunk_count']) {
             return null;
         }
         $stmt = $this->db->prepare(
@@ -242,7 +251,7 @@ final class ResourceStore
     {
         $limit = max(1, min($limit, 500));
         $rows = $this->db->query(
-            'SELECT id, name, mime, size, chunk_count, sha256, license, permission_level, expires_at, status, origin_peer_id, created_at
+            'SELECT id, name, mime, size, chunk_count, sha256, license, permission_level, expires_at, status, role, origin_peer_id, created_at
              FROM mesh_resources ORDER BY created_at DESC LIMIT '.$limit
         )->fetchAll() ?: [];
 
@@ -257,6 +266,7 @@ final class ResourceStore
             'permission' => $row['permission_level'],
             'expires_at' => $row['expires_at'] === null ? null : (int) $row['expires_at'],
             'status' => $row['status'],
+            'role' => $row['role'] ?? 'origin',
             'origin_peer_id' => $row['origin_peer_id'],
             'created_at' => (int) $row['created_at'],
         ], $rows);
@@ -270,6 +280,223 @@ final class ResourceStore
         $row = $stmt->fetch();
 
         return $row === false ? null : $row;
+    }
+
+    // ---- replica ingest (W.6.1) -------------------------------------------
+
+    /**
+     * Register a fetched manifest as a replica. The manifest is
+     * self-verified: schema, id recomputation, chunk table
+     * consistency, and size bounds are all checked before anything
+     * is stored — a peer cannot register content it didn't hash.
+     *
+     * @param  array<string, mixed>  $manifest
+     * @return string the verified resource id
+     *
+     * @throws \InvalidArgumentException on any inconsistency
+     */
+    public function ingestManifest(array $manifest): string
+    {
+        if (($manifest['schema'] ?? null) !== 'mesh.resource/1'
+            || ! is_string($manifest['id'] ?? null)
+            || ! preg_match('/^[0-9a-f]{64}$/', $manifest['id'])) {
+            throw new \InvalidArgumentException('bad_manifest');
+        }
+        $size = (int) ($manifest['size'] ?? 0);
+        $chunkSize = (int) ($manifest['chunk_size'] ?? 0);
+        $chunks = $manifest['chunks'] ?? null;
+        if ($size <= 0 || $size > self::MAX_SIZE
+            || $chunkSize <= 0 || $chunkSize > self::CHUNK_SIZE
+            || ! is_array($chunks) || $chunks === []) {
+            throw new \InvalidArgumentException('bad_manifest');
+        }
+        if ((int) ($manifest['chunk_count'] ?? -1) !== count($chunks)) {
+            throw new \InvalidArgumentException('chunk_count_mismatch');
+        }
+
+        // Recompute the content-addressed id — the manifest must be
+        // exactly what its id claims.
+        $basis = $manifest;
+        unset($basis['id']);
+        $expected = hash('sha256', CanonicalJson::encode($basis));
+        // created_at is excluded from the id basis at publish time.
+        if (! hash_equals($manifest['id'], $expected)) {
+            $basisNoCreated = $basis;
+            unset($basisNoCreated['created_at']);
+            if (! hash_equals($manifest['id'], hash('sha256', CanonicalJson::encode($basisNoCreated)))) {
+                throw new \InvalidArgumentException('id_mismatch');
+            }
+        }
+
+        // Chunk table: sequential indices, declared offsets/lengths
+        // consistent, per-chunk sha256 well-formed, sizes sum to
+        // the declared resource size.
+        $total = 0;
+        foreach ($chunks as $i => $chunk) {
+            if (! is_array($chunk)
+                || (int) ($chunk['index'] ?? -1) !== $i
+                || ! is_string($chunk['sha256'] ?? null)
+                || ! preg_match('/^[0-9a-f]{64}$/', $chunk['sha256'])
+                || (int) ($chunk['length'] ?? -1) <= 0) {
+                throw new \InvalidArgumentException('bad_chunk_table');
+            }
+            $total += (int) $chunk['length'];
+        }
+        if ($total !== $size) {
+            throw new \InvalidArgumentException('size_mismatch');
+        }
+        if (isset($manifest['expires_at']) && (int) $manifest['expires_at'] > 0
+            && (int) $manifest['expires_at'] < time()) {
+            throw new \InvalidArgumentException('expired');
+        }
+
+        $id = $manifest['id'];
+        $now = time();
+        $originPeer = is_array($manifest['origin'] ?? null) ? (string) ($manifest['origin']['peer_id'] ?? '') : '';
+        $this->db->prepare(
+            "INSERT INTO mesh_resources
+             (id, name, mime, size, chunk_size, chunk_count, sha256, license, permission_level, expires_at, status, path, manifest, origin_peer_id, role, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'replica', ?, ?)
+             ON CONFLICT(id) DO NOTHING"
+        )->execute([
+            $id,
+            (string) ($manifest['name'] ?? 'resource'),
+            (string) ($manifest['mime'] ?? 'application/octet-stream'),
+            $size,
+            $chunkSize,
+            count($chunks),
+            (string) ($manifest['sha256'] ?? ''),
+            isset($manifest['license']) ? (string) $manifest['license'] : null,
+            (string) ($manifest['permission'] ?? 'public'),
+            isset($manifest['expires_at']) ? (int) $manifest['expires_at'] : null,
+            'partial',
+            CanonicalJson::encode($manifest),
+            $originPeer,
+            (int) ($manifest['created_at'] ?? $now),
+            $now,
+        ]);
+
+        // Chunk rows: existing rows keep their state (resume), new
+        // ones start pending.
+        $stmt = $this->db->prepare(
+            "INSERT OR IGNORE INTO mesh_resource_chunks (resource_id, idx, sha256, size, state)
+             VALUES (?, ?, ?, ?, 'pending')"
+        );
+        foreach ($chunks as $chunk) {
+            $stmt->execute([$id, (int) $chunk['index'], $chunk['sha256'], (int) $chunk['length']]);
+        }
+
+        return $id;
+    }
+
+    /** Replica chunk state: 'have'|'pending'|null (unknown resource/index). */
+    public function chunkState(string $id, int $index): ?string
+    {
+        $stmt = $this->db->prepare(
+            'SELECT state FROM mesh_resource_chunks WHERE resource_id = ? AND idx = ?'
+        );
+        $stmt->execute([$id, $index]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : (string) $row['state'];
+    }
+
+    /**
+     * Store one fetched chunk after hash verification. Idempotent —
+     * re-ingesting an identical chunk is a no-op. Returns false on
+     * hash/size mismatch (corrupt or hostile peer data).
+     */
+    public function ingestChunk(string $id, int $index, string $data): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT sha256, size, state FROM mesh_resource_chunks WHERE resource_id = ? AND idx = ?'
+        );
+        $stmt->execute([$id, $index]);
+        $row = $stmt->fetch();
+        if ($row === false) {
+            return false;
+        }
+        if ($row['state'] === 'have' && hash('sha256', $data) === $row['sha256']) {
+            return true; // already stored — idempotent
+        }
+        if (strlen($data) !== (int) $row['size'] || hash('sha256', $data) !== $row['sha256']) {
+            return false;
+        }
+
+        $this->putBlob((string) $row['sha256'], $data);
+        $this->db->prepare(
+            "UPDATE mesh_resource_chunks SET state = 'have' WHERE resource_id = ? AND idx = ?"
+        )->execute([$id, $index]);
+
+        return true;
+    }
+
+    /**
+     * Completion check: when every chunk is 'have', re-verify the
+     * assembled whole-file hash against the manifest before marking
+     * the replica complete. Returns the resulting status.
+     */
+    public function completeIfReady(string $id): string
+    {
+        $resource = $this->getResource($id);
+        if ($resource === null) {
+            return 'missing';
+        }
+        // Terminal/origin states are stable: 'published' is a local
+        // origin resource (already whole), 'complete'/'corrupt' are
+        // decided, 'expired' is dead.
+        if (in_array($resource['status'], ['published', 'complete', 'corrupt', 'expired'], true)) {
+            return (string) $resource['status'];
+        }
+        $pending = (int) $this->db->query(
+            "SELECT COUNT(*) FROM mesh_resource_chunks WHERE resource_id = '".str_replace("'", "''", $id)."' AND state != 'have'"
+        )->fetchColumn();
+        if ($pending > 0) {
+            return 'partial';
+        }
+
+        // Whole-file verification: concat verified blobs in index
+        // order and hash — the manifest's sha256 must match.
+        $ctx = hash_init('sha256');
+        $stmt = $this->db->prepare(
+            'SELECT c.sha256 FROM mesh_resource_chunks c WHERE c.resource_id = ? ORDER BY c.idx ASC'
+        );
+        $stmt->execute([$id]);
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) ?: [] as $sha) {
+            $path = $this->blobPath((string) $sha);
+            $data = is_file($path) ? file_get_contents($path) : false;
+            if ($data === false) {
+                return 'partial'; // blob vanished — back to incomplete
+            }
+            hash_update($ctx, $data);
+        }
+        $status = hash_final($ctx) === $resource['sha256'] ? 'complete' : 'corrupt';
+        $this->db->prepare(
+            'UPDATE mesh_resources SET status = ?, updated_at = ? WHERE id = ?'
+        )->execute([$status, time(), $id]);
+
+        return $status;
+    }
+
+    /** Deadline/expiry sweep for published + replica resources. */
+    public function expireStale(?int $now = null): int
+    {
+        $now ??= time();
+        $stmt = $this->db->prepare(
+            "UPDATE mesh_resources SET status = 'expired', updated_at = ?
+             WHERE status IN ('published', 'partial', 'complete')
+               AND expires_at IS NOT NULL AND expires_at < ?"
+        );
+        $stmt->execute([$now, $now]);
+
+        return $stmt->rowCount();
+    }
+
+    private function isExpired(array $resource): bool
+    {
+        return $resource['expires_at'] !== null
+            && (int) $resource['expires_at'] > 0
+            && (int) $resource['expires_at'] < time();
     }
 
     private function putBlob(string $sha256, string $data): void
