@@ -449,6 +449,28 @@ switch ($command) {
             "{$result['chunks_fetched']} chunk(s) fetched of {$result['chunks_total']}\n";
         exit(0);
 
+    case 'resource:remove':
+        // W.6.2: remove a resource from the registry and GC blobs no
+        // live resource references. The origin's source file is
+        // untouched — removal only releases mesh-held content.
+        $id = null;
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--id=')) {
+                $id = substr($arg, 5);
+            }
+        }
+        if ($id === null || $id === '') {
+            echo "Usage: bin/node resource:remove --id=<resource-id>\n";
+            exit(1);
+        }
+        if (! $app->resources->removeResource($id)) {
+            echo "resource not found: {$id}\n";
+            exit(1);
+        }
+        $gc = $app->resources->gcBlobs();
+        echo "removed {$id} — collected {$gc} orphaned blob(s)\n";
+        exit(0);
+
     default:
         echo "TendrilMesh Node CLI\n\nUsage: bin/node <command>\n\n";
         echo "  register        Announce this node to the control server\n";
@@ -461,6 +483,7 @@ switch ($command) {
         echo "  resource:publish  Publish a file as a mesh resource\n";
         echo "  resource:fetch    Fetch + verify a resource from a peer\n";
         echo "  resource:pull     Pull a verified replica into the local store\n";
+        echo "  resource:remove   Remove a resource + GC unreferenced blobs\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";

@@ -318,3 +318,77 @@ it('admin resources/pull endpoint enforces auth and pulls replicas', function ()
         ->and($pull['status'])->toBe('complete');
     expect($resourcesA->getResource($manifest['id'])['role'])->toBe('replica');
 });
+
+it('resource removal releases refs and gcBlobs collects orphans', function () {
+    $dir = resStorage('gc');
+    $store = new ResourceStore($dir.'/resources.sqlite', $dir.'/blobs');
+
+    // Two resources sharing a chunk prefix; third fully distinct.
+    $shared = str_repeat('shared-', 30000); // 210000 bytes
+    $a = resResourceFile($dir, 'a.bin', $shared.str_repeat('A', 70000));
+    $b = resResourceFile($dir, 'b.bin', $shared.str_repeat('B', 70000));
+    $c = resResourceFile($dir, 'c.bin', random_bytes(1000));
+    $ma = $store->publish($a, [], 'pk:o');
+    $mb = $store->publish($b, [], 'pk:o');
+    $mc = $store->publish($c, [], 'pk:o');
+
+    $blobCount = function () use ($dir) {
+        $n = 0;
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir.'/blobs', FilesystemIterator::SKIP_DOTS)) as $f) {
+            if ($f->isFile()) {
+                $n++;
+            }
+        }
+
+        return $n;
+    };
+    $before = $blobCount();
+    expect($before)->toBeGreaterThan(3);
+
+    // Plant an orphan blob (simulates interrupted publish/crash).
+    $orphanDir = $dir.'/blobs/'.str_repeat('a', 2).'/'.str_repeat('b', 2);
+    @mkdir($orphanDir, 0755, true);
+    $orphan = str_repeat('a', 2).str_repeat('b', 2).str_repeat('c', 60);
+    file_put_contents($orphanDir.'/'.$orphan, 'junk');
+    expect($blobCount())->toBe($before + 1);
+
+    // Remove resource A: its unique tail blob is collected, the
+    // shared chunk survives (B still references it), orphan goes too.
+    expect($store->removeResource($ma['id']))->toBeTrue()
+        ->and($store->removeResource('nope'))->toBeFalse();
+    expect($store->manifest($ma['id']))->toBeNull()   // unservable
+        ->and($store->chunk($ma['id'], 0))->toBeNull();
+
+    $gc = $store->gcBlobs();
+    expect($gc)->toBeGreaterThanOrEqual(2); // orphan + A's unique tail
+
+    // B and C still serve; their blobs survived.
+    expect($store->manifest($mb['id'])['sha256'])->toBe($mb['sha256'])
+        ->and($store->manifest($mc['id'])['sha256'])->toBe($mc['sha256'])
+        ->and($store->chunk($mb['id'], 0)['data'])->not->toBeEmpty();
+
+    // Idempotent re-remove; second GC is clean.
+    expect($store->removeResource($ma['id']))->toBeTrue()
+        ->and($store->gcBlobs())->toBe(0);
+});
+
+it('admin DELETE resources/{id} removes and reports gc count', function () {
+    [$kernel, , , , , , $resources] = KernelFactory::make('resdel');
+    $file = resResourceFile(resStorage('resdel-file'), 'gone.txt', 'bye');
+    $manifest = $resources->publish($file, [], 'pk:self');
+
+    $register = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'Root', 'email' => 'root@resdel.test', 'password' => 'password123']),
+        'resdel.test');
+    $token = 'Bearer '.json_decode($register->body, true)['token'];
+
+    // Unauthenticated → 401; unknown id → 404.
+    expect($kernel->handle('DELETE', '/api/p2p/resources/'.$manifest['id'], '', 'resdel.test')->status)->toBe(401);
+    $missing = $kernel->handle('DELETE', '/api/p2p/resources/'.str_repeat('0', 64), '', 'resdel.test', [], null, $token);
+    expect($missing->status)->toBe(404);
+
+    $del = json_decode($kernel->handle('DELETE', '/api/p2p/resources/'.$manifest['id'], '', 'resdel.test', [], null, $token)->body, true);
+    expect($del['removed'])->toBeTrue()
+        ->and($del['gc_blobs'])->toBeGreaterThanOrEqual(1);
+    expect($resources->getResource($manifest['id'])['status'])->toBe('removed');
+});

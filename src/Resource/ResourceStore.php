@@ -201,7 +201,7 @@ final class ResourceStore
     public function manifest(string $id): ?array
     {
         $resource = $this->getResource($id);
-        if ($resource === null || $this->isExpired($resource)) {
+        if ($resource === null || ! $this->isServable($resource)) {
             return null;
         }
         // The stored canonical manifest is authoritative — it was
@@ -220,7 +220,7 @@ final class ResourceStore
     public function chunk(string $id, int $index): ?array
     {
         $resource = $this->getResource($id);
-        if ($resource === null || $this->isExpired($resource)
+        if ($resource === null || ! $this->isServable($resource)
             || $index < 0 || $index >= (int) $resource['chunk_count']) {
             return null;
         }
@@ -351,6 +351,21 @@ final class ResourceStore
         }
 
         $id = $manifest['id'];
+        // Removal is sticky — a removed resource never silently
+        // resurrects via re-fetch. 'corrupt' is retryable: re-ingest
+        // resets it to partial so completion re-verifies.
+        $existing = $this->getResource($id);
+        if ($existing !== null) {
+            if ($existing['status'] === 'removed') {
+                throw new \InvalidArgumentException('removed');
+            }
+            if ($existing['status'] === 'corrupt') {
+                $this->db->prepare(
+                    "UPDATE mesh_resources SET status = 'partial', updated_at = ? WHERE id = ?"
+                )->execute([time(), $id]);
+            }
+        }
+
         $now = time();
         $originPeer = is_array($manifest['origin'] ?? null) ? (string) ($manifest['origin']['peer_id'] ?? '') : '';
         $this->db->prepare(
@@ -478,6 +493,75 @@ final class ResourceStore
         return $status;
     }
 
+    /**
+     * W.6.2 removal: mark the resource removed and release its chunk
+     * references. The origin's source file is untouched — only the
+     * registry entry and blob refs are ours to manage. Returns false
+     * for unknown ids; already-removed is idempotent-true.
+     */
+    public function removeResource(string $id): bool
+    {
+        $resource = $this->getResource($id);
+        if ($resource === null) {
+            return false;
+        }
+        if ($resource['status'] !== 'removed') {
+            $this->db->prepare(
+                "UPDATE mesh_resources SET status = 'removed', updated_at = ? WHERE id = ?"
+            )->execute([time(), $id]);
+        }
+        // Chunk rows are the refcount source — dropping them releases
+        // every blob this resource referenced.
+        $this->db->prepare('DELETE FROM mesh_resource_chunks WHERE resource_id = ?')->execute([$id]);
+
+        return true;
+    }
+
+    /**
+     * W.6.2 garbage collection: delete blob files no live resource
+     * references. Live = status published|partial|complete with a
+     * 'have' chunk row — partial replicas keep their blobs (they may
+     * still complete), expired/corrupt/removed release them.
+     * Orphaned blobs also arise from interrupted publishes, so this
+     * doubles as crash recovery.
+     */
+    public function gcBlobs(): int
+    {
+        $live = [];
+        foreach ($this->db->query(
+            "SELECT DISTINCT c.sha256 FROM mesh_resource_chunks c
+             JOIN mesh_resources r ON r.id = c.resource_id
+             WHERE c.state = 'have'
+               AND r.status IN ('published', 'partial', 'complete')"
+        )->fetchAll(PDO::FETCH_COLUMN) ?: [] as $sha) {
+            $live[(string) $sha] = true;
+        }
+
+        $removed = 0;
+        if (! is_dir($this->blobDir)) {
+            return 0;
+        }
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($this->blobDir, \FilesystemIterator::SKIP_DOTS)
+        );
+        foreach ($iterator as $file) {
+            if (! $file->isFile()) {
+                continue;
+            }
+            $sha = $file->getFilename();
+            // Filenames are bare sha256 hex — anything else is not ours.
+            if (preg_match('/^[0-9a-f]{64}$/', $sha) !== 1) {
+                continue;
+            }
+            if (! isset($live[$sha])) {
+                @unlink($file->getPathname());
+                $removed++;
+            }
+        }
+
+        return $removed;
+    }
+
     /** Deadline/expiry sweep for published + replica resources. */
     public function expireStale(?int $now = null): int
     {
@@ -490,6 +574,17 @@ final class ResourceStore
         $stmt->execute([$now, $now]);
 
         return $stmt->rowCount();
+    }
+
+    /**
+     * Servable = live status and not past expiry. 'partial'
+     * replicas serve what they have — onward fetchers verify
+     /// hashes anyway; 'corrupt'/'removed'/'expired' never serve.
+     */
+    private function isServable(array $resource): bool
+    {
+        return in_array($resource['status'], ['published', 'partial', 'complete'], true)
+            && ! $this->isExpired($resource);
     }
 
     private function isExpired(array $resource): bool

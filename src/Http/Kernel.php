@@ -896,6 +896,22 @@ final class Kernel
             return Response::json(['manifest' => $manifest]);
         }
 
+        // Admin: remove a resource — releases chunk refs; gcBlobs
+        // then collects blobs no live resource still references.
+        if ($method === 'DELETE' && preg_match('#^/api/p2p/resources/([0-9a-f]{64})$#', $path, $m) === 1) {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->resources === null) {
+                return Response::json(['error' => 'Resource store not configured'], 503);
+            }
+            $removed = $this->resources->removeResource($m[1]);
+            $gc = $removed ? $this->resources->gcBlobs() : 0;
+
+            return Response::json(['removed' => $removed, 'gc_blobs' => $gc], $removed ? 200 : 404);
+        }
+
         // Admin: pull a resource replica from a peer — manifest +
         // hash-verified chunks land in the local store. Resumable:
         // re-running skips chunks already held.
