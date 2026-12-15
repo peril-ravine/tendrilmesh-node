@@ -366,6 +366,45 @@ final class ReplicationStore
         ]);
     }
 
+    /** Distinct replicated record types present locally. */
+    public function recordTypes(): array
+    {
+        return array_values(array_map(
+            'strval',
+            $this->db->query('SELECT DISTINCT record_type FROM replicated_records ORDER BY record_type')
+                ->fetchAll(PDO::FETCH_COLUMN) ?: []
+        ));
+    }
+
+    /**
+     * Deterministic digest of a record type's full causal state —
+     * anti-entropy comparison. Covers live + tombstoned records; any
+     * divergence in membership, hlc, vclock, or tombstone flag changes
+     * the digest. Does NOT hash payload bytes (payload follows the
+     * causal metadata — a payload-only divergence without causal
+     * divergence is a bug the merge engine already prevents).
+     */
+    public function digest(string $recordType): string
+    {
+        $stmt = $this->db->prepare(
+            'SELECT record_id, hlc, vclock, tombstone FROM replicated_records WHERE record_type = ? ORDER BY record_id'
+        );
+        $stmt->bindValue(1, $recordType);
+        $stmt->execute();
+
+        $ctx = hash_init('sha256');
+        foreach ($stmt->fetchAll() ?: [] as $row) {
+            hash_update($ctx, implode('|', [
+                $row['record_id'],
+                $row['hlc'],
+                (string) $row['vclock'],
+                (string) (int) $row['tombstone'],
+            ])."\n");
+        }
+
+        return hash_final($ctx);
+    }
+
     /** @return array<int, array<string, mixed>> */
     public function conflicts(int $limit = 100): array
     {

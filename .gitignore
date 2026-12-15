@@ -29,3 +29,4 @@ storage/content.sqlite
 /storage/backups/
 storage/gossip.sqlite
 storage/identity/
+storage/replication.sqlite

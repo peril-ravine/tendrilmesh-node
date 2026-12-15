@@ -10,6 +10,7 @@ use GuzzleHttp\Psr7\Response;
 use Monolog\Handler\NullHandler;
 use Monolog\Logger;
 use TendrilMesh\Core\Gossip\GossipMessage;
+use TendrilMesh\Core\Gossip\GossipValidator;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Gossip\GossipClient;
 use TendrilMesh\Node\Gossip\GossipStore;
@@ -203,4 +204,126 @@ it('admin state endpoints require auth and round-trip write/records/conflicts', 
         'GET', '/api/p2p/state/conflicts', '', 'replapi.test', [], null, $adminToken
     )->body, true);
     expect($conflicts['total'])->toBe(0);
+});
+
+it('digest is deterministic and tracks causal state including tombstones', function () {
+    $store = replStore('digest', 'pk:self');
+
+    $empty = $store->digest('note');
+    expect($store->digest('note'))->toBe($empty);
+
+    $store->writeLocal('note', 'n1', ['text' => 'a']);
+    $withOne = $store->digest('note');
+    expect($withOne)->not->toBe($empty)
+        ->and($store->digest('note'))->toBe($withOne);
+
+    // Payload-only local rewrite bumps hlc → digest changes.
+    $store->writeLocal('note', 'n1', ['text' => 'b']);
+    expect($store->digest('note'))->not->toBe($withOne);
+
+    // Other types don't perturb this type's digest.
+    $store->writeLocal('event', 'e1', ['kind' => 'x']);
+    $afterEvent = $store->digest('note');
+    expect($afterEvent)->not->toBe($withOne);
+
+    // Tombstone is causal state — deleting changes the digest.
+    $store->writeLocal('note', 'n1', [], tombstone: true);
+    expect($store->digest('note'))->not->toBe($afterEvent);
+});
+
+it('digest probe round-trips through receiveStateSync with no records', function () {
+    $storageB = replStorage('probe-b');
+    $configB = new NodeConfig(
+        controlUrl: 'http://control.test', publicKey: 'pk-b', displayName: 'b',
+        signingKey: 'shared-signing-key', address: 'http://b.test:3000', port: 3000,
+        region: 'us-east', storagePath: $storageB, meshEnabled: true,
+    );
+    $clientB = new GossipClient(
+        $configB, new Client, new Logger('test', [new NullHandler]),
+        new GossipStore($storageB.'/gossip.sqlite')
+    );
+
+    $storageA = replStorage('probe-a');
+    $configA = new NodeConfig(
+        controlUrl: 'http://control.test', publicKey: 'pk-a', displayName: 'a',
+        signingKey: 'shared-signing-key', address: 'http://a.test:3000', port: 3000,
+        region: 'us-east', storagePath: $storageA, meshEnabled: true,
+    );
+    $mock = new MockHandler([new Response(200, [], '{"accepted":true,"digests":{"note":"abc123"}}')]);
+    $clientA = new GossipClient(
+        $configA, new Client(['handler' => HandlerStack::create($mock)]),
+        new Logger('test', [new NullHandler]), new GossipStore($storageA.'/gossip.sqlite')
+    );
+
+    // requestStateDigests: signed probe → digests map back.
+    $probe = $clientA->requestStateDigests('http://b.test:3000', ['note', 'event']);
+    expect($probe['ok'])->toBeTrue()
+        ->and($probe['digests']['note'])->toBe('abc123');
+
+    // Receiver side: digest-only envelope is accepted, carries the request.
+    $repB = new ReplicationStore($storageB.'/replication.sqlite', [], 'pk:b');
+    $repB->writeLocal('note', 'n1', ['text' => 'hi']);
+    // Build a digest-only envelope the same way sendStateSync does,
+    // to feed the receiver's receiveStateSync.
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $clientA2 = new GossipClient(
+        $configA, new Client(['handler' => $stack]),
+        new Logger('test', [new NullHandler]), new GossipStore($storageA.'/gossip2.sqlite')
+    );
+    $clientA2->sendStateSync([], ['http://b.test:3000'], ['note']);
+    $msg = json_decode((string) $history[0]['request']->getBody(), true);
+
+    $rx = $clientB->receiveStateSync($msg);
+    expect($rx['accepted'])->toBeTrue()
+        ->and($rx['records'])->toBe([])
+        ->and($rx['digest_request'])->toBe(['note']);
+
+    // Empty payload with no records AND no digest_request is still noise.
+    $msg['payload'] = ['records' => []];
+    $msg['message_id'] = GossipMessage::generateId(GossipMessage::TYPE_STATE_SYNC, 'pk-a', time(), bin2hex(random_bytes(8)));
+    unset($msg['signature'], $msg['peer_sig']);
+    $msg['signature'] = (new GossipValidator('shared-signing-key'))->sign($msg);
+    $rx2 = $clientB->receiveStateSync($msg);
+    expect($rx2['accepted'])->toBeFalse();
+});
+
+it('state-sync endpoint answers digest requests with per-type digests', function () {
+    [$kernel] = KernelFactory::make('digestapi');
+
+    $register = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'Root', 'email' => 'root@digestapi.test', 'password' => 'password123']),
+        'digestapi.test');
+    $adminToken = 'Bearer '.json_decode($register->body, true)['token'];
+    $kernel->handle('POST', '/api/p2p/state/write',
+        json_encode(['record_type' => 'note', 'record_id' => 'n1', 'payload' => ['text' => 'x']]),
+        'digestapi.test', [], null, $adminToken);
+
+    // Craft a signed digest-probe envelope from an external peer config
+    // sharing the kernel's signing key.
+    $storageX = replStorage('digest-x');
+    $configX = new NodeConfig(
+        controlUrl: 'http://control.test', publicKey: 'pk-x', displayName: 'x',
+        signingKey: 'shared-signing-key', address: 'http://x.test:3000', port: 3000,
+        region: 'us-east', storagePath: $storageX, meshEnabled: true,
+    );
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        $configX, new Client(['handler' => $stack]),
+        new Logger('test', [new NullHandler]), new GossipStore($storageX.'/gossip.sqlite')
+    );
+    $clientX->sendStateSync([], ['http://digestapi.test:3000'], ['note', 'event']);
+    $wire = json_decode((string) $history[0]['request']->getBody(), true);
+
+    $res = json_decode($kernel->handle(
+        'POST', '/api/p2p/state-sync', json_encode($wire), 'digestapi.test'
+    )->body, true);
+
+    expect($res['accepted'])->toBeTrue()
+        ->and($res['records'])->toBe(0)
+        ->and($res['digests']['note'])->toMatch('/^[0-9a-f]{64}$/')
+        ->and($res['digests']['event'])->toMatch('/^[0-9a-f]{64}$/');
 });

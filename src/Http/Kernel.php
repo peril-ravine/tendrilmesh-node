@@ -582,10 +582,20 @@ final class Kernel
                 $outcomes[] = $this->replication->applyRemote($record);
             }
 
+            // Anti-entropy probe: echo per-type causal digests so the
+            // requester can detect divergence cheaply (W.4.1).
+            $digests = [];
+            foreach (array_slice($result['digest_request'] ?? [], 0, 20) as $type) {
+                if (is_string($type) && $type !== '') {
+                    $digests[$type] = $this->replication->digest($type);
+                }
+            }
+
             return Response::json([
                 'accepted' => true,
                 'records' => count($result['records']),
                 'outcomes' => $outcomes,
+                'digests' => $digests,
                 'peer_signature' => $result['peer_signature'] ?? null,
             ]);
         }
@@ -676,8 +686,10 @@ final class Kernel
                 return Response::json(['delivered' => 0, 'records' => 0]);
             }
 
+            $digestRequest = is_array($input['digest_request'] ?? null) ? $input['digest_request'] : [];
+
             return Response::json([
-                'delivered' => $this->gossip->sendStateSync($records, $urls),
+                'delivered' => $this->gossip->sendStateSync($records, $urls, $digestRequest),
                 'records' => count($records),
             ]);
         }

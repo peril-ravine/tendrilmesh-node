@@ -149,11 +149,75 @@ switch ($command) {
             ?? rtrim($app->config->storagePath, '/').'/content.sqlite')."\n";
         exit(0);
 
+    case 'state:sync':
+        // W.4.1 anti-entropy: digest-probe a peer, push records for
+        // any record type whose causal state diverges. Push-only —
+        // run it on both nodes (or rely on periodic manual runs)
+        // for bidirectional convergence.
+        if (! $app->config->meshEnabled) {
+            echo "Mesh participation is disabled — state:sync skipped.\n";
+            exit(1);
+        }
+        $peer = null;
+        $types = [];
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--peer=')) {
+                $peer = rtrim(substr($arg, 7), '/');
+            } elseif (str_starts_with($arg, '--type=')) {
+                $types[] = substr($arg, 7);
+            }
+        }
+        if ($peer === null || $peer === '') {
+            echo "Usage: bin/node state:sync --peer=<base-url> [--type=<record_type>]...\n";
+            exit(1);
+        }
+        if ($types === []) {
+            $types = $app->replication->recordTypes();
+        }
+        if ($types === []) {
+            echo "No replicated record types locally — nothing to compare.\n";
+            exit(0);
+        }
+
+        $probe = $app->gossip->requestStateDigests($peer, $types);
+        if (! $probe['ok']) {
+            echo "Digest probe failed: {$probe['error']}\n";
+            exit(1);
+        }
+
+        $diverged = [];
+        foreach ($types as $type) {
+            $local = $app->replication->digest($type);
+            $remote = $probe['digests'][$type] ?? null;
+            if ($remote === null) {
+                echo "  {$type}: peer has no state (local digest {$local})\n";
+                $diverged[] = $type;
+            } elseif ($remote !== $local) {
+                echo "  {$type}: DIVERGED local={$local} remote={$remote}\n";
+                $diverged[] = $type;
+            } else {
+                echo "  {$type}: in sync\n";
+            }
+        }
+
+        $pushed = 0;
+        foreach ($diverged as $type) {
+            $records = $app->replication->pendingSync($type);
+            if ($records !== []) {
+                $pushed += $app->gossip->sendStateSync($records, [$peer]);
+                echo "  pushed ".count($records)." {$type} record(s)\n";
+            }
+        }
+        echo "state:sync complete — {$pushed} peer(s) accepted pushes.\n";
+        exit(0);
+
     default:
         echo "TendrilMesh Node CLI\n\nUsage: bin/node <command>\n\n";
         echo "  register        Announce this node to the control server\n";
         echo "  gossip:tick     Fetch peers and fan a discovery message\n";
         echo "  peers           List known peers\n";
+        echo "  state:sync      Anti-entropy digest probe + record push to a peer\n";
+        echo "                  (bin/node state:sync --peer=<url> [--type=<t>]...)\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";
