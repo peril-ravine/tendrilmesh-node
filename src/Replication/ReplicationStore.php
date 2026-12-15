@@ -417,4 +417,74 @@ final class ReplicationStore
     {
         return (int) $this->db->query('SELECT COUNT(*) FROM replication_conflicts')->fetchColumn();
     }
+
+    /**
+     * Consistent snapshot of replicated state (W.4.2): every record
+     * row plus the local HLC. Records are causal state, so export is
+     * just a full table read — no separate snapshot log exists.
+     *
+     * @return array{hlc: array{physical: int, logical: int}, records: array<int, array<string, mixed>>}
+     */
+    public function exportSnapshot(): array
+    {
+        $records = [];
+        foreach ($this->db->query('SELECT * FROM replicated_records ORDER BY record_type, record_id')->fetchAll() ?: [] as $row) {
+            $record = self::rowToRecord($row);
+            if ($record !== null) {
+                $records[] = $record->toArray();
+            }
+        }
+
+        return ['hlc' => $this->lastHlc(), 'records' => $records];
+    }
+
+    /**
+     * Restore a snapshot through the merge engine — never a blind
+     * overwrite. Each record goes through applyRemote so causality,
+     * tombstones, conflicts, and expiry behave identically to wire
+     * replication. The snapshot's HLC is adopted only if it dominates
+     * the local clock (a stale snapshot can't rewind causality).
+     *
+     * @param  array{hlc?: array{physical?: int, logical?: int}, records?: array<int, mixed>}  $snapshot
+     * @return array{applied: int, skipped: int, conflicts: int}
+     */
+    public function importSnapshot(array $snapshot): array
+    {
+        $counts = ['applied' => 0, 'skipped' => 0, 'conflicts' => 0];
+        foreach (($snapshot['records'] ?? []) as $row) {
+            if (! is_array($row)) {
+                $counts['skipped']++;
+
+                continue;
+            }
+            $record = ReplicatedRecord::fromArray($row);
+            if ($record === null) {
+                $counts['skipped']++;
+
+                continue;
+            }
+            $outcome = $this->applyRemote($record);
+            if (str_starts_with($outcome, 'conflict')) {
+                $counts['conflicts']++;
+            } elseif ($outcome === 'applied') {
+                $counts['applied']++;
+            } else {
+                $counts['skipped']++;
+            }
+        }
+
+        $snapHlc = $snapshot['hlc'] ?? null;
+        if (is_array($snapHlc) && isset($snapHlc['physical'], $snapHlc['logical'])) {
+            $sp = (int) $snapHlc['physical'];
+            $sl = (int) $snapHlc['logical'];
+            $local = $this->lastHlc();
+            // Adopt only a dominating clock — a stale snapshot must
+            // not rewind causality.
+            if ($sp > $local['physical'] || ($sp === $local['physical'] && $sl > $local['logical'])) {
+                $this->saveHlc($sp, $sl);
+            }
+        }
+
+        return $counts;
+    }
 }

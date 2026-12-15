@@ -11,7 +11,12 @@ declare(strict_types=1);
  *   gossip:tick    — fetch peers and fan a peer_discovery message (run on a timer)
  *   peers          — print the current peer list from the control server
  *   backup         — snapshot content DB (VACUUM INTO) + archive
- *                    site-definitions/templates into storage/backups/
+ *                    site-definitions/templates/identity into
+ *                    storage/backups/ (also copies replication.sqlite
+ *                    and gossip.sqlite alongside)
+ *   state:sync     — anti-entropy digest probe + push/pull vs a peer
+ *   state:export   — dump replicated causal state to JSON
+ *   state:import   — restore a snapshot through the merge engine
  */
 
 use Dotenv\Dotenv;
@@ -88,6 +93,35 @@ switch ($command) {
         echo "Village decay: adjusted {$changed} membership(s).\n";
         exit(0);
 
+    case 'state:export':
+        // W.4.2 snapshot: full causal state of replicated_records +
+        // local HLC as JSON. Restore via state:import (merge engine,
+        // never blind overwrite).
+        $out = $argv[2] ?? null;
+        if ($out === null) {
+            echo "Usage: bin/node state:export <file.json>\n";
+            exit(1);
+        }
+        $snapshot = $app->replication->exportSnapshot();
+        file_put_contents($out, json_encode($snapshot, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        echo 'Exported '.count($snapshot['records'])." replicated record(s) + hlc to {$out}\n";
+        exit(0);
+
+    case 'state:import':
+        $in = $argv[2] ?? null;
+        if ($in === null || ! is_file($in)) {
+            echo 'Usage: bin/node state:import <file.json> (file must exist)'."\n";
+            exit(1);
+        }
+        $snapshot = json_decode((string) file_get_contents($in), true);
+        if (! is_array($snapshot)) {
+            echo "{$in} is not valid JSON\n";
+            exit(1);
+        }
+        $counts = $app->replication->importSnapshot($snapshot);
+        echo "Import: {$counts['applied']} applied, {$counts['skipped']} skipped, {$counts['conflicts']} conflict(s)\n";
+        exit(0);
+
     case 'backup':
         // Consistent online DB snapshot + a tarball of the file-backed
         // state (site-definitions, templates). Restore = copy the .sqlite
@@ -102,9 +136,20 @@ switch ($command) {
         $dbDest = "{$destDir}/content-{$stamp}.sqlite";
         $app->content->backupTo($dbDest);
 
+        // Mesh runtime state: replication + gossip queues are plain
+        // sqlite files (safe to copy online); identity holds this
+        // node's private keys — included so a restore keeps its
+        // peer_id, but treat backups as secret material.
+        foreach (['replication.sqlite', 'gossip.sqlite'] as $f) {
+            $src = "{$storage}/{$f}";
+            if (is_file($src)) {
+                copy($src, "{$destDir}/{$f%.sqlite}-{$stamp}.sqlite");
+            }
+        }
+
         $archive = '';
         $subdirs = array_filter(
-            ['site-definitions', 'templates', 'uploads'],
+            ['site-definitions', 'templates', 'uploads', 'identity'],
             static fn (string $d) => is_dir("{$storage}/{$d}"));
         if ($subdirs !== []) {
             $archive = "{$destDir}/storage-{$stamp}.tar.gz";
@@ -124,7 +169,7 @@ switch ($command) {
         echo "Backup: {$dbDest}".($archive !== '' ? " + {$archive}" : '')."\n";
 
         // Keep the newest 14 of each kind.
-        foreach (['content-*.sqlite', 'storage-*.tar.gz'] as $pattern) {
+        foreach (['content-*.sqlite', 'replication-*.sqlite', 'gossip-*.sqlite', 'storage-*.tar.gz'] as $pattern) {
             $files = glob("{$destDir}/{$pattern}") ?: [];
             sort($files);
             while (count($files) > 14) {
@@ -239,8 +284,10 @@ switch ($command) {
         echo "  register        Announce this node to the control server\n";
         echo "  gossip:tick     Fetch peers and fan a discovery message\n";
         echo "  peers           List known peers\n";
-        echo "  state:sync      Anti-entropy digest probe + record push to a peer\n";
+        echo "  state:sync      Anti-entropy digest probe + push/pull to a peer\n";
         echo "                  (bin/node state:sync --peer=<url> [--type=<t>]...)\n";
+        echo "  state:export    Snapshot replicated state to JSON\n";
+        echo "  state:import    Restore a state:export snapshot (merge-resolved)\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";

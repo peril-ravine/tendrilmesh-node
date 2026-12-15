@@ -391,3 +391,53 @@ it('records_request returns bounded sync_records through the endpoint', function
         ->and($res['sync_records'][0]['record_id'])->toBe('n1')
         ->and($res['sync_records'][0]['payload']['text'])->toBe('pull me');
 });
+
+it('snapshot export/import converges causal state through the merge engine', function () {
+    $a = replStore('snap-a', 'pk:a');
+    $a->writeLocal('note', 'n1', ['text' => 'one']);
+    $a->writeLocal('note', 'n2', ['text' => 'two']);
+    $a->writeLocal('note', 'n3', [], tombstone: true);
+
+    $snap = $a->exportSnapshot();
+    expect($snap['records'])->toHaveCount(3)
+        ->and($snap['hlc']['physical'])->toBeGreaterThan(0);
+
+    $b = replStore('snap-b', 'pk:b');
+    $counts = $b->importSnapshot($snap);
+
+    expect($counts['applied'])->toBe(3)
+        ->and($counts['conflicts'])->toBe(0)
+        ->and($b->digest('note'))->toBe($a->digest('note'))
+        ->and($b->record('note', 'n1')['record']->payload['text'])->toBe('one')
+        ->and($b->exportSnapshot()['hlc'])->toBe($snap['hlc']);
+});
+
+it('snapshot import is merge-resolved — concurrent local writes conflict, not overwrite', function () {
+    $a = replStore('snap-c', 'pk:a');
+    $a->writeLocal('note', 'shared', ['text' => 'from a']);
+
+    $b = replStore('snap-d', 'pk:b');
+    $b->writeLocal('note', 'shared', ['text' => 'from b']); // concurrent causality
+    $b->writeLocal('note', 'local-only', ['text' => 'b only']);
+
+    $counts = $b->importSnapshot($a->exportSnapshot());
+    expect($counts['conflicts'])->toBe(1)
+        ->and($counts['applied'])->toBe(0); // 'shared' conflicts; nothing else in snap
+
+    // Local-only record untouched; conflict is logged for review.
+    expect($b->record('note', 'local-only')['record']->payload['text'])->toBe('b only')
+        ->and($b->conflictCount())->toBeGreaterThan(0);
+});
+
+it('snapshot import never rewinds the local HLC with a stale clock', function () {
+    $b = replStore('snap-e', 'pk:b');
+    $b->writeLocal('note', 'n1', ['text' => 'real']);
+    $realHlc = $b->exportSnapshot()['hlc'];
+
+    $stale = [
+        'hlc' => ['physical' => 1, 'logical' => 0],
+        'records' => [],
+    ];
+    $b->importSnapshot($stale);
+    expect($b->exportSnapshot()['hlc'])->toBe($realHlc);
+});
