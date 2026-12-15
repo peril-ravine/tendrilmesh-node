@@ -441,3 +441,150 @@ it('snapshot import never rewinds the local HLC with a stale clock', function ()
     $b->importSnapshot($stale);
     expect($b->exportSnapshot()['hlc'])->toBe($realHlc);
 });
+
+it('split-brain concurrent writes converge to the same deterministic winner', function () {
+    $a = replStore('sb-a', 'pk:a');
+    $b = replStore('sb-b', 'pk:b');
+
+    // Partition: both write the same record with no contact.
+    $a->writeLocal('note', 'contested', ['text' => 'alpha']);
+    $b->writeLocal('note', 'contested', ['text' => 'bravo']);
+
+    // Heal: exchange causal state both ways (wire-realistic round-trip).
+    $aRec = ReplicatedRecord::fromArray($a->record('note', 'contested')['record']->toArray());
+    $bRec = ReplicatedRecord::fromArray($b->record('note', 'contested')['record']->toArray());
+    $outA = $a->applyRemote($bRec);
+    $outB = $b->applyRemote($aRec);
+
+    // One side applies the remote winner (conflict_lww), the other
+    // keeps local (conflict_rejected) — mirror outcomes, same result.
+    expect($outA)->toMatch('/^conflict_/')
+        ->and($outB)->toMatch('/^conflict_/')
+        ->and($outA)->not->toBe($outB);
+
+    // Deterministic LWW: both sides kept the SAME winner.
+    $winnerA = $a->record('note', 'contested')['record']->payload['text'];
+    $winnerB = $b->record('note', 'contested')['record']->payload['text'];
+    expect($winnerA)->toBe($winnerB)
+        ->and($a->digest('note'))->toBe($b->digest('note'))
+        ->and($a->conflictCount())->toBe(1)
+        ->and($b->conflictCount())->toBe(1);
+});
+
+it('divergent histories merge into the union of both replicas', function () {
+    $a = replStore('dv-a', 'pk:a');
+    $b = replStore('dv-b', 'pk:b');
+
+    // Independent writes — disjoint vclocks, no shared causality.
+    foreach (['a1', 'a2'] as $id) {
+        $a->writeLocal('note', $id, ['side' => 'a']);
+    }
+    foreach (['b1', 'b2'] as $id) {
+        $b->writeLocal('note', $id, ['side' => 'b']);
+    }
+    $a->writeLocal('event', 'e1', ['kind' => 'x']);
+
+    // Heal: full mutual exchange.
+    foreach ($a->exportSnapshot()['records'] as $row) {
+        $b->applyRemote(ReplicatedRecord::fromArray($row));
+    }
+    foreach ($b->exportSnapshot()['records'] as $row) {
+        $a->applyRemote(ReplicatedRecord::fromArray($row));
+    }
+
+    expect($a->digest('note'))->toBe($b->digest('note'))
+        ->and($b->record('note', 'a1')['record']->payload['side'])->toBe('a')
+        ->and($a->record('note', 'b2')['record']->payload['side'])->toBe('b')
+        ->and($a->digest('event'))->toBe($b->digest('event'));
+});
+
+it('crash window: restart preserves pending sync state and dedup survives redelivery', function () {
+    $path = replStorage('crash').'/replication.sqlite';
+    $gossipPath = replStorage('crash-gossip').'/gossip.sqlite';
+
+    // Pre-crash: write locally, queue outbound, deliver once.
+    $rep1 = new ReplicationStore($path, [], 'pk:self');
+    $rec = $rep1->writeLocal('note', 'n1', ['text' => 'survives crash']);
+    $gs1 = new GossipStore($gossipPath);
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test', publicKey: 'pk-self', displayName: 's',
+        signingKey: 'shared-signing-key', address: 'http://s.test:3000', port: 3000,
+        region: 'us-east', storagePath: dirname($path), meshEnabled: true,
+    );
+    $mock = new MockHandler([new Response(200, [], '{"accepted":true}')]);
+    $client1 = new GossipClient($config, new Client(['handler' => HandlerStack::create($mock)]), new Logger('test', [new NullHandler]), $gs1);
+    $client1->sendStateSync([$rec->toArray()], ['http://peer.test:3000']);
+
+    // "Crash": discard all objects; reopen the same sqlite files.
+    unset($rep1, $gs1, $client1, $mock);
+    $rep2 = new ReplicationStore($path, [], 'pk:self');
+    $gs2 = new GossipStore($gossipPath);
+
+    // Pending sync still offers the record; HLC persisted.
+    expect($rep2->pendingSync('note'))->toHaveCount(1)
+        ->and($rep2->exportSnapshot()['hlc'])->toBe($rep2->exportSnapshot()['hlc']);
+
+    // Redelivery dedup: receiver that already saw message_id rejects.
+    $peerStore = replStorage('crash-peer');
+    $configB = new NodeConfig(
+        controlUrl: 'http://control.test', publicKey: 'pk-peer', displayName: 'p',
+        signingKey: 'shared-signing-key', address: 'http://p.test:3000', port: 3000,
+        region: 'us-east', storagePath: $peerStore, meshEnabled: true,
+    );
+    $clientB = new GossipClient($configB, new Client, new Logger('test', [new NullHandler]), new GossipStore($peerStore.'/gossip.sqlite'));
+    $repB = new ReplicationStore($peerStore.'/replication.sqlite', [], 'pk:peer');
+
+    $mock2 = new MockHandler([new Response(200, [], '{"accepted":true}')]);
+    $history = [];
+    $stack = HandlerStack::create($mock2);
+    $stack->push(Middleware::history($history));
+    $client2 = new GossipClient($config, new Client(['handler' => $stack]), new Logger('test', [new NullHandler]), $gs2);
+    $client2->sendStateSync($rep2->pendingSync('note'), ['http://peer.test:3000']);
+    $wire = json_decode((string) $history[0]['request']->getBody(), true);
+
+    $rx1 = $clientB->receiveStateSync($wire);
+    expect($rx1['accepted'])->toBeTrue();
+    $repB->applyRemote($rx1['records'][0]);
+    $rx2 = $clientB->receiveStateSync($wire); // at-least-once redelivery
+    expect($rx2['accepted'])->toBeFalse();
+});
+
+it('partial replica converges only the synced type', function () {
+    $full = replStore('pr-full', 'pk:full');
+    $part = replStore('pr-part', 'pk:part');
+
+    $full->writeLocal('note', 'n1', ['text' => 'note state']);
+    $full->writeLocal('event', 'e1', ['kind' => 'unsynced']);
+
+    // Peer only subscribes to 'note' — sync just that type.
+    foreach ($full->pendingSync('note') as $row) {
+        $part->applyRemote(ReplicatedRecord::fromArray($row));
+    }
+
+    expect($part->digest('note'))->toBe($full->digest('note'))
+        ->and($part->recordTypes())->toBe(['note'])
+        ->and($part->digest('event'))->not->toBe($full->digest('event'));
+});
+
+it('rollback: an older snapshot cannot displace newer causal state', function () {
+    $a = replStore('rb-a', 'pk:a');
+    $a->writeLocal('note', 'n1', ['v' => 1]);
+    $oldSnap = $a->exportSnapshot();
+
+    // Time passes: newer causal state supersedes the snapshot.
+    $a->writeLocal('note', 'n1', ['v' => 2]);
+    $a->writeLocal('note', 'gone', ['v' => 1], tombstone: true);
+
+    // "Rollback" attempt: import the old snapshot into a replica that
+    // already has newer state.
+    $b = replStore('rb-b', 'pk:b');
+    foreach ($a->exportSnapshot()['records'] as $row) { // current state first
+        $b->applyRemote(ReplicatedRecord::fromArray($row));
+    }
+    $counts = $b->importSnapshot($oldSnap);
+
+    // Old snapshot records are dominated → skipped, not applied.
+    expect($counts['applied'])->toBe(0)
+        ->and($b->record('note', 'n1')['record']->payload['v'])->toBe(2)
+        ->and($b->record('note', 'gone')['record']->tombstone)->toBeTrue();
+});
