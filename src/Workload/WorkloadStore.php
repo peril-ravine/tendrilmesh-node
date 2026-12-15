@@ -30,10 +30,22 @@ final class WorkloadStore
 
     public const STATUS_COMPLETED = 'completed';
 
+    /** W.5.4 admission limits — all operator-tunable, sane defaults. */
+    private const DEFAULT_LIMITS = [
+        'per_peer_concurrent' => 4,   // accepted offers outstanding per peer
+        'global_concurrent' => 16,    // accepted offers outstanding node-wide
+        'per_peer_offers_24h' => 50,  // inbound offers per peer per day (spam bound)
+    ];
+
     private PDO $db;
 
-    public function __construct(string $dbPath)
+    /** @var array<string, int> */
+    private array $limits;
+
+    /** @param array<string, int> $limits overrides merged over DEFAULT_LIMITS */
+    public function __construct(string $dbPath, array $limits = [])
     {
+        $this->limits = $limits + self::DEFAULT_LIMITS;
         $dir = dirname($dbPath);
         if (! is_dir($dir)) {
             mkdir($dir, 0755, true);
@@ -104,10 +116,23 @@ final class WorkloadStore
      * transport redelivery must not fork the lifecycle.
      *
      * @param  array{id: string, capability: string, from_peer_id: string, schema: string, deadline: int, lease_seconds?: int, ref?: ?string, payload?: array<string, mixed>}  $offer
-     * @return 'recorded'|'duplicate'
+     * @return 'recorded'|'duplicate'|'quota_exceeded'
      */
     public function recordOffer(array $offer): string
     {
+        // W.5.4 spam bound: offers per peer per 24h — transport dedup
+        // covers replays, this covers volume.
+        $cap = $this->limits['per_peer_offers_24h'];
+        if ($cap > 0) {
+            $stmt = $this->db->prepare(
+                'SELECT COUNT(*) FROM workload_offers WHERE from_peer_id = ? AND received_at > ?'
+            );
+            $stmt->execute([$offer['from_peer_id'], time() - 86400]);
+            if ((int) $stmt->fetchColumn() >= $cap) {
+                return 'quota_exceeded';
+            }
+        }
+
         $stmt = $this->db->prepare(
             'INSERT OR IGNORE INTO workload_offers
              (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at, ref)
@@ -225,6 +250,43 @@ final class WorkloadStore
         $stmt->execute([self::STATUS_EXPIRED, $now, self::STATUS_OFFERED, self::STATUS_ACCEPTED, $now]);
 
         return $stmt->rowCount();
+    }
+
+    /**
+     * W.5.4 admission check for the accept transition: returns the
+     * exceeded limit name, or null when the offer may be accepted.
+     * 'accepted' is the only status that consumes execution capacity —
+     * offered/rejected/expired offers are free.
+     */
+    public function acceptLimitReason(string $fromPeerId): ?string
+    {
+        $perPeer = $this->limits['per_peer_concurrent'];
+        if ($perPeer > 0) {
+            $stmt = $this->db->prepare(
+                'SELECT COUNT(*) FROM workload_offers WHERE status = ? AND from_peer_id = ?'
+            );
+            $stmt->execute([self::STATUS_ACCEPTED, $fromPeerId]);
+            if ((int) $stmt->fetchColumn() >= $perPeer) {
+                return 'per_peer_concurrent_limit';
+            }
+        }
+
+        $global = $this->limits['global_concurrent'];
+        if ($global > 0) {
+            $count = (int) $this->db->query(
+                'SELECT COUNT(*) FROM workload_offers WHERE status = '.self::quote(self::STATUS_ACCEPTED)
+            )->fetchColumn();
+            if ($count >= $global) {
+                return 'global_concurrent_limit';
+            }
+        }
+
+        return null;
+    }
+
+    private static function quote(string $value): string
+    {
+        return "'".str_replace("'", "''", $value)."'";
     }
 
     /** @return array<string, int> */

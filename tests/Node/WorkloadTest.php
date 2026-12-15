@@ -390,3 +390,96 @@ it('workload.result round-trips: executor pushes, submitter resolves', function 
         ->and($sentA['sent'][0]['verified'])->toBeTrue()
         ->and($sentA['sent'][0]['result']['result']['pong'])->toBeTrue();
 });
+
+it('workload limits: offer volume quota and accept concurrency caps', function () {
+    $store = new WorkloadStore(wlStorage('limits').'/workloads.sqlite', [
+        'per_peer_offers_24h' => 2,
+        'per_peer_concurrent' => 1,
+        'global_concurrent' => 3,
+    ]);
+
+    $mk = fn (string $id) => [
+        'id' => $id, 'capability' => 'x.y', 'from_peer_id' => 'pk:limited',
+        'schema' => 'workload.offer/1', 'deadline' => time() + 600,
+    ];
+
+    // Volume bound: third offer inside 24h refused before insert.
+    expect($store->recordOffer($mk('o1')))->toBe('recorded')
+        ->and($store->recordOffer($mk('o2')))->toBe('recorded')
+        ->and($store->recordOffer($mk('o3')))->toBe('quota_exceeded')
+        ->and($store->listOffers())->toHaveCount(2);
+
+    // Concurrency: first accept consumes the peer's only slot.
+    expect($store->acceptLimitReason('pk:limited'))->toBeNull();
+    $store->decide('o1', WorkloadStore::STATUS_ACCEPTED);
+    expect($store->acceptLimitReason('pk:limited'))->toBe('per_peer_concurrent_limit')
+        ->and($store->acceptLimitReason('pk:other'))->toBeNull();
+
+    // Global cap counts across peers.
+    $store2 = new WorkloadStore(wlStorage('glimits').'/workloads.sqlite', [
+        'per_peer_concurrent' => 10, 'global_concurrent' => 1, 'per_peer_offers_24h' => 100,
+    ]);
+    foreach (['g1', 'g2'] as $i => $id) {
+        $store2->recordOffer([
+            'id' => $id, 'capability' => 'x.y', 'from_peer_id' => 'pk:p'.($i + 1),
+            'schema' => 'workload.offer/1', 'deadline' => time() + 600,
+        ]);
+    }
+    $store2->decide('g1', WorkloadStore::STATUS_ACCEPTED);
+    expect($store2->acceptLimitReason('pk:p2'))->toBe('global_concurrent_limit');
+});
+
+it('decide accept enforces per-peer concurrency limit over the admin API', function () {
+    [$kernel] = KernelFactory::make('wllimit', null, [], [], null, null, [
+        'workloadLimits' => ['per_peer_concurrent' => 1, 'global_concurrent' => 10, 'per_peer_offers_24h' => 100],
+    ]);
+    $token = wlAdminToken($kernel, 'wllimit');
+
+    // Two offers from the same peer, capability with no handler so
+    // accepted offers hold their capacity slot.
+    $storageX = wlStorage('wllx');
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([
+        new Response(200, [], '{"accepted":true}'),
+        new Response(200, [], '{"accepted":true}'),
+    ]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        wlConfig('x', $storageX), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storageX.'/gossip.sqlite')
+    );
+    foreach (['first', 'second'] as $echo) {
+        $clientX->sendWorkload([
+            'capability' => 'unimplemented.thing', 'deadline' => time() + 600,
+            'payload' => ['echo' => $echo],
+        ], ['http://wllimit.test:3000']);
+    }
+    $wires = array_map(fn ($h) => json_decode((string) $h['request']->getBody(), true), $history);
+    foreach ($wires as $wire) {
+        $kernel->handle('POST', '/api/p2p/workload', json_encode($wire), 'wllimit.test');
+    }
+
+    $list = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'wllimit.test', ['status' => 'offered'], null, $token)->body, true);
+    expect($list['offers'])->toHaveCount(2);
+    [$first, $second] = [$list['offers'][0]['id'], $list['offers'][1]['id']];
+
+    $dec1 = json_decode($kernel->handle('POST', '/api/p2p/workloads/decide',
+        json_encode(['id' => $first, 'decision' => 'accept']),
+        'wllimit.test', [], null, $token)->body, true);
+    expect($dec1['decided'])->toBeTrue();
+
+    // Second accept from the same peer exceeds the cap.
+    $res2 = $kernel->handle('POST', '/api/p2p/workloads/decide',
+        json_encode(['id' => $second, 'decision' => 'accept']),
+        'wllimit.test', [], null, $token);
+    expect($res2->status)->toBe(429);
+    $dec2 = json_decode($res2->body, true);
+    expect($dec2['decided'])->toBeFalse()
+        ->and($dec2['reason'])->toBe('per_peer_concurrent_limit');
+
+    // Reject/cancel remain available — they don't consume capacity.
+    $rej = json_decode($kernel->handle('POST', '/api/p2p/workloads/decide',
+        json_encode(['id' => $second, 'decision' => 'reject']),
+        'wllimit.test', [], null, $token)->body, true);
+    expect($rej['decided'])->toBeTrue();
+});

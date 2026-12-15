@@ -107,6 +107,7 @@ final class KernelFactory
             meshSeeds: $configOverrides['meshSeeds'] ?? [],
             replicationPolicies: $configOverrides['replicationPolicies'] ?? [],
             meshCapabilities: $configOverrides['meshCapabilities'] ?? [],
+            workloadLimits: $configOverrides['workloadLimits'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);
@@ -141,7 +142,7 @@ final class KernelFactory
             $storage.'/replication.sqlite', $config->replicationPolicies, $identity->peerId()
         );
         // W.5 parity: workload offer store per kernel.
-        $workloads = new WorkloadStore($storage.'/workloads.sqlite');
+        $workloads = new WorkloadStore($storage.'/workloads.sqlite', $config->workloadLimits);
         // W.5.1 parity: capability handler registry (mesh.ping built-in).
         $workloadRegistry = new WorkloadRegistry;
         $workloadRegistry->register('mesh.ping', new PingHandler(

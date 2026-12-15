@@ -60,6 +60,12 @@ final class NodeConfig
         // TENDRILMESH_MESH_CAPABILITIES (comma-separated) wins;
         // otherwise site definitions' "mesh_capabilities" merge.
         public readonly array $meshCapabilities = [],
+        // W.5.4 workload admission limits: per_peer_concurrent,
+        // global_concurrent (accepted offers outstanding) and
+        // per_peer_offers_24h (inbound offer volume bound).
+        // TENDRILMESH_WORKLOAD_LIMITS as a JSON object wins;
+        // otherwise site definitions' "workload_limits" merge.
+        public readonly array $workloadLimits = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -113,6 +119,7 @@ final class NodeConfig
         $meshSeeds = self::meshSeeds($storagePath);
         $replicationPolicies = self::replicationPolicies($storagePath);
         $meshCapabilities = self::meshCapabilities($storagePath);
+        $workloadLimits = self::workloadLimits($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -136,6 +143,7 @@ final class NodeConfig
             meshSeeds: $meshSeeds,
             replicationPolicies: $replicationPolicies,
             meshCapabilities: $meshCapabilities,
+            workloadLimits: $workloadLimits,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -323,6 +331,53 @@ final class NodeConfig
         }
 
         return array_values(array_unique($caps));
+    }
+
+    /**
+     * W.5.4 workload admission limits: TENDRILMESH_WORKLOAD_LIMITS as a
+     * JSON object ({"per_peer_concurrent":4,...}) wins; otherwise
+     * "workload_limits" objects across site definitions merge. Only
+     * the three known non-negative-integer keys are kept — anything
+     * else falls back to the store's defaults.
+     *
+     * @return array<string, int>
+     */
+    private static function workloadLimits(string $storagePath): array
+    {
+        $keys = ['per_peer_concurrent', 'global_concurrent', 'per_peer_offers_24h'];
+        $clean = static function (array $map) use ($keys): array {
+            $out = [];
+            foreach ($keys as $key) {
+                $value = $map[$key] ?? null;
+                if (is_int($value) && $value >= 0) {
+                    $out[$key] = $value;
+                } elseif (is_string($value) && ctype_digit($value)) {
+                    $out[$key] = (int) $value;
+                }
+            }
+
+            return $out;
+        };
+
+        $env = $_ENV['TENDRILMESH_WORKLOAD_LIMITS'] ?? $_SERVER['TENDRILMESH_WORKLOAD_LIMITS'] ?? getenv('TENDRILMESH_WORKLOAD_LIMITS');
+        if (is_string($env) && $env !== '') {
+            $decoded = json_decode($env, true);
+            if (is_array($decoded)) {
+                return $clean($decoded);
+            }
+        }
+
+        $limits = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $map = is_array($def) ? ($def['workload_limits'] ?? null) : null;
+            if (is_array($map)) {
+                $limits = array_merge($limits, $clean($map));
+            }
+        }
+
+        return $limits;
     }
 
     /**

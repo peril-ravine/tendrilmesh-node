@@ -235,7 +235,8 @@ final class Bootstrap
         );
         // W.5: inbound workload offers — durable lifecycle store.
         $this->workloads = new WorkloadStore(
-            rtrim($this->config->storagePath, '/').'/workloads.sqlite'
+            rtrim($this->config->storagePath, '/').'/workloads.sqlite',
+            $this->config->workloadLimits
         );
         // W.5.1: capability → handler registry. mesh.ping is the
         // built-in proof handler; real capabilities register here.

@@ -771,6 +771,15 @@ final class Kernel
             }
             $this->workloads->expireStale();
             $stored = $this->workloads->recordOffer($result['offer']);
+            if ($stored === 'quota_exceeded') {
+                // W.5.4: admission refused — the submitter sees a
+                // retryable failure with the reason recorded.
+                return Response::json([
+                    'accepted' => false,
+                    'reason' => 'quota_exceeded',
+                    'offer_id' => $result['offer']['id'],
+                ]);
+            }
 
             return Response::json([
                 'accepted' => true,
@@ -834,6 +843,22 @@ final class Kernel
             $status = is_string($decision) ? ($map[$decision] ?? null) : null;
             if (! is_string($id) || $id === '' || $status === null) {
                 return Response::json(['error' => 'id and decision (accept|reject|cancel|complete) are required'], 422);
+            }
+            // W.5.4: accepting consumes execution capacity — enforce
+            // per-peer + global concurrency limits before the
+            // transition. 'accepted' is the only capacity-holding
+            // status; offered/rejected/cancelled offers are free.
+            if ($status === WorkloadStore::STATUS_ACCEPTED) {
+                $pending = $this->workloads->getOffer($id);
+                $limitReason = $pending !== null && $pending['status'] === WorkloadStore::STATUS_OFFERED
+                    ? $this->workloads->acceptLimitReason($pending['from_peer_id'])
+                    : null;
+                if ($limitReason !== null) {
+                    return Response::json([
+                        'decided' => false,
+                        'reason' => $limitReason,
+                    ], 429);
+                }
             }
             $actor = $this->resolveActor($authorization, $proxyActor);
             $ok = $this->workloads->decide($id, $status, is_array($actor) ? (string) ($actor['email'] ?? $actor['id'] ?? 'admin') : 'admin');
