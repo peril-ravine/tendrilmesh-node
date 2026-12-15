@@ -591,11 +591,26 @@ final class Kernel
                 }
             }
 
+            // Pull-side anti-entropy: serve bounded pendingSync rows
+            // for requested types (W.4.1). Caps keep a probe from
+            // becoming an unbounded table dump.
+            $syncRecords = [];
+            $limit = max(1, min((int) ($result['records_request_limit'] ?? 100), 200));
+            foreach (array_slice($result['records_request'] ?? [], 0, 10) as $type) {
+                if (! is_string($type) || $type === '') {
+                    continue;
+                }
+                foreach ($this->replication->pendingSync($type, null, $limit) as $row) {
+                    $syncRecords[] = $row;
+                }
+            }
+
             return Response::json([
                 'accepted' => true,
                 'records' => count($result['records']),
                 'outcomes' => $outcomes,
                 'digests' => $digests,
+                'sync_records' => $syncRecords,
                 'peer_signature' => $result['peer_signature'] ?? null,
             ]);
         }

@@ -17,6 +17,7 @@ declare(strict_types=1);
 use Dotenv\Dotenv;
 use TendrilMesh\Core\Reputation\ReputationToken;
 use TendrilMesh\Node\Bootstrap;
+use TendrilMesh\Node\Replication\ReplicatedRecord;
 
 require dirname(__DIR__).'/vendor/autoload.php';
 
@@ -208,6 +209,28 @@ switch ($command) {
                 echo "  pushed ".count($records)." {$type} record(s)\n";
             }
         }
+
+        // Pull side: fetch the peer's causal state for diverged types
+        // and merge — the merge engine decides what applies.
+        $pulled = 0;
+        $pull = $diverged !== []
+            ? $app->gossip->requestStateRecords($peer, $diverged)
+            : ['ok' => true, 'records' => []];
+        if ($pull['ok']) {
+            foreach ($pull['records'] as $row) {
+                $record = ReplicatedRecord::fromArray($row);
+                if ($record !== null) {
+                    $outcome = $app->replication->applyRemote($record);
+                    if ($outcome !== 'duplicate' && $outcome !== 'dominated') {
+                        $pulled++;
+                    }
+                }
+            }
+            echo "  pulled ".count($pull['records'])." record(s), {$pulled} changed local state\n";
+        } else {
+            echo "  pull failed: {$pull['error']} (push still delivered)\n";
+        }
+
         echo "state:sync complete — {$pushed} peer(s) accepted pushes.\n";
         exit(0);
 

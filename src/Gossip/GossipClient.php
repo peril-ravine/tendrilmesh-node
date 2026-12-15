@@ -397,7 +397,7 @@ final class GossipClient
      * never decides what applies.
      *
      * @param  array<string, mixed>  $message
-     * @return array{accepted: bool, reason: ?string, records: array<int, ReplicatedRecord>, peer_signature?: string}
+     * @return array{accepted: bool, reason: ?string, records: array<int, ReplicatedRecord>, digest_request?: array<int, string>, records_request?: array<int, string>, records_request_limit?: int, peer_signature?: string}
      */
     public function receiveStateSync(array $message): array
     {
@@ -417,6 +417,13 @@ final class GossipClient
         $digestRequest = is_array($digestRequest)
             ? array_values(array_filter($digestRequest, 'is_string'))
             : [];
+        $recordsRequest = $message['payload']['records_request'] ?? null;
+        $recordsRequest = is_array($recordsRequest)
+            ? array_values(array_filter($recordsRequest, 'is_string'))
+            : [];
+        $recordsRequestLimit = isset($message['payload']['records_request_limit'])
+            ? (int) $message['payload']['records_request_limit']
+            : 100;
 
         $raw = $message['payload']['records'] ?? null;
         $records = [];
@@ -437,9 +444,9 @@ final class GossipClient
             }
         }
 
-        // A digest-only probe carries no records — valid anti-entropy
-        // traffic, but an empty payload with no request is noise.
-        if ($records === [] && $digestRequest === []) {
+        // A probe carries no records — valid anti-entropy traffic, but
+        // an empty payload with no request is noise.
+        if ($records === [] && $digestRequest === [] && $recordsRequest === []) {
             $this->store->quarantine($message, 'state_sync_bad_payload');
 
             return ['accepted' => false, 'reason' => 'Invalid records payload', 'records' => [], 'peer_signature' => $check['peer_signature']];
@@ -447,7 +454,7 @@ final class GossipClient
 
         $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
 
-        return ['accepted' => true, 'reason' => null, 'records' => $records, 'digest_request' => $digestRequest, 'peer_signature' => $check['peer_signature']];
+        return ['accepted' => true, 'reason' => null, 'records' => $records, 'digest_request' => $digestRequest, 'records_request' => $recordsRequest, 'records_request_limit' => $recordsRequestLimit, 'peer_signature' => $check['peer_signature']];
     }
 
     /**
@@ -461,15 +468,59 @@ final class GossipClient
      */
     public function requestStateDigests(string $peerUrl, array $types): array
     {
-        if (! $this->config->meshEnabled || $types === []) {
-            return ['ok' => false, 'error' => 'mesh_disabled_or_empty'];
+        if ($types === []) {
+            return ['ok' => false, 'error' => 'empty_types'];
+        }
+        $res = $this->postStateProbe($peerUrl, ['digest_request' => array_values($types)]);
+        if (! $res['ok']) {
+            return $res;
+        }
+
+        return ['ok' => true, 'digests' => is_array($res['body']['digests'] ?? null) ? $res['body']['digests'] : []];
+    }
+
+    /**
+     * Pull-side anti-entropy (W.4.1): ask a peer for its pendingSync
+     * records of the given types; the receiver includes bounded rows
+     * in the response body. Returns raw record arrays — the caller's
+     * merge engine decides what applies.
+     *
+     * @param  array<int, string>  $types
+     * @return array{ok: bool, records?: array<int, array<string, mixed>>, error?: string}
+     */
+    public function requestStateRecords(string $peerUrl, array $types, int $perTypeLimit = 100): array
+    {
+        if ($types === []) {
+            return ['ok' => false, 'error' => 'empty_types'];
+        }
+        $res = $this->postStateProbe($peerUrl, [
+            'records_request' => array_values($types),
+            'records_request_limit' => max(1, min($perTypeLimit, 200)),
+        ]);
+        if (! $res['ok']) {
+            return $res;
+        }
+
+        return ['ok' => true, 'records' => is_array($res['body']['sync_records'] ?? null) ? $res['body']['sync_records'] : []];
+    }
+
+    /**
+     * Signed state-sync probe POST (empty records + request fields).
+     *
+     * @param  array<string, mixed>  $extra  payload fields alongside records:[]
+     * @return array{ok: bool, body?: array<string, mixed>, error?: string}
+     */
+    private function postStateProbe(string $peerUrl, array $extra): array
+    {
+        if (! $this->config->meshEnabled || $this->store === null) {
+            return ['ok' => false, 'error' => 'state_sync_unavailable'];
         }
 
         $timestamp = time();
         $message = GossipMessage::create(
             GossipMessage::TYPE_STATE_SYNC,
             $this->config->publicKey,
-            ['records' => [], 'digest_request' => array_values($types)],
+            ['records' => []] + $extra,
             $timestamp,
             GossipMessage::generateId(
                 GossipMessage::TYPE_STATE_SYNC,
@@ -488,14 +539,14 @@ final class GossipClient
         try {
             $response = $this->http->post(
                 rtrim($peerUrl, '/').'/api/p2p/state-sync',
-                ['json' => $message, 'timeout' => 10, 'connect_timeout' => 3]
+                ['json' => $message, 'timeout' => 15, 'connect_timeout' => 3]
             );
             $body = json_decode((string) $response->getBody(), true);
             if (! is_array($body) || ($body['accepted'] ?? false) !== true) {
                 return ['ok' => false, 'error' => 'rejected:'.($body['reason'] ?? 'bad_response')];
             }
 
-            return ['ok' => true, 'digests' => is_array($body['digests'] ?? null) ? $body['digests'] : []];
+            return ['ok' => true, 'body' => $body];
         } catch (\Throwable $e) {
             return ['ok' => false, 'error' => $e->getMessage()];
         }

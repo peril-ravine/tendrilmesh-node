@@ -327,3 +327,67 @@ it('state-sync endpoint answers digest requests with per-type digests', function
         ->and($res['digests']['note'])->toMatch('/^[0-9a-f]{64}$/')
         ->and($res['digests']['event'])->toMatch('/^[0-9a-f]{64}$/');
 });
+
+it('records_request returns bounded sync_records through the endpoint', function () {
+    [$kernel] = KernelFactory::make('pullapi');
+
+    $register = $kernel->handle('POST', '/api/auth/register',
+        json_encode(['name' => 'Root', 'email' => 'root@pullapi.test', 'password' => 'password123']),
+        'pullapi.test');
+    $adminToken = 'Bearer '.json_decode($register->body, true)['token'];
+    $kernel->handle('POST', '/api/p2p/state/write',
+        json_encode(['record_type' => 'note', 'record_id' => 'n1', 'payload' => ['text' => 'pull me']]),
+        'pullapi.test', [], null, $adminToken);
+
+    // Signed records_request probe from an external peer.
+    $storageX = replStorage('pull-x');
+    $configX = new NodeConfig(
+        controlUrl: 'http://control.test', publicKey: 'pk-x', displayName: 'x',
+        signingKey: 'shared-signing-key', address: 'http://x.test:3000', port: 3000,
+        region: 'us-east', storagePath: $storageX, meshEnabled: true,
+    );
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $clientX = new GossipClient(
+        $configX, new Client(['handler' => $stack]),
+        new Logger('test', [new NullHandler]), new GossipStore($storageX.'/gossip.sqlite')
+    );
+
+    // requestStateRecords performs the POST itself — intercept at the
+    // mock level instead: queue a response carrying sync_records.
+    $repX = new ReplicationStore($storageX.'/replication.sqlite', [], 'pk:x');
+    $row = $repX->writeLocal('note', 'x1', ['text' => 'from x'])->toArray();
+    $mockResp = json_encode(['accepted' => true, 'sync_records' => [$row]]);
+    $clientX2 = new GossipClient(
+        $configX,
+        new Client(['handler' => HandlerStack::create(new MockHandler([new Response(200, [], $mockResp)]))]),
+        new Logger('test', [new NullHandler]), new GossipStore($storageX.'/gossip2.sqlite')
+    );
+    $pull = $clientX2->requestStateRecords('http://pullapi.test:3000', ['note']);
+    expect($pull['ok'])->toBeTrue()
+        ->and($pull['records'])->toHaveCount(1)
+        ->and($pull['records'][0]['record_id'])->toBe('x1');
+
+    // Wire-level: capture the records_request probe envelope the
+    // kernel would receive.
+    $probeHistory = [];
+    $probeStack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $probeStack->push(Middleware::history($probeHistory));
+    $clientX3 = new GossipClient(
+        $configX, new Client(['handler' => $probeStack]),
+        new Logger('test', [new NullHandler]), new GossipStore($storageX.'/gossip3.sqlite')
+    );
+    $clientX3->requestStateRecords('http://pullapi.test:3000', ['note'], 50);
+    $wire = json_decode((string) $probeHistory[0]['request']->getBody(), true);
+    expect($wire['payload']['records_request'])->toBe(['note'])
+        ->and($wire['payload']['records_request_limit'])->toBe(50);
+
+    $res = json_decode($kernel->handle(
+        'POST', '/api/p2p/state-sync', json_encode($wire), 'pullapi.test'
+    )->body, true);
+    expect($res['accepted'])->toBeTrue()
+        ->and($res['sync_records'])->toHaveCount(1)
+        ->and($res['sync_records'][0]['record_id'])->toBe('n1')
+        ->and($res['sync_records'][0]['payload']['text'])->toBe('pull me');
+});
