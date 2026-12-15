@@ -112,6 +112,7 @@ final class KernelFactory
             workloadLimits: $configOverrides['workloadLimits'] ?? [],
             workloadApproval: $configOverrides['workloadApproval'] ?? [],
             workloadSandbox: $configOverrides['workloadSandbox'] ?? [],
+            resourceCache: $configOverrides['resourceCache'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);
@@ -165,7 +166,7 @@ final class KernelFactory
         }
 
         // W.6 parity: mesh resource store per kernel.
-        $resources = new ResourceStore($storage.'/resources.sqlite', $storage.'/blobs');
+        $resources = new ResourceStore($storage.'/resources.sqlite', $storage.'/blobs', $config->resourceCache);
 
         $kernel = new Kernel(
             $config,

@@ -392,3 +392,104 @@ it('admin DELETE resources/{id} removes and reports gc count', function () {
         ->and($del['gc_blobs'])->toBeGreaterThanOrEqual(1);
     expect($resources->getResource($manifest['id'])['status'])->toBe('removed');
 });
+
+it('resource cache policy gates replica ingest by license and permission', function () {
+    $dir = resStorage('rcpol');
+    $origin = new ResourceStore($dir.'/origin.sqlite', $dir.'/origin-blobs');
+    $replica = new ResourceStore($dir.'/replica.sqlite', $dir.'/replica-blobs', [
+        'deny' => ['proprietary', 'internal-*'],
+        'allow' => ['cc-*', 'public'],
+    ]);
+
+    $fileA = resResourceFile($dir, 'a.bin', 'alpha');
+    $ma = $origin->publish($fileA, ['license' => 'proprietary'], 'pk:o');
+    $fileB = resResourceFile($dir, 'b.bin', 'beta');
+    $mb = $origin->publish($fileB, ['license' => 'cc-by', 'permission' => 'internal-ops'], 'pk:o');
+    $fileC = resResourceFile($dir, 'c.bin', 'gamma');
+    $mc = $origin->publish($fileC, ['license' => 'MIT', 'permission' => 'public'], 'pk:o');
+
+    // Deny list hits license 'proprietary' and permission 'internal-*'.
+    expect(fn () => $replica->ingestManifest($ma))->toThrow(InvalidArgumentException::class, 'policy_denied:deny:proprietary');
+    expect(fn () => $replica->ingestManifest($mb))->toThrow(InvalidArgumentException::class, 'policy_denied:deny:internal-*');
+
+    // Allow list requires a license/permission match — 'MIT' license
+    // matches nothing in allow (cc-*/public), permission 'public' does.
+    expect($replica->ingestManifest($mc))->toBe($mc['id']);
+});
+
+it('resource cache max_resources evicts oldest replicas, never origins', function () {
+    $dir = resStorage('rcmax');
+    $origin = new ResourceStore($dir.'/origin.sqlite', $dir.'/origin-blobs');
+    $replica = new ResourceStore($dir.'/replica.sqlite', $dir.'/replica-blobs', [
+        'max_resources' => 2,
+    ]);
+
+    $manifests = [];
+    foreach (['one', 'two', 'three'] as $i => $name) {
+        $file = resResourceFile($dir, $name.'.bin', str_repeat($name, 100));
+        $manifests[] = $origin->publish($file, [], 'pk:o');
+    }
+
+    // Ingest order = eviction order (oldest replica first).
+    $replica->ingestManifest($manifests[0]);
+    $replica->ingestManifest($manifests[1]);
+    $replica->ingestManifest($manifests[2]); // trips the cap → evicts #0
+
+    expect($replica->getResource($manifests[0]['id'])['status'])->toBe('removed')
+        ->and($replica->getResource($manifests[1]['id'])['status'])->toBe('partial')
+        ->and($replica->getResource($manifests[2]['id'])['status'])->toBe('partial');
+
+    // An origin-published resource on the replica node is not cache —
+    // it survives eviction even over cap.
+    $own = resResourceFile($dir, 'own.bin', 'mine');
+    $ownManifest = $replica->publish($own, [], 'pk:self');
+    expect($replica->getResource($ownManifest['id'])['status'])->toBe('published');
+});
+
+it('resource cache max_bytes evicts by declared size until under budget', function () {
+    $dir = resStorage('rcbytes');
+    $origin = new ResourceStore($dir.'/origin.sqlite', $dir.'/origin-blobs');
+    $replica = new ResourceStore($dir.'/replica.sqlite', $dir.'/replica-blobs', [
+        'max_bytes' => 2500, // fits two 1000-byte resources, not three
+    ]);
+
+    $manifests = [];
+    foreach (['x', 'y', 'z'] as $name) {
+        $file = resResourceFile($dir, $name.'.bin', str_repeat('a', 1000));
+        $manifests[] = $origin->publish($file, [], 'pk:o');
+    }
+    expect($manifests[0]['size'])->toBe(1000);
+
+    foreach ($manifests as $m) {
+        $replica->ingestManifest($m);
+    }
+
+    // 3000 declared bytes > 2500 cap → oldest evicted, 2000 remains.
+    expect($replica->getResource($manifests[0]['id'])['status'])->toBe('removed')
+        ->and($replica->getResource($manifests[1]['id'])['status'])->toBe('partial')
+        ->and($replica->getResource($manifests[2]['id'])['status'])->toBe('partial');
+});
+
+it('resource cache eviction prefers partial replicas over complete', function () {
+    $dir = resStorage('rcprio');
+    $origin = new ResourceStore($dir.'/origin.sqlite', $dir.'/origin-blobs');
+    $replica = new ResourceStore($dir.'/replica.sqlite', $dir.'/replica-blobs', [
+        'max_resources' => 1,
+    ]);
+
+    // Complete replica: single-chunk file fully ingested + verified.
+    $fileA = resResourceFile($dir, 'a.bin', str_repeat('a', 500));
+    $ma = $origin->publish($fileA, [], 'pk:o');
+    $idA = $replica->ingestManifest($ma);
+    $replica->ingestChunk($idA, 0, file_get_contents($fileA));
+    expect($replica->completeIfReady($idA))->toBe('complete');
+
+    // Partial replica: manifest only, no chunks yet.
+    $fileB = resResourceFile($dir, 'b.bin', str_repeat('b', 500));
+    $mb = $origin->publish($fileB, [], 'pk:o');
+    $replica->ingestManifest($mb); // trips cap=1
+
+    // The complete replica is the expensive loss — partial evicts first.
+    expect($replica->getResource($idA)['status'])->toBe('complete')
+        ->and($replica->getResource($mb['id'])['status'])->toBe('removed');
+});

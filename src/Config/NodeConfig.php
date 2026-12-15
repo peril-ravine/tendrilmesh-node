@@ -82,6 +82,14 @@ final class NodeConfig
         // TENDRILMESH_WORKLOAD_SANDBOX JSON wins; site-def
         // "workload_sandbox" merges when env is unset.
         public readonly array $workloadSandbox = [],
+        // W.6.3 replica cache policy: {"max_resources":N,
+        // "max_bytes":N, "allow":[globs], "deny":[globs]} — 0/absent
+        // caps mean unlimited; allow/deny fnmatch against license +
+        // permission at ingest; empty allow = any. Eviction removes
+        // oldest-ingested replicas (partial first), never origins.
+        // TENDRILMESH_RESOURCE_CACHE JSON wins; site-def
+        // "resource_cache" merges when env is unset.
+        public readonly array $resourceCache = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -138,6 +146,7 @@ final class NodeConfig
         $workloadLimits = self::workloadLimits($storagePath);
         $workloadApproval = self::workloadApproval($storagePath);
         $workloadSandbox = self::workloadSandbox($storagePath);
+        $resourceCache = self::resourceCache($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -164,6 +173,7 @@ final class NodeConfig
             workloadLimits: $workloadLimits,
             workloadApproval: $workloadApproval,
             workloadSandbox: $workloadSandbox,
+            resourceCache: $resourceCache,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -507,6 +517,69 @@ final class NodeConfig
             foreach ($cleaned as $key => $value) {
                 if ($key === 'modules' && isset($merged['modules']) && is_array($merged['modules'])) {
                     $merged['modules'] = $value + $merged['modules'];
+                } else {
+                    $merged[$key] = $value;
+                }
+            }
+        }
+
+        return $merged;
+    }
+
+    /**
+     * W.6.3 replica cache policy: TENDRILMESH_RESOURCE_CACHE as a
+     * JSON object ({"max_resources":N,"max_bytes":N,"allow":[...],
+     * "deny":[...]}) wins; otherwise "resource_cache" objects across
+     * site definitions merge — scalar caps later-win, allow/deny
+     * glob lists union. Only non-negative ints and string lists are
+     * kept; anything else falls back to unlimited/no-policy.
+     *
+     * @return array{max_resources?: int, max_bytes?: int, allow?: list<string>, deny?: list<string>}
+     */
+    private static function resourceCache(string $storagePath): array
+    {
+        $clean = static function (array $map): array {
+            $out = [];
+            foreach (['max_resources', 'max_bytes'] as $key) {
+                $value = $map[$key] ?? null;
+                if (is_int($value) && $value >= 0) {
+                    $out[$key] = $value;
+                } elseif (is_string($value) && ctype_digit($value)) {
+                    $out[$key] = (int) $value;
+                }
+            }
+            foreach (['allow', 'deny'] as $key) {
+                $value = $map[$key] ?? null;
+                if (is_array($value)) {
+                    $globs = array_values(array_unique(array_filter($value, 'is_string')));
+                    if ($globs !== []) {
+                        $out[$key] = $globs;
+                    }
+                }
+            }
+
+            return $out;
+        };
+
+        $env = $_ENV['TENDRILMESH_RESOURCE_CACHE'] ?? $_SERVER['TENDRILMESH_RESOURCE_CACHE'] ?? getenv('TENDRILMESH_RESOURCE_CACHE');
+        if (is_string($env) && $env !== '') {
+            $decoded = json_decode($env, true);
+            if (is_array($decoded)) {
+                return $clean($decoded);
+            }
+        }
+
+        $merged = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $map = is_array($def) ? ($def['resource_cache'] ?? null) : null;
+            if (! is_array($map)) {
+                continue;
+            }
+            foreach ($clean($map) as $key => $value) {
+                if (in_array($key, ['allow', 'deny'], true) && isset($merged[$key]) && is_array($merged[$key])) {
+                    $merged[$key] = array_values(array_unique(array_merge($merged[$key], $value)));
                 } else {
                     $merged[$key] = $value;
                 }

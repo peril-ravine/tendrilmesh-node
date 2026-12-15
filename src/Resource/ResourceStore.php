@@ -31,7 +31,10 @@ final class ResourceStore
 
     private string $blobDir;
 
-    public function __construct(string $dbPath, string $blobDir)
+    /** @var array{max_resources: int, max_bytes: int, allow: list<string>, deny: list<string>} */
+    private array $policy;
+
+    public function __construct(string $dbPath, string $blobDir, array $policy = [])
     {
         $dir = dirname($dbPath);
         if (! is_dir($dir)) {
@@ -41,6 +44,7 @@ final class ResourceStore
             mkdir($blobDir, 0755, true);
         }
         $this->blobDir = $blobDir;
+        $this->policy = self::normalizePolicy($policy);
         $this->db = new PDO('sqlite:'.$dbPath, null, null, [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -350,6 +354,13 @@ final class ResourceStore
             throw new \InvalidArgumentException('expired');
         }
 
+        // W.6.3 cache policy: deny/allow globs match license +
+        // permission. Applies to replicas only — a node's own
+        // publish() is the operator's choice, not peer input.
+        if (($reason = $this->policyDenial($manifest)) !== null) {
+            throw new \InvalidArgumentException($reason);
+        }
+
         $id = $manifest['id'];
         // Removal is sticky — a removed resource never silently
         // resurrects via re-fetch. 'corrupt' is retryable: re-ingest
@@ -400,6 +411,10 @@ final class ResourceStore
         foreach ($chunks as $chunk) {
             $stmt->execute([$id, (int) $chunk['index'], $chunk['sha256'], (int) $chunk['length']]);
         }
+
+        // W.6.3: every replica ingest enforces cache caps — partial
+        // fetches count toward the budget too.
+        $this->evictOverflow();
 
         return $id;
     }
@@ -562,6 +577,53 @@ final class ResourceStore
         return $removed;
     }
 
+    /**
+     * W.6.3 cache caps: when replica count or declared bytes exceed
+     * policy, evict oldest-ingested replicas (rowid order) until
+     * under budget. 'partial' replicas evict before 'complete' —
+     * incomplete cache is the cheaper loss. Origin-published
+     * resources are never evicted: they are the node's own content,
+     * not cache. Returns the number evicted.
+     */
+    public function evictOverflow(): int
+    {
+        $maxR = $this->policy['max_resources'];
+        $maxB = $this->policy['max_bytes'];
+        if ($maxR <= 0 && $maxB <= 0) {
+            return 0;
+        }
+
+        $evicted = 0;
+        while (true) {
+            $stats = $this->db->query(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes
+                 FROM mesh_resources
+                 WHERE role = 'replica' AND status IN ('published', 'partial', 'complete')"
+            )->fetch() ?: ['n' => 0, 'bytes' => 0];
+            $over = ($maxR > 0 && (int) $stats['n'] > $maxR)
+                || ($maxB > 0 && (int) $stats['bytes'] > $maxB);
+            if (! $over) {
+                break;
+            }
+            $victim = $this->db->query(
+                "SELECT id FROM mesh_resources
+                 WHERE role = 'replica' AND status IN ('published', 'partial', 'complete')
+                 ORDER BY CASE WHEN status = 'partial' THEN 0 ELSE 1 END, rowid ASC
+                 LIMIT 1"
+            )->fetch();
+            if ($victim === false) {
+                break;
+            }
+            $this->removeResource((string) $victim['id']);
+            $evicted++;
+        }
+        if ($evicted > 0) {
+            $this->gcBlobs();
+        }
+
+        return $evicted;
+    }
+
     /** Deadline/expiry sweep for published + replica resources. */
     public function expireStale(?int $now = null): int
     {
@@ -579,12 +641,80 @@ final class ResourceStore
     /**
      * Servable = live status and not past expiry. 'partial'
      * replicas serve what they have — onward fetchers verify
-     /// hashes anyway; 'corrupt'/'removed'/'expired' never serve.
+     * hashes anyway; 'corrupt'/'removed'/'expired' never serve.
      */
     private function isServable(array $resource): bool
     {
         return in_array($resource['status'], ['published', 'partial', 'complete'], true)
             && ! $this->isExpired($resource);
+    }
+
+    /**
+     * W.6.3 policy gate: returns a denial reason or null. 'deny'
+     * globs win over 'allow'; both match fnmatch patterns against
+     * license and permission. An empty allow-list means "any".
+     */
+    private function policyDenial(array $manifest): ?string
+    {
+        $fields = [
+            isset($manifest['license']) ? (string) $manifest['license'] : '',
+            (string) ($manifest['permission'] ?? ''),
+        ];
+        foreach ($this->policy['deny'] as $pattern) {
+            foreach ($fields as $field) {
+                if (fnmatch($pattern, $field)) {
+                    return 'policy_denied:deny:'.$pattern;
+                }
+            }
+        }
+        if ($this->policy['allow'] !== []) {
+            foreach ($this->policy['allow'] as $pattern) {
+                foreach ($fields as $field) {
+                    if (fnmatch($pattern, $field)) {
+                        return null;
+                    }
+                }
+            }
+
+            return 'policy_denied:allow';
+        }
+
+        return null;
+    }
+
+    /** @param array<string, mixed> $policy */
+    private static function normalizePolicy(array $policy): array
+    {
+        $strings = static function (mixed $value): array {
+            if (! is_array($value)) {
+                return [];
+            }
+            $out = [];
+            foreach ($value as $item) {
+                if (is_string($item) && $item !== '') {
+                    $out[] = $item;
+                }
+            }
+
+            return array_values(array_unique($out));
+        };
+        $int = static function (mixed $value): int {
+            if (is_int($value) && $value >= 0) {
+                return $value;
+            }
+            if (is_string($value) && ctype_digit($value)) {
+                return (int) $value;
+            }
+
+            return 0;
+        };
+
+        return [
+            'max_resources' => $int($policy['max_resources'] ?? null),
+            'max_bytes' => $int($policy['max_bytes'] ?? null),
+            'allow' => $strings($policy['allow'] ?? null),
+            'deny' => $strings($policy['deny'] ?? null),
+        ];
     }
 
     private function isExpired(array $resource): bool

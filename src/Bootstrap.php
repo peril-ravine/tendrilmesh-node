@@ -271,7 +271,8 @@ final class Bootstrap
         // chunk blobs (dedup is free: identical chunks share a hash).
         $this->resources = new ResourceStore(
             rtrim($this->config->storagePath, '/').'/resources.sqlite',
-            rtrim($this->config->storagePath, '/').'/blobs'
+            rtrim($this->config->storagePath, '/').'/blobs',
+            $this->config->resourceCache
         );
         $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
         $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
