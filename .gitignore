@@ -30,3 +30,4 @@ storage/content.sqlite
 storage/gossip.sqlite
 storage/identity/
 storage/replication.sqlite
+storage/workloads.sqlite
