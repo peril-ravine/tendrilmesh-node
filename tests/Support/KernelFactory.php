@@ -114,6 +114,7 @@ final class KernelFactory
             workloadSandbox: $configOverrides['workloadSandbox'] ?? [],
             resourceCache: $configOverrides['resourceCache'] ?? [],
             governanceAuthorities: $configOverrides['governanceAuthorities'] ?? [],
+            workloadGrants: $configOverrides['workloadGrants'] ?? [],
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);

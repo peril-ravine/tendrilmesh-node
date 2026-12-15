@@ -779,6 +779,33 @@ final class GossipClient
         $delivery = ($work['delivery'] ?? 'at_least_once') === 'at_most_once'
             ? 'at_most_once' : 'at_least_once';
 
+        // W.7.1 capability grant: optional signed mesh.capgrant/1
+        // claims bound to this offer's capability. The grant is
+        // signed by the same peer key that signs the envelope, so
+        // executors can verify issuer == peer_sig.key_id. No
+        // identity → no grant (require-policy executors will refuse).
+        $grant = null;
+        if (isset($work['grant']) && is_array($work['grant'])
+            && ($identity = $this->identity()) !== null) {
+            $expiresAt = (int) ($work['grant']['expires_at'] ?? 0);
+            if ($expiresAt > $timestamp) {
+                $claims = [
+                    'schema' => 'mesh.capgrant/1',
+                    'capability' => $work['capability'],
+                    'scope' => is_array($work['grant']['scope'] ?? null) ? $work['grant']['scope'] : [],
+                    'expires_at' => $expiresAt,
+                    'issued_at' => $timestamp,
+                ];
+                $grant = [
+                    'claims' => $claims,
+                    'issuer' => $identity->peerId(),
+                    'sig' => PeerSigningKey::base64UrlEncode(
+                        $identity->signingKey()->sign(CanonicalJson::encode($claims))
+                    ),
+                ];
+            }
+        }
+
         $message = GossipMessage::create(
             GossipMessage::TYPE_WORKLOAD,
             $this->config->publicKey,
@@ -790,6 +817,7 @@ final class GossipClient
                     'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
                     'ref' => isset($work['ref']) && is_string($work['ref']) ? $work['ref'] : null,
                     'delivery' => $delivery,
+                    'grant' => $grant,
                     'payload' => $work['payload'] ?? [],
                 ],
             ],
@@ -920,9 +948,37 @@ final class GossipClient
                 'lease_seconds' => (int) ($work['lease_seconds'] ?? 0),
                 'ref' => isset($work['ref']) && is_string($work['ref']) ? $work['ref'] : null,
                 'delivery' => ($work['delivery'] ?? 'at_least_once') === 'at_most_once' ? 'at_most_once' : 'at_least_once',
+                // W.7.1: the peer key that signed this envelope —
+                // grant issuer binding checks against it.
+                'peer_key_id' => isset($message['peer_sig']['key_id'])
+                    ? (string) $message['peer_sig']['key_id'] : null,
+                'grant' => $this->parseGrant($work['grant'] ?? null),
                 'payload' => is_array($work['payload'] ?? null) ? $work['payload'] : [],
             ],
             'peer_signature' => $check['peer_signature'],
+        ];
+    }
+
+    /**
+     * W.7.1: shape-check an inbound capability grant. Anything that
+     * isn't {claims:array, issuer:string, sig:string} parses as no
+     * grant — verification decides validity, not transport.
+     *
+     * @return array{claims: array<string, mixed>, issuer: string, sig: string}|null
+     */
+    private function parseGrant(mixed $grant): ?array
+    {
+        if (! is_array($grant)
+            || ! is_array($grant['claims'] ?? null)
+            || ! is_string($grant['issuer'] ?? null) || $grant['issuer'] === ''
+            || ! is_string($grant['sig'] ?? null) || $grant['sig'] === '') {
+            return null;
+        }
+
+        return [
+            'claims' => $grant['claims'],
+            'issuer' => $grant['issuer'],
+            'sig' => $grant['sig'],
         ];
     }
 

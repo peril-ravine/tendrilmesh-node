@@ -794,6 +794,31 @@ final class Kernel
                 ]);
             }
 
+            // W.7.1 capability grants: verify the submitter's signed
+            // mesh.capgrant/1 grant and enforce per-capability
+            // 'require' policy. Authorization precedes the approval
+            // gate — a missing/invalid grant rejects the offer for
+            // audit before policy ever sees it. Only on first record.
+            if ($stored === 'recorded' && $this->workloads !== null) {
+                $grantVerified = $this->verifyCapabilityGrant($result['offer']);
+                $this->workloads->setGrantVerification($result['offer']['id'], $grantVerified);
+                if ($this->workloadGrantPolicy($result['offer']['capability']) === 'require'
+                    && $grantVerified !== true) {
+                    $reason = $grantVerified === false ? 'grant_invalid'
+                        : (($result['offer']['grant'] ?? null) === null ? 'grant_missing' : 'grant_unverified');
+                    $this->workloadApplyDecision(
+                        $result['offer']['id'], WorkloadStore::STATUS_REJECTED, 'policy:grant:'.$reason
+                    );
+
+                    return Response::json([
+                        'accepted' => false,
+                        'reason' => $reason,
+                        'offer_id' => $result['offer']['id'],
+                        'peer_signature' => $result['peer_signature'] ?? null,
+                    ]);
+                }
+            }
+
             // W.5.6 approval gate: capability policy decides without
             // an operator round-trip. 'auto' runs the shared decision
             // path (limits still apply, execution is synchronous in
@@ -1180,6 +1205,7 @@ final class Kernel
                 'lease_seconds' => (int) ($input['lease_seconds'] ?? 0),
                 'ref' => $ref,
                 'delivery' => $delivery,
+                'grant' => is_array($input['grant'] ?? null) ? $input['grant'] : null,
                 'payload' => is_array($input['payload'] ?? null) ? $input['payload'] : [],
             ], $urls);
 
@@ -2554,6 +2580,12 @@ final class Kernel
                         'from_peer_id' => $offer['from_peer_id'],
                         'deadline' => $offer['deadline'],
                         'lease_seconds' => $offer['lease_seconds'],
+                        // W.7.1: verified grant claims — the handler's
+                        // authority ceiling is the grant's scope.
+                        // Null when absent/unverified/invalid.
+                        'grant' => ($offer['grant_verified'] ?? null) === true
+                            ? ($offer['grant']['claims'] ?? null)
+                            : null,
                     ]);
                     $resultStored = $this->workloads->completeOffer($id, $result);
                     $execution = ['ran' => true, 'result' => $result];
@@ -2614,6 +2646,75 @@ final class Kernel
         $policy = $map[$capability] ?? $map['*'] ?? 'manual';
 
         return in_array($policy, ['auto', 'manual', 'deny'], true) ? $policy : 'manual';
+    }
+
+    /**
+     * W.7.1 grant-requirement policy: 'require' refuses offers whose
+     * capability grant is missing/invalid; anything else is
+     * 'optional' (grant still recorded + verified for audit).
+     */
+    private function workloadGrantPolicy(string $capability): string
+    {
+        $map = $this->config->workloadGrants;
+        $policy = $map[$capability] ?? $map['*'] ?? 'optional';
+
+        return $policy === 'require' ? 'require' : 'optional';
+    }
+
+    /**
+     * W.7.1 capability-grant verification (MeshRuntime §2 axis 6 —
+     * the only authority the runtime enforces on behalf of remote
+     * actors). Tri-state like result verification:
+     *   true  — grant present, well-formed, unexpired, capability-
+     *           matched, issuer == offer's peer_sig key, signature
+     *           verifies against recorded peer-key evidence
+     *   false — definite failure (bad shape/claims/sig/issuer binding)
+     *   null  — cannot decide (no grant presented, unsigned-peer
+     *           offer, or issuer key unknown — TOFU gap, never assumed)
+     *
+     * @param  array<string, mixed>  $offer
+     */
+    private function verifyCapabilityGrant(array $offer): ?bool
+    {
+        $grant = $offer['grant'] ?? null;
+        if (! is_array($grant)) {
+            return null;
+        }
+        $claims = $grant['claims'] ?? null;
+        $issuer = $grant['issuer'] ?? null;
+        $sig = $grant['sig'] ?? null;
+        if (! is_array($claims) || ! is_string($issuer) || $issuer === ''
+            || ! is_string($sig) || $sig === '') {
+            return false;
+        }
+        // Binding: the grant must be issued by the same peer key
+        // that signed the offer envelope — a grant can't be
+        // transplanted from another peer's offer.
+        $peerKeyId = $offer['peer_key_id'] ?? null;
+        if (! is_string($peerKeyId) || $peerKeyId === '') {
+            return null; // unsigned-peer offer — nothing to bind to
+        }
+        if ($issuer !== $peerKeyId) {
+            return false;
+        }
+        if (($claims['schema'] ?? null) !== 'mesh.capgrant/1'
+            || ($claims['capability'] ?? null) !== $offer['capability']
+            || ! isset($claims['expires_at'])
+            || (int) $claims['expires_at'] <= time()) {
+            return false;
+        }
+        $key = $this->gossip?->peerKey($issuer);
+        if ($key === null) {
+            return null;
+        }
+        $signature = PeerSigningKey::base64UrlDecode($sig);
+        if ($signature === null) {
+            return false;
+        }
+
+        return PeerSigningKey::verify(
+            CanonicalJson::encode($claims), $signature, (string) $key['public_key']
+        );
     }
 
     private function requireMeshAdmin(?string $authorization, ?array $proxyActor): ?Response

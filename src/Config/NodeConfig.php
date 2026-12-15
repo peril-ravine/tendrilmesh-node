@@ -98,6 +98,15 @@ final class NodeConfig
         // (comma-separated) wins; site-def
         // "governance_authorities" merges when env is unset.
         public readonly array $governanceAuthorities = [],
+        // W.7.1 capability grants: capability → 'require'|'optional'
+        // ('*' sets the default; absent = 'optional'). 'require'
+        // refuses offers whose mesh.capgrant/1 grant is missing,
+        // unverifiable, expired, or bound to a different capability —
+        // authorization precedes the approval gate. Grants are
+        // verified against recorded peer-key evidence (TOFU).
+        // TENDRILMESH_WORKLOAD_GRANTS JSON wins; site-def
+        // "workload_grants" merges when env is unset.
+        public readonly array $workloadGrants = [],
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -156,6 +165,7 @@ final class NodeConfig
         $workloadSandbox = self::workloadSandbox($storagePath);
         $resourceCache = self::resourceCache($storagePath);
         $governanceAuthorities = self::governanceAuthorities($storagePath);
+        $workloadGrants = self::workloadGrants($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -184,6 +194,7 @@ final class NodeConfig
             workloadSandbox: $workloadSandbox,
             resourceCache: $resourceCache,
             governanceAuthorities: $governanceAuthorities,
+            workloadGrants: $workloadGrants,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -632,6 +643,50 @@ final class NodeConfig
         }
 
         return array_values(array_unique($keys));
+    }
+
+    /**
+     * W.7.1 grant-requirement policy: TENDRILMESH_WORKLOAD_GRANTS as
+     * a JSON object ({"mesh.ping":"require","*":"optional"}) wins;
+     * otherwise "workload_grants" objects across site definitions
+     * merge. Only 'require'/'optional' values are kept.
+     *
+     * @return array<string, string>
+     */
+    private static function workloadGrants(string $storagePath): array
+    {
+        $valid = static fn (string $v): bool => in_array($v, ['require', 'optional'], true);
+
+        $env = $_ENV['TENDRILMESH_WORKLOAD_GRANTS'] ?? $_SERVER['TENDRILMESH_WORKLOAD_GRANTS'] ?? getenv('TENDRILMESH_WORKLOAD_GRANTS');
+        if (is_string($env) && $env !== '') {
+            $decoded = json_decode($env, true);
+            if (is_array($decoded)) {
+                $out = [];
+                foreach ($decoded as $cap => $policy) {
+                    if (is_string($cap) && is_string($policy) && $valid($policy)) {
+                        $out[$cap] = $policy;
+                    }
+                }
+
+                return $out;
+            }
+        }
+
+        $policies = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $map = is_array($def) ? ($def['workload_grants'] ?? null) : null;
+            if (is_array($map)) {
+                foreach ($map as $cap => $policy) {
+                    if (is_string($cap) && is_string($policy) && $valid($policy)) {
+                        $policies[$cap] = $policy;
+                    }
+                }
+            }
+        }
+
+        return $policies;
     }
 
     /**

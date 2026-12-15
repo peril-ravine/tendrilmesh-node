@@ -127,6 +127,15 @@ final class WorkloadStore
         if (! in_array('verified', $sentCols, true)) {
             $this->db->exec('ALTER TABLE workload_sent ADD COLUMN verified INTEGER');
         }
+        // W.7.1: capability grant block (mesh.capgrant/1) + executor-
+        // side verification tri-state (NULL = none presented/unknown,
+        // 0 = invalid, 1 = verified).
+        if (! in_array('grant', $cols, true)) {
+            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN grant TEXT');
+        }
+        if (! in_array('grant_verified', $cols, true)) {
+            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN grant_verified INTEGER');
+        }
     }
 
     /**
@@ -158,8 +167,8 @@ final class WorkloadStore
 
         $stmt = $this->db->prepare(
             'INSERT OR IGNORE INTO workload_offers
-             (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at, ref, delivery)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+             (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at, ref, delivery, grant)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         $stmt->execute([
             $offer['id'],
@@ -173,9 +182,28 @@ final class WorkloadStore
             time(),
             $offer['ref'] ?? null,
             $delivery,
+            isset($offer['grant']) && is_array($offer['grant'])
+                ? json_encode($offer['grant'], JSON_UNESCAPED_SLASHES) : null,
         ]);
 
         return $stmt->rowCount() > 0 ? 'recorded' : 'duplicate';
+    }
+
+    /**
+     * W.7.1: record the executor's grant verification outcome.
+     * Tri-state like workload_sent.verified — null (none/unknown),
+     * false (invalid), true (verified). Only meaningful while the
+     * offer is still 'offered'.
+     */
+    public function setGrantVerification(string $id, ?bool $verified): void
+    {
+        $this->db->prepare(
+            'UPDATE workload_offers SET grant_verified = ? WHERE id = ? AND status = ?'
+        )->execute([
+            $verified === null ? null : ($verified ? 1 : 0),
+            $id,
+            self::STATUS_OFFERED,
+        ]);
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -540,6 +568,12 @@ final class WorkloadStore
                 ? (int) $row['lease_expires_at']
                 : null,
             'delivery' => $row['delivery'] ?? 'at_least_once',
+            'grant' => isset($row['grant']) && $row['grant'] !== null
+                ? (json_decode((string) $row['grant'], true) ?: null)
+                : null,
+            'grant_verified' => ! isset($row['grant_verified']) || $row['grant_verified'] === null
+                ? null
+                : (bool) $row['grant_verified'],
             'result' => isset($row['result']) && $row['result'] !== null
                 ? (json_decode((string) $row['result'], true) ?: [])
                 : null,
