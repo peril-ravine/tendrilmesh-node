@@ -897,6 +897,64 @@ final class GossipStore
         );
     }
 
+    // ---- peer impact evidence (W.7.5) --------------------------------------
+
+    /**
+     * Remediation evidence for a peer label (from_peer_id) or key
+     * id: everything this node has durably observed about it —
+     * bound keys, enforcement entries, mailbox traffic, accepted
+     * gossip volume, and governance claims it issued. Read-only;
+     * the operator uses it to decide sanction/revoke/rollback.
+     *
+     * @return array<string, mixed>
+     */
+    public function peerImpact(string $peer): array
+    {
+        // Keys bound to this label — or the label IS a key id.
+        $keys = $this->db->prepare(
+            'SELECT key_id, box_key_id, from_peer, first_seen, last_seen
+             FROM gossip_peer_keys WHERE from_peer = ? OR key_id = ?'
+        );
+        $keys->execute([$peer, $peer]);
+        $keyRows = $keys->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $keyIds = array_column($keyRows, 'key_id');
+
+        $inKeys = $keyIds === [] ? "''" : implode(',', array_fill(0, count($keyIds), '?'));
+
+        $revoked = $this->db->prepare(
+            "SELECT key_id, peer_id, reason, source, revoked_at FROM gossip_revocations
+             WHERE peer_id = ? OR key_id IN ({$inKeys})"
+        );
+        $revoked->execute([$peer, ...$keyIds]);
+
+        $sanctioned = $this->db->prepare('SELECT peer, reason, source, sanctioned_at FROM gossip_sanctions WHERE peer = ?');
+        $sanctioned->execute([$peer]);
+
+        $mailbox = $this->db->prepare(
+            'SELECT state, COUNT(*) AS n FROM mailbox_inbox WHERE from_peer_id = ? GROUP BY state'
+        );
+        $mailbox->execute([$peer]);
+
+        $seen = $this->db->prepare('SELECT COUNT(*) FROM gossip_seen WHERE from_peer = ?');
+        $seen->execute([$peer]);
+
+        $claims = $this->db->prepare(
+            "SELECT action, COUNT(*) AS n, MAX(claimed_at) AS last_at FROM gossip_governance_claims
+             WHERE issuer IN ({$inKeys}) GROUP BY action"
+        );
+        $claims->execute($keyIds);
+
+        return [
+            'peer' => $peer,
+            'keys' => $keyRows,
+            'revocations' => $revoked->fetchAll(PDO::FETCH_ASSOC) ?: [],
+            'sanctions' => $sanctioned->fetchAll(PDO::FETCH_ASSOC) ?: [],
+            'mailbox' => $mailbox->fetchAll(PDO::FETCH_KEY_PAIR) ?: [],
+            'gossip_seen' => (int) $seen->fetchColumn(),
+            'governance_claims' => $claims->fetchAll(PDO::FETCH_ASSOC) ?: [],
+        ];
+    }
+
     // ---- quarantine --------------------------------------------------------
 
     public function quarantine(array $message, string $reason): void

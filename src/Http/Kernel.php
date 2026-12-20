@@ -1142,6 +1142,28 @@ final class Kernel
             return Response::json(['queued' => $sent, 'peer' => $peer]);
         }
 
+        // W.7.5 remediation evidence: everything durably observed
+        // about a peer label or key id — bound keys, enforcement
+        // entries, mailbox/gossip volume, workload offers, and
+        // governance claims it issued. Read-only input to the
+        // operator's sanction/revoke/rollback decision.
+        if ($method === 'GET' && $path === '/api/p2p/governance/impact') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $peer = trim((string) ($query['peer'] ?? ''));
+            if ($peer === '') {
+                return Response::json(['error' => 'peer query param is required'], 422);
+            }
+            $impact = $this->gossip?->peerImpact($peer) ?? ['peer' => $peer];
+            if ($this->workloads !== null) {
+                $impact['workload_offers'] = $this->workloads->peerOfferCounts($peer);
+            }
+
+            return Response::json(['impact' => $impact]);
+        }
+
         // Admin: pull a resource replica from a peer — manifest +
         // hash-verified chunks land in the local store. Resumable:
         // re-running skips chunks already held.

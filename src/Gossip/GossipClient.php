@@ -451,6 +451,17 @@ final class GossipClient
     }
 
     /**
+     * W.7.5 remediation evidence — everything durably observed
+     * about a peer label or key id.
+     *
+     * @return array<string, mixed>
+     */
+    public function peerImpact(string $peer): array
+    {
+        return $this->store?->peerImpact($peer) ?? ['peer' => $peer];
+    }
+
+    /**
      * Broadcast a peer-sanction claim on the governance carrier.
      * Authority-only by design — receivers honor it only when the
      * signing key is one of their configured governance authorities.

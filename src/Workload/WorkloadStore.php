@@ -421,6 +421,26 @@ final class WorkloadStore
         return $out;
     }
 
+    /**
+     * W.7.5 remediation evidence: workload offers received from one
+     * peer label, counted by status.
+     *
+     * @return array<string, int>
+     */
+    public function peerOfferCounts(string $fromPeerId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT status, COUNT(*) c FROM workload_offers WHERE from_peer_id = ? GROUP BY status'
+        );
+        $stmt->execute([$fromPeerId]);
+        $out = [];
+        foreach ($stmt->fetchAll() ?: [] as $row) {
+            $out[$row['status']] = (int) $row['c'];
+        }
+
+        return $out;
+    }
+
     // ---- outbound offer tracking (W.5.2) ------------------------------------
 
     /**
