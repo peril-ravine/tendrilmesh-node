@@ -23,6 +23,9 @@ final class SiteConfigStore
     /** @var array<string, object> */
     private array $objectCache = [];
 
+    /** @var array<string, array<int, array<string, mixed>>> */
+    private array $redirectCache = [];
+
     public function __construct(private readonly NodeConfig $config) {}
 
     /**
@@ -195,6 +198,57 @@ final class SiteConfigStore
         }
 
         return null;
+    }
+
+    /**
+     * URL redirect rules for a request host, merged from two sources:
+     *
+     *  - `redirects` inside the site definition itself (hand-authored)
+     *  - `site-definitions/redirects/{domain}.json` — a plain array of
+     *    rules emitted by tooling such as the legacy importers. It lives
+     *    in a subdirectory so the *.json definition globs never mistake
+     *    it for a site.
+     *
+     * Each rule is {"from": "/old/path", "to": "/new/path",
+     * "status": 301}. `from` may contain {param} placeholders matching a
+     * single path segment; captures substitute into `to`.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function redirectsForDomain(string $host): array
+    {
+        $domain = $this->domainFor($host);
+        if (isset($this->redirectCache[$domain])) {
+            return $this->redirectCache[$domain];
+        }
+
+        $rules = [];
+        try {
+            foreach ((array) ($this->forDomain($host)['redirects'] ?? []) as $rule) {
+                if (is_array($rule)) {
+                    $rules[] = $rule;
+                }
+            }
+        } catch (\Throwable) {
+            // No definition → no hand-authored rules; file rules may
+            // still apply if a redirects file exists for the domain.
+        }
+
+        if (preg_match('/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/', $domain) === 1) {
+            $path = "{$this->definitionsDir()}/redirects/{$domain}.json";
+            if (is_file($path)) {
+                $list = json_decode((string) file_get_contents($path), true);
+                if (is_array($list)) {
+                    foreach ($list as $rule) {
+                        if (is_array($rule)) {
+                            $rules[] = $rule;
+                        }
+                    }
+                }
+            }
+        }
+
+        return $this->redirectCache[$domain] = $rules;
     }
 
     /**

@@ -50,6 +50,14 @@ final class Response
         return new self($status, 'text/html; charset=utf-8', $html, null, $headOnly, $headers);
     }
 
+    /**
+     * Permanent/temporary redirect — empty body, Location header.
+     */
+    public static function redirect(string $location, int $status = 301, bool $headOnly = false): self
+    {
+        return new self($status, 'text/plain', '', null, $headOnly, ['Location' => $location]);
+    }
+
     public function send(): void
     {
         // HTTP Range support (P11): progressive media playback/seeking.

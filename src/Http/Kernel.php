@@ -2785,6 +2785,19 @@ final class Kernel
             // stale shell pins browsers to an old bundle URL.
             $shellHeaders = ['Cache-Control' => 'no-cache, must-revalidate'];
 
+            // Legacy/moved URLs: site-def `redirects` + tooling-emitted
+            // redirects/{domain}.json rules resolve before any shell is
+            // served, so old links get a real 301 instead of a soft-404.
+            $redirect = $this->matchRedirect($path, $this->sites->redirectsForDomain($host));
+            if ($redirect !== null) {
+                [$to, $status] = $redirect;
+                if ($query !== [] && ! str_contains($to, '?')) {
+                    $to .= '?'.http_build_query($query);
+                }
+
+                return Response::redirect($to, $status, $headOnly);
+            }
+
             // The admin dashboard is opt-in per site: nodes that define
             // site.dashboard get the dashboard app; everyone else falls
             // through to the public frontend (which renders its own
@@ -3991,6 +4004,76 @@ final class Kernel
      * Using the site-definition domain would break single-site nodes
      * running under TENDRILMESH_SITE_DOMAIN on a different host.
      */
+    /**
+     * Match a request path against redirect rules. Returns [target, status]
+     * or null. Rules: {"from","to","status"?}; `from` supports {param}
+     * placeholders matching one path segment, substituted into `to`.
+     * First match wins — put specific rules before generic patterns.
+     *
+     * @param  array<int, array<string, mixed>>  $rules
+     * @return array{0: string, 1: int}|null
+     */
+    private function matchRedirect(string $path, array $rules): ?array
+    {
+        $pathSegments = explode('/', trim($path, '/'));
+
+        foreach ($rules as $rule) {
+            $from = $rule['from'] ?? null;
+            $to = $rule['to'] ?? null;
+            if (! is_string($from) || $from === '' || ! is_string($to) || $to === '') {
+                continue;
+            }
+            $status = (int) ($rule['status'] ?? 301);
+            if (! in_array($status, [301, 302, 307, 308], true)) {
+                $status = 301;
+            }
+
+            if ($from === $path) {
+                return [$to, $status];
+            }
+            if (! str_contains($from, '{')) {
+                continue;
+            }
+
+            $fromSegments = explode('/', trim($from, '/'));
+            if (count($fromSegments) !== count($pathSegments)) {
+                continue;
+            }
+
+            $captures = [];
+            $matched = true;
+            foreach ($fromSegments as $i => $segment) {
+                if (preg_match('/^\{([A-Za-z_][A-Za-z0-9_]*)\}$/', $segment, $m) === 1) {
+                    $captures[$m[1]] = $pathSegments[$i];
+
+                    continue;
+                }
+                if ($segment !== $pathSegments[$i]) {
+                    $matched = false;
+                    break;
+                }
+            }
+            if (! $matched) {
+                continue;
+            }
+
+            $target = $to;
+            foreach ($captures as $name => $value) {
+                $target = str_replace('{'.$name.'}', rawurlencode($value), $target);
+            }
+            // A placeholder the `to` side doesn't consume means the rule
+            // was written for a different shape — skip rather than emit
+            // a literal "{" into a Location header.
+            if (str_contains($target, '{')) {
+                continue;
+            }
+
+            return [$target, $status];
+        }
+
+        return null;
+    }
+
     private function channelDomain(string $host): string
     {
         $host = strtolower($host);

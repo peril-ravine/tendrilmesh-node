@@ -297,3 +297,99 @@ test('kernel falls back to the SPA shell for missing public paths', function () 
     expect($response->status)->toBe(200)
         ->and($response->contentType)->toContain('text/html');
 });
+
+function seedRedirectsFile(string $domain = 'test.dev'): void
+{
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions/redirects';
+    is_dir($dir) or mkdir($dir, 0755, true);
+
+    file_put_contents("{$dir}/{$domain}.json", json_encode([
+        ['from' => '/old-page', 'to' => '/blog'],
+        ['from' => '/song/{slug}', 'to' => '/songs/{slug}'],
+        ['from' => '/merch/{id}', 'to' => '/merch', 'status' => 302],
+        ['from' => '/writing/{slug}', 'to' => '/blog/{slug}'],
+    ]));
+}
+
+test('kernel 301s exact-match redirects before the SPA shell', function () {
+    seedSiteDefinition();
+    seedRedirectsFile();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/old-page', '', 'test.dev');
+
+    expect($response->status)->toBe(301)
+        ->and($response->headers['Location'])->toBe('/blog');
+});
+
+test('kernel redirects substitute {param} captures into the target', function () {
+    seedSiteDefinition();
+    seedRedirectsFile();
+    $kernel = testKernel();
+
+    $song = $kernel->handle('GET', '/song/amber-grove', '', 'test.dev');
+    expect($song->status)->toBe(301)
+        ->and($song->headers['Location'])->toBe('/songs/amber-grove');
+
+    $post = $kernel->handle('GET', '/writing/hello-world', '', 'test.dev');
+    expect($post->headers['Location'])->toBe('/blog/hello-world');
+});
+
+test('kernel honors per-rule status codes', function () {
+    seedSiteDefinition();
+    seedRedirectsFile();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/merch/42', '', 'test.dev');
+
+    expect($response->status)->toBe(302)
+        ->and($response->headers['Location'])->toBe('/merch');
+});
+
+test('kernel preserves the query string on redirects', function () {
+    seedSiteDefinition();
+    seedRedirectsFile();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/old-page', '', 'test.dev', ['utm' => 'launch', 'ref' => 'bio']);
+
+    expect($response->status)->toBe(301)
+        ->and($response->headers['Location'])->toBe('/blog?utm=launch&ref=bio');
+});
+
+test('kernel falls through to the shell when no redirect matches', function () {
+    seedSiteDefinition();
+    seedRedirectsFile();
+    $kernel = testKernel();
+
+    $response = $kernel->handle('GET', '/blog', '', 'test.dev');
+
+    expect($response->status)->toBe(200)
+        ->and($response->contentType)->toContain('text/html');
+});
+
+test('site-def inline redirects merge with the redirects file', function () {
+    seedSiteDefinition();
+    $dir = sys_get_temp_dir().'/tendrilmesh-node-site-test-'.getmypid().'/site-definitions';
+    $def = json_decode(file_get_contents("{$dir}/test.dev.json"), true);
+    $def['redirects'] = [['from' => '/inline-old', 'to' => '/']];
+    file_put_contents("{$dir}/test.dev.json", json_encode($def));
+    seedRedirectsFile();
+    $kernel = testKernel();
+
+    $inline = $kernel->handle('GET', '/inline-old', '', 'test.dev');
+    expect($inline->status)->toBe(301)
+        ->and($inline->headers['Location'])->toBe('/');
+
+    $file = $kernel->handle('GET', '/old-page', '', 'test.dev');
+    expect($file->status)->toBe(301);
+});
+
+test('redirects file in a subdirectory is not listed as a domain', function () {
+    seedSiteDefinition();
+    seedRedirectsFile();
+    $store = new SiteConfigStore(nodeTestConfig());
+
+    expect($store->domains())->toContain('test.dev')
+        ->and($store->domains())->not->toContain('test.dev.redirects');
+});
