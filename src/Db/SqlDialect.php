@@ -145,6 +145,35 @@ final class SqlDialect
     }
 
     /**
+     * Schema-version gate — replaces ContentStore's PRAGMA user_version
+     * so ensureSchema() runs once per version on every driver.
+     * sqlite uses PRAGMA user_version; server drivers use a
+     * schema_meta single-row table created lazily.
+     */
+    public function schemaVersion(PDO $db): int
+    {
+        if ($this->driver === 'mysql' || $this->driver === 'pgsql') {
+            $this->ensureMetaTable($db);
+        }
+
+        return match ($this->driver) {
+            'sqlite' => (int) $db->query('PRAGMA user_version')->fetchColumn(),
+            'mysql', 'pgsql' => $this->metaVersion($db, 'SELECT version FROM schema_meta WHERE id = 1'),
+            default => 0,
+        };
+    }
+
+    public function setSchemaVersion(PDO $db, int $version): void
+    {
+        match ($this->driver) {
+            'sqlite' => $db->exec('PRAGMA user_version = '.$version),
+            'mysql' => $this->setMetaVersion($db, 'INSERT INTO schema_meta (id, version) VALUES (1, ?) ON DUPLICATE KEY UPDATE version = VALUES(version)', $version),
+            'pgsql' => $this->setMetaVersion($db, 'INSERT INTO schema_meta (id, version) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version', $version),
+            default => null,
+        };
+    }
+
+    /**
      * Portable column listing for a table — replaces PRAGMA table_info.
      *
      * @return array<int, array{name: string, type: string, notnull: bool, dflt_value: ?string, pk: int}>
@@ -171,6 +200,9 @@ final class SqlDialect
         $sql = $this->rewriteConflictUpdate($sql);
         // datetime('now'[, 'modifier']) → MySQL expressions
         $sql = $this->rewriteDateTime($sql);
+        // DDL: sqlite identity → mysql auto_increment; REAL → DOUBLE.
+        $sql = str_replace('INTEGER PRIMARY KEY AUTOINCREMENT', $this->autoIncrement(), $sql);
+        $sql = (string) preg_replace('/\bREAL\b/', 'DOUBLE', $sql);
 
         return $sql;
     }
@@ -186,6 +218,11 @@ final class SqlDialect
         // ON CONFLICT(cols) DO UPDATE SET … already valid — no-op.
         // datetime('now'[, 'modifier']) → NOW() expressions
         $sql = $this->rewriteDateTime($sql);
+        // DDL: sqlite identity → pgsql identity; BLOB → BYTEA, REAL →
+        // DOUBLE PRECISION (sqlite REAL is 8-byte; pgsql REAL is float4).
+        $sql = str_replace('INTEGER PRIMARY KEY AUTOINCREMENT', $this->autoIncrement(), $sql);
+        $sql = (string) preg_replace('/\bBLOB\b/', 'BYTEA', $sql);
+        $sql = (string) preg_replace('/\bREAL\b/', 'DOUBLE PRECISION', $sql);
 
         return $sql;
     }
@@ -292,6 +329,30 @@ final class SqlDialect
             'year', 'years' => 'YEAR',
             default => 'DAY',
         };
+    }
+
+    private function ensureMetaTable(PDO $db): void
+    {
+        $db->exec(match ($this->driver) {
+            'mysql' => 'CREATE TABLE IF NOT EXISTS schema_meta (id TINYINT PRIMARY KEY, version INT NOT NULL)',
+            'pgsql' => 'CREATE TABLE IF NOT EXISTS schema_meta (id SMALLINT PRIMARY KEY, version INTEGER NOT NULL)',
+            default => '',
+        });
+    }
+
+    private function metaVersion(PDO $db, string $sql): int
+    {
+        $stmt = $db->query($sql);
+        $v = $stmt === false ? false : $stmt->fetchColumn();
+
+        return $v === false ? 0 : (int) $v;
+    }
+
+    private function setMetaVersion(PDO $db, string $sql, int $version): void
+    {
+        $this->ensureMetaTable($db);
+        $stmt = $db->prepare($sql);
+        $stmt->execute([$version]);
     }
 
     /** @return array<int, array{name: string, type: string, notnull: bool, dflt_value: ?string, pk: int}> */

@@ -10,7 +10,7 @@ declare(strict_types=1);
  * When this test fails: bump SCHEMA_VERSION in ContentStore.php,
  * migrate affected databases, then update SCHEMA_HASH below.
  */
-const SCHEMA_HASH = 'eb9ba19618920ad91052ad48fe6805e7372e55b8';
+const SCHEMA_HASH = 'c8dde628dead7520accfb9126cbd04714af54e47';
 
 function ensureSchemaSource(): string
 {

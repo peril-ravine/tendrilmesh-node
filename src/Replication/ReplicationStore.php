@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace TendrilMesh\Node\Replication;
 
 use PDO;
+use TendrilMesh\Node\Db\DbFactory;
+use TendrilMesh\Node\Db\SqlDialect;
 
 /**
  * Durable store for replicated records + surfaced merge conflicts
@@ -30,6 +32,8 @@ final class ReplicationStore
 
     private PDO $db;
 
+    private SqlDialect $dialect;
+
     /** @var array<string, string> record_type → merge policy */
     private array $policies;
 
@@ -37,21 +41,40 @@ final class ReplicationStore
     public function __construct(string $dbPath, array $policies = [], private readonly string $selfPeerId = '')
     {
         $this->policies = $policies + ['*' => self::POLICY_LWW];
-        $dir = dirname($dbPath);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        $spec = DbFactory::specFor('replication', $dbPath);
+        if (! DbFactory::isDsn($spec)) {
+            $dir = dirname($spec);
+            if (! is_dir($dir)) {
+                mkdir($dir, 0755, true);
+            }
         }
-        $this->db = new PDO('sqlite:'.$dbPath, null, null, [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        [$this->db, $this->dialect] = DbFactory::connection($spec, [
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
-        $this->db->exec('PRAGMA journal_mode = WAL');
+        if ($this->dialect->driver === 'sqlite') {
+            $this->exec('PRAGMA journal_mode = WAL');
+        }
         $this->ensureSchema();
+    }
+
+    private function prepare(string $sql): \PDOStatement
+    {
+        return $this->db->prepare($this->dialect->translate($sql));
+    }
+
+    private function query(string $sql): \PDOStatement|false
+    {
+        return $this->db->query($this->dialect->translate($sql));
+    }
+
+    private function exec(string $sql): int|false
+    {
+        return $this->db->exec($this->dialect->translate($sql));
     }
 
     private function ensureSchema(): void
     {
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS replicated_records (
                 record_type TEXT NOT NULL,
                 record_id TEXT NOT NULL,
@@ -69,7 +92,7 @@ final class ReplicationStore
                 PRIMARY KEY (record_type, record_id)
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS replication_conflicts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 record_type TEXT NOT NULL,
@@ -82,7 +105,7 @@ final class ReplicationStore
                 created_at INTEGER NOT NULL
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS replication_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -98,7 +121,7 @@ final class ReplicationStore
     /** @return array{physical: int, logical: int} */
     public function lastHlc(): array
     {
-        $row = $this->db->query("SELECT value FROM replication_meta WHERE key = 'hlc'")->fetch();
+        $row = $this->query("SELECT value FROM replication_meta WHERE key = 'hlc'")->fetch();
         if ($row === false) {
             return ['physical' => 0, 'logical' => 0];
         }
@@ -109,7 +132,7 @@ final class ReplicationStore
 
     private function saveHlc(int $physical, int $logical): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO replication_meta (key, value) VALUES ('hlc', ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )->execute(["{$physical}.{$logical}"]);
@@ -239,7 +262,7 @@ final class ReplicationStore
 
     private function logConflict(ReplicatedRecord $local, ReplicatedRecord $remote, string $kind, string $resolution): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO replication_conflicts
                 (record_type, record_id, local_payload, remote_payload, local_causality, remote_causality, resolution, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
@@ -262,7 +285,7 @@ final class ReplicationStore
     private function upsert(ReplicatedRecord $record): void
     {
         $causality = $record->causality->toArray();
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO replicated_records
                 (record_type, record_id, hlc, hlc_physical, hlc_logical, vclock, payload,
                  tombstone, origin, owner, expires_at, updated_by, updated_at)
@@ -296,7 +319,7 @@ final class ReplicationStore
      */
     public function record(string $recordType, string $recordId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM replicated_records WHERE record_type = ? AND record_id = ?'
         );
         $stmt->execute([$recordType, $recordId]);
@@ -313,7 +336,7 @@ final class ReplicationStore
     /** @return array<int, array<string, mixed>> */
     public function records(string $recordType, int $limit = 500): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM replicated_records WHERE record_type = ? ORDER BY updated_at DESC LIMIT ?'
         );
         $stmt->bindValue(1, $recordType);
@@ -329,7 +352,7 @@ final class ReplicationStore
     /** Records that dominate nothing locally — candidates for outbound sync. */
     public function pendingSync(string $recordType, ?string $sinceHlc = null, int $limit = 200): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM replicated_records WHERE record_type = ? ORDER BY hlc_physical, hlc_logical LIMIT ?'
         );
         $stmt->bindValue(1, $recordType);
@@ -371,7 +394,7 @@ final class ReplicationStore
     {
         return array_values(array_map(
             'strval',
-            $this->db->query('SELECT DISTINCT record_type FROM replicated_records ORDER BY record_type')
+            $this->query('SELECT DISTINCT record_type FROM replicated_records ORDER BY record_type')
                 ->fetchAll(PDO::FETCH_COLUMN) ?: []
         ));
     }
@@ -386,7 +409,7 @@ final class ReplicationStore
      */
     public function digest(string $recordType): string
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT record_id, hlc, vclock, tombstone FROM replicated_records WHERE record_type = ? ORDER BY record_id'
         );
         $stmt->bindValue(1, $recordType);
@@ -408,14 +431,14 @@ final class ReplicationStore
     /** @return array<int, array<string, mixed>> */
     public function conflicts(int $limit = 100): array
     {
-        return $this->db->query(
+        return $this->query(
             'SELECT * FROM replication_conflicts ORDER BY id DESC LIMIT '.min($limit, 500)
         )->fetchAll() ?: [];
     }
 
     public function conflictCount(): int
     {
-        return (int) $this->db->query('SELECT COUNT(*) FROM replication_conflicts')->fetchColumn();
+        return (int) $this->query('SELECT COUNT(*) FROM replication_conflicts')->fetchColumn();
     }
 
     /**
@@ -428,7 +451,7 @@ final class ReplicationStore
     public function exportSnapshot(): array
     {
         $records = [];
-        foreach ($this->db->query('SELECT * FROM replicated_records ORDER BY record_type, record_id')->fetchAll() ?: [] as $row) {
+        foreach ($this->query('SELECT * FROM replicated_records ORDER BY record_type, record_id')->fetchAll() ?: [] as $row) {
             $record = self::rowToRecord($row);
             if ($record !== null) {
                 $records[] = $record->toArray();

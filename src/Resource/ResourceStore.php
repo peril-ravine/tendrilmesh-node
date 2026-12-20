@@ -6,6 +6,8 @@ namespace TendrilMesh\Node\Resource;
 
 use PDO;
 use TendrilMesh\Core\Identity\CanonicalJson;
+use TendrilMesh\Node\Db\DbFactory;
+use TendrilMesh\Node\Db\SqlDialect;
 
 /**
  * W.6 mesh resource registry: content-addressed, chunked, verified.
@@ -29,6 +31,8 @@ final class ResourceStore
 
     private PDO $db;
 
+    private SqlDialect $dialect;
+
     private string $blobDir;
 
     /** @var array{max_resources: int, max_bytes: int, allow: list<string>, deny: list<string>} */
@@ -36,26 +40,45 @@ final class ResourceStore
 
     public function __construct(string $dbPath, string $blobDir, array $policy = [])
     {
-        $dir = dirname($dbPath);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        $spec = DbFactory::specFor('resource', $dbPath);
+        if (! DbFactory::isDsn($spec)) {
+            $dir = dirname($spec);
+            if (! is_dir($dir)) {
+                mkdir($dir, 0755, true);
+            }
         }
         if (! is_dir($blobDir)) {
             mkdir($blobDir, 0755, true);
         }
         $this->blobDir = $blobDir;
         $this->policy = self::normalizePolicy($policy);
-        $this->db = new PDO('sqlite:'.$dbPath, null, null, [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        [$this->db, $this->dialect] = DbFactory::connection($spec, [
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
-        $this->db->exec('PRAGMA journal_mode = WAL');
+        if ($this->dialect->driver === 'sqlite') {
+            $this->exec('PRAGMA journal_mode = WAL');
+        }
         $this->ensureSchema();
+    }
+
+    private function prepare(string $sql): \PDOStatement
+    {
+        return $this->db->prepare($this->dialect->translate($sql));
+    }
+
+    private function query(string $sql): \PDOStatement|false
+    {
+        return $this->db->query($this->dialect->translate($sql));
+    }
+
+    private function exec(string $sql): int|false
+    {
+        return $this->db->exec($this->dialect->translate($sql));
     }
 
     private function ensureSchema(): void
     {
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS mesh_resources (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -90,9 +113,9 @@ final class ResourceStore
         // W.6.1: role distinguishes locally published ('origin')
         // resources from fetched replicas — CREATE TABLE IF NOT
         // EXISTS won't retrofit existing resources.sqlite.
-        $cols = $this->db->query('PRAGMA table_info(mesh_resources)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
+        $cols = array_column($this->dialect->tableColumns($this->db, 'mesh_resources'), 'name');
         if (! in_array('role', $cols, true)) {
-            $this->db->exec("ALTER TABLE mesh_resources ADD COLUMN role TEXT NOT NULL DEFAULT 'origin'");
+            $this->exec("ALTER TABLE mesh_resources ADD COLUMN role TEXT NOT NULL DEFAULT 'origin'");
         }
     }
 
@@ -179,7 +202,7 @@ final class ResourceStore
         $manifest['id'] = $id;
 
         $now = time();
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO mesh_resources
              (id, name, mime, size, chunk_size, chunk_count, sha256, license, permission_level, expires_at, status, path, manifest, origin_peer_id, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -190,8 +213,8 @@ final class ResourceStore
             $manifest['expires_at'], 'published', $filePath,
             CanonicalJson::encode($manifest), $peerId, $now, $now,
         ]);
-        $this->db->prepare('DELETE FROM mesh_resource_chunks WHERE resource_id = ?')->execute([$id]);
-        $stmt = $this->db->prepare(
+        $this->prepare('DELETE FROM mesh_resource_chunks WHERE resource_id = ?')->execute([$id]);
+        $stmt = $this->prepare(
             'INSERT INTO mesh_resource_chunks (resource_id, idx, sha256, size, state) VALUES (?, ?, ?, ?, ?)'
         );
         foreach ($chunks as $chunk) {
@@ -228,7 +251,7 @@ final class ResourceStore
             || $index < 0 || $index >= (int) $resource['chunk_count']) {
             return null;
         }
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT sha256, size FROM mesh_resource_chunks WHERE resource_id = ? AND idx = ?'
         );
         $stmt->execute([$id, $index]);
@@ -254,7 +277,7 @@ final class ResourceStore
     /** W.9.0 health snapshot: resource counts grouped by status+role. */
     public function statusCounts(): array
     {
-        $rows = $this->db->query(
+        $rows = $this->query(
             'SELECT status, role, COUNT(*) AS n FROM mesh_resources GROUP BY status, role'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
         $out = ['by_status' => [], 'by_role' => []];
@@ -269,7 +292,7 @@ final class ResourceStore
     public function listResources(int $limit = 100): array
     {
         $limit = max(1, min($limit, 500));
-        $rows = $this->db->query(
+        $rows = $this->query(
             'SELECT id, name, mime, size, chunk_count, sha256, license, permission_level, expires_at, status, role, origin_peer_id, created_at
              FROM mesh_resources ORDER BY created_at DESC LIMIT '.$limit
         )->fetchAll() ?: [];
@@ -294,7 +317,7 @@ final class ResourceStore
     /** @return array<string, mixed>|null */
     public function getResource(string $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM mesh_resources WHERE id = ?');
+        $stmt = $this->prepare('SELECT * FROM mesh_resources WHERE id = ?');
         $stmt->execute([$id]);
         $row = $stmt->fetch();
 
@@ -386,7 +409,7 @@ final class ResourceStore
                 throw new \InvalidArgumentException('removed');
             }
             if ($existing['status'] === 'corrupt') {
-                $this->db->prepare(
+                $this->prepare(
                     "UPDATE mesh_resources SET status = 'partial', updated_at = ? WHERE id = ?"
                 )->execute([time(), $id]);
             }
@@ -394,7 +417,7 @@ final class ResourceStore
 
         $now = time();
         $originPeer = is_array($manifest['origin'] ?? null) ? (string) ($manifest['origin']['peer_id'] ?? '') : '';
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO mesh_resources
              (id, name, mime, size, chunk_size, chunk_count, sha256, license, permission_level, expires_at, status, path, manifest, origin_peer_id, role, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'replica', ?, ?)
@@ -419,7 +442,7 @@ final class ResourceStore
 
         // Chunk rows: existing rows keep their state (resume), new
         // ones start pending.
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "INSERT OR IGNORE INTO mesh_resource_chunks (resource_id, idx, sha256, size, state)
              VALUES (?, ?, ?, ?, 'pending')"
         );
@@ -437,7 +460,7 @@ final class ResourceStore
     /** Replica chunk state: 'have'|'pending'|null (unknown resource/index). */
     public function chunkState(string $id, int $index): ?string
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT state FROM mesh_resource_chunks WHERE resource_id = ? AND idx = ?'
         );
         $stmt->execute([$id, $index]);
@@ -453,7 +476,7 @@ final class ResourceStore
      */
     public function ingestChunk(string $id, int $index, string $data): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT sha256, size, state FROM mesh_resource_chunks WHERE resource_id = ? AND idx = ?'
         );
         $stmt->execute([$id, $index]);
@@ -469,7 +492,7 @@ final class ResourceStore
         }
 
         $this->putBlob((string) $row['sha256'], $data);
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE mesh_resource_chunks SET state = 'have' WHERE resource_id = ? AND idx = ?"
         )->execute([$id, $index]);
 
@@ -493,7 +516,7 @@ final class ResourceStore
         if (in_array($resource['status'], ['published', 'complete', 'corrupt', 'expired'], true)) {
             return (string) $resource['status'];
         }
-        $pending = (int) $this->db->query(
+        $pending = (int) $this->query(
             "SELECT COUNT(*) FROM mesh_resource_chunks WHERE resource_id = '".str_replace("'", "''", $id)."' AND state != 'have'"
         )->fetchColumn();
         if ($pending > 0) {
@@ -503,7 +526,7 @@ final class ResourceStore
         // Whole-file verification: concat verified blobs in index
         // order and hash — the manifest's sha256 must match.
         $ctx = hash_init('sha256');
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT c.sha256 FROM mesh_resource_chunks c WHERE c.resource_id = ? ORDER BY c.idx ASC'
         );
         $stmt->execute([$id]);
@@ -516,7 +539,7 @@ final class ResourceStore
             hash_update($ctx, $data);
         }
         $status = hash_final($ctx) === $resource['sha256'] ? 'complete' : 'corrupt';
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE mesh_resources SET status = ?, updated_at = ? WHERE id = ?'
         )->execute([$status, time(), $id]);
 
@@ -536,13 +559,13 @@ final class ResourceStore
             return false;
         }
         if ($resource['status'] !== 'removed') {
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE mesh_resources SET status = 'removed', updated_at = ? WHERE id = ?"
             )->execute([time(), $id]);
         }
         // Chunk rows are the refcount source — dropping them releases
         // every blob this resource referenced.
-        $this->db->prepare('DELETE FROM mesh_resource_chunks WHERE resource_id = ?')->execute([$id]);
+        $this->prepare('DELETE FROM mesh_resource_chunks WHERE resource_id = ?')->execute([$id]);
 
         return true;
     }
@@ -558,7 +581,7 @@ final class ResourceStore
     public function gcBlobs(): int
     {
         $live = [];
-        foreach ($this->db->query(
+        foreach ($this->query(
             "SELECT DISTINCT c.sha256 FROM mesh_resource_chunks c
              JOIN mesh_resources r ON r.id = c.resource_id
              WHERE c.state = 'have'
@@ -610,7 +633,7 @@ final class ResourceStore
 
         $evicted = 0;
         while (true) {
-            $stats = $this->db->query(
+            $stats = $this->query(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes
                  FROM mesh_resources
                  WHERE role = 'replica' AND status IN ('published', 'partial', 'complete')"
@@ -620,7 +643,7 @@ final class ResourceStore
             if (! $over) {
                 break;
             }
-            $victim = $this->db->query(
+            $victim = $this->query(
                 "SELECT id FROM mesh_resources
                  WHERE role = 'replica' AND status IN ('published', 'partial', 'complete')
                  ORDER BY CASE WHEN status = 'partial' THEN 0 ELSE 1 END, rowid ASC
@@ -643,7 +666,7 @@ final class ResourceStore
     public function expireStale(?int $now = null): int
     {
         $now ??= time();
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE mesh_resources SET status = 'expired', updated_at = ?
              WHERE status IN ('published', 'partial', 'complete')
                AND expires_at IS NOT NULL AND expires_at < ?"

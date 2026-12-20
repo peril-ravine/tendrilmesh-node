@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace TendrilMesh\Node\Workload;
 
 use PDO;
+use TendrilMesh\Node\Db\DbFactory;
+use TendrilMesh\Node\Db\SqlDialect;
 
 /**
  * Durable store for inbound workload offers (W.5).
@@ -47,6 +49,8 @@ final class WorkloadStore
 
     private PDO $db;
 
+    private SqlDialect $dialect;
+
     /** @var array<string, int> */
     private array $limits;
 
@@ -54,21 +58,40 @@ final class WorkloadStore
     public function __construct(string $dbPath, array $limits = [])
     {
         $this->limits = $limits + self::DEFAULT_LIMITS;
-        $dir = dirname($dbPath);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        $spec = DbFactory::specFor('workload', $dbPath);
+        if (! DbFactory::isDsn($spec)) {
+            $dir = dirname($spec);
+            if (! is_dir($dir)) {
+                mkdir($dir, 0755, true);
+            }
         }
-        $this->db = new PDO('sqlite:'.$dbPath, null, null, [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        [$this->db, $this->dialect] = DbFactory::connection($spec, [
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
-        $this->db->exec('PRAGMA journal_mode = WAL');
+        if ($this->dialect->driver === 'sqlite') {
+            $this->exec('PRAGMA journal_mode = WAL');
+        }
         $this->ensureSchema();
+    }
+
+    private function prepare(string $sql): \PDOStatement
+    {
+        return $this->db->prepare($this->dialect->translate($sql));
+    }
+
+    private function query(string $sql): \PDOStatement|false
+    {
+        return $this->db->query($this->dialect->translate($sql));
+    }
+
+    private function exec(string $sql): int|false
+    {
+        return $this->db->exec($this->dialect->translate($sql));
     }
 
     private function ensureSchema(): void
     {
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS workload_offers (
                 id TEXT PRIMARY KEY,
                 capability TEXT NOT NULL,
@@ -105,36 +128,36 @@ final class WorkloadStore
         SQL);
         // W.5.1: result column for executed workloads — CREATE TABLE
         // IF NOT EXISTS won't retrofit existing workloads.sqlite.
-        $cols = $this->db->query('PRAGMA table_info(workload_offers)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
+        $cols = array_column($this->dialect->tableColumns($this->db, 'workload_offers'), 'name');
         if (! in_array('result', $cols, true)) {
-            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN result TEXT');
+            $this->exec('ALTER TABLE workload_offers ADD COLUMN result TEXT');
         }
         if (! in_array('ref', $cols, true)) {
-            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN ref TEXT');
+            $this->exec('ALTER TABLE workload_offers ADD COLUMN ref TEXT');
         }
         // W.5.5: lease fencing — accepted offers carry an expiry the
         // executor must heartbeat to keep alive.
         if (! in_array('lease_expires_at', $cols, true)) {
-            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN lease_expires_at INTEGER');
+            $this->exec('ALTER TABLE workload_offers ADD COLUMN lease_expires_at INTEGER');
         }
         // W.5.7: delivery guarantee the submitter asked for —
         // audit visibility; the sender's outbound row enforces it.
         if (! in_array('delivery', $cols, true)) {
-            $this->db->exec("ALTER TABLE workload_offers ADD COLUMN delivery TEXT NOT NULL DEFAULT 'at_least_once'");
+            $this->exec("ALTER TABLE workload_offers ADD COLUMN delivery TEXT NOT NULL DEFAULT 'at_least_once'");
         }
         // workload_sent gets its own retrofit check.
-        $sentCols = $this->db->query('PRAGMA table_info(workload_sent)')->fetchAll(PDO::FETCH_COLUMN, 1) ?: [];
+        $sentCols = array_column($this->dialect->tableColumns($this->db, 'workload_sent'), 'name');
         if (! in_array('verified', $sentCols, true)) {
-            $this->db->exec('ALTER TABLE workload_sent ADD COLUMN verified INTEGER');
+            $this->exec('ALTER TABLE workload_sent ADD COLUMN verified INTEGER');
         }
         // W.7.1: capability grant block (mesh.capgrant/1) + executor-
         // side verification tri-state (NULL = none presented/unknown,
         // 0 = invalid, 1 = verified).
         if (! in_array('grant', $cols, true)) {
-            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN grant TEXT');
+            $this->exec('ALTER TABLE workload_offers ADD COLUMN grant TEXT');
         }
         if (! in_array('grant_verified', $cols, true)) {
-            $this->db->exec('ALTER TABLE workload_offers ADD COLUMN grant_verified INTEGER');
+            $this->exec('ALTER TABLE workload_offers ADD COLUMN grant_verified INTEGER');
         }
     }
 
@@ -151,7 +174,7 @@ final class WorkloadStore
         // covers replays, this covers volume.
         $cap = $this->limits['per_peer_offers_24h'];
         if ($cap > 0) {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'SELECT COUNT(*) FROM workload_offers WHERE from_peer_id = ? AND received_at > ?'
             );
             $stmt->execute([$offer['from_peer_id'], time() - 86400]);
@@ -165,7 +188,7 @@ final class WorkloadStore
             $delivery = 'at_least_once';
         }
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT OR IGNORE INTO workload_offers
              (id, capability, from_peer_id, schema, deadline, lease_seconds, payload, status, received_at, ref, delivery, grant)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -197,7 +220,7 @@ final class WorkloadStore
      */
     public function setGrantVerification(string $id, ?bool $verified): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE workload_offers SET grant_verified = ? WHERE id = ? AND status = ?'
         )->execute([
             $verified === null ? null : ($verified ? 1 : 0),
@@ -211,14 +234,14 @@ final class WorkloadStore
     {
         $limit = max(1, min($limit, 500));
         if ($status !== null) {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'SELECT * FROM workload_offers WHERE status = ? ORDER BY deadline ASC LIMIT ?'
             );
             $stmt->bindValue(1, $status);
             $stmt->bindValue(2, $limit, PDO::PARAM_INT);
             $stmt->execute();
         } else {
-            $stmt = $this->db->query(
+            $stmt = $this->query(
                 'SELECT * FROM workload_offers ORDER BY received_at DESC LIMIT '.$limit
             );
         }
@@ -229,7 +252,7 @@ final class WorkloadStore
     /** @return array<string, mixed>|null */
     public function getOffer(string $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM workload_offers WHERE id = ?');
+        $stmt = $this->prepare('SELECT * FROM workload_offers WHERE id = ?');
         $stmt->execute([$id]);
         $row = $stmt->fetch();
 
@@ -255,14 +278,14 @@ final class WorkloadStore
             return false;
         }
 
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE workload_offers SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?'
         )->execute([$status, time(), $decidedBy, $id]);
 
         // W.5.5: accepting arms the lease — the executor must
         // heartbeat before lease_expires_at or the work is fenced.
         if ($status === self::STATUS_ACCEPTED) {
-            $this->db->prepare(
+            $this->prepare(
                 'UPDATE workload_offers SET lease_expires_at = ? WHERE id = ?'
             )->execute([$this->leaseExpiry($offer, time()), $id]);
         }
@@ -303,7 +326,7 @@ final class WorkloadStore
             return false;
         }
 
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE workload_offers SET lease_expires_at = ? WHERE id = ?'
         )->execute([$this->leaseExpiry($offer, $now), $id]);
 
@@ -327,13 +350,13 @@ final class WorkloadStore
         // right to complete — expire the offer, never accept the
         // result silently.
         if ($offer['lease_expires_at'] !== null && (int) $offer['lease_expires_at'] < time()) {
-            $this->db->prepare(
+            $this->prepare(
                 'UPDATE workload_offers SET status = ?, decided_at = ? WHERE id = ?'
             )->execute([self::STATUS_EXPIRED, time(), $id]);
 
             return false;
         }
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE workload_offers SET status = ?, decided_at = ?, result = ? WHERE id = ?'
         )->execute([
             self::STATUS_COMPLETED,
@@ -353,7 +376,7 @@ final class WorkloadStore
     public function expireStale(?int $now = null): int
     {
         $now ??= time();
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'UPDATE workload_offers SET status = ?, decided_at = ?
              WHERE status IN (?, ?) AND deadline < ?'
         );
@@ -364,7 +387,7 @@ final class WorkloadStore
         // fenced — silence forfeits the right to complete. Offers
         // accepted before leases existed (NULL) are deadline-bound
         // only.
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'UPDATE workload_offers SET status = ?, decided_at = ?
              WHERE status = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?'
         );
@@ -383,7 +406,7 @@ final class WorkloadStore
     {
         $perPeer = $this->limits['per_peer_concurrent'];
         if ($perPeer > 0) {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'SELECT COUNT(*) FROM workload_offers WHERE status = ? AND from_peer_id = ?'
             );
             $stmt->execute([self::STATUS_ACCEPTED, $fromPeerId]);
@@ -394,7 +417,7 @@ final class WorkloadStore
 
         $global = $this->limits['global_concurrent'];
         if ($global > 0) {
-            $count = (int) $this->db->query(
+            $count = (int) $this->query(
                 'SELECT COUNT(*) FROM workload_offers WHERE status = '.self::quote(self::STATUS_ACCEPTED)
             )->fetchColumn();
             if ($count >= $global) {
@@ -414,7 +437,7 @@ final class WorkloadStore
     public function countsByStatus(): array
     {
         $out = [];
-        foreach ($this->db->query('SELECT status, COUNT(*) c FROM workload_offers GROUP BY status')->fetchAll() ?: [] as $row) {
+        foreach ($this->query('SELECT status, COUNT(*) c FROM workload_offers GROUP BY status')->fetchAll() ?: [] as $row) {
             $out[$row['status']] = (int) $row['c'];
         }
 
@@ -429,7 +452,7 @@ final class WorkloadStore
      */
     public function peerOfferCounts(string $fromPeerId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT status, COUNT(*) c FROM workload_offers WHERE from_peer_id = ? GROUP BY status'
         );
         $stmt->execute([$fromPeerId]);
@@ -452,7 +475,7 @@ final class WorkloadStore
      */
     public function recordSent(string $ref, string $capability, array $targetUrls, ?string $offerId, array $payload): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT OR IGNORE INTO workload_sent (ref, capability, target_urls, offer_id, payload, status, sent_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)'
         )->execute([
@@ -482,12 +505,12 @@ final class WorkloadStore
 
         $row = null;
         if ($ref !== null) {
-            $stmt = $this->db->prepare('SELECT ref, status FROM workload_sent WHERE ref = ?');
+            $stmt = $this->prepare('SELECT ref, status FROM workload_sent WHERE ref = ?');
             $stmt->execute([$ref]);
             $row = $stmt->fetch() ?: null;
         }
         if ($row === null && $offerId !== null) {
-            $stmt = $this->db->prepare('SELECT ref, status FROM workload_sent WHERE offer_id = ?');
+            $stmt = $this->prepare('SELECT ref, status FROM workload_sent WHERE offer_id = ?');
             $stmt->execute([$offerId]);
             $row = $stmt->fetch() ?: null;
         }
@@ -495,7 +518,7 @@ final class WorkloadStore
             return false;
         }
 
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE workload_sent SET status = 'resolved', result = ?, resolved_at = ?, verified = ? WHERE ref = ?"
         )->execute([
             json_encode($result, JSON_UNESCAPED_SLASHES),
@@ -510,7 +533,7 @@ final class WorkloadStore
     /** Sent offers still awaiting a result. */
     public function sentAwaiting(int $limit = 100): array
     {
-        return $this->db->query(
+        return $this->query(
             "SELECT * FROM workload_sent WHERE status = 'awaiting_result' ORDER BY sent_at ASC LIMIT ".min($limit, 500)
         )->fetchAll() ?: [];
     }
@@ -529,7 +552,7 @@ final class WorkloadStore
             $deadline = (int) ($payload['deadline'] ?? 0);
             // 10-minute grace for transit + execution overrun.
             if ($deadline > 0 && $now > $deadline + 600) {
-                $this->db->prepare(
+                $this->prepare(
                     "UPDATE workload_sent SET status = 'expired', resolved_at = ? WHERE ref = ?"
                 )->execute([$now, $row['ref']]);
                 $count++;
@@ -544,12 +567,12 @@ final class WorkloadStore
     {
         $limit = max(1, min($limit, 500));
         if ($status !== null) {
-            $stmt = $this->db->prepare('SELECT * FROM workload_sent WHERE status = ? ORDER BY sent_at DESC LIMIT ?');
+            $stmt = $this->prepare('SELECT * FROM workload_sent WHERE status = ? ORDER BY sent_at DESC LIMIT ?');
             $stmt->bindValue(1, $status);
             $stmt->bindValue(2, $limit, PDO::PARAM_INT);
             $stmt->execute();
         } else {
-            $stmt = $this->db->query('SELECT * FROM workload_sent ORDER BY sent_at DESC LIMIT '.$limit);
+            $stmt = $this->query('SELECT * FROM workload_sent ORDER BY sent_at DESC LIMIT '.$limit);
         }
 
         return array_map(static function (array $row): array {

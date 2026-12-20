@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace TendrilMesh\Node\Gossip;
 
 use PDO;
+use TendrilMesh\Node\Db\DbFactory;
+use TendrilMesh\Node\Db\SqlDialect;
 
 /**
  * Durable store-and-forward state for gossip (W.2).
@@ -26,6 +28,8 @@ final class GossipStore
 {
     private PDO $db;
 
+    private SqlDialect $dialect;
+
     /** Backoff ceiling — a peer unreachable for an hour is effectively gone. */
     private const MAX_BACKOFF_SECONDS = 3600;
 
@@ -37,20 +41,38 @@ final class GossipStore
 
     public function __construct(string $dbPath)
     {
-        $dir = dirname($dbPath);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        // Y.1: path-or-DSN — TENDRILMESH_DB_DSN[_GOSSIP] selects a
+        // server driver; bare paths keep the sqlite file contract.
+        $spec = DbFactory::specFor('gossip', $dbPath);
+        if (! DbFactory::isDsn($spec)) {
+            $dir = dirname($spec);
+            if (! is_dir($dir)) {
+                mkdir($dir, 0755, true);
+            }
         }
 
-        $this->db = new PDO('sqlite:'.$dbPath, null, null, [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        ]);
+        [$this->db, $this->dialect] = DbFactory::connection($spec);
         $this->ensureSchema();
+    }
+
+    private function prepare(string $sql): \PDOStatement
+    {
+        return $this->db->prepare($this->dialect->translate($sql));
+    }
+
+    private function query(string $sql): \PDOStatement|false
+    {
+        return $this->db->query($this->dialect->translate($sql));
+    }
+
+    private function exec(string $sql): int|false
+    {
+        return $this->db->exec($this->dialect->translate($sql));
     }
 
     private function ensureSchema(): void
     {
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_seen (
                 message_id TEXT PRIMARY KEY,
                 from_peer TEXT,
@@ -58,8 +80,8 @@ final class GossipStore
                 expires_at INTEGER NOT NULL
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gossip_seen_expiry ON gossip_seen (expires_at)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_gossip_seen_expiry ON gossip_seen (expires_at)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_outbound (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT NOT NULL,
@@ -75,11 +97,11 @@ final class GossipStore
                 UNIQUE (message_id, target_url)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gossip_outbound_due ON gossip_outbound (state, next_attempt_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_gossip_outbound_due ON gossip_outbound (state, next_attempt_at)');
         // Mailbox class (W.2): store-and-forward application messages.
         // Outbound mirrors gossip_outbound; inbox is the durable
         // delivery point — "delivered" means durably stored here.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS mailbox_outbound (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT NOT NULL,
@@ -95,11 +117,11 @@ final class GossipStore
                 UNIQUE (message_id, target_url)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_outbound_due ON mailbox_outbound (state, next_attempt_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_outbound_due ON mailbox_outbound (state, next_attempt_at)');
         // W.4 state-sync outbound queue — same durable delivery
         // contract as gossip/mailbox; inbound merges straight into
         // the replication store so no inbox table is needed.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS state_outbound (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT NOT NULL,
@@ -115,11 +137,11 @@ final class GossipStore
                 UNIQUE (message_id, target_url)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_state_outbound_due ON state_outbound (state, next_attempt_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_state_outbound_due ON state_outbound (state, next_attempt_at)');
         // W.5 workload outbound queue — offers are lease/deadline
         // bounded, so store-and-forward only makes sense inside that
         // window; the payload deadline governs, TTL covers transit.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS workload_outbound (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT NOT NULL,
@@ -135,11 +157,11 @@ final class GossipStore
                 UNIQUE (message_id, target_url)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_workload_outbound_due ON workload_outbound (state, next_attempt_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_workload_outbound_due ON workload_outbound (state, next_attempt_at)');
         // W.3 reachability evidence: per-target delivery health. Feeds
         // stale-peer detection (sustained failure ⇒ stale) and future
         // route preference — bounded learning, never authorization.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_peer_health (
                 target_url TEXT PRIMARY KEY,
                 delivered INTEGER NOT NULL DEFAULT 0,
@@ -150,7 +172,7 @@ final class GossipStore
                 last_failure_at INTEGER
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS mailbox_inbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT NOT NULL UNIQUE,
@@ -162,8 +184,8 @@ final class GossipStore
                 consumed_at INTEGER
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_inbox_state ON mailbox_inbox (state, received_at)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_mailbox_inbox_state ON mailbox_inbox (state, received_at)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_peer_keys (
                 key_id TEXT PRIMARY KEY,
                 public_key TEXT NOT NULL,
@@ -174,28 +196,22 @@ final class GossipStore
             )
         SQL);
         // Migrate pre-box-key databases.
-        $keyCols = array_column(
-            $this->db->query('PRAGMA table_info(gossip_peer_keys)')->fetchAll(PDO::FETCH_ASSOC),
-            'name'
-        );
+        $keyCols = array_column($this->dialect->tableColumns($this->db, 'gossip_peer_keys'), 'name');
         if (! in_array('box_key_id', $keyCols, true)) {
-            $this->db->exec('ALTER TABLE gossip_peer_keys ADD COLUMN box_key_id TEXT');
+            $this->exec('ALTER TABLE gossip_peer_keys ADD COLUMN box_key_id TEXT');
         }
         // W.2.1: application-ack timestamp — transport 'delivered' only
         // means the recipient's inbox stored the message; app_acked_at
         // records the local application actually consumed it.
-        $mailboxCols = array_column(
-            $this->db->query('PRAGMA table_info(mailbox_outbound)')->fetchAll(PDO::FETCH_ASSOC),
-            'name'
-        );
+        $mailboxCols = array_column($this->dialect->tableColumns($this->db, 'mailbox_outbound'), 'name');
         if (! in_array('app_acked_at', $mailboxCols, true)) {
-            $this->db->exec('ALTER TABLE mailbox_outbound ADD COLUMN app_acked_at INTEGER');
+            $this->exec('ALTER TABLE mailbox_outbound ADD COLUMN app_acked_at INTEGER');
         }
         // W.1.1 trusted-issuer attestations: verified third-party
         // PeerAttestation documents, latest per peer_id. Self-issued
         // attestations are NOT recorded here — they remain TOFU
         // evidence on the wire only.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS peer_attestations (
                 peer_id TEXT PRIMARY KEY,
                 issuer_key_id TEXT NOT NULL,
@@ -210,7 +226,7 @@ final class GossipStore
         // new_peer_id legitimately succeeds old_peer_id (key loss or
         // compromise recovery — MeshRuntime §6). Lets senders resolve
         // mail/route addressed to a retired peer_id.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS peer_recoveries (
                 new_peer_id TEXT PRIMARY KEY,
                 old_peer_id TEXT NOT NULL,
@@ -219,8 +235,8 @@ final class GossipStore
                 recorded_at INTEGER NOT NULL
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_peer_recoveries_old ON peer_recoveries (old_peer_id)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_peer_recoveries_old ON peer_recoveries (old_peer_id)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT,
@@ -233,7 +249,7 @@ final class GossipStore
         // source: 'self' (key revoked itself), 'authority' (trusted
         // governance key), 'operator' (local admin — sovereign, never
         // wire-accepted, never auto-gossiped).
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_revocations (
                 key_id TEXT PRIMARY KEY,
                 peer_id TEXT,
@@ -248,7 +264,7 @@ final class GossipStore
         // the label. Key revocation stays per-key proof-of-possession;
         // sanctions are policy and only arrive via authority claims or
         // the sovereign operator.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_sanctions (
                 peer TEXT PRIMARY KEY,
                 reason TEXT,
@@ -262,7 +278,7 @@ final class GossipStore
         // without bound. This append-only log rate-limits honored
         // claims per issuer; message-id dedup only stops identical
         // replays, not distinct-claim spam.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_governance_claims (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 issuer TEXT NOT NULL,
@@ -270,7 +286,7 @@ final class GossipStore
                 claimed_at INTEGER NOT NULL
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gov_claims_issuer ON gossip_governance_claims (issuer, claimed_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_gov_claims_issuer ON gossip_governance_claims (issuer, claimed_at)');
         // W.8.0 signed policy rollout: versioned policy documents
         // delivered as mesh.policy/1 governance claims. Current state
         // in gossip_policies; every applied version is archived in
@@ -278,7 +294,7 @@ final class GossipStore
         // status: 'pending' (effective_at in future — staged
         // rollout), 'active', 'conflict' (same version, different
         // value — surfaced, never silently resolved).
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_policies (
                 name TEXT PRIMARY KEY,
                 version INTEGER NOT NULL,
@@ -291,7 +307,7 @@ final class GossipStore
                 applied_at INTEGER NOT NULL
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_policy_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -302,7 +318,7 @@ final class GossipStore
                 applied_at INTEGER NOT NULL
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_policy_history ON gossip_policy_history (name, version)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_policy_history ON gossip_policy_history (name, version)');
     }
 
     // ---- dedup (replay protection) -------------------------------------
@@ -311,7 +327,7 @@ final class GossipStore
     {
         $this->pruneSeen();
 
-        $stmt = $this->db->prepare('SELECT 1 FROM gossip_seen WHERE message_id = ?');
+        $stmt = $this->prepare('SELECT 1 FROM gossip_seen WHERE message_id = ?');
         $stmt->execute([$messageId]);
 
         return $stmt->fetchColumn() !== false;
@@ -320,7 +336,7 @@ final class GossipStore
     public function markSeen(string $messageId, ?string $fromPeer = null, int $ttlSeconds = 3600): void
     {
         $now = time();
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT OR IGNORE INTO gossip_seen (message_id, from_peer, received_at, expires_at)
              VALUES (?, ?, ?, ?)'
         );
@@ -329,7 +345,7 @@ final class GossipStore
 
     public function pruneSeen(): int
     {
-        $stmt = $this->db->prepare('DELETE FROM gossip_seen WHERE expires_at < ?');
+        $stmt = $this->prepare('DELETE FROM gossip_seen WHERE expires_at < ?');
         $stmt->execute([time()]);
 
         return $stmt->rowCount();
@@ -383,7 +399,7 @@ final class GossipStore
      */
     private function recordTargetSuccess(int $id, int $now): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO gossip_peer_health
                 (target_url, delivered, consecutive_failures, last_success_at)
              SELECT target_url, 1, 0, :now FROM gossip_outbound WHERE id = :id
@@ -399,7 +415,7 @@ final class GossipStore
      */
     private function recordTargetFailure(int $id, bool $deadLetter, int $now): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO gossip_peer_health
                 (target_url, failed, dead_letters, consecutive_failures, last_failure_at)
              SELECT target_url, 1, :dl, 1, :now FROM gossip_outbound WHERE id = :id
@@ -452,7 +468,7 @@ final class GossipStore
      */
     public function targetHealth(): array
     {
-        $rows = $this->db->query('SELECT * FROM gossip_peer_health')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $rows = $this->query('SELECT * FROM gossip_peer_health')->fetchAll(PDO::FETCH_ASSOC) ?: [];
         $out = [];
         foreach ($rows as $row) {
             $out[(string) $row['target_url']] = [
@@ -492,13 +508,13 @@ final class GossipStore
      */
     public function stats(): array
     {
-        $counts = $this->db->query(
+        $counts = $this->query(
             'SELECT state, COUNT(*) AS n FROM gossip_outbound GROUP BY state'
         )->fetchAll(PDO::FETCH_KEY_PAIR) ?: [];
-        $due = (int) $this->db->query(
+        $due = (int) $this->query(
             "SELECT COUNT(*) FROM gossip_outbound WHERE state = 'queued' AND next_attempt_at <= ".time()
         )->fetchColumn();
-        $oldest = $this->db->query(
+        $oldest = $this->query(
             "SELECT MIN(created_at) FROM gossip_outbound WHERE state = 'queued'"
         )->fetchColumn();
 
@@ -527,12 +543,12 @@ final class GossipStore
 
         return [
             'queues' => $queues,
-            'mailbox_inbox_new' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
+            'mailbox_inbox_new' => (int) $this->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
             'quarantined' => $this->quarantineCount(),
-            'peer_keys' => (int) $this->db->query('SELECT COUNT(*) FROM gossip_peer_keys')->fetchColumn(),
-            'revocations' => (int) $this->db->query('SELECT COUNT(*) FROM gossip_revocations')->fetchColumn(),
-            'sanctions' => (int) $this->db->query('SELECT COUNT(*) FROM gossip_sanctions')->fetchColumn(),
-            'policies' => (int) $this->db->query("SELECT COUNT(*) FROM gossip_policies WHERE status = 'active'")->fetchColumn(),
+            'peer_keys' => (int) $this->query('SELECT COUNT(*) FROM gossip_peer_keys')->fetchColumn(),
+            'revocations' => (int) $this->query('SELECT COUNT(*) FROM gossip_revocations')->fetchColumn(),
+            'sanctions' => (int) $this->query('SELECT COUNT(*) FROM gossip_sanctions')->fetchColumn(),
+            'policies' => (int) $this->query("SELECT COUNT(*) FROM gossip_policies WHERE status = 'active'")->fetchColumn(),
             'target_health' => $this->targetHealth(),
         ];
     }
@@ -542,13 +558,13 @@ final class GossipStore
      */
     private function outboundStats(string $table): array
     {
-        $counts = $this->db->query(
+        $counts = $this->query(
             "SELECT state, COUNT(*) AS n FROM {$table} GROUP BY state"
         )->fetchAll(PDO::FETCH_KEY_PAIR) ?: [];
-        $due = (int) $this->db->query(
+        $due = (int) $this->query(
             "SELECT COUNT(*) FROM {$table} WHERE state = 'queued' AND next_attempt_at <= ".time()
         )->fetchColumn();
-        $oldest = $this->db->query(
+        $oldest = $this->query(
             "SELECT MIN(created_at) FROM {$table} WHERE state = 'queued'"
         )->fetchColumn();
 
@@ -567,7 +583,7 @@ final class GossipStore
      */
     public function pruneDelivered(int $keep = 1000): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "DELETE FROM gossip_outbound WHERE state = 'delivered' AND id NOT IN (
                 SELECT id FROM gossip_outbound WHERE state = 'delivered'
                 ORDER BY delivered_at DESC LIMIT ?
@@ -581,7 +597,7 @@ final class GossipStore
 
     public function quarantineCount(): int
     {
-        return (int) $this->db->query('SELECT COUNT(*) FROM gossip_quarantine')->fetchColumn();
+        return (int) $this->query('SELECT COUNT(*) FROM gossip_quarantine')->fetchColumn();
     }
 
     // ---- mailbox transport (W.2) -------------------------------------------
@@ -634,7 +650,7 @@ final class GossipStore
      */
     public function inboxStore(array $message): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT OR IGNORE INTO mailbox_inbox
                 (message_id, from_peer_id, to_field, payload, received_at)
              VALUES (?, ?, ?, ?, ?)'
@@ -653,7 +669,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> decoded messages, oldest first */
     public function inboxPending(int $limit = 50): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT payload FROM mailbox_inbox WHERE state = 'new' ORDER BY id LIMIT ?"
         );
         $stmt->bindValue(1, $limit, PDO::PARAM_INT);
@@ -673,7 +689,7 @@ final class GossipStore
     /** Mark an inbox message consumed by the local application. */
     public function inboxConsume(string $messageId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE mailbox_inbox SET state = 'consumed', consumed_at = ? WHERE message_id = ? AND state = 'new'"
         );
         $stmt->execute([time(), $messageId]);
@@ -684,7 +700,7 @@ final class GossipStore
     /** Fetch a still-new inbox message's decoded payload (pre-consume). */
     public function inboxMessage(string $messageId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT payload FROM mailbox_inbox WHERE message_id = ? AND state = 'new'"
         );
         $stmt->execute([$messageId]);
@@ -705,7 +721,7 @@ final class GossipStore
      */
     public function markMailboxAppAcked(string $messageId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE mailbox_outbound SET app_acked_at = ? WHERE message_id = ? AND state = 'delivered' AND app_acked_at IS NULL"
         );
         $stmt->execute([time(), $messageId]);
@@ -717,10 +733,10 @@ final class GossipStore
     public function mailboxStats(): array
     {
         return [
-            'outbound_queued' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'queued'")->fetchColumn(),
-            'outbound_dead_letter' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'dead-letter'")->fetchColumn(),
-            'inbox_new' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
-            'outbound_app_acked' => (int) $this->db->query('SELECT COUNT(*) FROM mailbox_outbound WHERE app_acked_at IS NOT NULL')->fetchColumn(),
+            'outbound_queued' => (int) $this->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'queued'")->fetchColumn(),
+            'outbound_dead_letter' => (int) $this->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'dead-letter'")->fetchColumn(),
+            'inbox_new' => (int) $this->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
+            'outbound_app_acked' => (int) $this->query('SELECT COUNT(*) FROM mailbox_outbound WHERE app_acked_at IS NOT NULL')->fetchColumn(),
         ];
     }
 
@@ -803,7 +819,7 @@ final class GossipStore
         }
 
         $now = time();
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "INSERT OR IGNORE INTO {$table}
                 (message_id, target_url, payload, created_at, next_attempt_at, max_attempts)
              VALUES (?, ?, ?, ?, ?, ?)"
@@ -820,7 +836,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> */
     private function dueOutbound(string $table, int $limit): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, message_id, target_url, payload, attempts, max_attempts
              FROM {$table}
              WHERE state = 'queued' AND next_attempt_at <= ?
@@ -835,7 +851,7 @@ final class GossipStore
 
     private function markOutboundDelivered(string $table, int $id, int $now): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE {$table} SET state = 'delivered', delivered_at = ?, last_error = NULL WHERE id = ?"
         )->execute([$now, $id]);
     }
@@ -843,7 +859,7 @@ final class GossipStore
     /** @return bool true when the failure dead-lettered the row */
     private function markOutboundFailed(string $table, int $id, string $error, int $messageTtl, int $messageTimestamp): bool
     {
-        $stmt = $this->db->prepare("SELECT attempts, max_attempts FROM {$table} WHERE id = ?");
+        $stmt = $this->prepare("SELECT attempts, max_attempts FROM {$table} WHERE id = ?");
         $stmt->execute([$id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -856,7 +872,7 @@ final class GossipStore
         $now = time();
 
         if ($expired || $exhausted) {
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE {$table} SET state = 'dead-letter', attempts = ?, last_error = ? WHERE id = ?"
             )->execute([$attempts, $error, $id]);
 
@@ -864,7 +880,7 @@ final class GossipStore
         }
 
         $backoff = min(self::BASE_BACKOFF_SECONDS * (2 ** min($attempts, 10)), self::MAX_BACKOFF_SECONDS);
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE {$table} SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?"
         )->execute([$attempts, $now + $backoff, $error, $id]);
 
@@ -873,7 +889,7 @@ final class GossipStore
 
     private function markOutboundDeadLetter(string $table, int $id, string $reason): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE {$table} SET state = 'dead-letter', last_error = ? WHERE id = ?"
         )->execute([$reason, $id]);
     }
@@ -888,7 +904,7 @@ final class GossipStore
     public function recordPeerKey(string $keyId, string $publicKey, ?string $fromPeer = null, ?string $boxKeyId = null): void
     {
         $now = time();
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO gossip_peer_keys (key_id, public_key, box_key_id, from_peer, first_seen, last_seen)
              VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(key_id) DO UPDATE SET last_seen = excluded.last_seen,
@@ -904,7 +920,7 @@ final class GossipStore
         // revoked identity must not remain reachable for sealed mail.
         // Sanctioned labels are equally dead: no sealed mail to a
         // sanctioned peer, and keys recorded under one don't count.
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT k.box_key_id FROM gossip_peer_keys k
              LEFT JOIN gossip_revocations r ON r.key_id = k.key_id
              LEFT JOIN gossip_sanctions ks ON ks.peer = k.from_peer
@@ -928,7 +944,7 @@ final class GossipStore
         if ($this->isKeyRevoked($keyId) || $this->isKeyLabelSanctioned($keyId)) {
             return null;
         }
-        $stmt = $this->db->prepare('SELECT key_id, public_key, from_peer FROM gossip_peer_keys WHERE key_id = ?');
+        $stmt = $this->prepare('SELECT key_id, public_key, from_peer FROM gossip_peer_keys WHERE key_id = ?');
         $stmt->execute([$keyId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -944,7 +960,7 @@ final class GossipStore
      */
     public function revokeKey(string $keyId, ?string $peerId, ?string $reason, string $source, ?string $issuer = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO gossip_revocations (key_id, peer_id, reason, source, issuer, revoked_at)
              VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(key_id) DO UPDATE SET
@@ -957,7 +973,7 @@ final class GossipStore
 
     public function isKeyRevoked(string $keyId): bool
     {
-        $stmt = $this->db->prepare('SELECT 1 FROM gossip_revocations WHERE key_id = ?');
+        $stmt = $this->prepare('SELECT 1 FROM gossip_revocations WHERE key_id = ?');
         $stmt->execute([$keyId]);
 
         return $stmt->fetchColumn() !== false;
@@ -966,7 +982,7 @@ final class GossipStore
     /** Operator correction path — lift a revocation. */
     public function unrevokeKey(string $keyId): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM gossip_revocations WHERE key_id = ?');
+        $stmt = $this->prepare('DELETE FROM gossip_revocations WHERE key_id = ?');
         $stmt->execute([$keyId]);
 
         return $stmt->rowCount() > 0;
@@ -975,7 +991,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> */
     public function revocations(): array
     {
-        return $this->db->query(
+        return $this->query(
             'SELECT key_id, peer_id, reason, source, issuer, revoked_at
              FROM gossip_revocations ORDER BY revoked_at DESC'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -990,7 +1006,7 @@ final class GossipStore
      */
     public function sanctionPeer(string $peer, ?string $reason, string $source, ?string $issuer = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO gossip_sanctions (peer, reason, source, issuer, sanctioned_at)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(peer) DO UPDATE SET
@@ -1003,7 +1019,7 @@ final class GossipStore
     /** Operator correction path — lift a sanction. */
     public function unsanctionPeer(string $peer): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM gossip_sanctions WHERE peer = ?');
+        $stmt = $this->prepare('DELETE FROM gossip_sanctions WHERE peer = ?');
         $stmt->execute([$peer]);
 
         return $stmt->rowCount() > 0;
@@ -1011,7 +1027,7 @@ final class GossipStore
 
     public function isPeerSanctioned(string $peer): bool
     {
-        $stmt = $this->db->prepare('SELECT 1 FROM gossip_sanctions WHERE peer = ?');
+        $stmt = $this->prepare('SELECT 1 FROM gossip_sanctions WHERE peer = ?');
         $stmt->execute([$peer]);
 
         return $stmt->fetchColumn() !== false;
@@ -1030,7 +1046,7 @@ final class GossipStore
         if ($this->isPeerSanctioned($keyId)) {
             return true;
         }
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT 1 FROM gossip_peer_keys k
              JOIN gossip_sanctions s ON s.peer = k.from_peer
              WHERE k.key_id = ? LIMIT 1'
@@ -1043,7 +1059,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> */
     public function sanctions(): array
     {
-        return $this->db->query(
+        return $this->query(
             'SELECT peer, reason, source, issuer, sanctioned_at
              FROM gossip_sanctions ORDER BY sanctioned_at DESC'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -1068,7 +1084,7 @@ final class GossipStore
         }
         $iat = (int) ($attestation['iat'] ?? 0);
         // Never regress to an older attestation.
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT INTO peer_attestations (peer_id, issuer_key_id, issuer_kind, claims, iat, exp, recorded_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(peer_id) DO UPDATE SET
@@ -1090,7 +1106,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> unexpired attestations */
     public function attestations(): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT peer_id, issuer_key_id, issuer_kind, claims, iat, exp, recorded_at
              FROM peer_attestations WHERE exp > ? ORDER BY recorded_at DESC'
         );
@@ -1115,7 +1131,7 @@ final class GossipStore
         if ($newPeerId === '' || $oldPeerId === '' || $newPeerId === $oldPeerId) {
             return;
         }
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO peer_recoveries (new_peer_id, old_peer_id, issuer_key_id, exp, recorded_at)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(new_peer_id) DO UPDATE SET
@@ -1133,7 +1149,7 @@ final class GossipStore
      */
     public function successorFor(string $oldPeerId): ?string
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT new_peer_id FROM peer_recoveries WHERE old_peer_id = ? AND exp > ?'
         );
         $stmt->execute([$oldPeerId, time()]);
@@ -1145,7 +1161,7 @@ final class GossipStore
     /** Does an unexpired recovery attest that $oldPeerId → $newPeerId? */
     public function hasRecovery(string $oldPeerId, string $newPeerId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT 1 FROM peer_recoveries WHERE old_peer_id = ? AND new_peer_id = ? AND exp > ?'
         );
         $stmt->execute([$oldPeerId, $newPeerId, time()]);
@@ -1156,7 +1172,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> unexpired recoveries */
     public function recoveries(): array
     {
-        return $this->db->query(
+        return $this->query(
             'SELECT new_peer_id, old_peer_id, issuer_key_id, exp, recorded_at
              FROM peer_recoveries WHERE exp > '.time().' ORDER BY recorded_at DESC'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -1176,7 +1192,7 @@ final class GossipStore
      */
     public function governanceRateOk(string $issuer): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT COUNT(*) FROM gossip_governance_claims
              WHERE issuer = ? AND claimed_at > ?'
         );
@@ -1188,11 +1204,11 @@ final class GossipStore
     /** Record an honored claim against the issuer's rate budget. */
     public function logGovernanceClaim(string $issuer, string $action): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO gossip_governance_claims (issuer, action, claimed_at) VALUES (?, ?, ?)'
         )->execute([$issuer, $action, time()]);
         // Bound the log — rows older than two windows are dead weight.
-        $this->db->exec(
+        $this->exec(
             'DELETE FROM gossip_governance_claims WHERE claimed_at < '.(time() - 2 * self::GOVERNANCE_CLAIM_WINDOW)
         );
     }
@@ -1211,7 +1227,7 @@ final class GossipStore
     public function peerImpact(string $peer): array
     {
         // Keys bound to this label — or the label IS a key id.
-        $keys = $this->db->prepare(
+        $keys = $this->prepare(
             'SELECT key_id, box_key_id, from_peer, first_seen, last_seen
              FROM gossip_peer_keys WHERE from_peer = ? OR key_id = ?'
         );
@@ -1221,24 +1237,24 @@ final class GossipStore
 
         $inKeys = $keyIds === [] ? "''" : implode(',', array_fill(0, count($keyIds), '?'));
 
-        $revoked = $this->db->prepare(
+        $revoked = $this->prepare(
             "SELECT key_id, peer_id, reason, source, revoked_at FROM gossip_revocations
              WHERE peer_id = ? OR key_id IN ({$inKeys})"
         );
         $revoked->execute([$peer, ...$keyIds]);
 
-        $sanctioned = $this->db->prepare('SELECT peer, reason, source, sanctioned_at FROM gossip_sanctions WHERE peer = ?');
+        $sanctioned = $this->prepare('SELECT peer, reason, source, sanctioned_at FROM gossip_sanctions WHERE peer = ?');
         $sanctioned->execute([$peer]);
 
-        $mailbox = $this->db->prepare(
+        $mailbox = $this->prepare(
             'SELECT state, COUNT(*) AS n FROM mailbox_inbox WHERE from_peer_id = ? GROUP BY state'
         );
         $mailbox->execute([$peer]);
 
-        $seen = $this->db->prepare('SELECT COUNT(*) FROM gossip_seen WHERE from_peer = ?');
+        $seen = $this->prepare('SELECT COUNT(*) FROM gossip_seen WHERE from_peer = ?');
         $seen->execute([$peer]);
 
-        $claims = $this->db->prepare(
+        $claims = $this->prepare(
             "SELECT action, COUNT(*) AS n, MAX(claimed_at) AS last_at FROM gossip_governance_claims
              WHERE issuer IN ({$inKeys}) GROUP BY action"
         );
@@ -1273,12 +1289,12 @@ final class GossipStore
         $outcome = 'applied';
         $this->db->beginTransaction();
         try {
-            $stmt = $this->db->prepare('SELECT version, value, status FROM gossip_policies WHERE name = ?');
+            $stmt = $this->prepare('SELECT version, value, status FROM gossip_policies WHERE name = ?');
             $stmt->execute([$name]);
             $current = $stmt->fetch(PDO::FETCH_ASSOC);
 
             if ($current === false) {
-                $this->db->prepare(
+                $this->prepare(
                     'INSERT INTO gossip_policies (name, version, value, claim, issuer, source, effective_at, status, applied_at)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
                 )->execute([$name, $version, $valueJson, $claimJson, $issuer, $source, $effectiveAt, $status, $now]);
@@ -1288,11 +1304,11 @@ final class GossipStore
                 $outcome = $current['value'] === $valueJson ? 'duplicate' : 'conflict';
             } else {
                 // Newer version wins — archive the displaced one.
-                $this->db->prepare(
+                $this->prepare(
                     'INSERT INTO gossip_policy_history (name, version, value, issuer, source, applied_at)
                      VALUES (?, ?, ?, ?, ?, ?)'
                 )->execute([$name, (int) $current['version'], $current['value'], $issuer, $source, $now]);
-                $this->db->prepare(
+                $this->prepare(
                     'UPDATE gossip_policies SET version = ?, value = ?, claim = ?, issuer = ?, source = ?, effective_at = ?, status = ?, applied_at = ?
                      WHERE name = ?'
                 )->execute([$version, $valueJson, $claimJson, $issuer, $source, $effectiveAt, $status, $now, $name]);
@@ -1309,7 +1325,7 @@ final class GossipStore
     /** Operator-set local policy (no wire) — same monotonic rules. */
     public function setLocalPolicy(string $name, string $valueJson, string $issuer = 'operator'): string
     {
-        $stmt = $this->db->prepare('SELECT version FROM gossip_policies WHERE name = ?');
+        $stmt = $this->prepare('SELECT version FROM gossip_policies WHERE name = ?');
         $stmt->execute([$name]);
         $current = $stmt->fetchColumn();
         $version = $current === false ? 1 : (int) $current + 1;
@@ -1324,7 +1340,7 @@ final class GossipStore
      */
     public function rollbackPolicy(string $name): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT version, value FROM gossip_policy_history
              WHERE name = ? ORDER BY version DESC, id DESC LIMIT 1'
         );
@@ -1341,7 +1357,7 @@ final class GossipStore
     /** Activate pending policies whose effective_at has arrived. */
     public function activateDuePolicies(?int $now = null): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE gossip_policies SET status = 'active'
              WHERE status = 'pending' AND effective_at IS NOT NULL AND effective_at <= ?"
         );
@@ -1353,7 +1369,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> all policies incl. pending */
     public function policies(): array
     {
-        return $this->db->query(
+        return $this->query(
             'SELECT name, version, value, issuer, source, effective_at, status, applied_at
              FROM gossip_policies ORDER BY name'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -1362,7 +1378,7 @@ final class GossipStore
     /** @return array<int, array<string, mixed>> archived versions, newest first */
     public function policyHistory(string $name): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT version, value, issuer, source, applied_at
              FROM gossip_policy_history WHERE name = ? ORDER BY version DESC, id DESC LIMIT 50'
         );
@@ -1374,7 +1390,7 @@ final class GossipStore
     /** Current active policy value decoded, or null. */
     public function policyValue(string $name): mixed
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT value FROM gossip_policies WHERE name = ? AND status = 'active'"
         );
         $stmt->execute([$name]);
@@ -1387,7 +1403,7 @@ final class GossipStore
 
     public function quarantine(array $message, string $reason): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO gossip_quarantine (message_id, reason, payload, received_at)
              VALUES (?, ?, ?, ?)'
         )->execute([
@@ -1397,7 +1413,7 @@ final class GossipStore
             time(),
         ]);
         // Bound the table — oldest poison drops first.
-        $this->db->exec(
+        $this->exec(
             'DELETE FROM gossip_quarantine WHERE id NOT IN (
                 SELECT id FROM gossip_quarantine ORDER BY id DESC LIMIT '.self::QUARANTINE_LIMIT.'
             )'

@@ -44,25 +44,35 @@ final class DbFactory
     /**
      * Open a PDO for the spec and return it with its dialect.
      *
+     * @param  array<int, mixed>  $attributes  extra PDO::ATTR_* options
      * @return array{0: PDO, 1: SqlDialect}
      */
-    public static function connection(string $spec): array
+    public static function connection(string $spec, array $attributes = []): array
     {
-        $pdo = self::pdo($spec);
+        $pdo = self::pdo($spec, $attributes);
 
         return [$pdo, SqlDialect::for($pdo)];
     }
 
-    public static function pdo(string $spec): PDO
+    /**
+     * @param  array<int, mixed>  $attributes
+     */
+    public static function pdo(string $spec, array $attributes = []): PDO
     {
         $dsn = self::dsn($spec);
 
         // Pragma tuning (WAL, busy_timeout, user_version gating) stays
         // with each store until Y.1 moves it behind the dialect — the
         // factory only guarantees a connected, exception-throwing PDO.
-        return new PDO($dsn, null, null, [
+        return new PDO($dsn, null, null, $attributes + [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         ]);
+    }
+
+    /** Is this spec a DSN (server driver) rather than a file path? */
+    public static function isDsn(string $spec): bool
+    {
+        return (bool) preg_match('/^(sqlite|mysql|mariadb|pgsql|postgres)(:|$)/i', $spec);
     }
 
     /** Normalize a spec into a PDO DSN string. */

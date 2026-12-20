@@ -6,6 +6,8 @@ namespace TendrilMesh\Node\Content;
 
 use PDO;
 use stdClass;
+use TendrilMesh\Node\Db\DbFactory;
+use TendrilMesh\Node\Db\SqlDialect;
 use TendrilMesh\Node\Security\FieldEncryptor;
 
 /**
@@ -24,6 +26,8 @@ final class ContentStore
 {
     private PDO $db;
 
+    private SqlDialect $dialect;
+
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
@@ -35,23 +39,46 @@ final class ContentStore
         private readonly int $recordRetentionYears = 10,
     ) {
         $this->dbPath = $dbPath;
-        $dir = dirname($dbPath);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        // Y.1: path-or-DSN — TENDRILMESH_DB_DSN[_CONTENT] selects a
+        // server driver; bare paths keep the sqlite file contract.
+        $spec = DbFactory::specFor('content', $dbPath);
+        if (! DbFactory::isDsn($spec)) {
+            $dir = dirname($spec);
+            if (! is_dir($dir)) {
+                mkdir($dir, 0755, true);
+            }
         }
 
-        $this->db = new PDO('sqlite:'.$dbPath, null, null, [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        ]);
+        [$this->db, $this->dialect] = DbFactory::connection($spec);
         // Schema DDL below is ~1000 lines of CREATE/ALTER and this store
-        // is rebuilt on every node request — gate it behind SQLite's
-        // user_version so steady-state requests skip it entirely.
+        // is rebuilt on every node request — gate it behind the dialect's
+        // schema version so steady-state requests skip it entirely.
         // Bump SCHEMA_VERSION whenever ensureSchema() gains or changes
         // a table/column/index.
-        if ((int) $this->db->query('PRAGMA user_version')->fetchColumn() < self::SCHEMA_VERSION) {
+        if ($this->dialect->schemaVersion($this->db) < self::SCHEMA_VERSION) {
             $this->ensureSchema();
-            $this->db->exec('PRAGMA user_version = '.self::SCHEMA_VERSION);
+            $this->dialect->setSchemaVersion($this->db, self::SCHEMA_VERSION);
         }
+    }
+
+    /**
+     * Y.1 dialect-routed query entry points — every SQL string passes
+     * through SqlDialect::translate so canonical (SQLite-shaped)
+     * statements run on sqlite/mysql/pgsql identically.
+     */
+    private function prepare(string $sql): \PDOStatement
+    {
+        return $this->db->prepare($this->dialect->translate($sql));
+    }
+
+    private function query(string $sql): \PDOStatement|false
+    {
+        return $this->db->query($this->dialect->translate($sql));
+    }
+
+    private function exec(string $sql): int|false
+    {
+        return $this->db->exec($this->dialect->translate($sql));
     }
 
     /**
@@ -60,7 +87,7 @@ final class ContentStore
      */
     private function ensureSchema(): void
     {
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS content_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 collection TEXT NOT NULL,
@@ -73,8 +100,8 @@ final class ContentStore
                 UNIQUE (collection, slug)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_content_collection ON content_items (collection, status, position)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_content_collection ON content_items (collection, status, position)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS api_tokens (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -91,7 +118,7 @@ final class ContentStore
                 last_used_at TEXT
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -105,7 +132,7 @@ final class ContentStore
 
         // Migrate older api_tokens tables that predate user accounts
         $columns = array_column(
-            $this->db->query('PRAGMA table_info(api_tokens)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'api_tokens'),
             'name'
         );
         foreach ([
@@ -119,22 +146,22 @@ final class ContentStore
             'expires_at' => 'TEXT',
         ] as $col => $type) {
             if (! in_array($col, $columns, true)) {
-                $this->db->exec("ALTER TABLE api_tokens ADD COLUMN {$col} {$type}");
+                $this->exec("ALTER TABLE api_tokens ADD COLUMN {$col} {$type}");
             }
         }
 
         $userColumns = array_column(
-            $this->db->query('PRAGMA table_info(users)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'users'),
             'name'
         );
         if (! in_array('avatar_path', $userColumns, true)) {
-            $this->db->exec('ALTER TABLE users ADD COLUMN avatar_path TEXT');
+            $this->exec('ALTER TABLE users ADD COLUMN avatar_path TEXT');
         }
         if (! in_array('bio', $userColumns, true)) {
-            $this->db->exec('ALTER TABLE users ADD COLUMN bio TEXT');
+            $this->exec('ALTER TABLE users ADD COLUMN bio TEXT');
         }
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS user_assets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -144,9 +171,9 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_user_assets_user ON user_assets (user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_user_assets_user ON user_assets (user_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS request_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL DEFAULT (datetime('now')),
@@ -159,16 +186,16 @@ final class ContentStore
                 referrer TEXT
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_request_log_ts ON request_log (ts)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_request_log_ts ON request_log (ts)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS node_kv (
                 `key` TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS peers (
                 peer_id TEXT PRIMARY KEY,
                 address TEXT,
@@ -183,7 +210,7 @@ final class ContentStore
 
         // Migrate peers tables created before node-level trust existed.
         $peerColumns = array_column(
-            $this->db->query('PRAGMA table_info(peers)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'peers'),
             'name'
         );
         foreach ([
@@ -194,11 +221,11 @@ final class ContentStore
             'stale' => 'INTEGER NOT NULL DEFAULT 0',
         ] as $col => $type) {
             if (! in_array($col, $peerColumns, true)) {
-                $this->db->exec("ALTER TABLE peers ADD COLUMN {$col} {$type}");
+                $this->exec("ALTER TABLE peers ADD COLUMN {$col} {$type}");
             }
         }
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS section_contents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 page_slug TEXT NOT NULL,
@@ -211,9 +238,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_section_contents_page ON section_contents (page_slug, section_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_section_contents_page ON section_contents (page_slug, section_id, status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS website_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 token TEXT NOT NULL UNIQUE,
@@ -231,25 +258,25 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_website_requests_status ON website_requests (status, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_website_requests_status ON website_requests (status, id)');
 
         if (! in_array('reputation_score', $userColumns, true)) {
-            $this->db->exec('ALTER TABLE users ADD COLUMN reputation_score REAL NOT NULL DEFAULT 0');
+            $this->exec('ALTER TABLE users ADD COLUMN reputation_score REAL NOT NULL DEFAULT 0');
         }
         if (! in_array('last_activity', $userColumns, true)) {
-            $this->db->exec('ALTER TABLE users ADD COLUMN last_activity TEXT');
+            $this->exec('ALTER TABLE users ADD COLUMN last_activity TEXT');
         }
         if (! in_array('preferences', $userColumns, true)) {
-            $this->db->exec('ALTER TABLE users ADD COLUMN preferences TEXT');
+            $this->exec('ALTER TABLE users ADD COLUMN preferences TEXT');
         }
         if (! in_array('parent_id', $userColumns, true)) {
-            $this->db->exec('ALTER TABLE users ADD COLUMN parent_id INTEGER');
+            $this->exec('ALTER TABLE users ADD COLUMN parent_id INTEGER');
         }
         if (! in_array('org_tier', $userColumns, true)) {
-            $this->db->exec('ALTER TABLE users ADD COLUMN org_tier INTEGER NOT NULL DEFAULT 100');
+            $this->exec('ALTER TABLE users ADD COLUMN org_tier INTEGER NOT NULL DEFAULT 100');
         }
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS user_permissions (
                 user_id INTEGER NOT NULL,
                 permission TEXT NOT NULL,
@@ -259,7 +286,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS user_badges (
                 user_id INTEGER NOT NULL,
                 badge TEXT NOT NULL,
@@ -269,12 +296,12 @@ final class ContentStore
                 PRIMARY KEY (user_id, badge)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_user_badges_badge ON user_badges (badge)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_user_badges_badge ON user_badges (badge)');
 
         // H.3 primitive 4 — generic state-machine workflows. Definitions
         // are JSON pipelines; instances carry subject + mutable data;
         // transitions are the immutable audit trail.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS workflows (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 key TEXT NOT NULL UNIQUE,
@@ -284,7 +311,7 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS workflow_instances (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 workflow_id INTEGER NOT NULL,
@@ -299,9 +326,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_wf_instances_subject ON workflow_instances (subject_type, subject_id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_wf_instances_status ON workflow_instances (status, current_stage)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_wf_instances_subject ON workflow_instances (subject_type, subject_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_wf_instances_status ON workflow_instances (status, current_stage)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS workflow_transitions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 instance_id INTEGER NOT NULL,
@@ -312,19 +339,19 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_wf_transitions_instance ON workflow_transitions (instance_id, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_wf_transitions_instance ON workflow_transitions (instance_id, id)');
         // Temporal FSM: track when the instance entered its current
         // stage so timeout sweeps can fire automatic transitions.
         $wfCols = array_column(
-            $this->db->query('PRAGMA table_info(workflow_instances)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'workflow_instances'),
             'name'
         );
         if (! in_array('stage_entered_at', $wfCols, true)) {
-            $this->db->exec("ALTER TABLE workflow_instances ADD COLUMN stage_entered_at TEXT NOT NULL DEFAULT ''");
-            $this->db->exec("UPDATE workflow_instances SET stage_entered_at = updated_at WHERE stage_entered_at = ''");
+            $this->exec("ALTER TABLE workflow_instances ADD COLUMN stage_entered_at TEXT NOT NULL DEFAULT ''");
+            $this->exec("UPDATE workflow_instances SET stage_entered_at = updated_at WHERE stage_entered_at = ''");
         }
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS reputation_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -337,9 +364,9 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_reputation_history_user ON reputation_history (user_id, id DESC)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_reputation_history_user ON reputation_history (user_id, id DESC)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS trust_relationships (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 peer1_id INTEGER NOT NULL,
@@ -354,9 +381,9 @@ final class ContentStore
                 UNIQUE (peer1_id, peer2_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_trust_relationships_peer ON trust_relationships (peer1_id, peer2_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_trust_relationships_peer ON trust_relationships (peer1_id, peer2_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS dc_resources (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 owner_id INTEGER,
@@ -379,26 +406,26 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_dc_resources_type ON dc_resources (type, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_dc_resources_type ON dc_resources (type, status)');
 
         // Structured dataset payloads (P3): JSON {"columns":[...],"rows":[...]}
         // for type='dataset' resources; also carries proposal patches.
         $dcCols = array_column(
-            $this->db->query('PRAGMA table_info(dc_resources)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'dc_resources'),
             'name'
         );
         if (! in_array('payload', $dcCols, true)) {
-            $this->db->exec('ALTER TABLE dc_resources ADD COLUMN payload TEXT');
+            $this->exec('ALTER TABLE dc_resources ADD COLUMN payload TEXT');
         }
         // Content-addressed attestation (X.5): sha256 over the canonical
         // resource content so downstream copies are tamper-evident.
         if (! in_array('content_hash', $dcCols, true)) {
-            $this->db->exec('ALTER TABLE dc_resources ADD COLUMN content_hash TEXT');
+            $this->exec('ALTER TABLE dc_resources ADD COLUMN content_hash TEXT');
         }
 
         // Pull-request style edit proposals (P3): community members
         // propose metadata/dataset changes; owner or admin merges.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS dc_proposals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 resource_id INTEGER NOT NULL,
@@ -411,9 +438,9 @@ final class ContentStore
                 resolved_at TEXT
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_dc_proposals_resource ON dc_proposals (resource_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_dc_proposals_resource ON dc_proposals (resource_id, status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS dc_ratings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 resource_id INTEGER NOT NULL,
@@ -427,7 +454,7 @@ final class ContentStore
         // Commons groups: named collections resources can be filed
         // under. Groups may be declared per-site in the site
         // definition (site.commons.groups) or created via the API.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS dc_groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT NOT NULL UNIQUE,
@@ -437,7 +464,7 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS dc_group_members (
                 group_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -446,24 +473,24 @@ final class ContentStore
             )
         SQL);
         $dcGroupCols = array_column(
-            $this->db->query('PRAGMA table_info(dc_groups)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'dc_groups'),
             'name'
         );
         if (! in_array('org_id', $dcGroupCols, true)) {
             // Workstream O: link a commons group to its organization so
             // org-owned resources ride the existing permission model.
-            $this->db->exec('ALTER TABLE dc_groups ADD COLUMN org_id INTEGER');
+            $this->exec('ALTER TABLE dc_groups ADD COLUMN org_id INTEGER');
         }
         $dcCols = array_column(
-            $this->db->query('PRAGMA table_info(dc_resources)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'dc_resources'),
             'name'
         );
         if (! in_array('group_slug', $dcCols, true)) {
-            $this->db->exec('ALTER TABLE dc_resources ADD COLUMN group_slug TEXT');
+            $this->exec('ALTER TABLE dc_resources ADD COLUMN group_slug TEXT');
         }
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_dc_resources_group ON dc_resources (group_slug, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_dc_resources_group ON dc_resources (group_slug, status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -476,7 +503,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS newsletter_subscribers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 email TEXT NOT NULL UNIQUE,
@@ -486,7 +513,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS analytics_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_type TEXT NOT NULL,
@@ -499,7 +526,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS fans (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -513,7 +540,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 collection TEXT NOT NULL,
@@ -527,11 +554,11 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_comments_target ON comments (collection, slug, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_comments_target ON comments (collection, slug, status)');
 
         // Fan groups: named communities of fans with optional dynamic-
         // membership criteria (ported from PerilRavine FanGroup).
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS fan_groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -543,9 +570,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_fan_groups_status ON fan_groups (status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_fan_groups_status ON fan_groups (status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS fan_group_members (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 fan_group_id INTEGER NOT NULL,
@@ -554,13 +581,13 @@ final class ContentStore
                 UNIQUE(fan_group_id, fan_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_fgm_fan ON fan_group_members (fan_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_fgm_fan ON fan_group_members (fan_id)');
 
         // Music: songs stay in content_items; these tables add the
         // PerilRavine SongTrack / project milestone / song-project link
         // structure on top (references are content slugs, not FKs, so
         // static site-definition content works too).
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS song_tracks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 song_slug TEXT NOT NULL,
@@ -580,9 +607,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_song_tracks_song ON song_tracks (song_slug, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_song_tracks_song ON song_tracks (song_slug, status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS milestones (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 project_slug TEXT NOT NULL,
@@ -595,9 +622,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones (project_slug, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones (project_slug, status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS song_projects (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 song_slug TEXT NOT NULL,
@@ -608,14 +635,14 @@ final class ContentStore
                 UNIQUE(song_slug, project_slug)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_song_projects_project ON song_projects (project_slug)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_song_projects_project ON song_projects (project_slug)');
 
         // Booking & scheduling — generic appointment engine (providers,
         // services, availability blocks, appointments, intake forms).
         // Reusable by any node that needs bookable time (clinics, studios,
         // consultants). All timestamps stored UTC; provider timezone lives
         // on the provider row.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_providers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
@@ -626,9 +653,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_providers_user ON booking_providers (user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_providers_user ON booking_providers (user_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_services (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_id INTEGER NOT NULL,
@@ -644,14 +671,14 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_services_provider ON booking_services (provider_id, active)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_services_provider ON booking_services (provider_id, active)');
 
         // Availability rules. kind 'open' = bookable time, 'off' = blocked.
         // Recurring rules set weekday (0=Sun..6=Sat) with date NULL;
         // one-off rules set date (YYYY-MM-DD) with weekday NULL.
         // start_min/end_min are minutes since midnight in the provider's
         // timezone. service_id NULL means the block accepts any service.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_blocks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_id INTEGER NOT NULL,
@@ -667,9 +694,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_blocks_provider ON booking_blocks (provider_id, active)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_blocks_provider ON booking_blocks (provider_id, active)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_appointments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_id INTEGER NOT NULL,
@@ -688,18 +715,18 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_provider ON booking_appointments (provider_id, starts_at)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
-        $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_provider ON booking_appointments (provider_id, starts_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
+        $this->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
 
         // Guest bookings: client_user_id became nullable and guest
         // identity columns were added — rebuild pre-guest tables.
         $apptColumns = array_column(
-            $this->db->query('PRAGMA table_info(booking_appointments)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'booking_appointments'),
             'name'
         );
         if (! in_array('guest_email', $apptColumns, true)) {
-            $this->db->exec(<<<'SQL'
+            $this->exec(<<<'SQL'
                 CREATE TABLE booking_appointments__new (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     provider_id INTEGER NOT NULL,
@@ -718,7 +745,7 @@ final class ContentStore
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )
             SQL);
-            $this->db->exec(
+            $this->exec(
                 'INSERT INTO booking_appointments__new
                  (id, provider_id, client_user_id, service_id, starts_at, ends_at,
                   status, price_cents, manage_token, intake_status, notes,
@@ -728,11 +755,11 @@ final class ContentStore
                         created_at, updated_at
                  FROM booking_appointments'
             );
-            $this->db->exec('DROP TABLE booking_appointments');
-            $this->db->exec('ALTER TABLE booking_appointments__new RENAME TO booking_appointments');
-            $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_provider ON booking_appointments (provider_id, starts_at)');
-            $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
-            $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
+            $this->exec('DROP TABLE booking_appointments');
+            $this->exec('ALTER TABLE booking_appointments__new RENAME TO booking_appointments');
+            $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_provider ON booking_appointments (provider_id, starts_at)');
+            $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_appts_client ON booking_appointments (client_user_id, starts_at)');
+            $this->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_appts_token ON booking_appointments (manage_token)');
         }
 
         // Serialized asset scheduling (P5): bookable resources
@@ -740,7 +767,7 @@ final class ContentStore
         // plus staff shift rosters. A booking holds an asset for
         // [starts_at, ends_at]; conflicts are checked against
         // buffer-padded windows so back-to-back jobs can't collide.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS schedule_assets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 key TEXT NOT NULL UNIQUE,
@@ -755,7 +782,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS schedule_bookings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 asset_id INTEGER NOT NULL,
@@ -772,12 +799,12 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_asset ON schedule_bookings (asset_id, starts_at)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_holder ON schedule_bookings (holder_user_id, starts_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_asset ON schedule_bookings (asset_id, starts_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_holder ON schedule_bookings (holder_user_id, starts_at)');
         // Multi-asset group bookings (constraint scheduling: e.g. dental
         // triple-lock room+provider+equipment). A group atomically holds
         // one booking per asset for the same window.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 note TEXT,
@@ -786,15 +813,15 @@ final class ContentStore
             )
         SQL);
         $cols = array_column(
-            $this->db->query('PRAGMA table_info(schedule_bookings)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'schedule_bookings'),
             'name'
         );
         if (! in_array('group_id', $cols, true)) {
-            $this->db->exec('ALTER TABLE schedule_bookings ADD COLUMN group_id INTEGER');
+            $this->exec('ALTER TABLE schedule_bookings ADD COLUMN group_id INTEGER');
         }
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_group ON schedule_bookings (group_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_schedule_bookings_group ON schedule_bookings (group_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS schedule_shifts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
@@ -808,11 +835,11 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_schedule_shifts_range ON schedule_shifts (starts_at, ends_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_schedule_shifts_range ON schedule_shifts (starts_at, ends_at)');
 
         // Atomic first-come-first-served claims (P7): one active claim
         // per (resource_type, resource_id); expired claims are ignored.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS claims (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 resource_type TEXT NOT NULL,
@@ -826,10 +853,10 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_resource ON claims (resource_type, resource_id) WHERE status = \'active\'');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_claims_claimant ON claims (claimant_user_id, status)');
+        $this->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_resource ON claims (resource_type, resource_id) WHERE status = \'active\'');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_claims_claimant ON claims (claimant_user_id, status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_intake_forms (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 client_user_id INTEGER NOT NULL,
@@ -846,7 +873,7 @@ final class ContentStore
         // Practitioner↔client documents (intake scans, home-care sheets,
         // shared resources). Files live on disk under documentsDir(); this
         // table holds metadata only. client_user_id NULL = practice-wide.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS booking_documents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_id INTEGER NOT NULL,
@@ -862,14 +889,14 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_booking_docs_provider ON booking_documents (provider_id, client_user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_booking_docs_provider ON booking_documents (provider_id, client_user_id)');
 
         // Treatment notes — practitioner-authored session records linked to
         // a client and optionally an appointment. visibility='practitioner'
         // is the default; 'client_summary' opts the note into the client
         // portal. Dedicated table (not a content collection) per the
         // health-record hardening plan.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS treatment_notes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_id INTEGER NOT NULL,
@@ -882,12 +909,12 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_client ON treatment_notes (provider_id, client_user_id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_appointment ON treatment_notes (appointment_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_client ON treatment_notes (provider_id, client_user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_treatment_notes_appointment ON treatment_notes (appointment_id)');
 
         // Append-only revision history for treatment notes — every body
         // version is preserved (encrypted like the live row).
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS treatment_note_revisions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 note_id INTEGER NOT NULL,
@@ -900,12 +927,12 @@ final class ContentStore
                 UNIQUE(note_id, revision_no)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_note_revisions_note ON treatment_note_revisions (note_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_note_revisions_note ON treatment_note_revisions (note_id)');
 
         // Health-record audit log — append-only record of who viewed or
         // modified sensitive data. detail holds metadata only (field
         // names, counts), never record content.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS health_audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 actor_user_id INTEGER,
@@ -919,8 +946,8 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_audit_client ON health_audit_log (client_user_id, created_at)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_audit_record ON health_audit_log (record_type, record_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_audit_client ON health_audit_log (client_user_id, created_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_audit_record ON health_audit_log (record_type, record_id)');
 
         // Retention + policy versioning (added after initial rollout —
         // idempotent ALTERs for existing databases).
@@ -937,19 +964,19 @@ final class ContentStore
             ],
         ] as $table => $cols) {
             $existing = array_column(
-                $this->db->query("PRAGMA table_info({$table})")->fetchAll(PDO::FETCH_ASSOC),
+                $this->dialect->tableColumns($this->db, $table),
                 'name'
             );
             foreach ($cols as $col => $type) {
                 if (! in_array($col, $existing, true)) {
-                    $this->db->exec("ALTER TABLE {$table} ADD COLUMN {$col} {$type}");
+                    $this->exec("ALTER TABLE {$table} ADD COLUMN {$col} {$type}");
                 }
             }
         }
 
         // Messaging & notifications — ported from PerilRavine's
         // conversations/messages/participants + notifications tables.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS conversations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subject TEXT,
@@ -963,11 +990,11 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations (status, type)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations (status, type)');
 
         // NOTE: named conversation_messages — `messages` is already the
         // contact-form inbox table.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS conversation_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 conversation_id INTEGER NOT NULL,
@@ -981,11 +1008,11 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_conv_messages ON conversation_messages (conversation_id, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_conv_messages ON conversation_messages (conversation_id, id)');
 
         // Chat upgrades: replies, media attachments, polls.
         $msgColumns = array_column(
-            $this->db->query('PRAGMA table_info(conversation_messages)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'conversation_messages'),
             'name'
         );
         foreach ([
@@ -994,11 +1021,11 @@ final class ContentStore
             'attachment_type' => 'TEXT',
         ] as $col => $type) {
             if (! in_array($col, $msgColumns, true)) {
-                $this->db->exec("ALTER TABLE conversation_messages ADD COLUMN {$col} {$type}");
+                $this->exec("ALTER TABLE conversation_messages ADD COLUMN {$col} {$type}");
             }
         }
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS message_poll_options (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id INTEGER NOT NULL,
@@ -1006,9 +1033,9 @@ final class ContentStore
                 position INTEGER NOT NULL DEFAULT 0
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_poll_opts_msg ON message_poll_options (message_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_poll_opts_msg ON message_poll_options (message_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS message_poll_votes (
                 message_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -1018,7 +1045,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS message_reactions (
                 message_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -1027,12 +1054,12 @@ final class ContentStore
                 PRIMARY KEY (message_id, user_id, emoji)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_msg_reactions_msg ON message_reactions (message_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_msg_reactions_msg ON message_reactions (message_id)');
 
         // E2EE: per-device X25519 identity public keys and per-device
         // wrapped conversation keys. The node stores ONLY public keys
         // and wrapped blobs — conversation keys never touch the server.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS user_e2ee_keys (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -1043,9 +1070,9 @@ final class ContentStore
                 UNIQUE(user_id, device_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_e2ee_keys_user ON user_e2ee_keys (user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_e2ee_keys_user ON user_e2ee_keys (user_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS conversation_key_envelopes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 conversation_id INTEGER NOT NULL,
@@ -1062,12 +1089,12 @@ final class ContentStore
         // v41→v42: existing tables lack `epoch` and have a 3-column UNIQUE
         // that can't hold multiple key epochs — rebuild preserving rows.
         $envCols = array_column(
-            $this->db->query('PRAGMA table_info(conversation_key_envelopes)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'conversation_key_envelopes'),
             'name'
         );
         if ($envCols !== [] && ! in_array('epoch', $envCols, true)) {
-            $this->db->exec('ALTER TABLE conversation_key_envelopes RENAME TO conversation_key_envelopes_v41');
-            $this->db->exec(<<<'SQL'
+            $this->exec('ALTER TABLE conversation_key_envelopes RENAME TO conversation_key_envelopes_v41');
+            $this->exec(<<<'SQL'
                 CREATE TABLE conversation_key_envelopes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     conversation_id INTEGER NOT NULL,
@@ -1081,7 +1108,7 @@ final class ContentStore
                     UNIQUE(conversation_id, target_user_id, target_device_id, epoch)
                 )
             SQL);
-            $this->db->exec(
+            $this->exec(
                 'INSERT INTO conversation_key_envelopes
                     (conversation_id, target_user_id, target_device_id,
                      wrapped_by_user_id, wrapped_by_device_id, wrapped_key,
@@ -1091,20 +1118,20 @@ final class ContentStore
                      created_at, 0
                  FROM conversation_key_envelopes_v41'
             );
-            $this->db->exec('DROP TABLE conversation_key_envelopes_v41');
+            $this->exec('DROP TABLE conversation_key_envelopes_v41');
         }
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_conv_env ON conversation_key_envelopes (conversation_id, target_user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_conv_env ON conversation_key_envelopes (conversation_id, target_user_id)');
 
         // conversations.e2ee flag — added via ALTER for existing DBs.
         $convColumns = array_column(
-            $this->db->query('PRAGMA table_info(conversations)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'conversations'),
             'name'
         );
         if (! in_array('e2ee', $convColumns, true)) {
-            $this->db->exec('ALTER TABLE conversations ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0');
+            $this->exec('ALTER TABLE conversations ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0');
         }
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS conversation_participants (
                 conversation_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -1113,9 +1140,9 @@ final class ContentStore
                 PRIMARY KEY (conversation_id, user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_cp_user ON conversation_participants (user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_cp_user ON conversation_participants (user_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS notifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -1126,9 +1153,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, read_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, read_at)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS notification_preferences (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL UNIQUE,
@@ -1145,21 +1172,21 @@ final class ContentStore
             )
         SQL);
         $prefCols = array_column(
-            $this->db->query('PRAGMA table_info(notification_preferences)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'notification_preferences'),
             'name'
         );
         if (! in_array('booking_enabled', $prefCols, true)) {
-            $this->db->exec('ALTER TABLE notification_preferences ADD COLUMN booking_enabled INTEGER NOT NULL DEFAULT 1');
+            $this->exec('ALTER TABLE notification_preferences ADD COLUMN booking_enabled INTEGER NOT NULL DEFAULT 1');
         }
         if (! in_array('booking_reminders_enabled', $prefCols, true)) {
-            $this->db->exec('ALTER TABLE notification_preferences ADD COLUMN booking_reminders_enabled INTEGER NOT NULL DEFAULT 1');
+            $this->exec('ALTER TABLE notification_preferences ADD COLUMN booking_reminders_enabled INTEGER NOT NULL DEFAULT 1');
         }
 
         // Commerce (light model): no payment processing — sales and
         // donations are recorded locally and settled via external
         // checkout links (bandcamp/cdbaby/paypal/etc.). Ported from
         // PerilRavine's merch_sales/donations/payment_settings.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS merch_sales (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 merch_slug TEXT NOT NULL,
@@ -1177,10 +1204,10 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_merch_sales_slug ON merch_sales (merch_slug)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_merch_sales_status ON merch_sales (status, fulfillment_status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_merch_sales_slug ON merch_sales (merch_slug)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_merch_sales_status ON merch_sales (status, fulfillment_status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS donations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 amount REAL NOT NULL,
@@ -1196,12 +1223,12 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_donations_status ON donations (status, acknowledged)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_donations_status ON donations (status, acknowledged)');
 
         // Commerce ledger (P6): catalog + price books, carts → orders,
         // payments with escrow/split states, payouts, subscriptions,
         // auctions with anti-sniping, milestone billing.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS price_books (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
@@ -1211,7 +1238,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS catalog_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 sku TEXT NOT NULL UNIQUE,
@@ -1230,10 +1257,10 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_catalog_items_kind ON catalog_items (kind, active)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_catalog_items_vendor ON catalog_items (vendor_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_catalog_items_kind ON catalog_items (kind, active)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_catalog_items_vendor ON catalog_items (vendor_id)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS carts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_key TEXT NOT NULL,
@@ -1245,7 +1272,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS cart_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 cart_id INTEGER NOT NULL,
@@ -1257,7 +1284,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 order_number TEXT NOT NULL UNIQUE,
@@ -1276,10 +1303,10 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_orders_user ON orders (user_id, status)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_orders_user ON orders (user_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS order_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 order_id INTEGER NOT NULL,
@@ -1290,12 +1317,12 @@ final class ContentStore
                 vendor_id INTEGER
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items (order_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items (order_id)');
 
         // Payments ledger: status pending → authorized → captured,
         // or held_escrow → released → payout. payee enables split
         // ledgers across vendors; milestone labels support 40/40/20.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS payments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 order_id INTEGER NOT NULL,
@@ -1311,10 +1338,10 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_payments_order ON payments (order_id, status)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_payments_status ON payments (status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_payments_order ON payments (order_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_payments_status ON payments (status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS payouts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 payee TEXT NOT NULL,
@@ -1327,7 +1354,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS subscriptions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -1343,7 +1370,7 @@ final class ContentStore
 
         // Auctions: status open → closed → settled. Anti-sniping:
         // bids inside the last `extend_window_sec` push ends_at out.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS auctions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 catalog_item_id INTEGER NOT NULL,
@@ -1360,9 +1387,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_auctions_status ON auctions (status, ends_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_auctions_status ON auctions (status, ends_at)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS auction_bids (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 auction_id INTEGER NOT NULL,
@@ -1372,11 +1399,11 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_auction_bids_auction ON auction_bids (auction_id, amount_cents)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_auction_bids_auction ON auction_bids (auction_id, amount_cents)');
 
         // Governance ballots (P9): proposals with options, one vote per
         // user (revocable), quorum-gated close with plurality winner.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS ballots (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
@@ -1392,9 +1419,9 @@ final class ContentStore
                 closed_at TEXT
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ballots_status ON ballots (status, closes_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_ballots_status ON ballots (status, closes_at)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS ballot_votes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ballot_id INTEGER NOT NULL,
@@ -1405,12 +1432,12 @@ final class ContentStore
                 UNIQUE(ballot_id, user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ballot_votes_ballot ON ballot_votes (ballot_id, option_key)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_ballot_votes_ballot ON ballot_votes (ballot_id, option_key)');
 
         // Blind rubric scorecards (P9 depth): reviewers score opaque
         // submission refs against weighted criteria; identities stay
         // hidden until close.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS scorecards (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
@@ -1425,7 +1452,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS scorecard_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 scorecard_id INTEGER NOT NULL,
@@ -1436,12 +1463,12 @@ final class ContentStore
                 UNIQUE(scorecard_id, submission_ref, reviewer_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_scorecard_entries_card ON scorecard_entries (scorecard_id, submission_ref)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_scorecard_entries_card ON scorecard_entries (scorecard_id, submission_ref)');
 
         // Proxy voting (P9 depth): member delegates their ballot vote
         // to another member; the proxy's single ballot vote carries
         // aggregated weight.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS proxy_delegations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ballot_id INTEGER NOT NULL,
@@ -1456,7 +1483,7 @@ final class ContentStore
         // Privacy vault (P10): field-encrypted records for any PII kind
         // (income docs, case files), immutable access log, retention
         // expiry, and expiring share links.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS vault_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 owner_id INTEGER NOT NULL,
@@ -1470,18 +1497,18 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vault_items_owner ON vault_items (owner_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_vault_items_owner ON vault_items (owner_id, status)');
         // Attribute-level restriction (X.4): JSON list of field names
         // masked unless the reader holds vault.reveal permission.
         $vaultCols = array_column(
-            $this->db->query('PRAGMA table_info(vault_items)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'vault_items'),
             'name'
         );
         if (! in_array('restricted_fields', $vaultCols, true)) {
-            $this->db->exec('ALTER TABLE vault_items ADD COLUMN restricted_fields TEXT');
+            $this->exec('ALTER TABLE vault_items ADD COLUMN restricted_fields TEXT');
         }
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS vault_access_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 item_id INTEGER NOT NULL,
@@ -1491,10 +1518,10 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vault_log_item ON vault_access_log (item_id, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_vault_log_item ON vault_access_log (item_id, id)');
 
         // Rich media (P11): media assets + timestamped review markers.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS media_assets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 owner_id INTEGER,
@@ -1510,9 +1537,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_media_assets_kind ON media_assets (kind, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_media_assets_kind ON media_assets (kind, status)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS media_markers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 media_id INTEGER NOT NULL,
@@ -1524,10 +1551,10 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_media_markers_media ON media_markers (media_id, timestamp_sec)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_media_markers_media ON media_markers (media_id, timestamp_sec)');
 
         // Sub-tenants (P12): named overlays on a parent site-definition.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS tenants (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT NOT NULL UNIQUE,
@@ -1544,7 +1571,7 @@ final class ContentStore
 
         // Verifiable credentials (P2 guild federation): issuer-attested
         // claims about a subject, queryable cross-node via /api/credentials/verify.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS credentials (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subject TEXT NOT NULL,
@@ -1559,11 +1586,11 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_credentials_subject ON credentials (subject, type)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_credentials_subject ON credentials (subject, type)');
 
         // Geospatial content (P8): points/lines/polygons as first-class
         // features with properties — watersheds, pickup zones, pins.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS geo_features (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 collection TEXT NOT NULL DEFAULT 'default',
@@ -1575,11 +1602,11 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_geo_features_collection ON geo_features (collection)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_geo_features_collection ON geo_features (collection)');
 
         // Group buys (P6 depth): pooled purchases that activate when a
         // quantity threshold is met before the deadline.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS group_buys (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 catalog_item_id INTEGER NOT NULL,
@@ -1596,7 +1623,7 @@ final class ContentStore
         // Conflict-of-interest index (P10 depth): plaintext party names
         // linked to encrypted vault items so admins can detect
         // overlapping cases without decrypting contents.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS vault_parties (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 vault_item_id INTEGER NOT NULL,
@@ -1605,11 +1632,11 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vault_parties_name ON vault_parties (party_name)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_vault_parties_name ON vault_parties (party_name)');
 
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_group_buys_status ON group_buys (status, deadline)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_group_buys_status ON group_buys (status, deadline)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS group_buy_participants (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_buy_id INTEGER NOT NULL,
@@ -1624,7 +1651,7 @@ final class ContentStore
         // B2B customer terms (P6 depth): per-customer payment terms
         // (prepaid/net30/net60), credit limit, PO requirement. Enforced
         // at checkout.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS customer_terms (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL UNIQUE,
@@ -1639,7 +1666,7 @@ final class ContentStore
 
         // Tax + shipping rate engine (P6 depth): region-scoped rates.
         // region NULL = default/fallback rate.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS tax_rates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -1649,8 +1676,8 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_tax_rates_region ON tax_rates (region, active)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_tax_rates_region ON tax_rates (region, active)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS shipping_rates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -1663,13 +1690,13 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_shipping_rates_region ON shipping_rates (region, method, active)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_shipping_rates_region ON shipping_rates (region, method, active)');
 
         // Double-entry ledger (wildcard pillar): immutable journal entries.
         // Every entry's debits must equal credits — enforced in a
         // transaction at post time. Entries are never updated or deleted;
         // corrections are reversing entries.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS ledger_accounts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 code TEXT NOT NULL UNIQUE,
@@ -1680,7 +1707,7 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS ledger_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 memo TEXT NOT NULL,
@@ -1692,8 +1719,8 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_entries_ref ON ledger_entries (ref_type, ref_id)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_ledger_entries_ref ON ledger_entries (ref_type, ref_id)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS ledger_lines (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 entry_id INTEGER NOT NULL REFERENCES ledger_entries(id),
@@ -1703,14 +1730,14 @@ final class ContentStore
                 memo TEXT
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_entry ON ledger_lines (entry_id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_account ON ledger_lines (account_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_entry ON ledger_lines (entry_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_ledger_lines_account ON ledger_lines (account_id)');
 
         // Outbound webhooks / IoT bridge (wildcard hardware pillar):
         // domain events fan out to registered HTTPS endpoints with
         // HMAC-SHA256 signatures. Deliveries are queued then attempted;
         // failures retry via /api/admin/webhooks/drain.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS outgoing_webhooks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT NOT NULL,
@@ -1721,7 +1748,7 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS webhook_deliveries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 webhook_id INTEGER NOT NULL REFERENCES outgoing_webhooks(id),
@@ -1735,13 +1762,13 @@ final class ContentStore
                 delivered_at TEXT
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status ON webhook_deliveries (status, created_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status ON webhook_deliveries (status, created_at)');
 
         // Load manifests (wildcard aviation/hospitality pillar): a named
         // vehicle/aircraft/vessel with a max payload; entries are weighed
         // cargo/passengers. Center-of-gravity stays advisory — callers
         // supply per-entry moment arms when they need CG math.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS manifests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -1754,7 +1781,7 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS manifest_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 manifest_id INTEGER NOT NULL REFERENCES manifests(id) ON DELETE CASCADE,
@@ -1766,11 +1793,11 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_manifest_entries_manifest ON manifest_entries (manifest_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_manifest_entries_manifest ON manifest_entries (manifest_id)');
 
         // Rate cards (generic quote engine): named pricing rules for
         // fares, rentals, guide rates — distance/time/unit metered.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS rate_cards (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 key TEXT NOT NULL UNIQUE,
@@ -1784,7 +1811,7 @@ final class ContentStore
 
         // Telemetry ingest (IoT/sensor pillar): readings + threshold
         // rules that fan out to outbound webhooks as telemetry.alert.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS telemetry_rules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source TEXT NOT NULL,
@@ -1796,8 +1823,8 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_telemetry_rules_match ON telemetry_rules (source, metric, active)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_telemetry_rules_match ON telemetry_rules (source, metric, active)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS telemetry_readings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source TEXT NOT NULL,
@@ -1808,10 +1835,10 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_telemetry_readings_source ON telemetry_readings (source, metric, created_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_telemetry_readings_source ON telemetry_readings (source, metric, created_at)');
 
         // Generic expiring share links (P10/P11): token → resource.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS share_links (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 token TEXT NOT NULL UNIQUE,
@@ -1826,7 +1853,7 @@ final class ContentStore
             )
         SQL);
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS payment_settings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 platform TEXT NOT NULL UNIQUE,
@@ -1839,7 +1866,7 @@ final class ContentStore
 
         // Series: ordered, sectioned collections of content items —
         // the PerilRavine organizing concept (galleries, events, music).
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS series (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT NOT NULL UNIQUE,
@@ -1857,9 +1884,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_status ON series (status, kind, position)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_series_status ON series (status, kind, position)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS series_sections (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 series_id INTEGER NOT NULL,
@@ -1873,9 +1900,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_sections_series ON series_sections (series_id, position)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_series_sections_series ON series_sections (series_id, position)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS series_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 series_id INTEGER NOT NULL,
@@ -1887,7 +1914,7 @@ final class ContentStore
                 UNIQUE (series_id, collection, slug)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_series_items_series ON series_items (series_id, position)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_series_items_series ON series_items (series_id, position)');
 
         // Series staged release + presentation (added after initial
         // rollout — idempotent ALTERs for existing databases).
@@ -1905,12 +1932,12 @@ final class ContentStore
             ],
         ] as $table => $cols) {
             $existing = array_column(
-                $this->db->query("PRAGMA table_info({$table})")->fetchAll(PDO::FETCH_ASSOC),
+                $this->dialect->tableColumns($this->db, $table),
                 'name'
             );
             foreach ($cols as $col => $type) {
                 if (! in_array($col, $existing, true)) {
-                    $this->db->exec("ALTER TABLE {$table} ADD COLUMN {$col} {$type}");
+                    $this->exec("ALTER TABLE {$table} ADD COLUMN {$col} {$type}");
                 }
             }
         }
@@ -1918,7 +1945,7 @@ final class ContentStore
         // Venues: first-class lookup domain ported from PerilRavine.
         // Events remain content_items; their payload may carry
         // `venue_slug` which the events API resolves to a venue row.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS project_links (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 project_slug TEXT NOT NULL,
@@ -1930,9 +1957,9 @@ final class ContentStore
                 UNIQUE(project_slug, outcome, collection, slug)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_project_links_project ON project_links (project_slug, outcome, position)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_project_links_project ON project_links (project_slug, outcome, position)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS venues (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT NOT NULL UNIQUE,
@@ -1948,13 +1975,12 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_venues_name ON venues (name)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_venues_name ON venues (name)');
 
         // Venue detail fields — contact, capacity, amenities, web/media
         // links. Guarded ALTERs so existing databases pick them up.
         $venueCols = array_column(
-            $this->db->query('PRAGMA table_info(venues)')
-                ->fetchAll(PDO::FETCH_ASSOC), 'name');
+            $this->dialect->tableColumns($this->db, 'venues'), 'name');
         foreach ([
             'contact' => 'TEXT',
             'contact_name' => 'TEXT',
@@ -1972,13 +1998,13 @@ final class ContentStore
             'interior_images' => 'TEXT',
         ] as $col => $type) {
             if (! in_array($col, $venueCols, true)) {
-                $this->db->exec("ALTER TABLE venues ADD COLUMN {$col} {$type}");
+                $this->exec("ALTER TABLE venues ADD COLUMN {$col} {$type}");
             }
         }
 
         // Community venue ratings — one rating per member per venue,
         // the accountability layer for "how was it to work with them".
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS venue_ratings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 venue_id INTEGER NOT NULL,
@@ -1991,11 +2017,11 @@ final class ContentStore
                 UNIQUE(venue_id, user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_venue_ratings_venue ON venue_ratings (venue_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_venue_ratings_venue ON venue_ratings (venue_id)');
 
         // Timeline entries: portfolio/work-history feed ported from
         // PerilRavine's TimelineEntry + storage/timeline/events.json.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS timeline_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT NOT NULL UNIQUE,
@@ -2017,9 +2043,9 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_timeline_start ON timeline_entries (start_date)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_timeline_start ON timeline_entries (start_date)');
 
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS support_tickets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subject TEXT NOT NULL,
@@ -2038,13 +2064,13 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status)');
 
         // --- The Village domain ---
         // A node may host villages: named communities with role-gated
         // membership, staked vouching, and space content (bulletin board,
         // hall, commons, guild hall). See docs/planning/TheVillage.md.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS villages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT NOT NULL UNIQUE,
@@ -2057,13 +2083,13 @@ final class ContentStore
             )
         SQL);
         $villageColumns = array_column(
-            $this->db->query('PRAGMA table_info(villages)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'villages'),
             'name'
         );
         if (! in_array('kind', $villageColumns, true)) {
-            $this->db->exec("ALTER TABLE villages ADD COLUMN kind TEXT NOT NULL DEFAULT 'geo'");
+            $this->exec("ALTER TABLE villages ADD COLUMN kind TEXT NOT NULL DEFAULT 'geo'");
         }
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_memberships (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2076,16 +2102,16 @@ final class ContentStore
                 UNIQUE (village_id, user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_memberships_village ON village_memberships (village_id, role)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_memberships_village ON village_memberships (village_id, role)');
 
         $membershipColumns = array_column(
-            $this->db->query('PRAGMA table_info(village_memberships)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'village_memberships'),
             'name'
         );
         if (! in_array('decayed_amount', $membershipColumns, true)) {
-            $this->db->exec('ALTER TABLE village_memberships ADD COLUMN decayed_amount REAL NOT NULL DEFAULT 0');
+            $this->exec('ALTER TABLE village_memberships ADD COLUMN decayed_amount REAL NOT NULL DEFAULT 0');
         }
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS vouches (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2097,8 +2123,8 @@ final class ContentStore
                 resolved_at TEXT
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_vouches_village ON vouches (village_id, status)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_vouches_village ON vouches (village_id, status)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_petitions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2110,8 +2136,8 @@ final class ContentStore
                 resolved_by INTEGER
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_petitions_village ON village_petitions (village_id, status)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_petitions_village ON village_petitions (village_id, status)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2123,11 +2149,11 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_posts_village ON village_posts (village_id, status, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_posts_village ON village_posts (village_id, status, id)');
         // Referral board — villagers post "seeking" or "offering" cards
         // (e.g. a client looking for a specialist, a practitioner
         // offering to take referrals). status: open | filled | closed.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_referrals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2141,8 +2167,8 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_referrals_village ON village_referrals (village_id, status, id)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_referrals_village ON village_referrals (village_id, status, id)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2156,8 +2182,8 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_events_village ON village_events (village_id, status)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_events_village ON village_events (village_id, status)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_resources (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER,
@@ -2171,10 +2197,10 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_resources ON village_resources (village_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_resources ON village_resources (village_id, status)');
         // Commons claims — who has taken a shared item/service.
         $cols = array_column(
-            $this->db->query('PRAGMA table_info(village_resources)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'village_resources'),
             'name');
         foreach ([
             'claimed_by_user_id' => 'INTEGER',
@@ -2182,10 +2208,10 @@ final class ContentStore
             'claimed_at' => 'TEXT',
         ] as $col => $type) {
             if (! in_array($col, $cols, true)) {
-                $this->db->exec("ALTER TABLE village_resources ADD COLUMN {$col} {$type}");
+                $this->exec("ALTER TABLE village_resources ADD COLUMN {$col} {$type}");
             }
         }
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS guild_listings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2198,17 +2224,16 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_guild_listings_village ON guild_listings (village_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_guild_listings_village ON guild_listings (village_id, status)');
         // Guild depth: regulations on the guild row, a members-only
         // discussion thread, and per-guild classifieds riding the
         // existing listings table.
         $lcols = array_column(
-            $this->db->query('PRAGMA table_info(guild_listings)')
-                ->fetchAll(PDO::FETCH_ASSOC), 'name');
+            $this->dialect->tableColumns($this->db, 'guild_listings'), 'name');
         if (! in_array('guild_id', $lcols, true)) {
-            $this->db->exec('ALTER TABLE guild_listings ADD COLUMN guild_id INTEGER');
+            $this->exec('ALTER TABLE guild_listings ADD COLUMN guild_id INTEGER');
         }
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_guilds (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2219,12 +2244,11 @@ final class ContentStore
             )
         SQL);
         $gcols = array_column(
-            $this->db->query('PRAGMA table_info(village_guilds)')
-                ->fetchAll(PDO::FETCH_ASSOC), 'name');
+            $this->dialect->tableColumns($this->db, 'village_guilds'), 'name');
         if (! in_array('rules', $gcols, true)) {
-            $this->db->exec('ALTER TABLE village_guilds ADD COLUMN rules TEXT');
+            $this->exec('ALTER TABLE village_guilds ADD COLUMN rules TEXT');
         }
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_guild_posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id INTEGER NOT NULL,
@@ -2233,9 +2257,9 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_posts_guild ON village_guild_posts (guild_id, id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guilds_village ON village_guilds (village_id, status)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_posts_guild ON village_guild_posts (guild_id, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_guilds_village ON village_guilds (village_id, status)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_guild_members (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id INTEGER NOT NULL,
@@ -2246,13 +2270,13 @@ final class ContentStore
                 UNIQUE(guild_id, user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_members_user ON village_guild_members (user_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_guild_members_user ON village_guild_members (user_id, status)');
 
         // Per-player satchel: items a visitor carries in-world
         // (foraged goods, packed notes). owner_key mirrors the
         // presence identity — 'u<id>' for accounts, 'guest-<hash>'
         // for anonymous visitors.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_inventory (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 village_id INTEGER NOT NULL,
@@ -2267,13 +2291,13 @@ final class ContentStore
                 UNIQUE(village_id, owner_key, kind, name)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_inventory_owner ON village_inventory (village_id, owner_key)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_inventory_owner ON village_inventory (village_id, owner_key)');
 
         // Circle (Workstream J.2): restorative case records. Rows only
         // ever exist on village-enabled nodes; case detail is private
         // to parties, facilitator, and admins — the public surface is
         // the originating social_posts kind:'circle' acknowledgement.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS village_circle_cases (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 community_id INTEGER NOT NULL,
@@ -2293,15 +2317,15 @@ final class ContentStore
                 closed_at TEXT
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_circle_community ON village_circle_cases (community_id, status)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_village_circle_parties ON village_circle_cases (requester_id, respondent_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_circle_community ON village_circle_cases (community_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_village_circle_parties ON village_circle_cases (requester_id, respondent_id)');
 
         // Organizations (Workstream O.1): the generic Guild primitive —
         // unions, clubs, co-ops, associations. Node-local; public
         // visibility controls profile exposure, member rosters stay
         // private by default. Village guilds remain a separate
         // game-scoped consumer.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS orgs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT NOT NULL UNIQUE,
@@ -2318,8 +2342,8 @@ final class ContentStore
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_orgs_visibility ON orgs (visibility, status)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_orgs_visibility ON orgs (visibility, status)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS org_members (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 org_id INTEGER NOT NULL,
@@ -2332,13 +2356,13 @@ final class ContentStore
                 UNIQUE(org_id, user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_org_members_org ON org_members (org_id, role)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_org_members_user ON org_members (user_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_org_members_org ON org_members (org_id, role)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_org_members_user ON org_members (user_id, status)');
 
         // Social graph: friend requests between users (pending →
         // accepted). Either-direction accepted edges count as friends
         // for the 3-degree feed.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS social_follows (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 follower_user_id INTEGER NOT NULL,
@@ -2348,10 +2372,10 @@ final class ContentStore
                 UNIQUE(follower_user_id, followee_user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_follows_followee ON social_follows (followee_user_id, status)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_follows_followee ON social_follows (followee_user_id, status)');
         // Social posts: status updates (community_id NULL) or
         // community-scoped posts when set.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS social_posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 author_user_id INTEGER NOT NULL,
@@ -2363,14 +2387,14 @@ final class ContentStore
             )
         SQL);
         $postColumns = array_column(
-            $this->db->query('PRAGMA table_info(social_posts)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'social_posts'),
             'name'
         );
         if (! in_array('kind', $postColumns, true)) {
-            $this->db->exec("ALTER TABLE social_posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'");
+            $this->exec("ALTER TABLE social_posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'");
         }
         if (! in_array('resolved_at', $postColumns, true)) {
-            $this->db->exec('ALTER TABLE social_posts ADD COLUMN resolved_at TEXT');
+            $this->exec('ALTER TABLE social_posts ADD COLUMN resolved_at TEXT');
         }
         // Bulletin board fields (Workstream O.2): additive — plain
         // social posts leave these NULL/default. `status` lifecycle
@@ -2391,17 +2415,17 @@ final class ContentStore
             'claimed_at' => 'TEXT',
         ] as $col => $ddl) {
             if (! in_array($col, $postColumns, true)) {
-                $this->db->exec("ALTER TABLE social_posts ADD COLUMN {$col} {$ddl}");
+                $this->exec("ALTER TABLE social_posts ADD COLUMN {$col} {$ddl}");
             }
         }
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_community ON social_posts (community_id, id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_kind ON social_posts (community_id, kind, id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_org ON social_posts (org_id, status, id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_expiry ON social_posts (kind, status, expires_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_community ON social_posts (community_id, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_kind ON social_posts (community_id, kind, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_org ON social_posts (org_id, status, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_posts_expiry ON social_posts (kind, status, expires_at)');
 
         // Moderation: user blocks (hide their posts/directory rows)
         // and post reports (admin review queue).
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS social_blocks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 blocker_user_id INTEGER NOT NULL,
@@ -2410,8 +2434,8 @@ final class ContentStore
                 UNIQUE(blocker_user_id, blocked_user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_blocks_blocked ON social_blocks (blocked_user_id)');
-        $this->db->exec(<<<'SQL'
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_blocks_blocked ON social_blocks (blocked_user_id)');
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS social_reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 reporter_user_id INTEGER NOT NULL,
@@ -2420,19 +2444,19 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_post ON social_reports (post_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_post ON social_reports (post_id)');
         $reportColumns = array_column(
-            $this->db->query('PRAGMA table_info(social_reports)')->fetchAll(PDO::FETCH_ASSOC),
+            $this->dialect->tableColumns($this->db, 'social_reports'),
             'name'
         );
         if (! in_array('reviewed_at', $reportColumns, true)) {
-            $this->db->exec('ALTER TABLE social_reports ADD COLUMN reviewed_at TEXT');
+            $this->exec('ALTER TABLE social_reports ADD COLUMN reviewed_at TEXT');
         }
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_reviewed ON social_reports (reviewed_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_reports_reviewed ON social_reports (reviewed_at)');
 
         // Mutes (O.3): lighter than blocks — hides an author's posts
         // from your boards/feeds but their profile stays reachable.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS social_mutes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 muter_user_id INTEGER NOT NULL,
@@ -2441,11 +2465,11 @@ final class ContentStore
                 UNIQUE(muter_user_id, muted_user_id)
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_mutes_muted ON social_mutes (muted_user_id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_mutes_muted ON social_mutes (muted_user_id)');
 
         // Moderation audit trail (O.3): every status change, removal,
         // report resolution, claim, and appeal on a social post.
-        $this->db->exec(<<<'SQL'
+        $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS social_moderation_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 post_id INTEGER NOT NULL,
@@ -2457,8 +2481,8 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_modlog_post ON social_moderation_log (post_id, id)');
-        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_social_modlog_action ON social_moderation_log (action, created_at)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_modlog_post ON social_moderation_log (post_id, id)');
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_social_modlog_action ON social_moderation_log (action, created_at)');
     }
 
     /**
@@ -2468,7 +2492,7 @@ final class ContentStore
      */
     public function published(string $collection): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT data, updated_at, created_at FROM content_items
              WHERE collection = :collection AND status = 'published'
              ORDER BY position ASC, id ASC"
@@ -2497,7 +2521,7 @@ final class ContentStore
      */
     public function all(string $collection): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT data, status, position, updated_at, created_at FROM content_items WHERE collection = :collection ORDER BY position ASC, id ASC'
         );
         $stmt->execute(['collection' => $collection]);
@@ -2535,7 +2559,7 @@ final class ContentStore
 
         $item['slug'] = $slug;
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO content_items (collection, slug, status, position, data)
              VALUES (:collection, :slug, :status, :position, :data)
              ON CONFLICT (collection, slug) DO UPDATE SET
@@ -2564,7 +2588,7 @@ final class ContentStore
         if (! is_dir($dir)) {
             mkdir($dir, 0755, true);
         }
-        $this->db->exec('VACUUM INTO '."'".str_replace("'", "''", $destPath)."'");
+        $this->exec('VACUUM INTO '."'".str_replace("'", "''", $destPath)."'");
     }
 
     /**
@@ -2618,7 +2642,7 @@ final class ContentStore
      */
     public function find(string $collection, string $slug): ?stdClass
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT data FROM content_items WHERE collection = :collection AND slug = :slug'
         );
         $stmt->execute(['collection' => $collection, 'slug' => $slug]);
@@ -2638,7 +2662,7 @@ final class ContentStore
      */
     public function delete(string $collection, string $slug): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'DELETE FROM content_items WHERE collection = :collection AND slug = :slug'
         );
         $stmt->execute(['collection' => $collection, 'slug' => $slug]);
@@ -2653,7 +2677,7 @@ final class ContentStore
     public function createToken(string $name): string
     {
         $token = 'tr_'.bin2hex(random_bytes(24));
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO api_tokens (name, token_hash, kind) VALUES (:name, :hash, 'service')"
         )->execute(['name' => $name, 'hash' => hash('sha256', $token)]);
 
@@ -2668,7 +2692,7 @@ final class ContentStore
      */
     public function validateToken(string $token): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT t.id, t.name, t.kind, t.user_id, u.role, u.name AS user_name, u.org_tier
              FROM api_tokens t LEFT JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = :hash
@@ -2682,7 +2706,7 @@ final class ContentStore
             return null;
         }
 
-        $this->db->prepare('UPDATE api_tokens SET last_used_at = datetime(\'now\') WHERE id = :id')
+        $this->prepare('UPDATE api_tokens SET last_used_at = datetime(\'now\') WHERE id = :id')
             ->execute(['id' => $row['id']]);
 
         $userName = trim((string) ($row['user_name'] ?? ''));
@@ -2702,7 +2726,7 @@ final class ContentStore
     public function issueTokenForUser(int $userId, string $name, string $kind, int $ttlSeconds): string
     {
         $token = 'tr_'.bin2hex(random_bytes(24));
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO api_tokens (name, token_hash, user_id, kind, expires_at)
              VALUES (:name, :hash, :user_id, :kind, datetime('now', :ttl))"
         )->execute([
@@ -2722,7 +2746,7 @@ final class ContentStore
      */
     public function consumeMagicToken(string $token): ?int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, user_id FROM api_tokens
              WHERE token_hash = :hash AND kind = 'magic_link'
                AND (expires_at IS NULL OR expires_at > datetime('now'))"
@@ -2733,7 +2757,7 @@ final class ContentStore
         if ($row === false || $row['user_id'] === null) {
             return null;
         }
-        $this->db->prepare('DELETE FROM api_tokens WHERE id = :id')->execute(['id' => $row['id']]);
+        $this->prepare('DELETE FROM api_tokens WHERE id = :id')->execute(['id' => $row['id']]);
 
         return (int) $row['user_id'];
     }
@@ -2746,7 +2770,7 @@ final class ContentStore
      */
     public function exchangeRefreshToken(string $token): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, user_id FROM api_tokens
              WHERE token_hash = :hash AND kind = 'refresh'
                AND (expires_at IS NULL OR expires_at > datetime('now'))"
@@ -2759,7 +2783,7 @@ final class ContentStore
         }
 
         $userId = (int) $row['user_id'];
-        $this->db->prepare('DELETE FROM api_tokens WHERE id = :id')->execute(['id' => $row['id']]);
+        $this->prepare('DELETE FROM api_tokens WHERE id = :id')->execute(['id' => $row['id']]);
 
         return [
             'access' => $this->issueTokenForUser($userId, 'access-token', 'access', 86400),
@@ -2783,7 +2807,7 @@ final class ContentStore
         ?int $maxUses = null,
     ): string {
         $token = 'ct_'.bin2hex(random_bytes(24));
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO api_tokens
                 (name, token_hash, user_id, kind, capability, subject_type, subject_id, max_uses, expires_at)
              VALUES (:name, :hash, :user_id, 'capability', :cap, :stype, :sid, :max_uses,
@@ -2812,7 +2836,7 @@ final class ContentStore
      */
     public function redeemCapabilityToken(string $token): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, name, user_id, capability, subject_type, subject_id, uses, max_uses
              FROM api_tokens
              WHERE token_hash = :hash AND kind = 'capability'
@@ -2828,7 +2852,7 @@ final class ContentStore
             return null;
         }
 
-        $this->db->prepare('UPDATE api_tokens SET uses = uses + 1, last_used_at = datetime(\'now\') WHERE id = :id')
+        $this->prepare('UPDATE api_tokens SET uses = uses + 1, last_used_at = datetime(\'now\') WHERE id = :id')
             ->execute(['id' => $row['id']]);
 
         return [
@@ -2844,7 +2868,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function listCapabilityTokens(): array
     {
-        return $this->db->query(
+        return $this->query(
             "SELECT id, name, user_id, capability, subject_type, subject_id,
                     uses, max_uses, expires_at, created_at, last_used_at
              FROM api_tokens WHERE kind = 'capability' ORDER BY id DESC LIMIT 500"
@@ -2853,7 +2877,7 @@ final class ContentStore
 
     public function revokeCapabilityToken(int $id): void
     {
-        $this->db->prepare("DELETE FROM api_tokens WHERE id = :id AND kind = 'capability'")
+        $this->prepare("DELETE FROM api_tokens WHERE id = :id AND kind = 'capability'")
             ->execute(['id' => $id]);
     }
 
@@ -2862,7 +2886,7 @@ final class ContentStore
      */
     public function revokeToken(string $token): void
     {
-        $this->db->prepare('DELETE FROM api_tokens WHERE token_hash = :hash')
+        $this->prepare('DELETE FROM api_tokens WHERE token_hash = :hash')
             ->execute(['hash' => hash('sha256', $token)]);
     }
 
@@ -2871,7 +2895,7 @@ final class ContentStore
      */
     public function revokeUserTokens(int $userId): void
     {
-        $this->db->prepare('DELETE FROM api_tokens WHERE user_id = :user_id')
+        $this->prepare('DELETE FROM api_tokens WHERE user_id = :user_id')
             ->execute(['user_id' => $userId]);
     }
 
@@ -2882,7 +2906,7 @@ final class ContentStore
      */
     public function revokeUserAuthTokens(int $userId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "DELETE FROM api_tokens WHERE user_id = :user_id
              AND kind IN ('access', 'refresh')"
         )->execute(['user_id' => $userId]);
@@ -2895,7 +2919,7 @@ final class ContentStore
      */
     public function findTokenId(string $rawToken): ?int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id FROM api_tokens WHERE token_hash = :hash'
         );
         $stmt->execute(['hash' => hash('sha256', $rawToken)]);
@@ -2912,7 +2936,7 @@ final class ContentStore
      */
     public function userSessionTokens(int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, name, kind, created_at, last_used_at, expires_at
              FROM api_tokens
              WHERE user_id = :user_id AND kind IN ('access', 'refresh')
@@ -2936,7 +2960,7 @@ final class ContentStore
      */
     public function revokeUserSessionToken(int $userId, int $tokenId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "DELETE FROM api_tokens
              WHERE id = :id AND user_id = :user_id
                AND kind IN ('access', 'refresh')"
@@ -2954,7 +2978,7 @@ final class ContentStore
      */
     public function websiteRequestsByEmail(string $email): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM website_requests WHERE contact_email = :email
              ORDER BY id DESC LIMIT 50'
         );
@@ -2968,7 +2992,7 @@ final class ContentStore
 
     public function userCount(): int
     {
-        return (int) $this->db->query('SELECT COUNT(*) FROM users')->fetchColumn();
+        return (int) $this->query('SELECT COUNT(*) FROM users')->fetchColumn();
     }
 
     /**
@@ -2978,7 +3002,7 @@ final class ContentStore
     public function createUser(string $name, string $email, string $passwordHash, ?string $role = null): int
     {
         $role ??= $this->userCount() === 0 ? 'admin' : 'user';
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO users (name, email, password_hash, role) VALUES (:name, :email, :hash, :role)'
         )->execute(['name' => $name, 'email' => $email, 'hash' => $passwordHash, 'role' => $role]);
 
@@ -3003,7 +3027,7 @@ final class ContentStore
             // A privileged proxy caller elevates an existing shadow
             // account; never downgrades a real admin.
             if ($privileged && ! in_array($role, ['admin', 'superAdmin'], true)) {
-                $this->db->prepare('UPDATE users SET role = :role WHERE id = :id')
+                $this->prepare('UPDATE users SET role = :role WHERE id = :id')
                     ->execute(['role' => 'admin', 'id' => $row['id']]);
                 $role = 'admin';
             }
@@ -3024,7 +3048,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findUser(int $id): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id, name, email, role, org_tier, avatar_path, bio, reputation_score, last_activity, preferences, parent_id, created_at, updated_at FROM users WHERE id = :id'
         );
         $stmt->execute(['id' => $id]);
@@ -3056,7 +3080,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findUserByEmail(string $email): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id, name, email, role, created_at, updated_at FROM users WHERE email = :email'
         );
         $stmt->execute(['email' => $email]);
@@ -3072,7 +3096,7 @@ final class ContentStore
      */
     public function credentialsForEmail(string $email): ?array
     {
-        $stmt = $this->db->prepare('SELECT id, password_hash FROM users WHERE email = :email');
+        $stmt = $this->prepare('SELECT id, password_hash FROM users WHERE email = :email');
         $stmt->execute(['email' => $email]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -3097,7 +3121,7 @@ final class ContentStore
             return;
         }
         $sets[] = "updated_at = datetime('now')";
-        $this->db->prepare('UPDATE users SET '.implode(', ', $sets).' WHERE id = :id')
+        $this->prepare('UPDATE users SET '.implode(', ', $sets).' WHERE id = :id')
             ->execute($params);
     }
 
@@ -3121,7 +3145,7 @@ final class ContentStore
         }
         $whereSql = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $countStmt = $this->db->prepare("SELECT COUNT(*) FROM users {$whereSql}");
+        $countStmt = $this->prepare("SELECT COUNT(*) FROM users {$whereSql}");
         $countStmt->execute($params);
         $total = (int) $countStmt->fetchColumn();
 
@@ -3129,7 +3153,7 @@ final class ContentStore
         $page = max(1, $page);
         $offset = ($page - 1) * $perPage;
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, name, email, role, org_tier, avatar_path, created_at, updated_at
              FROM users {$whereSql} ORDER BY id ASC LIMIT :limit OFFSET :offset"
         );
@@ -3157,7 +3181,7 @@ final class ContentStore
 
     public function setUserRole(int $id, string $role): void
     {
-        $this->db->prepare("UPDATE users SET role = :role, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE users SET role = :role, updated_at = datetime('now') WHERE id = :id")
             ->execute(['role' => $role, 'id' => $id]);
     }
 
@@ -3167,7 +3191,7 @@ final class ContentStore
      */
     public function setUserOrgTier(int $id, int $tier): void
     {
-        $this->db->prepare("UPDATE users SET org_tier = :tier, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE users SET org_tier = :tier, updated_at = datetime('now') WHERE id = :id")
             ->execute(['tier' => $tier, 'id' => $id]);
     }
 
@@ -3184,8 +3208,8 @@ final class ContentStore
      */
     public function setUserPermissions(int $userId, array $permissions, ?int $grantedBy = null): void
     {
-        $this->db->prepare('DELETE FROM user_permissions WHERE user_id = :id')->execute(['id' => $userId]);
-        $stmt = $this->db->prepare(
+        $this->prepare('DELETE FROM user_permissions WHERE user_id = :id')->execute(['id' => $userId]);
+        $stmt = $this->prepare(
             'INSERT OR IGNORE INTO user_permissions (user_id, permission, granted_by) VALUES (:uid, :perm, :by)'
         );
         foreach ($permissions as $permission) {
@@ -3199,7 +3223,7 @@ final class ContentStore
     /** @return array<int, string> */
     public function userPermissions(int $userId): array
     {
-        $stmt = $this->db->prepare('SELECT permission FROM user_permissions WHERE user_id = :id ORDER BY permission');
+        $stmt = $this->prepare('SELECT permission FROM user_permissions WHERE user_id = :id ORDER BY permission');
         $stmt->execute(['id' => $userId]);
 
         return array_map('strval', $stmt->fetchAll(PDO::FETCH_COLUMN));
@@ -3207,7 +3231,7 @@ final class ContentStore
 
     public function grantBadge(int $userId, string $badge, ?int $grantedBy = null, ?string $expiresAt = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO user_badges (user_id, badge, granted_by, expires_at) VALUES (:uid, :badge, :by, :exp)
              ON CONFLICT (user_id, badge) DO UPDATE SET granted_by = :by2, expires_at = :exp2'
         )->execute([
@@ -3218,7 +3242,7 @@ final class ContentStore
 
     public function revokeBadge(int $userId, string $badge): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM user_badges WHERE user_id = :uid AND badge = :badge');
+        $stmt = $this->prepare('DELETE FROM user_badges WHERE user_id = :uid AND badge = :badge');
         $stmt->execute(['uid' => $userId, 'badge' => $badge]);
 
         return $stmt->rowCount() > 0;
@@ -3236,7 +3260,7 @@ final class ContentStore
             $sql .= " AND (expires_at IS NULL OR expires_at > datetime('now'))";
         }
         $sql .= ' ORDER BY badge';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute(['id' => $userId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -3245,7 +3269,7 @@ final class ContentStore
     /** `has_badge` — true when the user holds an unexpired badge. */
     public function hasBadge(int $userId, string $badge): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT 1 FROM user_badges WHERE user_id = :uid AND badge = :badge
              AND (expires_at IS NULL OR expires_at > datetime('now')) LIMIT 1"
         );
@@ -3269,14 +3293,14 @@ final class ContentStore
     /** Link a sub-account to its parent (parent-child tenancy). */
     public function setUserParent(int $userId, ?int $parentId): void
     {
-        $this->db->prepare("UPDATE users SET parent_id = :pid, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE users SET parent_id = :pid, updated_at = datetime('now') WHERE id = :id")
             ->execute(['pid' => $parentId, 'id' => $userId]);
     }
 
     /** @return array<int, array<string, mixed>> */
     public function subAccounts(int $parentId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id, name, email, role, created_at FROM users WHERE parent_id = :pid ORDER BY name'
         );
         $stmt->execute(['pid' => $parentId]);
@@ -3297,7 +3321,7 @@ final class ContentStore
      */
     public function upsertWorkflow(string $key, string $name, array $definition): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO workflows (key, name, definition) VALUES (:key, :name, :def)
              ON CONFLICT (key) DO UPDATE SET name = :name2, definition = :def2, updated_at = datetime(\'now\')'
         )->execute([
@@ -3305,7 +3329,7 @@ final class ContentStore
             'name2' => $name, 'def2' => json_encode($definition, JSON_THROW_ON_ERROR),
         ]);
 
-        $stmt = $this->db->prepare('SELECT id FROM workflows WHERE key = :key');
+        $stmt = $this->prepare('SELECT id FROM workflows WHERE key = :key');
         $stmt->execute(['key' => $key]);
 
         return (int) $stmt->fetchColumn();
@@ -3314,7 +3338,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findWorkflowByKey(string $key): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM workflows WHERE key = :key');
+        $stmt = $this->prepare('SELECT * FROM workflows WHERE key = :key');
         $stmt->execute(['key' => $key]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -3328,7 +3352,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findWorkflowById(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM workflows WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM workflows WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -3342,7 +3366,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function workflows(): array
     {
-        $rows = $this->db->query('SELECT * FROM workflows ORDER BY name')->fetchAll(PDO::FETCH_ASSOC);
+        $rows = $this->query('SELECT * FROM workflows ORDER BY name')->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$row) {
             $row['definition'] = json_decode((string) $row['definition'], true);
         }
@@ -3356,7 +3380,7 @@ final class ContentStore
      */
     public function createWorkflowInstance(int $workflowId, string $firstStage, string $subjectType, ?string $subjectId, array $data, ?int $createdBy): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO workflow_instances (workflow_id, subject_type, subject_id, current_stage, data, created_by)
              VALUES (:wid, :stype, :sid, :stage, :data, :by)'
         )->execute([
@@ -3370,7 +3394,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findWorkflowInstance(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM workflow_instances WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM workflow_instances WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -3405,7 +3429,7 @@ final class ContentStore
             $params['status'] = (string) $filters['status'];
         }
         $sql .= ' ORDER BY id DESC LIMIT 200';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$row) {
@@ -3418,7 +3442,7 @@ final class ContentStore
     /** Record a transition — the immutable audit event. */
     public function addWorkflowTransition(int $instanceId, ?string $fromStage, string $toStage, ?int $actorId, ?string $note): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO workflow_transitions (instance_id, from_stage, to_stage, actor_id, note)
              VALUES (:iid, :from, :to, :actor, :note)'
         )->execute([
@@ -3430,7 +3454,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function workflowTransitions(int $instanceId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM workflow_transitions WHERE instance_id = :iid ORDER BY id');
+        $stmt = $this->prepare('SELECT * FROM workflow_transitions WHERE instance_id = :iid ORDER BY id');
         $stmt->execute(['iid' => $instanceId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -3439,7 +3463,7 @@ final class ContentStore
     public function updateWorkflowInstance(int $id, string $stage, string $status, array $data, bool $touchStage = false): void
     {
         $stageTouch = $touchStage ? ", stage_entered_at = datetime('now')" : '';
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE workflow_instances SET current_stage = :stage, status = :status, data = :data,
              updated_at = datetime('now'){$stageTouch} WHERE id = :id"
         )->execute([
@@ -3451,7 +3475,7 @@ final class ContentStore
     /** Active instances with the fields the timeout sweeper needs. */
     public function activeWorkflowInstances(): array
     {
-        return $this->db->query(
+        return $this->query(
             "SELECT id, workflow_id, subject_type, subject_id, current_stage, status,
                     stage_entered_at, data, created_by
              FROM workflow_instances WHERE status = 'active' ORDER BY id"
@@ -3460,12 +3484,12 @@ final class ContentStore
 
     public function deleteUser(int $id): bool
     {
-        $this->db->prepare('DELETE FROM user_assets WHERE user_id = :id')->execute(['id' => $id]);
-        $this->db->prepare('DELETE FROM api_tokens WHERE user_id = :id')->execute(['id' => $id]);
-        $this->db->prepare('DELETE FROM user_permissions WHERE user_id = :id')->execute(['id' => $id]);
-        $this->db->prepare('DELETE FROM user_badges WHERE user_id = :id')->execute(['id' => $id]);
-        $this->db->prepare('UPDATE users SET parent_id = NULL WHERE parent_id = :id')->execute(['id' => $id]);
-        $stmt = $this->db->prepare('DELETE FROM users WHERE id = :id');
+        $this->prepare('DELETE FROM user_assets WHERE user_id = :id')->execute(['id' => $id]);
+        $this->prepare('DELETE FROM api_tokens WHERE user_id = :id')->execute(['id' => $id]);
+        $this->prepare('DELETE FROM user_permissions WHERE user_id = :id')->execute(['id' => $id]);
+        $this->prepare('DELETE FROM user_badges WHERE user_id = :id')->execute(['id' => $id]);
+        $this->prepare('UPDATE users SET parent_id = NULL WHERE parent_id = :id')->execute(['id' => $id]);
+        $stmt = $this->prepare('DELETE FROM users WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -3474,7 +3498,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findUserByEmailFull(string $email): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id, name, email, role, avatar_path, created_at, updated_at FROM users WHERE email = :email'
         );
         $stmt->execute(['email' => $email]);
@@ -3485,7 +3509,7 @@ final class ContentStore
 
     public function setAvatarPath(int $userId, ?string $path): void
     {
-        $this->db->prepare("UPDATE users SET avatar_path = :path, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE users SET avatar_path = :path, updated_at = datetime('now') WHERE id = :id")
             ->execute(['path' => $path, 'id' => $userId]);
     }
 
@@ -3496,7 +3520,7 @@ final class ContentStore
      */
     public function addUserAsset(int $userId, string $name, string $path, string $assetType = 'file'): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO user_assets (user_id, name, path, asset_type) VALUES (:uid, :name, :path, :type)'
         )->execute(['uid' => $userId, 'name' => $name, 'path' => $path, 'type' => $assetType]);
 
@@ -3516,7 +3540,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         $assets = [];
@@ -3536,7 +3560,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findUserAsset(int $assetId, int $userId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id, name, path, asset_type FROM user_assets WHERE id = :id AND user_id = :uid'
         );
         $stmt->execute(['id' => $assetId, 'uid' => $userId]);
@@ -3547,7 +3571,7 @@ final class ContentStore
 
     public function deleteUserAsset(int $assetId, int $userId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'DELETE FROM user_assets WHERE id = :id AND user_id = :uid'
         );
         $stmt->execute(['id' => $assetId, 'uid' => $userId]);
@@ -3568,7 +3592,7 @@ final class ContentStore
         ?string $referrer = null,
     ): void {
         $level = $status >= 500 ? 'ERROR' : ($status >= 400 ? 'WARNING' : 'INFO');
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO request_log (method, path, status, level, duration_ms, ip, referrer)
              VALUES (:method, :path, :status, :level, :duration_ms, :ip, :referrer)'
         )->execute([
@@ -3598,7 +3622,7 @@ final class ContentStore
             $params['level'] = strtoupper($level);
         }
 
-        $countStmt = $this->db->prepare(
+        $countStmt = $this->prepare(
             'SELECT COUNT(*) FROM request_log '.($level !== null && $level !== '' ? 'WHERE level = :level' : '')
         );
         if ($level !== null && $level !== '') {
@@ -3607,7 +3631,7 @@ final class ContentStore
         $countStmt->execute();
         $total = (int) $countStmt->fetchColumn();
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT ts AS timestamp, level, method, path, status, duration_ms
              FROM request_log {$where}
              ORDER BY id DESC LIMIT :limit OFFSET :offset"
@@ -3643,7 +3667,7 @@ final class ContentStore
     public function analyticsSummary(int $days = 7): array
     {
         $days = max(1, min($days, 365));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT COUNT(*) AS pageviews, COUNT(DISTINCT ip) AS unique_sessions
              FROM request_log
              WHERE method = 'GET' AND status < 400
@@ -3676,7 +3700,7 @@ final class ContentStore
         if ($limit > 0) {
             $sql .= ' LIMIT '.(int) $limit;
         }
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute(['since' => "-{$days} days"]);
 
         return array_map(
@@ -3691,7 +3715,7 @@ final class ContentStore
     public function analyticsReferrers(int $days = 30): array
     {
         $days = max(1, min($days, 365));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT referrer, COUNT(*) AS count
              FROM request_log
              WHERE referrer IS NOT NULL AND referrer != ''
@@ -3733,7 +3757,7 @@ final class ContentStore
     /** Unix timestamp of the oldest logged request, or null when empty. */
     public function oldestRequestAt(): ?int
     {
-        $row = $this->db->query('SELECT ts FROM request_log ORDER BY id ASC LIMIT 1')->fetchColumn();
+        $row = $this->query('SELECT ts FROM request_log ORDER BY id ASC LIMIT 1')->fetchColumn();
         $parsed = $row ? strtotime((string) $row) : false;
 
         return $parsed !== false ? $parsed : null;
@@ -3741,7 +3765,7 @@ final class ContentStore
 
     public function requestCount(): int
     {
-        return (int) $this->db->query('SELECT COUNT(*) FROM request_log')->fetchColumn();
+        return (int) $this->query('SELECT COUNT(*) FROM request_log')->fetchColumn();
     }
 
     public function requestCountSince(string $since, ?int $minStatus = 200): int
@@ -3750,7 +3774,7 @@ final class ContentStore
         if ($minStatus !== null) {
             $sql .= ' AND status >= :min_status';
         }
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->bindValue('since', $since);
         if ($minStatus !== null) {
             $stmt->bindValue('min_status', $minStatus, PDO::PARAM_INT);
@@ -3776,8 +3800,8 @@ final class ContentStore
     // / traffic as requests in the last 60 seconds.
     public function statsSummary(): array
     {
-        $totalHits = (int) $this->db->query('SELECT COUNT(*) FROM request_log')->fetchColumn();
-        $uniqueNodes = (int) $this->db->query(
+        $totalHits = (int) $this->query('SELECT COUNT(*) FROM request_log')->fetchColumn();
+        $uniqueNodes = (int) $this->query(
             "SELECT COUNT(DISTINCT ip) FROM request_log WHERE ip IS NOT NULL AND ip != ''"
         )->fetchColumn();
 
@@ -3798,7 +3822,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(
@@ -3810,7 +3834,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findSectionContent(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM section_contents WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM section_contents WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -3825,7 +3849,7 @@ final class ContentStore
      */
     public function publishedSectionContent(string $pageSlug, string $sectionId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM section_contents
              WHERE page_slug = :page_slug AND section_id = :section_id AND status = 'published'
              ORDER BY id DESC LIMIT 1"
@@ -3839,7 +3863,7 @@ final class ContentStore
     /** @param array<string, mixed> $input @return int new row id */
     public function createSectionContent(array $input): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO section_contents (page_slug, section_id, type, data, status, share_scope)
              VALUES (:page_slug, :section_id, :type, :data, :status, :share_scope)'
         )->execute([
@@ -3873,7 +3897,7 @@ final class ContentStore
             return $this->findSectionContent($id) !== null;
         }
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'UPDATE section_contents SET '.implode(', ', $fields).", updated_at = datetime('now') WHERE id = :id"
         );
         $stmt->execute($params);
@@ -3883,7 +3907,7 @@ final class ContentStore
 
     public function deleteSectionContent(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM section_contents WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM section_contents WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -3897,7 +3921,7 @@ final class ContentStore
     public function createWebsiteRequest(array $input): array
     {
         $token = bin2hex(random_bytes(24));
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO website_requests
                 (token, contact_name, contact_email, business_name, website_type, requested_config)
              VALUES (:token, :contact_name, :contact_email, :business_name, :website_type, :requested_config)'
@@ -3922,11 +3946,11 @@ final class ContentStore
         $where = $status !== 'all' ? 'WHERE status = :status' : '';
         $params = $status !== 'all' ? ['status' => $status] : [];
 
-        $countStmt = $this->db->prepare('SELECT COUNT(*) FROM website_requests '.$where);
+        $countStmt = $this->prepare('SELECT COUNT(*) FROM website_requests '.$where);
         $countStmt->execute($params);
         $total = (int) $countStmt->fetchColumn();
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM website_requests '.$where.' ORDER BY id DESC LIMIT :limit OFFSET :offset'
         );
         $stmt->bindValue('limit', $perPage, PDO::PARAM_INT);
@@ -3951,7 +3975,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findWebsiteRequest(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM website_requests WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM website_requests WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -3961,7 +3985,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function reviewWebsiteRequest(int $id, string $status, ?string $notes, ?int $reviewerId, ?string $domain = null): ?array
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE website_requests SET status = :status, notes = :notes,
                 reviewed_by = :reviewer, reviewed_at = datetime('now'),
                 domain = COALESCE(:domain, domain), updated_at = datetime('now')
@@ -3987,7 +4011,7 @@ final class ContentStore
             $sql .= ' AND ip = :ip';
             $params['ip'] = $ip;
         }
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return (int) $stmt->fetchColumn();
@@ -4029,7 +4053,7 @@ final class ContentStore
      */
     public function upsertPeer(string $peerId, ?string $address = null, float $reputationScore = 0.0, ?array $caps = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO peers (peer_id, address, reputation_score, caps, last_seen)
              VALUES (:peer_id, :address, :reputation, :caps, datetime('now'))
              ON CONFLICT(peer_id) DO UPDATE SET
@@ -4057,7 +4081,7 @@ final class ContentStore
      */
     public function hintPeer(string $peerId, string $address): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO peers (peer_id, address, reputation_score)
              VALUES (:peer_id, :address, 0)
              ON CONFLICT(peer_id) DO UPDATE SET
@@ -4077,7 +4101,7 @@ final class ContentStore
     public function markStalePeers(int $olderThanSeconds): int
     {
         $cutoff = gmdate('Y-m-d H:i:s', time() - $olderThanSeconds);
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'UPDATE peers SET stale = 1
              WHERE stale = 0 AND last_seen < :cutoff'
         );
@@ -4093,7 +4117,7 @@ final class ContentStore
      */
     public function markPeerStaleByAddress(string $address): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE peers SET stale = 1
              WHERE stale = 0 AND rtrim(address, '/') = :address"
         );
@@ -4109,7 +4133,7 @@ final class ContentStore
     public function bootstrapTrustedPeer(string $peerId, string $address, float $trustLevel = 100.0): void
     {
         $this->upsertPeer($peerId, $address, $trustLevel);
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE peers SET trust_level = :level, trust_source = 'bootstrap',
                 trusted_at = COALESCE(trusted_at, datetime('now'))
              WHERE peer_id = :peer_id"
@@ -4124,7 +4148,7 @@ final class ContentStore
      */
     public function adjustPeerReputation(string $peerId, float $delta): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE peers SET reputation_score = MIN(100.0, MAX(0.0, reputation_score + :delta))
              WHERE peer_id = :peer_id'
         )->execute(['peer_id' => $peerId, 'delta' => $delta]);
@@ -4139,7 +4163,7 @@ final class ContentStore
      */
     private function evaluatePeerTrust(string $peerId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE peers SET
                 trust_level = reputation_score,
                 trust_source = 'auto',
@@ -4153,7 +4177,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function peers(): array
     {
-        return $this->db->query(
+        return $this->query(
             'SELECT peer_id, address, reputation_score, trust_level, trust_source, trusted_at, first_seen, last_seen, caps, stale FROM peers ORDER BY last_seen DESC'
         )->fetchAll(PDO::FETCH_ASSOC);
     }
@@ -4189,7 +4213,7 @@ final class ContentStore
      */
     public function kvGet(string $key): ?string
     {
-        $stmt = $this->db->prepare('SELECT value FROM node_kv WHERE `key` = :key');
+        $stmt = $this->prepare('SELECT value FROM node_kv WHERE `key` = :key');
         $stmt->execute(['key' => $key]);
         $value = $stmt->fetchColumn();
 
@@ -4198,7 +4222,7 @@ final class ContentStore
 
     public function kvSet(string $key, string $value): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO node_kv (`key`, value) VALUES (:key, :value)
              ON CONFLICT(`key`) DO UPDATE SET value = excluded.value'
         )->execute(['key' => $key, 'value' => $value]);
@@ -4210,7 +4234,7 @@ final class ContentStore
      */
     public function kvDeletePrefix(string $prefix): int
     {
-        $stmt = $this->db->prepare('DELETE FROM node_kv WHERE `key` LIKE :p');
+        $stmt = $this->prepare('DELETE FROM node_kv WHERE `key` LIKE :p');
         $stmt->execute(['p' => $prefix.'%']);
 
         return $stmt->rowCount();
@@ -4244,7 +4268,7 @@ final class ContentStore
         foreach ($tables as $table) {
             $deleted[$table] = (int) $this->db
                 ->query("SELECT COUNT(*) FROM {$table}")->fetchColumn();
-            $this->db->exec("DELETE FROM {$table}");
+            $this->exec("DELETE FROM {$table}");
         }
 
         return $deleted;
@@ -4272,7 +4296,7 @@ final class ContentStore
         foreach ($tables as $table) {
             $deleted[$table] = (int) $this->db
                 ->query("SELECT COUNT(*) FROM {$table}")->fetchColumn();
-            $this->db->exec("DELETE FROM {$table}");
+            $this->exec("DELETE FROM {$table}");
         }
 
         return $deleted;
@@ -4301,11 +4325,11 @@ final class ContentStore
         $previous = (float) ($user['reputation_score'] ?? 0.0);
         $newScore = max(0.0, min(100.0, $previous + $delta));
 
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE users SET reputation_score = :score, last_activity = datetime('now'), updated_at = datetime('now') WHERE id = :id"
         )->execute(['score' => $newScore, 'id' => $userId]);
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO reputation_history (user_id, score_change, previous_score, new_score, reason, changed_by, metadata)
              VALUES (:user_id, :change, :prev, :new, :reason, :changed_by, :metadata)'
         )->execute([
@@ -4331,11 +4355,11 @@ final class ContentStore
         $perPage = max(1, min(100, $perPage));
         $page = max(1, $page);
 
-        $count = $this->db->prepare('SELECT COUNT(*) AS c FROM reputation_history WHERE user_id = :id');
+        $count = $this->prepare('SELECT COUNT(*) AS c FROM reputation_history WHERE user_id = :id');
         $count->execute(['id' => $userId]);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id, user_id, score_change, previous_score, new_score, reason, changed_by, metadata, created_at
              FROM reputation_history WHERE user_id = :id ORDER BY id DESC LIMIT :limit OFFSET :offset'
         );
@@ -4364,7 +4388,7 @@ final class ContentStore
     /** @return array<string, mixed>|null Relationship between two users regardless of order/status. */
     public function findTrustRelationship(int $userA, int $userB): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM trust_relationships
              WHERE (peer1_id = :a AND peer2_id = :b) OR (peer1_id = :b2 AND peer2_id = :a2)
              ORDER BY id DESC LIMIT 1'
@@ -4381,14 +4405,14 @@ final class ContentStore
         $perPage = max(1, min(100, $perPage));
         $page = max(1, $page);
 
-        $count = $this->db->prepare(
+        $count = $this->prepare(
             'SELECT COUNT(*) AS c FROM trust_relationships
              WHERE (peer1_id = :id OR peer2_id = :id2) AND status = :status'
         );
         $count->execute(['id' => $userId, 'id2' => $userId, 'status' => $status]);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM trust_relationships
              WHERE (peer1_id = :id OR peer2_id = :id2) AND status = :status
              ORDER BY established_at DESC LIMIT :limit OFFSET :offset'
@@ -4417,7 +4441,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function createTrustRelationship(int $peer1Id, int $peer2Id, float $trustLevel, string $signature): ?array
     {
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO trust_relationships (peer1_id, peer2_id, trust_level, signature, established_at, last_verified)
              VALUES (:p1, :p2, :level, :sig, datetime('now'), datetime('now'))"
         )->execute(['p1' => $peer1Id, 'p2' => $peer2Id, 'level' => $trustLevel, 'sig' => $signature]);
@@ -4428,7 +4452,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findTrustRelationshipById(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM trust_relationships WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM trust_relationships WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -4437,13 +4461,13 @@ final class ContentStore
 
     public function touchTrustRelationship(int $id): void
     {
-        $this->db->prepare("UPDATE trust_relationships SET last_verified = datetime('now'), updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE trust_relationships SET last_verified = datetime('now'), updated_at = datetime('now') WHERE id = :id")
             ->execute(['id' => $id]);
     }
 
     public function setTrustRelationshipStatus(int $id, string $status): void
     {
-        $this->db->prepare("UPDATE trust_relationships SET status = :status, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE trust_relationships SET status = :status, updated_at = datetime('now') WHERE id = :id")
             ->execute(['status' => $status, 'id' => $id]);
     }
 
@@ -4460,11 +4484,11 @@ final class ContentStore
         $where = $filter['where'];
         $params = $filter['params'];
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM dc_resources{$where}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM dc_resources{$where}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM dc_resources{$where} ORDER BY id DESC LIMIT :limit OFFSET :offset"
         );
         foreach ($params as $k => $v) {
@@ -4512,7 +4536,7 @@ final class ContentStore
         }
 
         $sql = 'SELECT * FROM dc_resources WHERE '.implode(' AND ', $where).' ORDER BY rating_avg DESC, downloads DESC LIMIT 50';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map([$this, 'decodeDcResource'], $stmt->fetchAll(PDO::FETCH_ASSOC));
@@ -4521,7 +4545,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function dcTrending(int $limit = 10): array
     {
-        $stmt = $this->db->query(
+        $stmt = $this->query(
             "SELECT * FROM dc_resources WHERE status = 'published'
              ORDER BY downloads DESC, rating_avg DESC LIMIT ".max(1, min(50, $limit))
         );
@@ -4533,7 +4557,7 @@ final class ContentStore
     public function dcTags(): array
     {
         $tags = [];
-        foreach ($this->db->query("SELECT tags FROM dc_resources WHERE status = 'published'") as $row) {
+        foreach ($this->query("SELECT tags FROM dc_resources WHERE status = 'published'") as $row) {
             foreach ((array) json_decode((string) $row['tags'], true) as $tag) {
                 $tags[$tag] = ($tags[$tag] ?? 0) + 1;
             }
@@ -4547,7 +4571,7 @@ final class ContentStore
     /** @return array<int, string> */
     public function dcCategories(): array
     {
-        $stmt = $this->db->query(
+        $stmt = $this->query(
             "SELECT DISTINCT category FROM dc_resources WHERE status = 'published' AND category IS NOT NULL AND category != '' ORDER BY category"
         );
 
@@ -4561,7 +4585,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function dcGroups(): array
     {
-        $stmt = $this->db->query(
+        $stmt = $this->query(
             'SELECT g.*, '.
             '(SELECT COUNT(*) FROM dc_group_members m WHERE m.group_id = g.id) AS member_count, '.
             "(SELECT COUNT(*) FROM dc_resources r WHERE r.group_slug = g.slug AND r.status = 'published') AS resource_count ".
@@ -4574,7 +4598,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findDcGroup(string $slug): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT g.*, '.
             '(SELECT COUNT(*) FROM dc_group_members m WHERE m.group_id = g.id) AS member_count, '.
             "(SELECT COUNT(*) FROM dc_resources r WHERE r.group_slug = g.slug AND r.status = 'published') AS resource_count ".
@@ -4604,7 +4628,7 @@ final class ContentStore
         if ($slug === '' || $this->findDcGroup($slug) !== null) {
             return null;
         }
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO dc_groups (slug, name, description, created_by) VALUES (:slug, :name, :description, :by)'
         )->execute([
             'slug' => $slug,
@@ -4619,7 +4643,7 @@ final class ContentStore
     /** Commons group linked to an organization (Workstream O). */
     public function dcGroupByOrgId(int $orgId): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM dc_groups WHERE org_id = :o LIMIT 1');
+        $stmt = $this->prepare('SELECT * FROM dc_groups WHERE org_id = :o LIMIT 1');
         $stmt->execute(['o' => $orgId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -4629,7 +4653,7 @@ final class ContentStore
     /** Link (or relink) a commons group to an organization. */
     public function setDcGroupOrg(int $groupId, ?int $orgId): void
     {
-        $this->db->prepare('UPDATE dc_groups SET org_id = :o WHERE id = :id')
+        $this->prepare('UPDATE dc_groups SET org_id = :o WHERE id = :id')
             ->execute(['o' => $orgId, 'id' => $groupId]);
     }
 
@@ -4658,7 +4682,7 @@ final class ContentStore
         if ($group === null) {
             return false;
         }
-        $this->db->prepare(
+        $this->prepare(
             'INSERT OR IGNORE INTO dc_group_members (group_id, user_id) VALUES (:gid, :uid)'
         )->execute(['gid' => (int) $group['id'], 'uid' => $userId]);
 
@@ -4671,7 +4695,7 @@ final class ContentStore
         if ($group === null) {
             return false;
         }
-        $this->db->prepare(
+        $this->prepare(
             'DELETE FROM dc_group_members WHERE group_id = :gid AND user_id = :uid'
         )->execute(['gid' => (int) $group['id'], 'uid' => $userId]);
 
@@ -4685,7 +4709,7 @@ final class ContentStore
         if ($group === null) {
             return [];
         }
-        $stmt = $this->db->prepare('SELECT user_id FROM dc_group_members WHERE group_id = :gid');
+        $stmt = $this->prepare('SELECT user_id FROM dc_group_members WHERE group_id = :gid');
         $stmt->execute(['gid' => (int) $group['id']]);
 
         return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
@@ -4704,7 +4728,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findDcResource(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM dc_resources WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM dc_resources WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -4756,20 +4780,20 @@ final class ContentStore
     /** Persist the content hash for a resource row (post-write). */
     public function stampDcContentHash(int $id): void
     {
-        $row = $this->db->prepare('SELECT * FROM dc_resources WHERE id = :id');
+        $row = $this->prepare('SELECT * FROM dc_resources WHERE id = :id');
         $row->execute(['id' => $id]);
         $r = $row->fetch(PDO::FETCH_ASSOC);
         if ($r === false) {
             return;
         }
-        $this->db->prepare('UPDATE dc_resources SET content_hash = :h WHERE id = :id')
+        $this->prepare('UPDATE dc_resources SET content_hash = :h WHERE id = :id')
             ->execute(['h' => $this->dcContentHash($r), 'id' => $id]);
     }
 
     /** @param array<string, mixed> $input */
     public function createDcResource(array $input, ?int $ownerId): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO dc_resources (owner_id, name, type, category, description, license, permission_level, tags, payload, group_slug)
              VALUES (:owner, :name, :type, :category, :description, :license, :perm, :tags, :payload, :group_slug)'
         )->execute([
@@ -4817,7 +4841,7 @@ final class ContentStore
             return true;
         }
 
-        $stmt = $this->db->prepare('UPDATE dc_resources SET '.implode(', ', $sets).", updated_at = datetime('now') WHERE id = :id");
+        $stmt = $this->prepare('UPDATE dc_resources SET '.implode(', ', $sets).", updated_at = datetime('now') WHERE id = :id");
         $stmt->execute($params);
         $this->stampDcContentHash($id);
 
@@ -4826,7 +4850,7 @@ final class ContentStore
 
     public function deleteDcResource(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM dc_resources WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM dc_resources WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -4834,7 +4858,7 @@ final class ContentStore
 
     public function attachDcFile(int $id, string $path, string $originalName, int $size, string $mime): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE dc_resources SET file_path = :path, original_name = :name, file_size = :size, mime = :mime, updated_at = datetime('now') WHERE id = :id"
         )->execute(['path' => $path, 'name' => $originalName, 'size' => $size, 'mime' => $mime, 'id' => $id]);
         $this->stampDcContentHash($id);
@@ -4842,24 +4866,24 @@ final class ContentStore
 
     public function rateDcResource(int $id, int $userId, int $rating): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO dc_ratings (resource_id, user_id, rating) VALUES (:rid, :uid, :rating)
              ON CONFLICT(resource_id, user_id) DO UPDATE SET rating = excluded.rating'
         )->execute(['rid' => $id, 'uid' => $userId, 'rating' => $rating]);
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT AVG(rating) AS avg, COUNT(*) AS count FROM dc_ratings WHERE resource_id = :id'
         );
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        $this->db->prepare('UPDATE dc_resources SET rating_avg = :avg, rating_count = :count WHERE id = :id')
+        $this->prepare('UPDATE dc_resources SET rating_avg = :avg, rating_count = :count WHERE id = :id')
             ->execute(['avg' => round((float) $row['avg'], 2), 'count' => (int) $row['count'], 'id' => $id]);
     }
 
     public function incrementDcDownloads(int $id): void
     {
-        $this->db->prepare('UPDATE dc_resources SET downloads = downloads + 1 WHERE id = :id')
+        $this->prepare('UPDATE dc_resources SET downloads = downloads + 1 WHERE id = :id')
             ->execute(['id' => $id]);
     }
 
@@ -4937,7 +4961,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createMessage(array $input): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO messages (name, email, subject, body) VALUES (:name, :email, :subject, :body)'
         )->execute([
             'name' => (string) ($input['name'] ?? ''),
@@ -4952,11 +4976,11 @@ final class ContentStore
     /** @return array{data: array<int, array<string, mixed>>, total: int} */
     public function messagesPage(string $status = 'new', int $perPage = 50): array
     {
-        $count = $this->db->prepare('SELECT COUNT(*) AS c FROM messages WHERE status = :status');
+        $count = $this->prepare('SELECT COUNT(*) AS c FROM messages WHERE status = :status');
         $count->execute(['status' => $status]);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM messages WHERE status = :status ORDER BY id DESC LIMIT :limit'
         );
         $stmt->bindValue('status', $status, PDO::PARAM_STR);
@@ -4968,7 +4992,7 @@ final class ContentStore
 
     public function setMessageStatus(int $id, string $status): bool
     {
-        $stmt = $this->db->prepare("UPDATE messages SET status = :status, updated_at = datetime('now') WHERE id = :id");
+        $stmt = $this->prepare("UPDATE messages SET status = :status, updated_at = datetime('now') WHERE id = :id");
         $stmt->execute(['status' => $status, 'id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -4981,7 +5005,7 @@ final class ContentStore
      */
     public function subscribeNewsletter(array $input): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT OR IGNORE INTO newsletter_subscribers (email, name, source) VALUES (:email, :name, :source)'
         );
         $stmt->execute([
@@ -4996,7 +5020,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function newsletterSubscribers(int $limit = 500): array
     {
-        $stmt = $this->db->query('SELECT * FROM newsletter_subscribers ORDER BY id DESC LIMIT '.max(1, min(1000, $limit)));
+        $stmt = $this->query('SELECT * FROM newsletter_subscribers ORDER BY id DESC LIMIT '.max(1, min(1000, $limit)));
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
@@ -5009,7 +5033,7 @@ final class ContentStore
      */
     public function recordAnalyticsEvent(array $event, ?string $ip = null): void
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT INTO analytics_events (event_type, session_id, page_slug, referrer, metadata, ip)
              VALUES (:event_type, :session_id, :page_slug, :referrer, :metadata, :ip)'
         );
@@ -5024,7 +5048,7 @@ final class ContentStore
 
         // Prune ~1% of writes — avoids a full scan on every high-volume insert.
         if (random_int(1, 100) === 1) {
-            $this->db->exec("DELETE FROM analytics_events WHERE created_at < datetime('now', '-90 days')");
+            $this->exec("DELETE FROM analytics_events WHERE created_at < datetime('now', '-90 days')");
         }
     }
 
@@ -5037,7 +5061,7 @@ final class ContentStore
     public function analyticsEventCounts(int $days = 7): array
     {
         $days = max(1, min($days, 365));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT event_type, COUNT(*) AS n FROM analytics_events
              WHERE created_at >= datetime('now', :since) GROUP BY event_type"
         );
@@ -5066,12 +5090,12 @@ final class ContentStore
         $email = strtolower(trim((string) ($input['email'] ?? '')));
         $name = trim((string) ($input['name'] ?? ''));
 
-        $existing = $this->db->prepare('SELECT * FROM fans WHERE email = :email');
+        $existing = $this->prepare('SELECT * FROM fans WHERE email = :email');
         $existing->execute(['email' => $email]);
         $row = $existing->fetch(PDO::FETCH_ASSOC);
 
         if ($row !== false) {
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE fans SET name = :name, city = :city, phone = :phone,
                  is_subscribed = :sub, updated_at = datetime('now') WHERE id = :id"
             )->execute([
@@ -5088,7 +5112,7 @@ final class ContentStore
             return $existing->fetch(PDO::FETCH_ASSOC);
         }
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO fans (name, email, city, phone, is_subscribed) VALUES (:name, :email, :city, :phone, :sub)'
         )->execute([
             'name' => $name,
@@ -5098,7 +5122,7 @@ final class ContentStore
             'sub' => ! empty($input['is_subscribed']) ? 1 : 0,
         ]);
         $id = (int) $this->db->lastInsertId();
-        $stmt = $this->db->prepare('SELECT * FROM fans WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM fans WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->fetch(PDO::FETCH_ASSOC);
@@ -5122,12 +5146,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM fans {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM fans {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare("SELECT * FROM fans {$clause} ORDER BY name LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM fans {$clause} ORDER BY name LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -5139,7 +5163,7 @@ final class ContentStore
 
     public function findFan(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM fans WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM fans WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -5168,7 +5192,7 @@ final class ContentStore
             return $this->findFan($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE fans SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE fans SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findFan($id) !== null;
@@ -5176,8 +5200,8 @@ final class ContentStore
 
     public function deleteFan(int $id): bool
     {
-        $this->db->prepare('DELETE FROM fan_group_members WHERE fan_id = :id')->execute(['id' => $id]);
-        $stmt = $this->db->prepare('DELETE FROM fans WHERE id = :id');
+        $this->prepare('DELETE FROM fan_group_members WHERE fan_id = :id')->execute(['id' => $id]);
+        $stmt = $this->prepare('DELETE FROM fans WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -5202,12 +5226,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM fan_groups g {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM fan_groups g {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT g.*, (SELECT COUNT(*) FROM fan_group_members m WHERE m.fan_group_id = g.id) AS member_count
              FROM fan_groups g {$clause} ORDER BY g.name LIMIT :limit"
         );
@@ -5222,7 +5246,7 @@ final class ContentStore
 
     public function findFanGroup(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM fan_groups WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM fan_groups WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -5231,7 +5255,7 @@ final class ContentStore
 
     public function findFanGroupBySlug(string $slug): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM fan_groups WHERE slug = :slug');
+        $stmt = $this->prepare('SELECT * FROM fan_groups WHERE slug = :slug');
         $stmt->execute(['slug' => $slug]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -5247,7 +5271,7 @@ final class ContentStore
             $slug = $this->uniqueFanGroupSlug($this->slugFor(['title' => $name]));
         }
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO fan_groups (name, slug, description, criteria, status)
              VALUES (:name, :slug, :description, :criteria, :status)'
         )->execute([
@@ -5280,7 +5304,7 @@ final class ContentStore
             return $this->findFanGroup($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE fan_groups SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE fan_groups SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findFanGroup($id) !== null;
@@ -5288,8 +5312,8 @@ final class ContentStore
 
     public function deleteFanGroup(int $id): bool
     {
-        $this->db->prepare('DELETE FROM fan_group_members WHERE fan_group_id = :id')->execute(['id' => $id]);
-        $stmt = $this->db->prepare('DELETE FROM fan_groups WHERE id = :id');
+        $this->prepare('DELETE FROM fan_group_members WHERE fan_group_id = :id')->execute(['id' => $id]);
+        $stmt = $this->prepare('DELETE FROM fan_groups WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -5297,7 +5321,7 @@ final class ContentStore
 
     public function addFanGroupMember(int $groupId, int $fanId): bool
     {
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO fan_group_members (fan_group_id, fan_id) VALUES (:group_id, :fan_id)
              ON CONFLICT(fan_group_id, fan_id) DO UPDATE SET joined_at = datetime('now')"
         )->execute(['group_id' => $groupId, 'fan_id' => $fanId]);
@@ -5307,7 +5331,7 @@ final class ContentStore
 
     public function removeFanGroupMember(int $groupId, int $fanId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'DELETE FROM fan_group_members WHERE fan_group_id = :group_id AND fan_id = :fan_id'
         );
         $stmt->execute(['group_id' => $groupId, 'fan_id' => $fanId]);
@@ -5318,7 +5342,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function fanGroupMembers(int $groupId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT f.id, f.name, f.email, f.city, m.joined_at
              FROM fan_group_members m JOIN fans f ON f.id = m.fan_id
              WHERE m.fan_group_id = :id ORDER BY m.joined_at ASC'
@@ -5347,7 +5371,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createSongTrack(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO song_tracks (song_slug, track_type, title, file_path, duration, bpm,
                 musical_key, time_signature, sample_rate, bit_depth, waveform_data, position, status)
              VALUES (:song_slug, :track_type, :title, :file_path, :duration, :bpm,
@@ -5374,7 +5398,7 @@ final class ContentStore
 
     public function findSongTrack(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM song_tracks WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM song_tracks WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -5413,7 +5437,7 @@ final class ContentStore
             $params[$col] = $value;
         }
         $sets[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE song_tracks SET '.implode(', ', $sets).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE song_tracks SET '.implode(', ', $sets).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findSongTrack($id) !== null;
@@ -5421,7 +5445,7 @@ final class ContentStore
 
     public function deleteSongTrack(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM song_tracks WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM song_tracks WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -5431,7 +5455,7 @@ final class ContentStore
     public function songTracksForSong(string $songSlug, bool $activeOnly = true): array
     {
         $where = $activeOnly ? "WHERE song_slug = :slug AND status != 'archived'" : 'WHERE song_slug = :slug';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM song_tracks {$where} ORDER BY position ASC, track_type ASC, id ASC"
         );
         $stmt->execute(['slug' => $songSlug]);
@@ -5461,12 +5485,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM song_tracks {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM song_tracks {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare("SELECT * FROM song_tracks {$clause} ORDER BY song_slug, position LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM song_tracks {$clause} ORDER BY song_slug, position LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -5479,7 +5503,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createMilestone(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO milestones (project_slug, title, description, due_date, status, position)
              VALUES (:project_slug, :title, :description, :due_date, :status, :position)'
         )->execute([
@@ -5497,7 +5521,7 @@ final class ContentStore
 
     public function findMilestone(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM milestones WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM milestones WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -5519,7 +5543,7 @@ final class ContentStore
             return $this->findMilestone($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE milestones SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE milestones SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findMilestone($id) !== null;
@@ -5527,7 +5551,7 @@ final class ContentStore
 
     public function deleteMilestone(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM milestones WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM milestones WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -5536,7 +5560,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function milestonesForProject(string $projectSlug): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM milestones WHERE project_slug = :slug ORDER BY position ASC, due_date ASC, id ASC'
         );
         $stmt->execute(['slug' => $projectSlug]);
@@ -5562,12 +5586,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM milestones {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM milestones {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare("SELECT * FROM milestones {$clause} ORDER BY project_slug, position LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM milestones {$clause} ORDER BY project_slug, position LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -5580,7 +5604,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function linkSongProject(string $songSlug, string $projectSlug, ?string $role = null, int $sortOrder = 0): bool
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO song_projects (song_slug, project_slug, role, sort_order) VALUES (:song, :project, :role, :order)
              ON CONFLICT(song_slug, project_slug) DO UPDATE SET role = :role, sort_order = :order'
         )->execute(['song' => $songSlug, 'project' => $projectSlug, 'role' => $role, 'order' => $sortOrder]);
@@ -5590,7 +5614,7 @@ final class ContentStore
 
     public function unlinkSongProject(string $songSlug, string $projectSlug): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'DELETE FROM song_projects WHERE song_slug = :song AND project_slug = :project'
         );
         $stmt->execute(['song' => $songSlug, 'project' => $projectSlug]);
@@ -5601,7 +5625,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function songProjectsForSong(string $songSlug): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM song_projects WHERE song_slug = :slug ORDER BY sort_order ASC, id ASC'
         );
         $stmt->execute(['slug' => $songSlug]);
@@ -5612,7 +5636,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function allSongProjects(): array
     {
-        $stmt = $this->db->query(
+        $stmt = $this->query(
             'SELECT * FROM song_projects ORDER BY song_slug ASC, sort_order ASC, id ASC'
         );
 
@@ -5622,7 +5646,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function songProjectsForProject(string $projectSlug): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM song_projects WHERE project_slug = :slug ORDER BY sort_order ASC, id ASC'
         );
         $stmt->execute(['slug' => $projectSlug]);
@@ -5638,12 +5662,12 @@ final class ContentStore
     public function projectLinks(string $projectSlug, ?string $outcome = null): array
     {
         if ($outcome !== null && $outcome !== '') {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'SELECT * FROM project_links WHERE project_slug = :slug AND outcome = :outcome ORDER BY position ASC, id ASC'
             );
             $stmt->execute(['slug' => $projectSlug, 'outcome' => $outcome]);
         } else {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'SELECT * FROM project_links WHERE project_slug = :slug ORDER BY outcome ASC, position ASC, id ASC'
             );
             $stmt->execute(['slug' => $projectSlug]);
@@ -5655,7 +5679,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function projectLink(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM project_links WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM project_links WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -5670,7 +5694,7 @@ final class ContentStore
      */
     public function linkProjectItem(string $projectSlug, string $outcome, string $collection, string $slug, int $position = 0): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO project_links (project_slug, outcome, collection, slug, position)
              VALUES (:project, :outcome, :collection, :slug, :position)
              ON CONFLICT(project_slug, outcome, collection, slug)
@@ -5683,7 +5707,7 @@ final class ContentStore
             'position' => $position,
         ]);
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id FROM project_links WHERE project_slug = :p AND outcome = :o AND collection = :c AND slug = :s'
         );
         $stmt->execute(['p' => $projectSlug, 'o' => $outcome, 'c' => $collection, 's' => $slug]);
@@ -5693,7 +5717,7 @@ final class ContentStore
 
     public function unlinkProjectLink(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM project_links WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM project_links WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -5713,7 +5737,7 @@ final class ContentStore
         if ($fields === []) {
             return true;
         }
-        $stmt = $this->db->prepare('UPDATE project_links SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE project_links SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0;
@@ -5742,7 +5766,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createConversation(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO conversations (subject, type, created_by, status, e2ee)
              VALUES (:subject, :type, :created_by, :status, :e2ee)'
         )->execute([
@@ -5759,7 +5783,7 @@ final class ContentStore
 
     public function findConversation(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM conversations WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM conversations WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -5781,7 +5805,7 @@ final class ContentStore
             return $this->findConversation($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE conversations SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE conversations SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findConversation($id) !== null;
@@ -5796,7 +5820,7 @@ final class ContentStore
     /** Register/rotate this device's X25519 public key (base64url). */
     public function upsertE2eeKey(int $userId, string $deviceId, string $publicKey): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO user_e2ee_keys (user_id, device_id, public_key, last_seen_at)
              VALUES (:uid, :did, :pub, datetime(\'now\'))
              ON CONFLICT(user_id, device_id) DO UPDATE SET
@@ -5819,7 +5843,7 @@ final class ContentStore
             return [];
         }
         $in = implode(',', array_fill(0, count($userIds), '?'));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT user_id, device_id, public_key, created_at FROM user_e2ee_keys
              WHERE user_id IN ({$in}) ORDER BY user_id, device_id"
         );
@@ -5842,7 +5866,7 @@ final class ContentStore
         string $wrappedKey,
         int $epoch = 0,
     ): void {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO conversation_key_envelopes
                 (conversation_id, target_user_id, target_device_id,
                  wrapped_by_user_id, wrapped_by_device_id, wrapped_key, epoch)
@@ -5866,7 +5890,7 @@ final class ContentStore
     /** Highest key epoch stored for a conversation (-1 when none). */
     public function maxConversationKeyEnvelopeEpoch(int $conversationId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT COALESCE(MAX(epoch), -1) FROM conversation_key_envelopes
              WHERE conversation_id = :cid'
         );
@@ -5883,7 +5907,7 @@ final class ContentStore
      */
     public function keyEnvelopesForUser(int $conversationId, int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT target_device_id, wrapped_by_user_id, wrapped_by_device_id,
                     wrapped_key, created_at, epoch
              FROM conversation_key_envelopes
@@ -5910,7 +5934,7 @@ final class ContentStore
             $where .= ' AND c.status = :status';
             $params['status'] = $status;
         }
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT c.*,
                 (SELECT m.body FROM conversation_messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message,
                 (SELECT m.created_at FROM conversation_messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
@@ -5947,12 +5971,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM conversations c {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM conversations c {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT c.*, COUNT(DISTINCT p.user_id) AS participant_count
              FROM conversations c LEFT JOIN conversation_participants p ON p.conversation_id = c.id
              {$clause} GROUP BY c.id ORDER BY c.updated_at DESC LIMIT :limit"
@@ -5969,7 +5993,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function conversationParticipants(int $conversationId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT p.user_id, p.joined_at, p.last_read_at, u.name, u.email,
                     u.avatar_path, u.last_activity, u.preferences
              FROM conversation_participants p LEFT JOIN users u ON u.id = p.user_id
@@ -5982,7 +6006,7 @@ final class ContentStore
 
     public function isParticipant(int $conversationId, int $userId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT 1 FROM conversation_participants WHERE conversation_id = :cid AND user_id = :uid'
         );
         $stmt->execute(['cid' => $conversationId, 'uid' => $userId]);
@@ -5992,7 +6016,7 @@ final class ContentStore
 
     public function addParticipant(int $conversationId, int $userId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO conversation_participants (conversation_id, user_id) VALUES (:cid, :uid)
              ON CONFLICT (conversation_id, user_id) DO NOTHING'
         )->execute(['cid' => $conversationId, 'uid' => $userId]);
@@ -6001,7 +6025,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createConversationMessage(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO conversation_messages
                 (conversation_id, sender_id, body, message_type, media_id, reply_to_id, attachment_url, attachment_type)
              VALUES (:cid, :sender, :body, :type, :media, :reply, :att_url, :att_type)'
@@ -6022,7 +6046,7 @@ final class ContentStore
             if ($label === '') {
                 continue;
             }
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO message_poll_options (message_id, label, position) VALUES (:mid, :label, :pos)'
             )->execute(['mid' => $id, 'label' => $label, 'pos' => $i]);
         }
@@ -6030,7 +6054,7 @@ final class ContentStore
         $this->updateConversation((int) $input['conversation_id'], [
             'last_message_at' => date('Y-m-d H:i:s'),
         ]);
-        $stmt = $this->db->prepare('SELECT * FROM conversation_messages WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM conversation_messages WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->fetch(PDO::FETCH_ASSOC);
@@ -6040,7 +6064,7 @@ final class ContentStore
      *  messagesForConversation rows). */
     public function findConversationMessage(int $id): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT m.*, u.name AS sender_name, u.avatar_path AS sender_avatar,
                     u.preferences AS sender_preferences,
                     r.body AS reply_body, r.sender_id AS reply_sender_id, ru.name AS reply_sender_name,
@@ -6060,7 +6084,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function messagesForConversation(int $conversationId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT m.*, u.name AS sender_name, u.avatar_path AS sender_avatar,
                     u.preferences AS sender_preferences,
                     r.body AS reply_body, r.sender_id AS reply_sender_id, ru.name AS reply_sender_name,
@@ -6091,7 +6115,7 @@ final class ContentStore
         }
         $in = implode(',', array_fill(0, count($ids), '?'));
 
-        $optStmt = $this->db->prepare(
+        $optStmt = $this->prepare(
             "SELECT id, message_id, label, position FROM message_poll_options
              WHERE message_id IN ({$in}) ORDER BY position ASC, id ASC"
         );
@@ -6101,7 +6125,7 @@ final class ContentStore
             $options[(int) $o['message_id']][] = $o;
         }
 
-        $voteStmt = $this->db->prepare(
+        $voteStmt = $this->prepare(
             "SELECT message_id, user_id, option_id FROM message_poll_votes
              WHERE message_id IN ({$in})"
         );
@@ -6129,19 +6153,19 @@ final class ContentStore
     public function castPollVote(int $messageId, int $userId, ?int $optionId): bool
     {
         if ($optionId !== null) {
-            $check = $this->db->prepare(
+            $check = $this->prepare(
                 'SELECT 1 FROM message_poll_options WHERE id = :oid AND message_id = :mid'
             );
             $check->execute(['oid' => $optionId, 'mid' => $messageId]);
             if ($check->fetchColumn() === false) {
                 return false;
             }
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO message_poll_votes (message_id, user_id, option_id) VALUES (:mid, :uid, :oid)
                  ON CONFLICT (message_id, user_id) DO UPDATE SET option_id = excluded.option_id, created_at = datetime(\'now\')'
             )->execute(['mid' => $messageId, 'uid' => $userId, 'oid' => $optionId]);
         } else {
-            $this->db->prepare(
+            $this->prepare(
                 'DELETE FROM message_poll_votes WHERE message_id = :mid AND user_id = :uid'
             )->execute(['mid' => $messageId, 'uid' => $userId]);
         }
@@ -6163,7 +6187,7 @@ final class ContentStore
             return [];
         }
         $in = implode(',', array_fill(0, count($ids), '?'));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT message_id, user_id, emoji FROM message_reactions
              WHERE message_id IN ({$in}) ORDER BY created_at"
         );
@@ -6190,12 +6214,12 @@ final class ContentStore
     {
         $this->db->beginTransaction();
         try {
-            $check = $this->db->prepare(
+            $check = $this->prepare(
                 'SELECT 1 FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
             );
             $check->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
             if ($check->fetchColumn() !== false) {
-                $this->db->prepare(
+                $this->prepare(
                     'DELETE FROM message_reactions WHERE message_id = :mid AND user_id = :uid AND emoji = :emoji'
                 )->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
                 $this->db->commit();
@@ -6203,10 +6227,10 @@ final class ContentStore
                 return false;
             }
             // Replace any other emoji this user holds on the message.
-            $this->db->prepare(
+            $this->prepare(
                 'DELETE FROM message_reactions WHERE message_id = :mid AND user_id = :uid'
             )->execute(['mid' => $messageId, 'uid' => $userId]);
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO message_reactions (message_id, user_id, emoji) VALUES (:mid, :uid, :emoji)'
             )->execute(['mid' => $messageId, 'uid' => $userId, 'emoji' => $emoji]);
             $this->db->commit();
@@ -6221,7 +6245,7 @@ final class ContentStore
     /** Presence heartbeat — bumps users.last_activity. */
     public function touchUserActivity(int $userId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE users SET last_activity = datetime('now'), updated_at = datetime('now') WHERE id = :id"
         )->execute(['id' => $userId]);
     }
@@ -6234,7 +6258,7 @@ final class ContentStore
             return [];
         }
         $in = implode(',', array_fill(0, count($ids), '?'));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, avatar_path, last_activity, preferences FROM users WHERE id IN ({$in})"
         );
         $stmt->execute($ids);
@@ -6252,7 +6276,7 @@ final class ContentStore
         // Only stamp when unread messages actually exist — an
         // unconditional UPDATE makes last_read_at drift every poll,
         // which shows up as phantom "changes" to diff-based clients.
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE conversation_participants SET last_read_at = datetime('now')
              WHERE conversation_id = :cid AND user_id = :uid
                AND (last_read_at IS NULL OR last_read_at < COALESCE(
@@ -6263,7 +6287,7 @@ final class ContentStore
 
     public function createNotification(int $userId, string $type, ?array $data = null): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO notifications (user_id, type, data) VALUES (:uid, :type, :data)'
         )->execute([
             'uid' => $userId,
@@ -6278,7 +6302,7 @@ final class ContentStore
     public function notificationsForUser(int $userId, bool $unreadOnly = false): array
     {
         $where = $unreadOnly ? 'AND read_at IS NULL' : '';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM notifications WHERE user_id = :uid {$where} ORDER BY id DESC LIMIT 100"
         );
         $stmt->execute(['uid' => $userId]);
@@ -6288,7 +6312,7 @@ final class ContentStore
 
     public function unreadNotificationCount(int $userId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT COUNT(*) FROM notifications WHERE user_id = :uid AND read_at IS NULL'
         );
         $stmt->execute(['uid' => $userId]);
@@ -6298,7 +6322,7 @@ final class ContentStore
 
     public function markNotificationRead(int $id, int $userId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE notifications SET read_at = datetime('now') WHERE id = :id AND user_id = :uid AND read_at IS NULL"
         );
         $stmt->execute(['id' => $id, 'uid' => $userId]);
@@ -6308,7 +6332,7 @@ final class ContentStore
 
     public function markAllNotificationsRead(int $userId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE notifications SET read_at = datetime('now') WHERE user_id = :uid AND read_at IS NULL"
         );
         $stmt->execute(['uid' => $userId]);
@@ -6323,7 +6347,7 @@ final class ContentStore
      */
     public function notificationPreferences(int $userId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM notification_preferences WHERE user_id = :uid');
+        $stmt = $this->prepare('SELECT * FROM notification_preferences WHERE user_id = :uid');
         $stmt->execute(['uid' => $userId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -6357,7 +6381,7 @@ final class ContentStore
             return $this->notificationPreferences($userId);
         }
 
-        $existing = $this->db->prepare('SELECT id FROM notification_preferences WHERE user_id = :uid');
+        $existing = $this->prepare('SELECT id FROM notification_preferences WHERE user_id = :uid');
         $existing->execute(['uid' => $userId]);
         $id = $existing->fetchColumn();
 
@@ -6365,12 +6389,12 @@ final class ContentStore
             $values['user_id'] = $userId;
             $colsSql = implode(', ', array_keys($values));
             $placeholders = implode(', ', array_map(fn ($k) => ":{$k}", array_keys($values)));
-            $this->db->prepare(
+            $this->prepare(
                 "INSERT INTO notification_preferences ({$colsSql}) VALUES ({$placeholders})"
             )->execute($values);
         } else {
             $sets = implode(', ', array_map(fn ($k) => "{$k} = :{$k}", array_keys($values)));
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE notification_preferences SET {$sets}, updated_at = datetime('now') WHERE id = :id"
             )->execute($values + ['id' => (int) $id]);
         }
@@ -6386,7 +6410,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createMerchSale(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO merch_sales (merch_slug, quantity, total, tax_amount, platform,
                 external_order_id, customer_info, status, fulfillment_status, shipping_tracking, sale_date)
              VALUES (:slug, :qty, :total, :tax, :platform, :ext_order, :customer, :status, :fulfillment, :tracking, :sale_date)'
@@ -6410,7 +6434,7 @@ final class ContentStore
 
     public function findMerchSale(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM merch_sales WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM merch_sales WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -6437,7 +6461,7 @@ final class ContentStore
             return $this->findMerchSale($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE merch_sales SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE merch_sales SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findMerchSale($id) !== null;
@@ -6465,12 +6489,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM merch_sales {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM merch_sales {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare("SELECT * FROM merch_sales {$clause} ORDER BY id DESC LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM merch_sales {$clause} ORDER BY id DESC LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -6483,7 +6507,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createDonation(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO donations (amount, donor_info, message, payment_method, transaction_id, status, donation_date)
              VALUES (:amount, :donor, :message, :method, :txn, :status, :date)'
         )->execute([
@@ -6502,7 +6526,7 @@ final class ContentStore
 
     public function findDonation(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM donations WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM donations WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -6528,7 +6552,7 @@ final class ContentStore
             return $this->findDonation($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE donations SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE donations SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findDonation($id) !== null;
@@ -6552,12 +6576,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM donations {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM donations {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare("SELECT * FROM donations {$clause} ORDER BY id DESC LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM donations {$clause} ORDER BY id DESC LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -6571,7 +6595,7 @@ final class ContentStore
     public function paymentSettings(bool $activeOnly = false): array
     {
         $where = $activeOnly ? 'WHERE is_active = 1' : '';
-        $stmt = $this->db->prepare("SELECT * FROM payment_settings {$where} ORDER BY platform");
+        $stmt = $this->prepare("SELECT * FROM payment_settings {$where} ORDER BY platform");
         $stmt->execute();
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -6579,7 +6603,7 @@ final class ContentStore
 
     public function findPaymentSetting(string $platform): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM payment_settings WHERE platform = :platform');
+        $stmt = $this->prepare('SELECT * FROM payment_settings WHERE platform = :platform');
         $stmt->execute(['platform' => $platform]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -6593,7 +6617,7 @@ final class ContentStore
         $config = isset($input['config']) ? json_encode($input['config']) : null;
         $active = ! empty($input['is_active']) ? 1 : 0;
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO payment_settings (platform, config, is_active) VALUES (:platform, :config, :active)
              ON CONFLICT (platform) DO UPDATE SET config = excluded.config, is_active = excluded.is_active,
                 updated_at = datetime(\'now\')'
@@ -6604,7 +6628,7 @@ final class ContentStore
 
     public function findComment(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM comments WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM comments WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -6614,7 +6638,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createComment(array $input): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO comments (collection, slug, author_name, author_email, user_id, body, status)
              VALUES (:collection, :slug, :name, :email, :user_id, :body, :status)'
         )->execute([
@@ -6654,13 +6678,13 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM comments {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM comments {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
         $order = $approvedOnly ? 'ASC' : 'DESC';
-        $stmt = $this->db->prepare("SELECT * FROM comments {$clause} ORDER BY id {$order} LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM comments {$clause} ORDER BY id {$order} LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -6672,7 +6696,7 @@ final class ContentStore
 
     public function setCommentStatus(int $id, string $status): bool
     {
-        $stmt = $this->db->prepare("UPDATE comments SET status = :status, updated_at = datetime('now') WHERE id = :id");
+        $stmt = $this->prepare("UPDATE comments SET status = :status, updated_at = datetime('now') WHERE id = :id");
         $stmt->execute(['status' => $status, 'id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -6695,7 +6719,7 @@ final class ContentStore
 
     public function deleteComment(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM comments WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM comments WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -6729,12 +6753,12 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM series {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM series {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare("SELECT * FROM series {$clause} ORDER BY position ASC, id ASC LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM series {$clause} ORDER BY position ASC, id ASC LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -6746,7 +6770,7 @@ final class ContentStore
 
     public function findSeries(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM series WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM series WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -6755,7 +6779,7 @@ final class ContentStore
 
     public function findSeriesBySlug(string $slug): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM series WHERE slug = :slug');
+        $stmt = $this->prepare('SELECT * FROM series WHERE slug = :slug');
         $stmt->execute(['slug' => $slug]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -6771,7 +6795,7 @@ final class ContentStore
             $slug = $this->slugFor(['title' => $title]);
         }
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO series (slug, title, kind, description, owner_id, featured_image, status, publish_at, presentation, theme, position)
              VALUES (:slug, :title, :kind, :description, :owner_id, :featured_image, :status, :publish_at, :presentation, :theme, :position)'
         )->execute([
@@ -6806,7 +6830,7 @@ final class ContentStore
             return $this->findSeries($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE series SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE series SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findSeries($id) !== null;
@@ -6814,9 +6838,9 @@ final class ContentStore
 
     public function deleteSeries(int $id): bool
     {
-        $this->db->prepare('DELETE FROM series_items WHERE series_id = :id')->execute(['id' => $id]);
-        $this->db->prepare('DELETE FROM series_sections WHERE series_id = :id')->execute(['id' => $id]);
-        $stmt = $this->db->prepare('DELETE FROM series WHERE id = :id');
+        $this->prepare('DELETE FROM series_items WHERE series_id = :id')->execute(['id' => $id]);
+        $this->prepare('DELETE FROM series_sections WHERE series_id = :id')->execute(['id' => $id]);
+        $stmt = $this->prepare('DELETE FROM series WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -6825,7 +6849,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function seriesSections(int $seriesId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM series_sections WHERE series_id = :id ORDER BY position ASC, id ASC');
+        $stmt = $this->prepare('SELECT * FROM series_sections WHERE series_id = :id ORDER BY position ASC, id ASC');
         $stmt->execute(['id' => $seriesId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -6835,7 +6859,7 @@ final class ContentStore
     public function createSeriesSection(int $seriesId, array $input): array
     {
         $title = trim((string) ($input['title'] ?? ''));
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO series_sections (series_id, title, description, publish_at, theme, layout, position)
              VALUES (:series_id, :title, :description, :publish_at, :theme, :layout, :position)'
         )->execute([
@@ -6848,7 +6872,7 @@ final class ContentStore
             'position' => (int) ($input['position'] ?? 0),
         ]);
         $id = (int) $this->db->lastInsertId();
-        $stmt = $this->db->prepare('SELECT * FROM series_sections WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM series_sections WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->fetch(PDO::FETCH_ASSOC);
@@ -6869,7 +6893,7 @@ final class ContentStore
             return true;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE series_sections SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE series_sections SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0;
@@ -6877,8 +6901,8 @@ final class ContentStore
 
     public function deleteSeriesSection(int $id): bool
     {
-        $this->db->prepare('UPDATE series_items SET section_id = NULL WHERE section_id = :id')->execute(['id' => $id]);
-        $stmt = $this->db->prepare('DELETE FROM series_sections WHERE id = :id');
+        $this->prepare('UPDATE series_items SET section_id = NULL WHERE section_id = :id')->execute(['id' => $id]);
+        $stmt = $this->prepare('DELETE FROM series_sections WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -6891,7 +6915,7 @@ final class ContentStore
      */
     public function seriesForContentItem(string $collection, string $slug): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT s.id, s.slug, s.title, s.kind, si.position AS item_position
              FROM series_items si JOIN series s ON s.id = si.series_id
              WHERE si.collection = :collection AND si.slug = :slug AND s.status = 'published'
@@ -6906,7 +6930,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function seriesItems(int $seriesId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM series_items WHERE series_id = :id ORDER BY position ASC, id ASC');
+        $stmt = $this->prepare('SELECT * FROM series_items WHERE series_id = :id ORDER BY position ASC, id ASC');
         $stmt->execute(['id' => $seriesId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -6914,7 +6938,7 @@ final class ContentStore
 
     public function seriesItem(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM series_items WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM series_items WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -6933,7 +6957,7 @@ final class ContentStore
         $collection = trim((string) ($input['collection'] ?? ''));
         $slug = trim((string) ($input['slug'] ?? ''));
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO series_items (series_id, section_id, collection, slug, position)
              VALUES (:series_id, :section_id, :collection, :slug, :position)
              ON CONFLICT (series_id, collection, slug)
@@ -6946,7 +6970,7 @@ final class ContentStore
             'position' => (int) ($input['position'] ?? 0),
         ]);
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM series_items WHERE series_id = :series_id AND collection = :collection AND slug = :slug'
         );
         $stmt->execute(['series_id' => $seriesId, 'collection' => $collection, 'slug' => $slug]);
@@ -6968,7 +6992,7 @@ final class ContentStore
         if ($fields === []) {
             return true;
         }
-        $stmt = $this->db->prepare('UPDATE series_items SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE series_items SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0;
@@ -6976,7 +7000,7 @@ final class ContentStore
 
     public function deleteSeriesItem(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM series_items WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM series_items WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -7003,12 +7027,12 @@ final class ContentStore
         }
         $clause = 'WHERE '.implode(' AND ', $where);
 
-        $count = $this->db->prepare("SELECT COUNT(*) AS c FROM venues {$clause}");
+        $count = $this->prepare("SELECT COUNT(*) AS c FROM venues {$clause}");
         $count->execute($params);
         $total = (int) $count->fetch(PDO::FETCH_ASSOC)['c'];
 
         $perPage = max(1, min(200, (int) ($query['per_page'] ?? 50)));
-        $stmt = $this->db->prepare("SELECT * FROM venues {$clause} ORDER BY name LIMIT :limit");
+        $stmt = $this->prepare("SELECT * FROM venues {$clause} ORDER BY name LIMIT :limit");
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, PDO::PARAM_STR);
         }
@@ -7020,7 +7044,7 @@ final class ContentStore
 
     public function findVenue(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM venues WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM venues WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7029,7 +7053,7 @@ final class ContentStore
 
     public function findVenueBySlug(string $slug): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM venues WHERE slug = :slug');
+        $stmt = $this->prepare('SELECT * FROM venues WHERE slug = :slug');
         $stmt->execute(['slug' => $slug]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7045,7 +7069,7 @@ final class ContentStore
             $slug = $this->slugFor(['name' => $name]);
         }
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO venues (slug, name, location, address, contact,
                 contact_name, contact_email, contact_phone, capacity,
                 has_bar, has_kitchen, has_stage, has_pa, website, social_media,
@@ -7114,7 +7138,7 @@ final class ContentStore
             return $this->findVenue($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE venues SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE venues SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findVenue($id) !== null;
@@ -7122,7 +7146,7 @@ final class ContentStore
 
     public function deleteVenue(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM venues WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM venues WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -7135,7 +7159,7 @@ final class ContentStore
      */
     public function rateVenue(int $venueId, int $userId, string $userName, int $rating, ?string $note): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO venue_ratings (venue_id, user_id, user_name, rating, note)
              VALUES (:venue_id, :user_id, :user_name, :rating, :note)
              ON CONFLICT(venue_id, user_id) DO UPDATE SET
@@ -7151,7 +7175,7 @@ final class ContentStore
             'note' => $note,
         ]);
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM venue_ratings WHERE venue_id = :venue_id AND user_id = :user_id'
         );
         $stmt->execute(['venue_id' => $venueId, 'user_id' => $userId]);
@@ -7162,7 +7186,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> newest first */
     public function venueRatings(int $venueId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM venue_ratings WHERE venue_id = :venue_id ORDER BY updated_at DESC'
         );
         $stmt->execute(['venue_id' => $venueId]);
@@ -7175,7 +7199,7 @@ final class ContentStore
      */
     public function venueRatingStats(int $venueId, ?int $userId = null): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT AVG(rating) AS avg, COUNT(*) AS c FROM venue_ratings WHERE venue_id = :venue_id'
         );
         $stmt->execute(['venue_id' => $venueId]);
@@ -7184,7 +7208,7 @@ final class ContentStore
 
         $my = null;
         if ($userId !== null) {
-            $m = $this->db->prepare(
+            $m = $this->prepare(
                 'SELECT rating FROM venue_ratings WHERE venue_id = :venue_id AND user_id = :user_id'
             );
             $m->execute(['venue_id' => $venueId, 'user_id' => $userId]);
@@ -7223,7 +7247,7 @@ final class ContentStore
         }
         $clause = $where === [] ? '' : 'WHERE '.implode(' AND ', $where);
 
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM timeline_entries {$clause} ORDER BY sort_order ASC, start_date DESC, id DESC"
         );
         foreach ($params as $k => $v) {
@@ -7237,7 +7261,7 @@ final class ContentStore
 
     public function findTimelineEntry(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM timeline_entries WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM timeline_entries WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7246,7 +7270,7 @@ final class ContentStore
 
     public function findTimelineEntryBySlug(string $slug): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM timeline_entries WHERE slug = :slug');
+        $stmt = $this->prepare('SELECT * FROM timeline_entries WHERE slug = :slug');
         $stmt->execute(['slug' => $slug]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7262,7 +7286,7 @@ final class ContentStore
             $slug = $this->slugFor(['title' => $title]);
         }
 
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO timeline_entries
              (slug, title, company_or_project, role, era, tagline, description, tech_stack, tags,
               featured_image, featured, start_date, end_date, sort_order, status)
@@ -7318,7 +7342,7 @@ final class ContentStore
             return $this->findTimelineEntry($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE timeline_entries SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE timeline_entries SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findTimelineEntry($id) !== null;
@@ -7326,7 +7350,7 @@ final class ContentStore
 
     public function deleteTimelineEntry(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM timeline_entries WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM timeline_entries WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -7383,7 +7407,7 @@ final class ContentStore
      */
     public function createSupportTicket(array $input): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT INTO support_tickets
                 (subject, body, category, priority, status, submitter_user_id,
                  submitter_name, submitter_email, node_domain)
@@ -7433,7 +7457,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY id DESC LIMIT '.min(200, max(1, (int) ($query['per_page'] ?? 50)));
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(fn (array $row) => $this->formatSupportTicket($row), $stmt->fetchAll(PDO::FETCH_ASSOC));
@@ -7464,7 +7488,7 @@ final class ContentStore
      */
     public function supportTicket(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM support_tickets WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM support_tickets WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7494,7 +7518,7 @@ final class ContentStore
         }
         $sets[] = "updated_at = datetime('now')";
 
-        $stmt = $this->db->prepare('UPDATE support_tickets SET '.implode(', ', $sets).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE support_tickets SET '.implode(', ', $sets).' WHERE id = :id');
 
         return $stmt->execute($params) && $stmt->rowCount() > 0;
     }
@@ -7508,7 +7532,7 @@ final class ContentStore
     public function setPeerTrust(string $peerId, bool $trusted, ?float $level = null): bool
     {
         if (! $trusted) {
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE peers SET trust_level = 0, trust_source = NULL, trusted_at = NULL
                  WHERE peer_id = :peer_id AND COALESCE(trust_source, '') != 'bootstrap'"
             )->execute(['peer_id' => $peerId]);
@@ -7517,7 +7541,7 @@ final class ContentStore
         }
 
         $level = $level !== null ? max(0.0, min(100.0, $level)) : 50.0;
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE peers SET trust_level = :level, trust_source = 'manual',
                 trusted_at = COALESCE(trusted_at, datetime('now'))
              WHERE peer_id = :peer_id"
@@ -7548,7 +7572,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function villageBySlug(string $slug): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM villages WHERE slug = :slug');
+        $stmt = $this->prepare('SELECT * FROM villages WHERE slug = :slug');
         $stmt->execute(['slug' => $slug]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7557,7 +7581,7 @@ final class ContentStore
 
     public function villageById(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM villages WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM villages WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7569,20 +7593,20 @@ final class ContentStore
     {
         return array_map(
             fn (array $row) => $this->formatVillage($row),
-            $this->db->query("SELECT * FROM villages WHERE status != 'archived' ORDER BY name")
+            $this->query("SELECT * FROM villages WHERE status != 'archived' ORDER BY name")
                 ->fetchAll(PDO::FETCH_ASSOC)
         );
     }
 
     public function renameVillage(int $id, string $name): void
     {
-        $this->db->prepare("UPDATE villages SET name = :name, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE villages SET name = :name, updated_at = datetime('now') WHERE id = :id")
             ->execute(['name' => $name, 'id' => $id]);
     }
 
     public function createVillage(string $slug, string $name, ?string $description = null, ?string $guidelines = null, string $kind = 'geo'): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO villages (slug, name, description, guidelines, kind) VALUES (:slug, :name, :description, :guidelines, :kind)'
         )->execute([
             'slug' => $slug,
@@ -7598,7 +7622,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function membershipById(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM village_memberships WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_memberships WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7608,7 +7632,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function villageMembership(int $villageId, int $userId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM village_memberships WHERE village_id = :v AND user_id = :u'
         );
         $stmt->execute(['v' => $villageId, 'u' => $userId]);
@@ -7630,7 +7654,7 @@ final class ContentStore
             return $existing;
         }
 
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO village_memberships (village_id, user_id, role) VALUES (:v, :u, 'stranger')"
         )->execute(['v' => $villageId, 'u' => $userId]);
 
@@ -7642,7 +7666,7 @@ final class ContentStore
      */
     public function villageMembers(int $villageId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT m.*, u.name, u.email FROM village_memberships m
              JOIN users u ON u.id = m.user_id
              WHERE m.village_id = :v ORDER BY m.role DESC, m.reputation DESC, u.name'
@@ -7657,7 +7681,7 @@ final class ContentStore
 
     public function countVillageMembers(int $villageId): int
     {
-        $stmt = $this->db->prepare('SELECT COUNT(*) FROM village_memberships WHERE village_id = :v');
+        $stmt = $this->prepare('SELECT COUNT(*) FROM village_memberships WHERE village_id = :v');
         $stmt->execute(['v' => $villageId]);
 
         return (int) $stmt->fetchColumn();
@@ -7665,14 +7689,14 @@ final class ContentStore
 
     public function setMembershipRole(int $membershipId, string $role): void
     {
-        $this->db->prepare('UPDATE village_memberships SET role = :role WHERE id = :id')
+        $this->prepare('UPDATE village_memberships SET role = :role WHERE id = :id')
             ->execute(['role' => $role, 'id' => $membershipId]);
     }
 
     /** Remove a membership entirely — e.g. a villager fleeing starvation. */
     public function removeVillageMembership(int $membershipId): void
     {
-        $this->db->prepare('DELETE FROM village_memberships WHERE id = :id')
+        $this->prepare('DELETE FROM village_memberships WHERE id = :id')
             ->execute(['id' => $membershipId]);
     }
 
@@ -7699,14 +7723,14 @@ final class ContentStore
             }
         }
         $sql = 'INSERT INTO village_circle_cases ('.implode(',', $cols).') VALUES (:'.implode(',:', $cols).')';
-        $this->db->prepare($sql)->execute($vals);
+        $this->prepare($sql)->execute($vals);
 
         return (int) $this->db->lastInsertId();
     }
 
     public function villageCircleCase(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM village_circle_cases WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_circle_cases WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7716,7 +7740,7 @@ final class ContentStore
     /** Cases where the user is requester or respondent (party view). */
     public function villageCircleCasesForUser(int $userId, int $limit = 50): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM village_circle_cases
              WHERE requester_id = :u OR respondent_id = :u2
              ORDER BY id DESC LIMIT :lim'
@@ -7737,7 +7761,7 @@ final class ContentStore
             $sql .= ' AND status = :s';
         }
         $sql .= ' ORDER BY id DESC LIMIT :lim';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->bindValue('c', $communityId, PDO::PARAM_INT);
         if ($status !== null) {
             $stmt->bindValue('s', $status, PDO::PARAM_STR);
@@ -7764,7 +7788,7 @@ final class ContentStore
             return;
         }
         $sets[] = "updated_at = datetime('now')";
-        $this->db->prepare('UPDATE village_circle_cases SET '.implode(', ', $sets).' WHERE id = :id')
+        $this->prepare('UPDATE village_circle_cases SET '.implode(', ', $sets).' WHERE id = :id')
             ->execute($params);
     }
 
@@ -7790,14 +7814,14 @@ final class ContentStore
             }
         }
         $sql = 'INSERT INTO orgs ('.implode(',', $cols).') VALUES (:'.implode(',:', $cols).')';
-        $this->db->prepare($sql)->execute($vals);
+        $this->prepare($sql)->execute($vals);
 
         return (int) $this->db->lastInsertId();
     }
 
     public function orgBySlug(string $slug): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM orgs WHERE slug = :s');
+        $stmt = $this->prepare('SELECT * FROM orgs WHERE slug = :s');
         $stmt->execute(['s' => $slug]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7806,7 +7830,7 @@ final class ContentStore
 
     public function orgById(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM orgs WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM orgs WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -7831,7 +7855,7 @@ final class ContentStore
             $params['k'] = $kind;
         }
         $sql .= ' ORDER BY name LIMIT :lim';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v);
         }
@@ -7857,13 +7881,13 @@ final class ContentStore
             return;
         }
         $sets[] = "updated_at = datetime('now')";
-        $this->db->prepare('UPDATE orgs SET '.implode(', ', $sets).' WHERE id = :id')
+        $this->prepare('UPDATE orgs SET '.implode(', ', $sets).' WHERE id = :id')
             ->execute($params);
     }
 
     public function orgMember(int $orgId, int $userId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM org_members WHERE org_id = :o AND user_id = :u AND status = \'active\''
         );
         $stmt->execute(['o' => $orgId, 'u' => $userId]);
@@ -7875,7 +7899,7 @@ final class ContentStore
     /** Membership row regardless of status (pending/removed included). */
     public function orgMemberAnyStatus(int $orgId, int $userId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM org_members WHERE org_id = :o AND user_id = :u'
         );
         $stmt->execute(['o' => $orgId, 'u' => $userId]);
@@ -7887,7 +7911,7 @@ final class ContentStore
     /** All membership rows including pending/removed — officer view. */
     public function orgMemberRows(int $orgId, int $limit = 500): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM org_members WHERE org_id = :o ORDER BY joined_at LIMIT :lim'
         );
         $stmt->bindValue('o', $orgId, PDO::PARAM_INT);
@@ -7900,7 +7924,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function orgMembers(int $orgId, int $limit = 500): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM org_members WHERE org_id = :o AND status = \'active\' ORDER BY joined_at LIMIT :lim'
         );
         $stmt->bindValue('o', $orgId, PDO::PARAM_INT);
@@ -7913,7 +7937,7 @@ final class ContentStore
     /** Active member count for an org. */
     public function orgMemberCount(int $orgId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT COUNT(*) FROM org_members WHERE org_id = :o AND status = \'active\''
         );
         $stmt->execute(['o' => $orgId]);
@@ -7924,7 +7948,7 @@ final class ContentStore
     /** Add or reactivate a membership; returns the row. */
     public function addOrgMember(int $orgId, int $userId, string $role = 'member', ?string $roleLabel = null, ?string $title = null): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO org_members (org_id, user_id, role, role_label, title)
              VALUES (:o, :u, :r, :rl, :t)
              ON CONFLICT(org_id, user_id)
@@ -7938,14 +7962,14 @@ final class ContentStore
 
     public function setOrgMemberStatus(int $orgId, int $userId, string $status): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE org_members SET status = :s WHERE org_id = :o AND user_id = :u'
         )->execute(['s' => $status, 'o' => $orgId, 'u' => $userId]);
     }
 
     public function setOrgMemberRole(int $orgId, int $userId, string $role, ?string $roleLabel = null, ?string $title = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE org_members SET role = :r, role_label = COALESCE(:rl, role_label), title = COALESCE(:t, title)
              WHERE org_id = :o AND user_id = :u'
         )->execute(['r' => $role, 'rl' => $roleLabel, 't' => $title, 'o' => $orgId, 'u' => $userId]);
@@ -7954,7 +7978,7 @@ final class ContentStore
     /** Orgs the user belongs to — `{orgs: [{org, role}]}`-shaped rows joined. */
     public function orgsForUser(int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT o.*, m.role AS member_role, m.role_label AS member_role_label, m.title AS member_title
              FROM org_members m JOIN orgs o ON o.id = m.org_id
              WHERE m.user_id = :u AND m.status = \'active\' AND o.status = \'active\'
@@ -7972,7 +7996,7 @@ final class ContentStore
     public function grantInventoryItem(int $villageId, string $ownerKey, ?int $userId,
         string $kind, string $name, float $qty = 1.0, ?string $meta = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_inventory (village_id, owner_key, user_id, kind, name, qty, meta)
              VALUES (:v, :owner, :uid, :kind, :name, :qty, :meta)
              ON CONFLICT(village_id, owner_key, kind, name)
@@ -7993,7 +8017,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function inventoryForOwner(int $villageId, string $ownerKey): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM village_inventory WHERE village_id = :v AND owner_key = :o
              ORDER BY kind, name'
         );
@@ -8011,7 +8035,7 @@ final class ContentStore
     /** Drop one stack — only the owning key may remove it. */
     public function dropInventoryItem(int $id, int $villageId, string $ownerKey): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'DELETE FROM village_inventory WHERE id = :id AND village_id = :v AND owner_key = :o'
         );
         $stmt->execute(['id' => $id, 'v' => $villageId, 'o' => $ownerKey]);
@@ -8028,7 +8052,7 @@ final class ContentStore
         if ($fromKey === $toKey) {
             return 0;
         }
-        $rows = $this->db->prepare(
+        $rows = $this->prepare(
             'SELECT * FROM village_inventory WHERE village_id = :v AND owner_key = :o'
         );
         $rows->execute(['v' => $villageId, 'o' => $fromKey]);
@@ -8041,7 +8065,7 @@ final class ContentStore
                 (string) $row['kind'], (string) $row['name'],
                 (float) $row['qty'], $row['meta'] !== null ? (string) $row['meta'] : null);
         }
-        $this->db->prepare(
+        $this->prepare(
             'DELETE FROM village_inventory WHERE village_id = :v AND owner_key = :o'
         )->execute(['v' => $villageId, 'o' => $fromKey]);
 
@@ -8053,12 +8077,12 @@ final class ContentStore
      */
     public function adjustMembershipReputation(int $membershipId, float $delta): float
     {
-        $stmt = $this->db->prepare('SELECT reputation FROM village_memberships WHERE id = :id');
+        $stmt = $this->prepare('SELECT reputation FROM village_memberships WHERE id = :id');
         $stmt->execute(['id' => $membershipId]);
         $score = (float) $stmt->fetchColumn() + $delta;
         $score = max(0.0, $score);
 
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE village_memberships SET reputation = :score, decayed_amount = 0, last_activity = datetime('now') WHERE id = :id"
         )->execute(['score' => $score, 'id' => $membershipId]);
 
@@ -8067,7 +8091,7 @@ final class ContentStore
 
     public function touchMembershipActivity(int $membershipId): void
     {
-        $this->db->prepare("UPDATE village_memberships SET decayed_amount = 0, last_activity = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE village_memberships SET decayed_amount = 0, last_activity = datetime('now') WHERE id = :id")
             ->execute(['id' => $membershipId]);
     }
 
@@ -8082,7 +8106,7 @@ final class ContentStore
      */
     public function decayVillageReputations(int $graceDays = 7, float $perDay = 0.5): int
     {
-        $rows = $this->db->query(
+        $rows = $this->query(
             'SELECT id, reputation, decayed_amount,
                     COALESCE(last_activity, joined_at) AS anchor
              FROM village_memberships
@@ -8090,7 +8114,7 @@ final class ContentStore
         )->fetchAll(PDO::FETCH_ASSOC);
 
         $changed = 0;
-        $update = $this->db->prepare(
+        $update = $this->prepare(
             'UPDATE village_memberships SET reputation = :score, decayed_amount = :decayed WHERE id = :id'
         );
 
@@ -8121,7 +8145,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function createVouch(int $villageId, int $voucherUserId, int $vouchedUserId, float $amount): ?array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO vouches (village_id, voucher_user_id, vouched_user_id, amount)
              VALUES (:v, :voucher, :vouched, :amount)'
         )->execute([
@@ -8137,7 +8161,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findVouch(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM vouches WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM vouches WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -8159,7 +8183,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY v.id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(
@@ -8171,7 +8195,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function pendingVouchesForUser(int $villageId, int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM vouches WHERE village_id = :v AND vouched_user_id = :u AND status = 'pending'"
         );
         $stmt->execute(['v' => $villageId, 'u' => $userId]);
@@ -8184,14 +8208,14 @@ final class ContentStore
 
     public function resolveVouch(int $id, string $status): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE vouches SET status = :status, resolved_at = datetime('now') WHERE id = :id"
         )->execute(['status' => $status, 'id' => $id]);
     }
 
     public function countFulfilledVouchesAsVoucher(int $villageId, int $userId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT COUNT(*) FROM vouches
              WHERE village_id = :v AND voucher_user_id = :u AND status = 'fulfilled'"
         );
@@ -8207,7 +8231,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function createPetition(int $villageId, int $userId, ?string $message = null): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_petitions (village_id, user_id, message)
              VALUES (:v, :u, :m)'
         )->execute([
@@ -8222,7 +8246,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findPetition(int $id): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT p.*, u.name AS user_name FROM village_petitions p
              LEFT JOIN users u ON u.id = p.user_id WHERE p.id = :id'
         );
@@ -8245,7 +8269,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY p.id DESC LIMIT 1';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -8255,7 +8279,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function pendingPetitions(int $villageId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT p.*, u.name AS user_name FROM village_petitions p
              LEFT JOIN users u ON u.id = p.user_id
              WHERE p.village_id = :v AND p.status = 'pending'
@@ -8271,7 +8295,7 @@ final class ContentStore
 
     public function resolvePetition(int $id, string $status, ?int $resolvedBy = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE village_petitions SET status = :status, resolved_at = datetime('now'), resolved_by = :by WHERE id = :id"
         )->execute(['status' => $status, 'by' => $resolvedBy, 'id' => $id]);
     }
@@ -8301,7 +8325,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY p.id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(
@@ -8313,7 +8337,7 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createVillagePost(int $villageId, int $authorUserId, string $title, string $body, string $status = 'published'): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_posts (village_id, author_user_id, title, body, status)
              VALUES (:v, :u, :title, :body, :status)'
         )->execute([
@@ -8325,7 +8349,7 @@ final class ContentStore
         ]);
         $id = (int) $this->db->lastInsertId();
 
-        $stmt = $this->db->prepare('SELECT * FROM village_posts WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_posts WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $this->formatPost($stmt->fetch(PDO::FETCH_ASSOC));
@@ -8348,7 +8372,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY r.id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(
@@ -8360,7 +8384,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findVillageReferral(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM village_referrals WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_referrals WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -8370,7 +8394,7 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createVillageReferral(int $villageId, int $authorUserId, string $kind, string $title, string $body = '', ?string $contact = null): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_referrals (village_id, author_user_id, kind, title, body, contact)
              VALUES (:v, :u, :kind, :title, :body, :contact)'
         )->execute([
@@ -8401,14 +8425,14 @@ final class ContentStore
             return;
         }
         $sets[] = "updated_at = datetime('now')";
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE village_referrals SET '.implode(', ', $sets).' WHERE id = :id'
         )->execute($params);
     }
 
     public function deleteVillageReferral(int $id): void
     {
-        $this->db->prepare('DELETE FROM village_referrals WHERE id = :id')->execute(['id' => $id]);
+        $this->prepare('DELETE FROM village_referrals WHERE id = :id')->execute(['id' => $id]);
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -8424,7 +8448,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY e.starts_at IS NULL, e.starts_at ASC, e.id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(
@@ -8436,7 +8460,7 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createVillageEvent(int $villageId, ?int $authorUserId, string $title, ?string $body, ?string $location, ?string $startsAt, string $status = 'published'): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_events (village_id, author_user_id, title, body, location, starts_at, status)
              VALUES (:v, :u, :title, :body, :location, :starts, :status)'
         )->execute([
@@ -8450,7 +8474,7 @@ final class ContentStore
         ]);
         $id = (int) $this->db->lastInsertId();
 
-        $stmt = $this->db->prepare('SELECT * FROM village_events WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_events WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
@@ -8476,7 +8500,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY r.id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(
@@ -8488,7 +8512,7 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createVillageResource(?int $villageId, ?int $authorUserId, string $title, ?string $description, string $kind, ?string $url): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_resources (village_id, author_user_id, title, description, kind, url)
              VALUES (:v, :u, :title, :description, :kind, :url)'
         )->execute([
@@ -8501,7 +8525,7 @@ final class ContentStore
         ]);
         $id = (int) $this->db->lastInsertId();
 
-        $stmt = $this->db->prepare('SELECT * FROM village_resources WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_resources WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
@@ -8510,7 +8534,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function villageResource(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM village_resources WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_resources WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -8520,7 +8544,7 @@ final class ContentStore
     /** Mark a commons listing claimed by a villager. */
     public function claimVillageResource(int $id, int $userId, string $name): ?array
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE village_resources SET status = 'claimed',
                 claimed_by_user_id = :u, claimed_by_name = :n,
                 claimed_at = datetime('now'), updated_at = datetime('now')
@@ -8533,7 +8557,7 @@ final class ContentStore
     /** Return a claimed listing to the commons. */
     public function releaseVillageResource(int $id): ?array
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE village_resources SET status = 'published',
                 claimed_by_user_id = NULL, claimed_by_name = NULL,
                 claimed_at = NULL, updated_at = datetime('now')
@@ -8546,7 +8570,7 @@ final class ContentStore
     /** Remove a listing — author or elder+. Soft delete via status. */
     public function removeVillageResource(int $id): ?array
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE village_resources SET status = 'removed',
                 updated_at = datetime('now') WHERE id = :id"
         )->execute(['id' => $id]);
@@ -8572,7 +8596,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY g.id DESC';
 
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(
@@ -8584,7 +8608,7 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createGuildListing(int $villageId, int $authorUserId, string $title, ?string $description, string $kind = 'showcase', ?int $guildId = null): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO guild_listings (village_id, author_user_id, title, description, kind, guild_id)
              VALUES (:v, :u, :title, :description, :kind, :guild)'
         )->execute([
@@ -8597,7 +8621,7 @@ final class ContentStore
         ]);
         $id = (int) $this->db->lastInsertId();
 
-        $stmt = $this->db->prepare('SELECT * FROM guild_listings WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM guild_listings WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
@@ -8613,12 +8637,12 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createGuild(int $villageId, string $name, int $founderUserId): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_guilds (village_id, name, founder_user_id, status)
              VALUES (:v, :name, :u, \'forming\')'
         )->execute(['v' => $villageId, 'name' => $name, 'u' => $founderUserId]);
         $guildId = (int) $this->db->lastInsertId();
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_guild_members (guild_id, user_id, role, status)
              VALUES (:g, :u, \'founder\', \'joined\')'
         )->execute(['g' => $guildId, 'u' => $founderUserId]);
@@ -8629,7 +8653,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function guildById(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM village_guilds WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_guilds WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -8643,7 +8667,7 @@ final class ContentStore
      */
     public function villageGuilds(int $villageId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM village_guilds WHERE village_id = :v AND status = \'active\' ORDER BY id'
         );
         $stmt->execute(['v' => $villageId]);
@@ -8659,7 +8683,7 @@ final class ContentStore
 
     public function countActiveGuilds(int $villageId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT COUNT(*) FROM village_guilds WHERE village_id = :v AND status = \'active\''
         );
         $stmt->execute(['v' => $villageId]);
@@ -8674,7 +8698,7 @@ final class ContentStore
      */
     public function guildMembers(int $guildId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT m.*, u.name AS user_name FROM village_guild_members m
              JOIN users u ON u.id = m.user_id
              WHERE m.guild_id = :g ORDER BY m.status = \'invited\', m.id'
@@ -8690,7 +8714,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function guildMemberRow(int $guildId, int $userId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM village_guild_members WHERE guild_id = :g AND user_id = :u'
         );
         $stmt->execute(['g' => $guildId, 'u' => $userId]);
@@ -8711,7 +8735,7 @@ final class ContentStore
     /** Invite (or re-invite) a user to a guild. */
     public function inviteGuildMember(int $guildId, int $userId, string $role = 'member'): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_guild_members (guild_id, user_id, role, status)
              VALUES (:g, :u, :r, \'invited\')
              ON CONFLICT(guild_id, user_id) DO UPDATE SET status = \'invited\''
@@ -8725,7 +8749,7 @@ final class ContentStore
      */
     public function guildsInvitingUser(int $villageId, int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT g.id AS guild_id, g.name AS guild_name, g.status AS guild_status,
                     g.village_id, v.slug AS village_slug, m.role AS invite_role
              FROM village_guild_members m
@@ -8753,14 +8777,14 @@ final class ContentStore
             return 'missing';
         }
         if (! $accept) {
-            $this->db->prepare(
+            $this->prepare(
                 'DELETE FROM village_guild_members WHERE guild_id = :g AND user_id = :u'
             )->execute(['g' => $guildId, 'u' => $userId]);
             $this->maybeDisbandGuild($guildId);
 
             return 'declined';
         }
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE village_guild_members SET status = \'joined\' WHERE guild_id = :g AND user_id = :u'
         )->execute(['g' => $guildId, 'u' => $userId]);
         // A forming guild activates once it has two joined members.
@@ -8773,7 +8797,7 @@ final class ContentStore
                 }
             }
             if ($joined >= 2) {
-                $this->db->prepare(
+                $this->prepare(
                     'UPDATE village_guilds SET status = \'active\' WHERE id = :id'
                 )->execute(['id' => $guildId]);
             }
@@ -8789,7 +8813,7 @@ final class ContentStore
         if ($row === null) {
             return;
         }
-        $this->db->prepare(
+        $this->prepare(
             'DELETE FROM village_guild_members WHERE guild_id = :g AND user_id = :u'
         )->execute(['g' => $guildId, 'u' => $userId]);
         $members = array_values(array_filter(
@@ -8809,7 +8833,7 @@ final class ContentStore
             }
         }
         if ($founder === null) {
-            $this->db->prepare(
+            $this->prepare(
                 'UPDATE village_guild_members SET role = \'founder\' WHERE id = :id'
             )->execute(['id' => $members[0]['id']]);
         }
@@ -8817,11 +8841,11 @@ final class ContentStore
 
     public function disbandGuild(int $guildId): void
     {
-        $this->db->prepare('DELETE FROM village_guild_posts WHERE guild_id = :g')
+        $this->prepare('DELETE FROM village_guild_posts WHERE guild_id = :g')
             ->execute(['g' => $guildId]);
-        $this->db->prepare('DELETE FROM village_guild_members WHERE guild_id = :g')
+        $this->prepare('DELETE FROM village_guild_members WHERE guild_id = :g')
             ->execute(['g' => $guildId]);
-        $this->db->prepare('DELETE FROM village_guilds WHERE id = :id')
+        $this->prepare('DELETE FROM village_guilds WHERE id = :id')
             ->execute(['id' => $guildId]);
     }
 
@@ -8833,7 +8857,7 @@ final class ContentStore
     /** Regulations/charter text, edited by founders and officers. */
     public function setGuildRules(int $guildId, string $rules): void
     {
-        $this->db->prepare('UPDATE village_guilds SET rules = :r WHERE id = :id')
+        $this->prepare('UPDATE village_guilds SET rules = :r WHERE id = :id')
             ->execute(['r' => $rules === '' ? null : $rules, 'id' => $guildId]);
     }
 
@@ -8844,7 +8868,7 @@ final class ContentStore
      */
     public function guildPosts(int $guildId, int $limit = 50): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT p.*, u.name AS user_name FROM village_guild_posts p
              JOIN users u ON u.id = p.user_id
              WHERE p.guild_id = :g ORDER BY p.id DESC LIMIT :lim'
@@ -8862,12 +8886,12 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createGuildPost(int $guildId, int $userId, string $body): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO village_guild_posts (guild_id, user_id, body)
              VALUES (:g, :u, :body)'
         )->execute(['g' => $guildId, 'u' => $userId, 'body' => $body]);
         $id = (int) $this->db->lastInsertId();
-        $stmt = $this->db->prepare('SELECT * FROM village_guild_posts WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_guild_posts WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $this->formatVillageRow($stmt->fetch(PDO::FETCH_ASSOC));
@@ -8876,7 +8900,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function guildPostById(int $postId): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM village_guild_posts WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM village_guild_posts WHERE id = :id');
         $stmt->execute(['id' => $postId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -8885,7 +8909,7 @@ final class ContentStore
 
     public function deleteGuildPost(int $postId): void
     {
-        $this->db->prepare('DELETE FROM village_guild_posts WHERE id = :id')
+        $this->prepare('DELETE FROM village_guild_posts WHERE id = :id')
             ->execute(['id' => $postId]);
     }
 
@@ -8991,7 +9015,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function userVillages(int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT v.id, v.slug, v.name, v.kind, m.role
              FROM village_memberships m JOIN villages v ON v.id = m.village_id
              WHERE m.user_id = :u AND v.status != \'archived\'
@@ -9015,7 +9039,7 @@ final class ContentStore
     public function searchUsers(string $query, int $excludeUserId, int $limit = 20): array
     {
         $like = '%'.str_replace(['%', '_'], ['\\%', '\\_'], $query).'%';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, name, avatar_path, bio FROM users
              WHERE name LIKE :q ESCAPE '\\' AND id != :me
              ORDER BY name LIMIT :lim"
@@ -9032,7 +9056,7 @@ final class ContentStore
     /** All users sharing at least one village with [$userId]. */
     public function villageCoMembers(int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT DISTINCT u.id, u.name, u.avatar_path, u.bio,
                     (SELECT COUNT(*) FROM village_memberships m2
                      JOIN village_memberships m3 ON m3.village_id = m2.village_id
@@ -9053,7 +9077,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function socialFollowBetween(int $followerId, int $followeeId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM social_follows WHERE follower_user_id = :f AND followee_user_id = :t'
         );
         $stmt->execute(['f' => $followerId, 't' => $followeeId]);
@@ -9077,7 +9101,7 @@ final class ContentStore
             $params['s'] = $status;
         }
         $sql .= ' ORDER BY f.id DESC LIMIT 200';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(function (array $row) {
@@ -9096,7 +9120,7 @@ final class ContentStore
      */
     public function friendIds(int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT followee_user_id AS id FROM social_follows
              WHERE follower_user_id = :a AND status = 'accepted'
              UNION
@@ -9116,7 +9140,7 @@ final class ContentStore
             return [];
         }
         $in = implode(',', array_fill(0, count($friends), '?'));
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT DISTINCT fid FROM (
                 SELECT followee_user_id AS fid FROM social_follows
                 WHERE follower_user_id IN ($in) AND status = 'accepted'
@@ -9134,7 +9158,7 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function createSocialFollow(int $followerId, int $followeeId): array
     {
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO social_follows (follower_user_id, followee_user_id, status)
              VALUES (:f, :t, 'pending')
              ON CONFLICT(follower_user_id, followee_user_id)
@@ -9146,7 +9170,7 @@ final class ContentStore
 
     public function acceptSocialFollow(int $followerId, int $followeeId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE social_follows SET status = 'accepted'
              WHERE follower_user_id = :f AND followee_user_id = :t AND status = 'pending'"
         )->execute(['f' => $followerId, 't' => $followeeId]);
@@ -9154,7 +9178,7 @@ final class ContentStore
 
     public function removeSocialFollow(int $followerId, int $followeeId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'DELETE FROM social_follows
              WHERE (follower_user_id = :f AND followee_user_id = :t)
                 OR (follower_user_id = :t2 AND followee_user_id = :f2)'
@@ -9200,7 +9224,7 @@ final class ContentStore
                 $vals[$col] = $fields[$col];
             }
         }
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO social_posts ('.implode(',', $cols).')
              VALUES (:'.implode(',:', array_keys($vals)).')'
         )->execute($vals);
@@ -9212,7 +9236,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function socialPostById(int $id): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT p.*, u.name, u.avatar_path, u.bio FROM social_posts p
              JOIN users u ON u.id = p.author_user_id WHERE p.id = :id'
         );
@@ -9225,19 +9249,19 @@ final class ContentStore
     /** Facilitator resolve/unresolve for circle posts. */
     public function setSocialPostResolved(int $id, ?string $resolvedAt): void
     {
-        $this->db->prepare('UPDATE social_posts SET resolved_at = :r WHERE id = :id')
+        $this->prepare('UPDATE social_posts SET resolved_at = :r WHERE id = :id')
             ->execute(['r' => $resolvedAt, 'id' => $id]);
     }
 
     public function deleteSocialPost(int $id): void
     {
-        $this->db->prepare('DELETE FROM social_posts WHERE id = :id')
+        $this->prepare('DELETE FROM social_posts WHERE id = :id')
             ->execute(['id' => $id]);
     }
 
     public function updateSocialPost(int $id, string $body): void
     {
-        $this->db->prepare('UPDATE social_posts SET body = :b WHERE id = :id')
+        $this->prepare('UPDATE social_posts SET body = :b WHERE id = :id')
             ->execute(['b' => $body, 'id' => $id]);
     }
 
@@ -9256,20 +9280,20 @@ final class ContentStore
         if ($sets === []) {
             return;
         }
-        $this->db->prepare('UPDATE social_posts SET '.implode(', ', $sets).' WHERE id = :id')
+        $this->prepare('UPDATE social_posts SET '.implode(', ', $sets).' WHERE id = :id')
             ->execute($params);
     }
 
     public function setSocialPostStatus(int $id, string $status): void
     {
-        $this->db->prepare('UPDATE social_posts SET status = :s WHERE id = :id')
+        $this->prepare('UPDATE social_posts SET status = :s WHERE id = :id')
             ->execute(['s' => $status, 'id' => $id]);
     }
 
     /** Claim a published bulletin post; returns false when already claimed/closed. */
     public function claimSocialPost(int $id, int $userId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE social_posts SET status = 'claimed', claimed_by = :u, claimed_at = datetime('now')
              WHERE id = :id AND status = 'published'"
         );
@@ -9281,7 +9305,7 @@ final class ContentStore
     /** Persist expiry: published posts past expires_at become expired. */
     public function expireBulletinPosts(): int
     {
-        $stmt = $this->db->exec(
+        $stmt = $this->exec(
             "UPDATE social_posts SET status = 'expired'
              WHERE kind = 'bulletin' AND status = 'published'
                AND expires_at IS NOT NULL AND expires_at < datetime('now')"
@@ -9377,7 +9401,7 @@ final class ContentStore
             $params[] = (int) $opts['before'];
         }
         $sql .= ' ORDER BY p.id DESC LIMIT '.(int) $limit;
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(fn (array $row) => $this->formatSocialPost($row),
@@ -9403,7 +9427,7 @@ final class ContentStore
 
     public function blockUser(int $blockerId, int $blockedId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT OR IGNORE INTO social_blocks (blocker_user_id, blocked_user_id)
              VALUES (:b, :u)'
         )->execute(['b' => $blockerId, 'u' => $blockedId]);
@@ -9411,7 +9435,7 @@ final class ContentStore
 
     public function unblockUser(int $blockerId, int $blockedId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'DELETE FROM social_blocks WHERE blocker_user_id = :b AND blocked_user_id = :u'
         )->execute(['b' => $blockerId, 'u' => $blockedId]);
     }
@@ -9419,7 +9443,7 @@ final class ContentStore
     /** @return array<int, int> user ids I have blocked */
     public function blockedUserIds(int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT blocked_user_id FROM social_blocks WHERE blocker_user_id = :u'
         );
         $stmt->execute(['u' => $userId]);
@@ -9429,7 +9453,7 @@ final class ContentStore
 
     public function isUserBlocked(int $blockerId, int $blockedId): bool
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT 1 FROM social_blocks WHERE blocker_user_id = :b AND blocked_user_id = :u LIMIT 1'
         );
         $stmt->execute(['b' => $blockerId, 'u' => $blockedId]);
@@ -9440,7 +9464,7 @@ final class ContentStore
     /** Posts authored since a SQL interval — per-user rate limiting. */
     public function countSocialPostsSince(int $authorId, string $since): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT COUNT(*) FROM social_posts
              WHERE author_user_id = :u AND created_at >= datetime('now', :s)"
         );
@@ -9451,7 +9475,7 @@ final class ContentStore
 
     public function reportSocialPost(int $reporterId, int $postId, ?string $reason): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO social_reports (reporter_user_id, post_id, reason) VALUES (:u, :p, :r)'
         )->execute(['u' => $reporterId, 'p' => $postId, 'r' => $reason]);
     }
@@ -9479,13 +9503,13 @@ final class ContentStore
         }
         $sql .= ' ORDER BY r.id DESC LIMIT '.(int) $limit;
 
-        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+        return $this->query($sql)->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @return array<string, mixed>|null */
     public function findSocialReport(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM social_reports WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM social_reports WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -9494,14 +9518,14 @@ final class ContentStore
 
     public function resolveSocialReport(int $id): void
     {
-        $this->db->prepare('UPDATE social_reports SET reviewed_at = :t WHERE id = :id')
+        $this->prepare('UPDATE social_reports SET reviewed_at = :t WHERE id = :id')
             ->execute(['t' => date('c'), 'id' => $id]);
     }
 
     /** Unreview a report (reopen the queue item). */
     public function reopenSocialReport(int $id): void
     {
-        $this->db->prepare('UPDATE social_reports SET reviewed_at = NULL WHERE id = :id')
+        $this->prepare('UPDATE social_reports SET reviewed_at = NULL WHERE id = :id')
             ->execute(['id' => $id]);
     }
 
@@ -9511,7 +9535,7 @@ final class ContentStore
 
     public function muteUser(int $muterId, int $mutedId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT OR IGNORE INTO social_mutes (muter_user_id, muted_user_id)
              VALUES (:m, :u)'
         )->execute(['m' => $muterId, 'u' => $mutedId]);
@@ -9519,7 +9543,7 @@ final class ContentStore
 
     public function unmuteUser(int $muterId, int $mutedId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'DELETE FROM social_mutes WHERE muter_user_id = :m AND muted_user_id = :u'
         )->execute(['m' => $muterId, 'u' => $mutedId]);
     }
@@ -9527,7 +9551,7 @@ final class ContentStore
     /** @return array<int, int> user ids I have muted */
     public function mutedUserIds(int $userId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT muted_user_id FROM social_mutes WHERE muter_user_id = :u'
         );
         $stmt->execute(['u' => $userId]);
@@ -9539,7 +9563,7 @@ final class ContentStore
     public function logModeration(int $postId, ?int $actorId, string $action,
         ?string $fromStatus = null, ?string $toStatus = null, ?string $reason = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO social_moderation_log
                 (post_id, actor_user_id, action, from_status, to_status, reason)
              VALUES (:p, :a, :act, :f, :t, :r)'
@@ -9552,7 +9576,7 @@ final class ContentStore
     /** Recent moderation events for one post (newest first). */
     public function moderationLogForPost(int $postId, int $limit = 50): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT l.*, u.name AS actor_name FROM social_moderation_log l
              LEFT JOIN users u ON u.id = l.actor_user_id
              WHERE l.post_id = :p ORDER BY l.id DESC LIMIT :lim'
@@ -9567,7 +9591,7 @@ final class ContentStore
     /** Appeals awaiting review: latest 'appeal' per post with no later mod action. */
     public function moderationAppeals(int $limit = 100): array
     {
-        return $this->db->query(
+        return $this->query(
             "SELECT l.post_id, l.actor_user_id, l.reason, l.created_at,
                     p.body AS post_body, p.status AS post_status,
                     au.name AS author_name
@@ -9584,7 +9608,7 @@ final class ContentStore
     /** Claims a user made since a SQL interval — rate limiting. */
     public function countBulletinClaimsSince(int $userId, string $since): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT COUNT(*) FROM social_posts
              WHERE claimed_by = :u AND claimed_at >= datetime('now', :s)"
         );
@@ -9600,12 +9624,12 @@ final class ContentStore
      */
     public function purgeBulletinPosts(): int
     {
-        $removed = $this->db->exec(
+        $removed = $this->exec(
             "DELETE FROM social_posts
              WHERE kind = 'bulletin' AND status = 'removed'
                AND created_at < datetime('now', '-30 days')"
         );
-        $expired = $this->db->exec(
+        $expired = $this->exec(
             "DELETE FROM social_posts
              WHERE kind = 'bulletin' AND status = 'expired'
                AND created_at < datetime('now', '-90 days')"
@@ -9662,7 +9686,7 @@ final class ContentStore
             $params = array_merge($params, $excludeAuthorIds);
         }
         $sql .= ' ORDER BY p.id DESC LIMIT '.(int) $limit;
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map(fn (array $row) => $this->formatSocialPost($row),
@@ -9672,7 +9696,7 @@ final class ContentStore
     /** Recent posts by one author (profile page). */
     public function socialPostsByAuthor(int $authorId, int $limit = 20): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT p.*, u.name, u.avatar_path, u.bio FROM social_posts p
              JOIN users u ON u.id = p.author_user_id
              WHERE p.author_user_id = :u ORDER BY p.id DESC LIMIT :lim'
@@ -9688,7 +9712,7 @@ final class ContentStore
     /** Topic communities — villages with kind='topic'. */
     public function topicCommunities(): array
     {
-        $rows = $this->db->query(
+        $rows = $this->query(
             "SELECT v.*, (SELECT COUNT(*) FROM village_memberships m WHERE m.village_id = v.id) AS member_count
              FROM villages v WHERE v.kind = 'topic' AND v.status != 'archived' ORDER BY v.name"
         )->fetchAll(PDO::FETCH_ASSOC);
@@ -9737,13 +9761,13 @@ final class ContentStore
     {
         $sql = 'SELECT * FROM booking_providers'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY name ASC';
 
-        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+        return $this->query($sql)->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @return array<string, mixed>|null */
     public function findBookingProvider(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM booking_providers WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM booking_providers WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -9753,7 +9777,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createBookingProvider(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO booking_providers (user_id, name, timezone, active) VALUES (:user_id, :name, :timezone, :active)'
         )->execute([
             'user_id' => $input['user_id'] ?? null,
@@ -9780,7 +9804,7 @@ final class ContentStore
             return $this->findBookingProvider($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE booking_providers SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE booking_providers SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findBookingProvider($id) !== null;
@@ -9799,7 +9823,7 @@ final class ContentStore
             $sql .= ' AND active = 1';
         }
         $sql .= ' ORDER BY name ASC';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -9808,7 +9832,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findBookingService(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM booking_services WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM booking_services WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -9818,7 +9842,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createBookingService(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO booking_services (provider_id, name, description, duration_min, reset_min, notes_min, price_cents, color, active)
              VALUES (:provider_id, :name, :description, :duration_min, :reset_min, :notes_min, :price_cents, :color, :active)'
         )->execute([
@@ -9864,7 +9888,7 @@ final class ContentStore
             return $this->findBookingService($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE booking_services SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE booking_services SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findBookingService($id) !== null;
@@ -9880,7 +9904,7 @@ final class ContentStore
             $params['kind'] = $kind;
         }
         $sql .= ' ORDER BY weekday IS NULL, weekday, date, start_min';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -9889,7 +9913,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findBookingBlock(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM booking_blocks WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM booking_blocks WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -9899,7 +9923,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createBookingBlock(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO booking_blocks (provider_id, kind, service_id, service_ids, weekday, date, start_min, end_min, active)
              VALUES (:provider_id, :kind, :service_id, :service_ids, :weekday, :date, :start_min, :end_min, :active)'
         )->execute([
@@ -9914,7 +9938,7 @@ final class ContentStore
             'active' => ! isset($input['active']) || ! empty($input['active']) ? 1 : 0,
         ]);
         $id = (int) $this->db->lastInsertId();
-        $stmt = $this->db->prepare('SELECT * FROM booking_blocks WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM booking_blocks WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->fetch(PDO::FETCH_ASSOC);
@@ -9932,13 +9956,13 @@ final class ContentStore
             }
         }
         if ($fields === []) {
-            $stmt = $this->db->prepare('SELECT id FROM booking_blocks WHERE id = :id');
+            $stmt = $this->prepare('SELECT id FROM booking_blocks WHERE id = :id');
             $stmt->execute(['id' => $id]);
 
             return $stmt->fetch() !== false;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE booking_blocks SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE booking_blocks SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0;
@@ -9946,7 +9970,7 @@ final class ContentStore
 
     public function deleteBookingBlock(int $id): bool
     {
-        $stmt = $this->db->prepare('DELETE FROM booking_blocks WHERE id = :id');
+        $stmt = $this->prepare('DELETE FROM booking_blocks WHERE id = :id');
         $stmt->execute(['id' => $id]);
 
         return $stmt->rowCount() > 0;
@@ -9989,7 +10013,7 @@ final class ContentStore
         // Busy intervals per local day, in provider-local minutes.
         $dayStartUtc = $from->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
         $dayEndUtc = $to->modify('+1 day')->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
-        $busyStmt = $this->db->prepare(
+        $busyStmt = $this->prepare(
             "SELECT id, starts_at, ends_at FROM booking_appointments
              WHERE provider_id = :pid AND status NOT IN ('cancelled','no_show')
                AND starts_at < :end AND ends_at > :start"
@@ -10237,7 +10261,7 @@ final class ContentStore
 
         $this->db->beginTransaction();
         try {
-            $conflict = $this->db->prepare(
+            $conflict = $this->prepare(
                 "SELECT id FROM booking_appointments
                  WHERE provider_id = :pid AND status NOT IN ('cancelled','no_show')
                    AND starts_at < :new_end AND ends_at > :new_start"
@@ -10257,7 +10281,7 @@ final class ContentStore
                 $intakeStatus = 'required';
             }
 
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO booking_appointments
                  (provider_id, client_user_id, service_id, starts_at, ends_at, status, price_cents, manage_token, intake_status, notes, guest_name, guest_email, policy_version, policy_acknowledged_at, idempotency_key)
                  VALUES (:provider_id, :client_user_id, :service_id, :starts_at, :ends_at, :status, :price_cents, :manage_token, :intake_status, :notes, :guest_name, :guest_email, :policy_version, :policy_acknowledged_at, :idempotency_key)'
@@ -10299,7 +10323,7 @@ final class ContentStore
      */
     public function bookingAppointmentsDueForReminder(string $horizonUtc): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM booking_appointments
              WHERE starts_at <= :horizon
                AND starts_at > :now
@@ -10314,14 +10338,14 @@ final class ContentStore
 
     public function markBookingReminderSent(int $id): void
     {
-        $this->db->prepare('UPDATE booking_appointments SET reminder_sent_at = :ts WHERE id = :id')
+        $this->prepare('UPDATE booking_appointments SET reminder_sent_at = :ts WHERE id = :id')
             ->execute(['ts' => gmdate('Y-m-d H:i:s'), 'id' => $id]);
     }
 
     /** @return array<string, mixed>|null */
     public function findBookingAppointment(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM booking_appointments WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM booking_appointments WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -10338,7 +10362,7 @@ final class ContentStore
      */
     public function findBookingAppointmentByIdempotency(?int $clientUserId, ?string $guestEmail, string $key): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM booking_appointments
              WHERE idempotency_key = :key
                AND ((:uid IS NOT NULL AND client_user_id = :uid2)
@@ -10360,7 +10384,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findBookingAppointmentByToken(string $token): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM booking_appointments WHERE manage_token = :token');
+        $stmt = $this->prepare('SELECT * FROM booking_appointments WHERE manage_token = :token');
         $stmt->execute(['token' => $token]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -10397,7 +10421,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY starts_at ASC LIMIT :limit';
         $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
@@ -10431,7 +10455,7 @@ final class ContentStore
             return $this->findBookingAppointment($id) !== null;
         }
         $fields[] = "updated_at = datetime('now')";
-        $stmt = $this->db->prepare('UPDATE booking_appointments SET '.implode(', ', $fields).' WHERE id = :id');
+        $stmt = $this->prepare('UPDATE booking_appointments SET '.implode(', ', $fields).' WHERE id = :id');
         $stmt->execute($params);
 
         return $stmt->rowCount() > 0 || $this->findBookingAppointment($id) !== null;
@@ -10440,7 +10464,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function bookingIntakeForClient(int $clientUserId): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM booking_intake_forms WHERE client_user_id = :uid');
+        $stmt = $this->prepare('SELECT * FROM booking_intake_forms WHERE client_user_id = :uid');
         $stmt->execute(['uid' => $clientUserId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -10467,7 +10491,7 @@ final class ContentStore
             ? $this->encField((string) json_encode($input['payload']))
             : null;
         if ($existing === null) {
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO booking_intake_forms (client_user_id, appointment_id, status, payload, retention_until, policy_version)
                  VALUES (:uid, :appt, :status, :payload, :ret, :pol)'
             )->execute([
@@ -10479,7 +10503,7 @@ final class ContentStore
                 'pol' => $input['policy_version'] ?? null,
             ]);
         } else {
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE booking_intake_forms SET appointment_id = COALESCE(:appt, appointment_id),
                  status = :status, payload = COALESCE(:payload, payload),
                  policy_version = COALESCE(:pol, policy_version),
@@ -10517,7 +10541,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createBookingDocument(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO booking_documents
              (provider_id, client_user_id, title, filename, mime, size_bytes, storage_path, shared_with_client, uploaded_by, retention_until)
              VALUES (:pid, :cid, :title, :filename, :mime, :size, :path, :shared, :uid, :ret)'
@@ -10559,7 +10583,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY id DESC LIMIT :limit';
         $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
@@ -10575,7 +10599,7 @@ final class ContentStore
 
     public function findBookingDocument(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM booking_documents WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM booking_documents WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -10607,14 +10631,14 @@ final class ContentStore
         }
         $fields[] = "updated_at = datetime('now')";
 
-        return $this->db->prepare(
+        return $this->prepare(
             'UPDATE booking_documents SET '.implode(', ', $fields).' WHERE id = :id'
         )->execute($params);
     }
 
     public function deleteBookingDocument(int $id): bool
     {
-        return $this->db->prepare('DELETE FROM booking_documents WHERE id = :id')
+        return $this->prepare('DELETE FROM booking_documents WHERE id = :id')
             ->execute(['id' => $id]);
     }
 
@@ -10625,7 +10649,7 @@ final class ContentStore
     /** @param array<string, mixed> $input */
     public function createTreatmentNote(array $input): array
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO treatment_notes
              (provider_id, client_user_id, appointment_id, author_user_id, body, visibility, retention_until)
              VALUES (:pid, :cid, :aid, :uid, :body, :vis, :ret)'
@@ -10665,7 +10689,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY id DESC LIMIT :limit';
         $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
@@ -10681,7 +10705,7 @@ final class ContentStore
 
     public function findTreatmentNote(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM treatment_notes WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM treatment_notes WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -10713,14 +10737,14 @@ final class ContentStore
         }
         $fields[] = "updated_at = datetime('now')";
 
-        return $this->db->prepare(
+        return $this->prepare(
             'UPDATE treatment_notes SET '.implode(', ', $fields).' WHERE id = :id'
         )->execute($params);
     }
 
     public function deleteTreatmentNote(int $id): bool
     {
-        return $this->db->prepare('DELETE FROM treatment_notes WHERE id = :id')
+        return $this->prepare('DELETE FROM treatment_notes WHERE id = :id')
             ->execute(['id' => $id]);
     }
 
@@ -10731,10 +10755,10 @@ final class ContentStore
      */
     public function recordNoteRevision(array $note): void
     {
-        $next = (int) $this->db->query(
+        $next = (int) $this->query(
             'SELECT COALESCE(MAX(revision_no), 0) + 1 FROM treatment_note_revisions WHERE note_id = '.(int) $note['id']
         )->fetchColumn();
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO treatment_note_revisions
              (note_id, revision_no, body, visibility, appointment_id, author_user_id, retention_until)
              VALUES (:nid, :rev, :body, :vis, :aid, :uid, :ret)'
@@ -10752,7 +10776,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function noteRevisions(int $noteId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM treatment_note_revisions WHERE note_id = :nid ORDER BY revision_no ASC');
+        $stmt = $this->prepare('SELECT * FROM treatment_note_revisions WHERE note_id = :nid ORDER BY revision_no ASC');
         $stmt->execute(['nid' => $noteId]);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$row) {
@@ -10770,7 +10794,7 @@ final class ContentStore
     /** @param array<string, mixed> $event */
     public function recordAuditEvent(array $event): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO health_audit_log
              (actor_user_id, actor_role, action, record_type, record_id, client_user_id, provider_id, detail)
              VALUES (:uid, :role, :action, :rtype, :rid, :cid, :pid, :detail)'
@@ -10799,35 +10823,35 @@ final class ContentStore
         $counts = ['notes' => 0, 'revisions' => 0, 'intake' => 0, 'documents' => 0, 'files' => 0];
 
         // Expired revisions (including those of notes that expired).
-        $revIds = $this->db->query(
+        $revIds = $this->query(
             "SELECT id FROM treatment_note_revisions WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
         )->fetchAll(PDO::FETCH_COLUMN);
         $counts['revisions'] = count($revIds);
         if (! $dryRun && $revIds !== []) {
             $in = implode(',', array_map('intval', $revIds));
-            $this->db->exec("DELETE FROM treatment_note_revisions WHERE id IN ({$in})");
+            $this->exec("DELETE FROM treatment_note_revisions WHERE id IN ({$in})");
         }
 
-        $noteIds = $this->db->query(
+        $noteIds = $this->query(
             "SELECT id FROM treatment_notes WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
         )->fetchAll(PDO::FETCH_COLUMN);
         $counts['notes'] = count($noteIds);
         if (! $dryRun && $noteIds !== []) {
             $in = implode(',', array_map('intval', $noteIds));
-            $this->db->exec("DELETE FROM treatment_note_revisions WHERE note_id IN ({$in})");
-            $this->db->exec("DELETE FROM treatment_notes WHERE id IN ({$in})");
+            $this->exec("DELETE FROM treatment_note_revisions WHERE note_id IN ({$in})");
+            $this->exec("DELETE FROM treatment_notes WHERE id IN ({$in})");
         }
 
-        $intakeIds = $this->db->query(
+        $intakeIds = $this->query(
             "SELECT id FROM booking_intake_forms WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
         )->fetchAll(PDO::FETCH_COLUMN);
         $counts['intake'] = count($intakeIds);
         if (! $dryRun && $intakeIds !== []) {
             $in = implode(',', array_map('intval', $intakeIds));
-            $this->db->exec("DELETE FROM booking_intake_forms WHERE id IN ({$in})");
+            $this->exec("DELETE FROM booking_intake_forms WHERE id IN ({$in})");
         }
 
-        $docs = $this->db->query(
+        $docs = $this->query(
             "SELECT id, storage_path FROM booking_documents WHERE retention_until IS NOT NULL AND retention_until <= '{$now}'"
         )->fetchAll(PDO::FETCH_ASSOC);
         $counts['documents'] = count($docs);
@@ -10841,7 +10865,7 @@ final class ContentStore
             }
             if ($docs !== []) {
                 $in = implode(',', array_map('intval', array_column($docs, 'id')));
-                $this->db->exec("DELETE FROM booking_documents WHERE id IN ({$in})");
+                $this->exec("DELETE FROM booking_documents WHERE id IN ({$in})");
             }
         }
 
@@ -10864,7 +10888,7 @@ final class ContentStore
         }
         $sql .= ' ORDER BY id DESC LIMIT :limit';
         $params['limit'] = max(1, min(500, (int) ($filters['limit'] ?? 200)));
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v, $k === 'limit' ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
@@ -10904,7 +10928,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findScheduleAsset(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM schedule_assets WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM schedule_assets WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -10914,7 +10938,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findScheduleAssetByKey(string $key): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM schedule_assets WHERE key = :key');
+        $stmt = $this->prepare('SELECT * FROM schedule_assets WHERE key = :key');
         $stmt->execute(['key' => $key]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -10926,7 +10950,7 @@ final class ContentStore
     {
         $sql = 'SELECT * FROM schedule_assets'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY name';
 
-        return array_map($this->decodeScheduleAsset(...), $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC));
+        return array_map($this->decodeScheduleAsset(...), $this->query($sql)->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /** @param array<string, mixed> $input @return array{id: int} */
@@ -10941,7 +10965,7 @@ final class ContentStore
 
         $existing = $this->findScheduleAssetByKey($key);
         if ($existing !== null) {
-            $this->db->prepare(
+            $this->prepare(
                 'UPDATE schedule_assets SET name=:name, kind=:kind, buffer_min=:buffer, capacity=:cap,
                  meta=:meta, active=:active, updated_at=datetime(\'now\') WHERE id=:id'
             )->execute([
@@ -10952,7 +10976,7 @@ final class ContentStore
 
             return ['id' => (int) $existing['id']];
         }
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO schedule_assets (key, name, kind, buffer_min, capacity, meta, active)
              VALUES (:key, :name, :kind, :buffer, :cap, :meta, :active)'
         )->execute([
@@ -10991,7 +11015,7 @@ final class ContentStore
             $params['exid'] = $excludeId;
         }
         $sql .= ' ORDER BY starts_at';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map($this->decodeScheduleBooking(...), $stmt->fetchAll(PDO::FETCH_ASSOC));
@@ -11000,7 +11024,7 @@ final class ContentStore
     /** Insert a booking row. Caller must check scheduleConflicts first. */
     public function createScheduleBooking(array $input): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO schedule_bookings
              (asset_id, starts_at, ends_at, holder_user_id, holder_label,
               ref_type, ref_id, status, note, created_by, group_id)
@@ -11024,7 +11048,7 @@ final class ContentStore
 
     public function createBookingGroup(?string $note = null, ?int $createdBy = null): int
     {
-        $this->db->prepare('INSERT INTO booking_groups (note, created_by) VALUES (:n, :cb)')
+        $this->prepare('INSERT INTO booking_groups (note, created_by) VALUES (:n, :cb)')
             ->execute(['n' => $note, 'cb' => $createdBy]);
 
         return (int) $this->db->lastInsertId();
@@ -11033,7 +11057,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function bookingGroupBookings(int $groupId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT b.*, a.key AS asset_key, a.name AS asset_name
              FROM schedule_bookings b JOIN schedule_assets a ON a.id = b.asset_id
              WHERE b.group_id = :g ORDER BY b.id'
@@ -11046,7 +11070,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findScheduleBooking(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM schedule_bookings WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM schedule_bookings WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -11079,7 +11103,7 @@ final class ContentStore
             $params['to'] = (string) $filters['to'];
         }
         $sql .= ' ORDER BY starts_at LIMIT 500';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return array_map($this->decodeScheduleBooking(...), $stmt->fetchAll(PDO::FETCH_ASSOC));
@@ -11101,7 +11125,7 @@ final class ContentStore
             return;
         }
         $sets[] = "updated_at = datetime('now')";
-        $this->db->prepare('UPDATE schedule_bookings SET '.implode(', ', $sets).' WHERE id = :id')->execute($params);
+        $this->prepare('UPDATE schedule_bookings SET '.implode(', ', $sets).' WHERE id = :id')->execute($params);
     }
 
     /** Raw PDO handle — for tests and bulk maintenance only. */
@@ -11113,14 +11137,14 @@ final class ContentStore
     /** Run $fn inside BEGIN IMMEDIATE … COMMIT; rolls back on throw. */
     public function transaction(callable $fn): mixed
     {
-        $this->db->exec('BEGIN IMMEDIATE');
+        $this->exec('BEGIN IMMEDIATE');
         try {
             $result = $fn();
-            $this->db->exec('COMMIT');
+            $this->exec('COMMIT');
 
             return $result;
         } catch (\Throwable $e) {
-            $this->db->exec('ROLLBACK');
+            $this->exec('ROLLBACK');
             throw $e;
         }
     }
@@ -11128,7 +11152,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findScheduleShift(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM schedule_shifts WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM schedule_shifts WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -11137,7 +11161,7 @@ final class ContentStore
 
     public function deleteScheduleShift(int $id): void
     {
-        $this->db->prepare('DELETE FROM schedule_shifts WHERE id = :id')->execute(['id' => $id]);
+        $this->prepare('DELETE FROM schedule_shifts WHERE id = :id')->execute(['id' => $id]);
     }
 
     // --- Roster shifts -------------------------------------------------
@@ -11160,7 +11184,7 @@ final class ContentStore
             $params['to'] = (string) $filters['to'];
         }
         $sql .= ' ORDER BY starts_at LIMIT 1000';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11168,7 +11192,7 @@ final class ContentStore
 
     public function createScheduleShift(array $input): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO schedule_shifts (user_id, label, role, starts_at, ends_at, note)
              VALUES (:uid,:label,:role,:start,:end,:note)'
         )->execute([
@@ -11210,7 +11234,7 @@ final class ContentStore
     /** Mark claims past expires_at as expired so the unique slot frees. */
     public function expireStaleClaims(): void
     {
-        $this->db->exec(
+        $this->exec(
             "UPDATE claims SET status = 'expired', released_at = datetime('now')
              WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < datetime('now')"
         );
@@ -11219,7 +11243,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function activeClaim(string $resourceType, string $resourceId): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM claims WHERE resource_type = :rt AND resource_id = :rid AND status = 'active'"
         );
         $stmt->execute(['rt' => $resourceType, 'rid' => $resourceId]);
@@ -11248,7 +11272,7 @@ final class ContentStore
             $expires = $ttlMinutes !== null && $ttlMinutes > 0
                 ? gmdate('Y-m-d H:i:s', time() + $ttlMinutes * 60)
                 : null;
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO claims (resource_type, resource_id, claimant_user_id, claimant_label, expires_at)
                  VALUES (:rt, :rid, :uid, :label, :exp)'
             )->execute([
@@ -11264,7 +11288,7 @@ final class ContentStore
     public function releaseClaim(?int $id = null, ?string $resourceType = null, ?string $resourceId = null): bool
     {
         if ($id !== null) {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 "UPDATE claims SET status = 'released', released_at = datetime('now')
                  WHERE id = :id AND status = 'active'"
             );
@@ -11272,7 +11296,7 @@ final class ContentStore
 
             return $stmt->rowCount() > 0;
         }
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "UPDATE claims SET status = 'released', released_at = datetime('now')
              WHERE resource_type = :rt AND resource_id = :rid AND status = 'active'"
         );
@@ -11304,7 +11328,7 @@ final class ContentStore
             $params['status'] = (string) $filters['status'];
         }
         $sql .= ' ORDER BY id DESC LIMIT 500';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11314,7 +11338,7 @@ final class ContentStore
     public function findClaim(int $id): ?array
     {
         $this->expireStaleClaims();
-        $stmt = $this->db->prepare('SELECT * FROM claims WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM claims WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -11335,7 +11359,7 @@ final class ContentStore
             $params['status'] = $status;
         }
         $sql .= ' ORDER BY id DESC LIMIT 200';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$row) {
@@ -11349,7 +11373,7 @@ final class ContentStore
 
     public function createDcProposal(int $resourceId, ?int $proposerId, string $kind, array $payload): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO dc_proposals (resource_id, proposer_id, kind, payload) VALUES (:rid, :pid, :kind, :payload)'
         )->execute([
             'rid' => $resourceId, 'pid' => $proposerId, 'kind' => $kind,
@@ -11362,7 +11386,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findDcProposal(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM dc_proposals WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM dc_proposals WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -11377,7 +11401,7 @@ final class ContentStore
 
     public function resolveDcProposal(int $id, string $status, ?int $reviewerId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE dc_proposals SET status = :status, reviewer_id = :rev, resolved_at = datetime('now') WHERE id = :id"
         )->execute(['status' => $status, 'rev' => $reviewerId, 'id' => $id]);
     }
@@ -11460,7 +11484,7 @@ final class ContentStore
             $params['vid'] = (int) $filters['vendor_id'];
         }
         $sql .= ' AND active = 1 ORDER BY name LIMIT 500';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -11477,7 +11501,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findCatalogItem(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM catalog_items WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM catalog_items WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -11487,7 +11511,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findCatalogItemBySku(string $sku): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM catalog_items WHERE sku = :sku');
+        $stmt = $this->prepare('SELECT * FROM catalog_items WHERE sku = :sku');
         $stmt->execute(['sku' => $sku]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -11513,14 +11537,14 @@ final class ContentStore
         ];
         if ($existing !== null) {
             $sets = implode(', ', array_map(fn ($k) => "$k = :$k", array_keys($fields)));
-            $this->db->prepare("UPDATE catalog_items SET {$sets}, updated_at = datetime('now') WHERE id = :id")
+            $this->prepare("UPDATE catalog_items SET {$sets}, updated_at = datetime('now') WHERE id = :id")
                 ->execute($fields + ['id' => (int) $existing['id']]);
 
             return (int) $existing['id'];
         }
         $cols = implode(',', array_keys($fields));
         $ph = implode(',', array_map(fn ($k) => ":$k", array_keys($fields)));
-        $this->db->prepare("INSERT INTO catalog_items (sku, {$cols}) VALUES (:sku, {$ph})")
+        $this->prepare("INSERT INTO catalog_items (sku, {$cols}) VALUES (:sku, {$ph})")
             ->execute(['sku' => $sku] + $fields);
 
         return (int) $this->db->lastInsertId();
@@ -11529,21 +11553,21 @@ final class ContentStore
     /** @return list<array<string, mixed>> */
     public function priceBooks(): array
     {
-        return $this->db->query('SELECT * FROM price_books ORDER BY name')->fetchAll(PDO::FETCH_ASSOC);
+        return $this->query('SELECT * FROM price_books ORDER BY name')->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function upsertPriceBook(string $name, ?array $rules = null): int
     {
-        $stmt = $this->db->prepare('SELECT id FROM price_books WHERE name = :n');
+        $stmt = $this->prepare('SELECT id FROM price_books WHERE name = :n');
         $stmt->execute(['n' => $name]);
         $id = $stmt->fetchColumn();
         if ($id !== false) {
-            $this->db->prepare('UPDATE price_books SET rules = :r WHERE id = :id')
+            $this->prepare('UPDATE price_books SET rules = :r WHERE id = :id')
                 ->execute(['r' => $rules !== null ? json_encode($rules) : null, 'id' => (int) $id]);
 
             return (int) $id;
         }
-        $this->db->prepare('INSERT INTO price_books (name, rules) VALUES (:n, :r)')
+        $this->prepare('INSERT INTO price_books (name, rules) VALUES (:n, :r)')
             ->execute(['n' => $name, 'r' => $rules !== null ? json_encode($rules) : null]);
 
         return (int) $this->db->lastInsertId();
@@ -11569,28 +11593,28 @@ final class ContentStore
     /** @return array<string, mixed> */
     public function cartFor(string $sessionKey, ?int $userId = null): array
     {
-        $stmt = $this->db->prepare("SELECT * FROM carts WHERE session_key = :k AND status = 'open'");
+        $stmt = $this->prepare("SELECT * FROM carts WHERE session_key = :k AND status = 'open'");
         $stmt->execute(['k' => $sessionKey]);
         $cart = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($cart === false) {
             // A prior checkout leaves a closed cart row behind for this
             // session; session_key is UNIQUE so a plain INSERT would 500.
             // Clear its items (already converted to an order) and reopen.
-            $this->db->prepare(
+            $this->prepare(
                 'DELETE FROM cart_items WHERE cart_id IN (SELECT id FROM carts WHERE session_key = :k)'
             )->execute(['k' => $sessionKey]);
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE carts SET status = 'open', user_id = :u, updated_at = datetime('now') WHERE session_key = :k2"
             )->execute(['u' => $userId, 'k2' => $sessionKey]);
             $stmt->execute(['k' => $sessionKey]);
             $cart = $stmt->fetch(PDO::FETCH_ASSOC);
         }
         if ($cart === false) {
-            $this->db->prepare('INSERT INTO carts (session_key, user_id) VALUES (:k, :u)')
+            $this->prepare('INSERT INTO carts (session_key, user_id) VALUES (:k, :u)')
                 ->execute(['k' => $sessionKey, 'u' => $userId]);
             $cart = ['id' => (int) $this->db->lastInsertId(), 'session_key' => $sessionKey, 'user_id' => $userId, 'status' => 'open'];
         } elseif ($userId !== null && $cart['user_id'] === null) {
-            $this->db->prepare('UPDATE carts SET user_id = :u WHERE id = :id')->execute(['u' => $userId, 'id' => $cart['id']]);
+            $this->prepare('UPDATE carts SET user_id = :u WHERE id = :id')->execute(['u' => $userId, 'id' => $cart['id']]);
         }
 
         return $cart;
@@ -11599,7 +11623,7 @@ final class ContentStore
     /** @return list<array<string, mixed>> */
     public function cartItems(int $cartId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT ci.*, ci.catalog_item_id AS item_id
              FROM cart_items ci WHERE ci.cart_id = :cid'
         );
@@ -11616,25 +11640,25 @@ final class ContentStore
 
     public function addCartItem(int $cartId, int $itemId, int $qty, int $unitPriceCents): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO cart_items (cart_id, catalog_item_id, qty, unit_price_cents) VALUES (:c, :i, :q, :p)
              ON CONFLICT (cart_id, catalog_item_id) DO UPDATE SET qty = qty + :q2, unit_price_cents = :p2'
         )->execute(['c' => $cartId, 'i' => $itemId, 'q' => $qty, 'p' => $unitPriceCents, 'q2' => $qty, 'p2' => $unitPriceCents]);
-        $this->db->prepare("UPDATE carts SET updated_at = datetime('now') WHERE id = :id")->execute(['id' => $cartId]);
+        $this->prepare("UPDATE carts SET updated_at = datetime('now') WHERE id = :id")->execute(['id' => $cartId]);
     }
 
     public function setCartStatus(int $cartId, string $status): void
     {
-        $this->db->prepare("UPDATE carts SET status = :s, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE carts SET status = :s, updated_at = datetime('now') WHERE id = :id")
             ->execute(['s' => $status, 'id' => $cartId]);
     }
 
     public function setCartItemQty(int $cartItemRowId, int $qty): void
     {
         if ($qty <= 0) {
-            $this->db->prepare('DELETE FROM cart_items WHERE id = :id')->execute(['id' => $cartItemRowId]);
+            $this->prepare('DELETE FROM cart_items WHERE id = :id')->execute(['id' => $cartItemRowId]);
         } else {
-            $this->db->prepare('UPDATE cart_items SET qty = :q WHERE id = :id')->execute(['q' => $qty, 'id' => $cartItemRowId]);
+            $this->prepare('UPDATE cart_items SET qty = :q WHERE id = :id')->execute(['q' => $qty, 'id' => $cartItemRowId]);
         }
     }
 
@@ -11666,7 +11690,7 @@ final class ContentStore
                 ];
                 // Decrement stock when tracked.
                 if ($item['stock'] !== null) {
-                    $this->db->prepare('UPDATE catalog_items SET stock = MAX(0, stock - :q) WHERE id = :id')
+                    $this->prepare('UPDATE catalog_items SET stock = MAX(0, stock - :q) WHERE id = :id')
                         ->execute(['q' => $qty, 'id' => (int) $item['id']]);
                 }
             }
@@ -11675,7 +11699,7 @@ final class ContentStore
             }
             $total = $subtotal + $taxCents + $shippingCents;
             $number = 'ORD-'.strtoupper(bin2hex(random_bytes(4)));
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO orders (order_number, user_id, guest_email, status, payment_terms, po_number,
                  subtotal_cents, tax_cents, shipping_cents, total_cents, meta)
                  VALUES (:num, :uid, :ge, \'pending\', :terms, :po, :sub, :tax, :ship, :total, :meta)'
@@ -11686,7 +11710,7 @@ final class ContentStore
                 'total' => $total, 'meta' => $meta !== null ? json_encode($meta) : null,
             ]);
             $orderId = (int) $this->db->lastInsertId();
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'INSERT INTO order_items (order_id, catalog_item_id, description, qty, unit_price_cents, vendor_id)
                  VALUES (:oid, :cid, :desc, :qty, :price, :vid)'
             );
@@ -11701,7 +11725,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findOrder(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM orders WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM orders WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -11731,7 +11755,7 @@ final class ContentStore
             $params['status'] = (string) $filters['status'];
         }
         $sql .= ' ORDER BY id DESC LIMIT 500';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11740,7 +11764,7 @@ final class ContentStore
     /** @return list<array<string, mixed>> */
     public function orderItems(int $orderId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM order_items WHERE order_id = :oid');
+        $stmt = $this->prepare('SELECT * FROM order_items WHERE order_id = :oid');
         $stmt->execute(['oid' => $orderId]);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -11757,7 +11781,7 @@ final class ContentStore
 
     public function updateOrderStatus(int $id, string $status): void
     {
-        $this->db->prepare("UPDATE orders SET status = :s, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE orders SET status = :s, updated_at = datetime('now') WHERE id = :id")
             ->execute(['s' => $status, 'id' => $id]);
     }
 
@@ -11765,7 +11789,7 @@ final class ContentStore
 
     public function createPayment(int $orderId, int $amountCents, array $opts = []): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO payments (order_id, milestone, amount_cents, currency, method, status, payee, escrow_until, reference)
              VALUES (:oid, :ms, :amt, :cur, :method, :status, :payee, :escrow, :ref)'
         )->execute([
@@ -11786,7 +11810,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findPayment(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM payments WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM payments WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -11802,7 +11826,7 @@ final class ContentStore
     /** @return list<array<string, mixed>> */
     public function paymentsForOrder(int $orderId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM payments WHERE order_id = :oid ORDER BY id');
+        $stmt = $this->prepare('SELECT * FROM payments WHERE order_id = :oid ORDER BY id');
         $stmt->execute(['oid' => $orderId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11822,7 +11846,7 @@ final class ContentStore
             $params['oid'] = (int) $filters['order_id'];
         }
         $sql .= ' ORDER BY id DESC LIMIT 500';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11839,10 +11863,10 @@ final class ContentStore
             if ($payment === null) {
                 return false;
             }
-            $this->db->prepare("UPDATE payments SET status = :s, updated_at = datetime('now') WHERE id = :id")
+            $this->prepare("UPDATE payments SET status = :s, updated_at = datetime('now') WHERE id = :id")
                 ->execute(['s' => $status, 'id' => $id]);
             if ($status === 'released' && ($payment['payee'] ?? null) !== null && ($payment['payee'] ?? '') !== '') {
-                $this->db->prepare(
+                $this->prepare(
                     'INSERT INTO payouts (payee, amount_cents, currency, status, source_payment_id)
                      VALUES (:payee, :amt, :cur, \'pending\', :pid)'
                 )->execute([
@@ -11859,10 +11883,10 @@ final class ContentStore
     public function payouts(?string $payee = null): array
     {
         if ($payee !== null) {
-            $stmt = $this->db->prepare('SELECT * FROM payouts WHERE payee = :p ORDER BY id DESC LIMIT 500');
+            $stmt = $this->prepare('SELECT * FROM payouts WHERE payee = :p ORDER BY id DESC LIMIT 500');
             $stmt->execute(['p' => $payee]);
         } else {
-            $stmt = $this->db->query('SELECT * FROM payouts ORDER BY id DESC LIMIT 500');
+            $stmt = $this->query('SELECT * FROM payouts ORDER BY id DESC LIMIT 500');
         }
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11870,7 +11894,7 @@ final class ContentStore
 
     public function markPayoutPaid(int $id): void
     {
-        $this->db->prepare("UPDATE payouts SET status = 'paid', paid_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE payouts SET status = 'paid', paid_at = datetime('now') WHERE id = :id")
             ->execute(['id' => $id]);
     }
 
@@ -11878,16 +11902,16 @@ final class ContentStore
 
     public function upsertSubscription(int $userId, int $catalogItemId, ?string $periodEnd = null): int
     {
-        $stmt = $this->db->prepare('SELECT id FROM subscriptions WHERE user_id = :u AND catalog_item_id = :c');
+        $stmt = $this->prepare('SELECT id FROM subscriptions WHERE user_id = :u AND catalog_item_id = :c');
         $stmt->execute(['u' => $userId, 'c' => $catalogItemId]);
         $id = $stmt->fetchColumn();
         if ($id !== false) {
-            $this->db->prepare("UPDATE subscriptions SET status = 'active', current_period_end = :pe, updated_at = datetime('now') WHERE id = :id")
+            $this->prepare("UPDATE subscriptions SET status = 'active', current_period_end = :pe, updated_at = datetime('now') WHERE id = :id")
                 ->execute(['pe' => $periodEnd, 'id' => (int) $id]);
 
             return (int) $id;
         }
-        $this->db->prepare(
+        $this->prepare(
             "INSERT INTO subscriptions (user_id, catalog_item_id, status, current_period_start, current_period_end)
              VALUES (:u, :c, 'active', date('now'), :pe)"
         )->execute(['u' => $userId, 'c' => $catalogItemId, 'pe' => $periodEnd]);
@@ -11898,7 +11922,7 @@ final class ContentStore
     /** @return list<array<string, mixed>> */
     public function subscriptionsFor(int $userId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM subscriptions WHERE user_id = :u ORDER BY id DESC');
+        $stmt = $this->prepare('SELECT * FROM subscriptions WHERE user_id = :u ORDER BY id DESC');
         $stmt->execute(['u' => $userId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11907,7 +11931,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findSubscription(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM subscriptions WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM subscriptions WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -11916,7 +11940,7 @@ final class ContentStore
 
     public function cancelSubscription(int $id): void
     {
-        $this->db->prepare("UPDATE subscriptions SET status = 'cancelled', updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE subscriptions SET status = 'cancelled', updated_at = datetime('now') WHERE id = :id")
             ->execute(['id' => $id]);
     }
 
@@ -11926,7 +11950,7 @@ final class ContentStore
     {
         $id = isset($input['id']) ? (int) $input['id'] : 0;
         if ($id > 0) {
-            $this->db->prepare(
+            $this->prepare(
                 'UPDATE auctions SET title=:t, starts_at=:s, ends_at=:e, min_increment_cents=:inc,
                  start_price_cents=:sp, extend_window_sec=:xw, status=:st, updated_at=datetime(\'now\') WHERE id=:id'
             )->execute([
@@ -11938,7 +11962,7 @@ final class ContentStore
 
             return $id;
         }
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO auctions (catalog_item_id, title, starts_at, ends_at, min_increment_cents, start_price_cents, extend_window_sec, status)
              VALUES (:cid, :t, :s, :e, :inc, :sp, :xw, :st)'
         )->execute([
@@ -11954,7 +11978,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findAuction(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM auctions WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM auctions WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -11976,7 +12000,7 @@ final class ContentStore
             $params['status'] = (string) $filters['status'];
         }
         $sql .= ' ORDER BY ends_at LIMIT 200';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11985,7 +12009,7 @@ final class ContentStore
     /** @return list<array<string, mixed>> highest first */
     public function auctionBids(int $auctionId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM auction_bids WHERE auction_id = :aid ORDER BY amount_cents DESC, id DESC LIMIT 200');
+        $stmt = $this->prepare('SELECT * FROM auction_bids WHERE auction_id = :aid ORDER BY amount_cents DESC, id DESC LIMIT 200');
         $stmt->execute(['aid' => $auctionId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -11998,7 +12022,7 @@ final class ContentStore
     public function placeAuctionBid(int $auctionId, int $amountCents, ?int $bidderId, ?string $bidderLabel): array
     {
         return $this->transaction(function () use ($auctionId, $amountCents, $bidderId, $bidderLabel) {
-            $stmt = $this->db->prepare('SELECT * FROM auctions WHERE id = :id');
+            $stmt = $this->prepare('SELECT * FROM auctions WHERE id = :id');
             $stmt->execute(['id' => $auctionId]);
             $auction = $stmt->fetch(PDO::FETCH_ASSOC);
             if ($auction === false) {
@@ -12010,14 +12034,14 @@ final class ContentStore
             if ($auction['status'] !== 'open' || $now < $starts || $now >= $ends) {
                 return ['ok' => false, 'error' => 'Auction is not open for bidding'];
             }
-            $high = $this->db->prepare('SELECT MAX(amount_cents) FROM auction_bids WHERE auction_id = :aid');
+            $high = $this->prepare('SELECT MAX(amount_cents) FROM auction_bids WHERE auction_id = :aid');
             $high->execute(['aid' => $auctionId]);
             $highAmount = (int) ($high->fetchColumn() ?: 0);
             $minNext = max((int) $auction['start_price_cents'], $highAmount > 0 ? $highAmount + (int) $auction['min_increment_cents'] : (int) $auction['start_price_cents']);
             if ($amountCents < $minNext) {
                 return ['ok' => false, 'error' => "Bid must be at least {$minNext} cents"];
             }
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO auction_bids (auction_id, bidder_user_id, bidder_label, amount_cents) VALUES (:aid, :uid, :label, :amt)'
             )->execute(['aid' => $auctionId, 'uid' => $bidderId, 'label' => $bidderLabel, 'amt' => $amountCents]);
             $bidId = (int) $this->db->lastInsertId();
@@ -12026,7 +12050,7 @@ final class ContentStore
             $newEnd = $ends;
             if ($window > 0 && ($ends - $now) <= $window) {
                 $newEnd = $now + $window;
-                $this->db->prepare("UPDATE auctions SET ends_at = :e, updated_at = datetime('now') WHERE id = :id")
+                $this->prepare("UPDATE auctions SET ends_at = :e, updated_at = datetime('now') WHERE id = :id")
                     ->execute(['e' => gmdate('Y-m-d H:i:s', $newEnd), 'id' => $auctionId]);
             }
 
@@ -12047,7 +12071,7 @@ final class ContentStore
             }
             $bids = $auction['bids'];
             $winner = $bids[0] ?? null;
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE auctions SET status = 'closed', winner_user_id = :w, winning_bid_id = :bid, updated_at = datetime('now') WHERE id = :id"
             )->execute([
                 'w' => $winner['bidder_user_id'] ?? null,
@@ -12067,7 +12091,7 @@ final class ContentStore
     public function ballots(?string $status = null): array
     {
         $sql = 'SELECT * FROM ballots'.($status !== null ? ' WHERE status = :status' : '').' ORDER BY id DESC LIMIT 200';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         if ($status !== null) {
             $stmt->execute(['status' => $status]);
         } else {
@@ -12089,7 +12113,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findBallot(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM ballots WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM ballots WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -12108,7 +12132,7 @@ final class ContentStore
     /** option_key → weighted total */
     public function ballotTally(int $ballotId): array
     {
-        $stmt = $this->db->prepare('SELECT option_key, SUM(weight) AS w FROM ballot_votes WHERE ballot_id = :b GROUP BY option_key');
+        $stmt = $this->prepare('SELECT option_key, SUM(weight) AS w FROM ballot_votes WHERE ballot_id = :b GROUP BY option_key');
         $stmt->execute(['b' => $ballotId]);
         $tally = [];
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
@@ -12121,7 +12145,7 @@ final class ContentStore
     /** Has this user voted? Returns their option_key or null. */
     public function ballotVoteOf(int $ballotId, int $userId): ?string
     {
-        $stmt = $this->db->prepare('SELECT option_key FROM ballot_votes WHERE ballot_id = :b AND user_id = :u');
+        $stmt = $this->prepare('SELECT option_key FROM ballot_votes WHERE ballot_id = :b AND user_id = :u');
         $stmt->execute(['b' => $ballotId, 'u' => $userId]);
         $v = $stmt->fetchColumn();
 
@@ -12130,7 +12154,7 @@ final class ContentStore
 
     public function castBallotVote(int $ballotId, int $userId, string $optionKey, int $weight = 1): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO ballot_votes (ballot_id, user_id, option_key, weight) VALUES (:b, :u, :o, :w)
              ON CONFLICT (ballot_id, user_id) DO UPDATE SET option_key = :o2, weight = :w2'
         )->execute(['b' => $ballotId, 'u' => $userId, 'o' => $optionKey, 'w' => $weight, 'o2' => $optionKey, 'w2' => $weight]);
@@ -12138,13 +12162,13 @@ final class ContentStore
 
     public function retractBallotVote(int $ballotId, int $userId): void
     {
-        $this->db->prepare('DELETE FROM ballot_votes WHERE ballot_id = :b AND user_id = :u')
+        $this->prepare('DELETE FROM ballot_votes WHERE ballot_id = :b AND user_id = :u')
             ->execute(['b' => $ballotId, 'u' => $userId]);
     }
 
     public function createBallot(string $title, ?string $description, array $options, ?string $closesAt, int $quorum, ?string $requiredPermission, ?int $createdBy): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO ballots (title, description, options, closes_at, quorum, required_permission, created_by)
              VALUES (:t, :d, :o, :c, :q, :rp, :cb)'
         )->execute([
@@ -12197,7 +12221,7 @@ final class ContentStore
                 'quorum_met' => $quorumMet,
                 'winner' => $winner,
             ];
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE ballots SET status = :s, results = :r, closed_at = datetime('now') WHERE id = :id"
             )->execute(['s' => $status, 'r' => json_encode($results), 'id' => $ballotId]);
 
@@ -12208,7 +12232,7 @@ final class ContentStore
     /** Active proxy delegations count for a voter on a ballot. */
     public function proxyWeightFor(int $ballotId, int $proxyUserId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT COUNT(*) FROM proxy_delegations WHERE ballot_id = :b AND proxy_id = :p AND active = 1 AND delegator_id != :p'
         );
         $stmt->execute(['b' => $ballotId, 'p' => $proxyUserId]);
@@ -12218,7 +12242,7 @@ final class ContentStore
 
     public function delegateProxy(int $ballotId, int $delegatorId, int $proxyId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO proxy_delegations (ballot_id, delegator_id, proxy_id) VALUES (:b, :d, :p)
              ON CONFLICT(ballot_id, delegator_id) DO UPDATE SET proxy_id = :p2, active = 1'
         )->execute(['b' => $ballotId, 'd' => $delegatorId, 'p' => $proxyId, 'p2' => $proxyId]);
@@ -12226,7 +12250,7 @@ final class ContentStore
 
     public function revokeProxy(int $ballotId, int $delegatorId): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE proxy_delegations SET active = 0 WHERE ballot_id = :b AND delegator_id = :d'
         )->execute(['b' => $ballotId, 'd' => $delegatorId]);
     }
@@ -12239,7 +12263,7 @@ final class ContentStore
     public function scorecards(?string $status = null): array
     {
         $sql = 'SELECT * FROM scorecards'.($status !== null ? ' WHERE status = :s' : '').' ORDER BY id DESC';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($status !== null ? ['s' => $status] : []);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -12253,7 +12277,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findScorecard(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM scorecards WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM scorecards WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -12267,7 +12291,7 @@ final class ContentStore
 
     public function createScorecard(string $title, ?string $description, array $criteria, ?string $closesAt, ?int $createdBy): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO scorecards (title, description, criteria, closes_at, created_by)
              VALUES (:t, :d, :c, :e, :cb)'
         )->execute([
@@ -12281,7 +12305,7 @@ final class ContentStore
     /** Upsert a reviewer's scores for a submission (one per reviewer per submission). */
     public function submitScore(int $scorecardId, string $submissionRef, int $reviewerId, array $scores): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO scorecard_entries (scorecard_id, submission_ref, reviewer_id, scores)
              VALUES (:c, :r, :u, :s)
              ON CONFLICT(scorecard_id, submission_ref, reviewer_id)
@@ -12306,7 +12330,7 @@ final class ContentStore
         foreach ($criteria as $c) {
             $weights[$c['key'] ?? $c['label']] = (float) ($c['weight'] ?? 1);
         }
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT submission_ref, reviewer_id, scores FROM scorecard_entries WHERE scorecard_id = :c ORDER BY submission_ref, id'
         );
         $stmt->execute(['c' => $scorecardId]);
@@ -12345,7 +12369,7 @@ final class ContentStore
     public function closeScorecard(int $id): void
     {
         $results = ['submissions' => $this->scorecardResults($id, deanonymize: true)];
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE scorecards SET status = 'closed', results = :r, closed_at = datetime('now') WHERE id = :id"
         )->execute(['r' => json_encode($results), 'id' => $id]);
     }
@@ -12361,7 +12385,7 @@ final class ContentStore
                 FROM group_buys g LEFT JOIN catalog_items c ON c.id = g.catalog_item_id'
             .($status !== null ? ' WHERE g.status = :s' : '')
             .' ORDER BY g.id DESC';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($status !== null ? ['s' => $status] : []);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -12374,7 +12398,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findGroupBuy(int $id): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT g.*, c.name AS item_name, c.sku FROM group_buys g
              LEFT JOIN catalog_items c ON c.id = g.catalog_item_id WHERE g.id = :id'
         );
@@ -12391,7 +12415,7 @@ final class ContentStore
 
     public function groupBuyCommittedQty(int $id): int
     {
-        $stmt = $this->db->prepare('SELECT COALESCE(SUM(qty),0) FROM group_buy_participants WHERE group_buy_id = :id');
+        $stmt = $this->prepare('SELECT COALESCE(SUM(qty),0) FROM group_buy_participants WHERE group_buy_id = :id');
         $stmt->execute(['id' => $id]);
 
         return (int) $stmt->fetchColumn();
@@ -12400,7 +12424,7 @@ final class ContentStore
     /** @return list<array<string, mixed>> */
     public function groupBuyParticipants(int $id): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT p.*, u.name AS user_name, u.email FROM group_buy_participants p
              LEFT JOIN users u ON u.id = p.user_id WHERE p.group_buy_id = :id ORDER BY p.qty DESC'
         );
@@ -12421,18 +12445,18 @@ final class ContentStore
                 return ['error' => 'Group buy not open.', 'status' => 404];
             }
             if (! empty($gb['deadline']) && strtotime((string) $gb['deadline']) <= time()) {
-                $this->db->prepare("UPDATE group_buys SET status='expired' WHERE id=:id")->execute(['id' => $id]);
+                $this->prepare("UPDATE group_buys SET status='expired' WHERE id=:id")->execute(['id' => $id]);
 
                 return ['error' => 'Group buy deadline passed.', 'status' => 410];
             }
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO group_buy_participants (group_buy_id, user_id, qty) VALUES (:g, :u, :q)
                  ON CONFLICT(group_buy_id, user_id) DO UPDATE SET qty = qty + :q2'
             )->execute(['g' => $id, 'u' => $userId, 'q' => $qty, 'q2' => $qty]);
 
             $committed = $this->groupBuyCommittedQty($id);
             if ($committed >= (int) $gb['target_qty']) {
-                $this->db->prepare(
+                $this->prepare(
                     "UPDATE group_buys SET status='filled', filled_at=datetime('now') WHERE id=:id"
                 )->execute(['id' => $id]);
             }
@@ -12443,7 +12467,7 @@ final class ContentStore
 
     public function createGroupBuy(int $catalogItemId, string $title, int $targetQty, int $priceCents, ?string $deadline, ?int $createdBy): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO group_buys (catalog_item_id, title, target_qty, price_cents, deadline, created_by)
              VALUES (:c, :t, :q, :p, :d, :cb)'
         )->execute([
@@ -12456,7 +12480,7 @@ final class ContentStore
 
     public function setGroupBuyStatus(int $id, string $status): void
     {
-        $this->db->prepare('UPDATE group_buys SET status = :s WHERE id = :id')
+        $this->prepare('UPDATE group_buys SET status = :s WHERE id = :id')
             ->execute(['s' => $status, 'id' => $id]);
     }
 
@@ -12473,7 +12497,7 @@ final class ContentStore
     public function searchContentItems(string $q, int $limit = 20): array
     {
         $like = '%'.strtolower($q).'%';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, collection, slug, data FROM content_items
              WHERE status = 'published'
                AND (lower(collection) LIKE :q1 OR lower(slug) LIKE :q2 OR lower(data) LIKE :q3)
@@ -12498,7 +12522,7 @@ final class ContentStore
     public function searchCatalogItems(string $q, int $limit = 20): array
     {
         $like = '%'.strtolower($q).'%';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, sku, name, kind, price_cents, currency FROM catalog_items
              WHERE active = 1 AND (lower(sku) LIKE :q1 OR lower(name) LIKE :q2 OR lower(COALESCE(description,'')) LIKE :q3)
              LIMIT :lim"
@@ -12516,7 +12540,7 @@ final class ContentStore
     public function searchGeoFeatures(string $q, int $limit = 20): array
     {
         $like = '%'.strtolower($q).'%';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT id, collection, kind, properties FROM geo_features
              WHERE lower(properties) LIKE :q1 OR lower(collection) LIKE :q2 LIMIT :lim'
         );
@@ -12536,7 +12560,7 @@ final class ContentStore
     public function searchMediaAssets(string $q, int $limit = 20): array
     {
         $like = '%'.strtolower($q).'%';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT id, title, kind, path, duration_sec FROM media_assets
              WHERE lower(COALESCE(title,'')) LIKE :q LIMIT :lim"
         );
@@ -12554,7 +12578,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function customerTerms(int $userId): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM customer_terms WHERE user_id = :u AND active = 1');
+        $stmt = $this->prepare('SELECT * FROM customer_terms WHERE user_id = :u AND active = 1');
         $stmt->execute(['u' => $userId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -12563,7 +12587,7 @@ final class ContentStore
 
     public function upsertCustomerTerms(int $userId, string $terms, ?int $creditLimitCents, bool $poRequired): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO customer_terms (user_id, terms, credit_limit_cents, po_required)
              VALUES (:u, :t, :c, :p)
              ON CONFLICT(user_id) DO UPDATE SET terms = :t2, credit_limit_cents = :c2, po_required = :p2, updated_at = datetime(\'now\')'
@@ -12576,7 +12600,7 @@ final class ContentStore
     /** All customer terms rows joined with user email (admin view). */
     public function customerTermsAll(): array
     {
-        $stmt = $this->db->query(
+        $stmt = $this->query(
             'SELECT t.*, u.name AS user_name, u.email FROM customer_terms t
              JOIN users u ON u.id = t.user_id ORDER BY t.id DESC LIMIT 500'
         );
@@ -12590,7 +12614,7 @@ final class ContentStore
      */
     public function customerOpenExposureCents(int $userId): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT COALESCE(SUM(total_cents),0) FROM orders
              WHERE user_id = :u AND payment_terms != 'prepaid'
                AND status NOT IN ('paid','cancelled','refunded')"
@@ -12607,20 +12631,20 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function taxRates(): array
     {
-        return $this->db->query('SELECT * FROM tax_rates ORDER BY id DESC LIMIT 500')
+        return $this->query('SELECT * FROM tax_rates ORDER BY id DESC LIMIT 500')
             ->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @return array<int, array<string, mixed>> */
     public function shippingRates(): array
     {
-        return $this->db->query('SELECT * FROM shipping_rates ORDER BY id DESC LIMIT 500')
+        return $this->query('SELECT * FROM shipping_rates ORDER BY id DESC LIMIT 500')
             ->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function upsertTaxRate(string $name, ?string $region, float $ratePercent): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO tax_rates (name, region, rate_percent) VALUES (:n, :r, :p)'
         )->execute(['n' => $name, 'r' => $region, 'p' => $ratePercent]);
 
@@ -12631,7 +12655,7 @@ final class ContentStore
         string $name, ?string $region, ?string $method,
         int $baseCents, int $perKgCents, ?int $freeOverCents,
     ): int {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO shipping_rates (name, region, method, base_cents, per_kg_cents, free_over_cents)
              VALUES (:n, :r, :m, :b, :k, :f)'
         )->execute([
@@ -12651,7 +12675,7 @@ final class ContentStore
      */
     public function taxRatesFor(?string $region): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM tax_rates WHERE active = 1 AND (region = :r OR region IS NULL)
              ORDER BY (region IS NOT NULL) DESC, id'
         );
@@ -12669,7 +12693,7 @@ final class ContentStore
      */
     public function shippingRateFor(?string $region, ?string $method): ?array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT * FROM shipping_rates WHERE active = 1
                AND (region = :r OR region IS NULL)
                AND (method = :m OR method IS NULL)
@@ -12688,13 +12712,13 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function ledgerAccounts(): array
     {
-        return $this->db->query('SELECT * FROM ledger_accounts ORDER BY code')->fetchAll(PDO::FETCH_ASSOC);
+        return $this->query('SELECT * FROM ledger_accounts ORDER BY code')->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /** @return array<string, mixed>|null */
     public function ledgerAccountByCode(string $code): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM ledger_accounts WHERE code = :c');
+        $stmt = $this->prepare('SELECT * FROM ledger_accounts WHERE code = :c');
         $stmt->execute(['c' => $code]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -12703,7 +12727,7 @@ final class ContentStore
 
     public function createLedgerAccount(string $code, string $name, string $type = 'asset', string $currency = 'CAD'): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO ledger_accounts (code, name, type, currency) VALUES (:c, :n, :t, :cur)'
         )->execute(['c' => $code, 'n' => $name, 't' => $type, 'cur' => $currency]);
 
@@ -12751,12 +12775,12 @@ final class ContentStore
         }
 
         return $this->transaction(function () use ($memo, $normalized, $refType, $refId, $postedBy, $reversingEntryId): int {
-            $this->db->prepare(
+            $this->prepare(
                 'INSERT INTO ledger_entries (memo, ref_type, ref_id, posted_by, reversing_entry_id)
                  VALUES (:m, :rt, :ri, :pb, :rev)'
             )->execute(['m' => $memo, 'rt' => $refType, 'ri' => $refId, 'pb' => $postedBy, 'rev' => $reversingEntryId]);
             $entryId = (int) $this->db->lastInsertId();
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'INSERT INTO ledger_lines (entry_id, account_id, debit_cents, credit_cents, memo)
                  VALUES (:e, :a, :d, :c, :m)'
             );
@@ -12791,12 +12815,12 @@ final class ContentStore
     public function ledgerEntries(?string $refType = null, ?string $refId = null, int $limit = 200): array
     {
         if ($refType !== null) {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 'SELECT * FROM ledger_entries WHERE ref_type = :rt AND ref_id = :ri ORDER BY id DESC LIMIT '.(int) $limit
             );
             $stmt->execute(['rt' => $refType, 'ri' => $refId]);
         } else {
-            $stmt = $this->db->query('SELECT * FROM ledger_entries ORDER BY id DESC LIMIT '.(int) $limit);
+            $stmt = $this->query('SELECT * FROM ledger_entries ORDER BY id DESC LIMIT '.(int) $limit);
         }
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -12805,7 +12829,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function ledgerEntryLines(int $entryId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT l.*, a.code AS account_code, a.name AS account_name
              FROM ledger_lines l JOIN ledger_accounts a ON a.id = l.account_id
              WHERE l.entry_id = :e ORDER BY l.id'
@@ -12818,7 +12842,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function ledgerEntryWithLines(int $entryId): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM ledger_entries WHERE id = :e');
+        $stmt = $this->prepare('SELECT * FROM ledger_entries WHERE id = :e');
         $stmt->execute(['e' => $entryId]);
         $entry = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($entry === false) {
@@ -12839,13 +12863,13 @@ final class ContentStore
      */
     public function ledgerAccountBalance(int $accountId): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'SELECT COALESCE(SUM(debit_cents),0) AS debits, COALESCE(SUM(credit_cents),0) AS credits
              FROM ledger_lines WHERE account_id = :a'
         );
         $stmt->execute(['a' => $accountId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        $acct = $this->db->prepare('SELECT * FROM ledger_accounts WHERE id = :a');
+        $acct = $this->prepare('SELECT * FROM ledger_accounts WHERE id = :a');
         $acct->execute(['a' => $accountId]);
         $account = $acct->fetch(PDO::FETCH_ASSOC);
 
@@ -12896,7 +12920,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function outgoingWebhooks(): array
     {
-        $rows = $this->db->query('SELECT * FROM outgoing_webhooks ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+        $rows = $this->query('SELECT * FROM outgoing_webhooks ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
             $r['events'] = json_decode((string) $r['events'], true) ?: [];
             unset($r['secret']); // never expose signing secrets
@@ -12908,7 +12932,7 @@ final class ContentStore
     public function createOutgoingWebhook(string $url, array $events, ?string $description = null): array
     {
         $secret = bin2hex(random_bytes(24));
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO outgoing_webhooks (url, events, secret, description) VALUES (:u, :e, :s, :d)'
         )->execute([
             'u' => $url,
@@ -12924,7 +12948,7 @@ final class ContentStore
     /** Webhooks (with secrets) subscribed to an event — internal use. */
     public function webhooksForEvent(string $event): array
     {
-        $rows = $this->db->query('SELECT * FROM outgoing_webhooks WHERE active = 1')->fetchAll(PDO::FETCH_ASSOC);
+        $rows = $this->query('SELECT * FROM outgoing_webhooks WHERE active = 1')->fetchAll(PDO::FETCH_ASSOC);
         $out = [];
         foreach ($rows as $r) {
             $events = json_decode((string) $r['events'], true) ?: [];
@@ -12938,19 +12962,19 @@ final class ContentStore
 
     public function setWebhookActive(int $id, bool $active): void
     {
-        $this->db->prepare('UPDATE outgoing_webhooks SET active = :a WHERE id = :i')
+        $this->prepare('UPDATE outgoing_webhooks SET active = :a WHERE id = :i')
             ->execute(['a' => $active ? 1 : 0, 'i' => $id]);
     }
 
     public function deleteOutgoingWebhook(int $id): void
     {
-        $this->db->prepare('DELETE FROM webhook_deliveries WHERE webhook_id = :i')->execute(['i' => $id]);
-        $this->db->prepare('DELETE FROM outgoing_webhooks WHERE id = :i')->execute(['i' => $id]);
+        $this->prepare('DELETE FROM webhook_deliveries WHERE webhook_id = :i')->execute(['i' => $id]);
+        $this->prepare('DELETE FROM outgoing_webhooks WHERE id = :i')->execute(['i' => $id]);
     }
 
     public function queueWebhookDelivery(int $webhookId, string $event, array $payload): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO webhook_deliveries (webhook_id, event, payload) VALUES (:w, :e, :p)'
         )->execute(['w' => $webhookId, 'e' => $event, 'p' => json_encode($payload)]);
 
@@ -12960,7 +12984,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function webhookDelivery(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM webhook_deliveries WHERE id = :i');
+        $stmt = $this->prepare('SELECT * FROM webhook_deliveries WHERE id = :i');
         $stmt->execute(['i' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -12970,7 +12994,7 @@ final class ContentStore
     /** @return array<int, array<string, mixed>> */
     public function pendingWebhookDeliveries(int $limit = 50): array
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT * FROM webhook_deliveries WHERE status = 'pending' ORDER BY id LIMIT {$limit}"
         );
         $stmt->execute();
@@ -12982,12 +13006,12 @@ final class ContentStore
     public function webhookDeliveries(?string $status = null, int $limit = 200): array
     {
         if ($status !== null) {
-            $stmt = $this->db->prepare(
+            $stmt = $this->prepare(
                 "SELECT * FROM webhook_deliveries WHERE status = :s ORDER BY id DESC LIMIT {$limit}"
             );
             $stmt->execute(['s' => $status]);
         } else {
-            $stmt = $this->db->query("SELECT * FROM webhook_deliveries ORDER BY id DESC LIMIT {$limit}");
+            $stmt = $this->query("SELECT * FROM webhook_deliveries ORDER BY id DESC LIMIT {$limit}");
         }
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -12995,7 +13019,7 @@ final class ContentStore
 
     public function markWebhookDelivery(int $id, string $status, ?int $responseCode, ?string $error): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE webhook_deliveries SET status = :s, attempts = attempts + 1,
                 response_code = :rc, last_error = :e,
                 delivered_at = CASE WHEN :s2 = 'delivered' THEN datetime('now') ELSE delivered_at END
@@ -13006,7 +13030,7 @@ final class ContentStore
     /** Signing secret for a delivery's webhook (internal). */
     public function webhookSecret(int $webhookId): ?string
     {
-        $stmt = $this->db->prepare('SELECT secret FROM outgoing_webhooks WHERE id = :i');
+        $stmt = $this->prepare('SELECT secret FROM outgoing_webhooks WHERE id = :i');
         $stmt->execute(['i' => $webhookId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -13020,7 +13044,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findManifest(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM manifests WHERE id = :i');
+        $stmt = $this->prepare('SELECT * FROM manifests WHERE id = :i');
         $stmt->execute(['i' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -13031,10 +13055,10 @@ final class ContentStore
     public function manifests(?string $status = null): array
     {
         if ($status !== null) {
-            $stmt = $this->db->prepare('SELECT * FROM manifests WHERE status = :s ORDER BY id DESC');
+            $stmt = $this->prepare('SELECT * FROM manifests WHERE status = :s ORDER BY id DESC');
             $stmt->execute(['s' => $status]);
         } else {
-            $stmt = $this->db->query('SELECT * FROM manifests ORDER BY id DESC');
+            $stmt = $this->query('SELECT * FROM manifests ORDER BY id DESC');
         }
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -13042,7 +13066,7 @@ final class ContentStore
 
     public function createManifest(array $data): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO manifests (name, kind, max_payload_kg, max_entries, status, metadata, created_by)
              VALUES (:n, :k, :m, :me, :s, :md, :cb)'
         )->execute([
@@ -13060,14 +13084,14 @@ final class ContentStore
 
     public function setManifestStatus(int $id, string $status): void
     {
-        $this->db->prepare('UPDATE manifests SET status = :s WHERE id = :i')
+        $this->prepare('UPDATE manifests SET status = :s WHERE id = :i')
             ->execute(['s' => $status, 'i' => $id]);
     }
 
     /** @return array<int, array<string, mixed>> */
     public function manifestEntries(int $manifestId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM manifest_entries WHERE manifest_id = :m ORDER BY id');
+        $stmt = $this->prepare('SELECT * FROM manifest_entries WHERE manifest_id = :m ORDER BY id');
         $stmt->execute(['m' => $manifestId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -13075,7 +13099,7 @@ final class ContentStore
 
     public function addManifestEntry(int $manifestId, array $data): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO manifest_entries (manifest_id, label, kind, weight_kg, moment_arm, position)
              VALUES (:m, :l, :k, :w, :ma, :p)'
         )->execute([
@@ -13092,7 +13116,7 @@ final class ContentStore
 
     public function removeManifestEntry(int $entryId): void
     {
-        $this->db->prepare('DELETE FROM manifest_entries WHERE id = :i')->execute(['i' => $entryId]);
+        $this->prepare('DELETE FROM manifest_entries WHERE id = :i')->execute(['i' => $entryId]);
     }
 
     /**
@@ -13142,7 +13166,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findRateCardByKey(string $key): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM rate_cards WHERE key = :k');
+        $stmt = $this->prepare('SELECT * FROM rate_cards WHERE key = :k');
         $stmt->execute(['k' => $key]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -13154,12 +13178,12 @@ final class ContentStore
     {
         $sql = 'SELECT * FROM rate_cards'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY key';
 
-        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+        return $this->query($sql)->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function upsertRateCard(array $data): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO rate_cards (key, name, kind, config, active) VALUES (:k, :n, :kind, :c, :a)
              ON CONFLICT(key) DO UPDATE SET name=excluded.name, kind=excluded.kind,
                config=excluded.config, active=excluded.active'
@@ -13179,7 +13203,7 @@ final class ContentStore
 
     public function createTelemetryRule(array $data): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO telemetry_rules (source, metric, op, threshold, event, active)
              VALUES (:s, :m, :o, :t, :e, :a)'
         )->execute([
@@ -13196,7 +13220,7 @@ final class ContentStore
 
     public function setTelemetryRuleActive(int $id, bool $active): void
     {
-        $this->db->prepare('UPDATE telemetry_rules SET active = :a WHERE id = :i')
+        $this->prepare('UPDATE telemetry_rules SET active = :a WHERE id = :i')
             ->execute(['a' => $active ? 1 : 0, 'i' => $id]);
     }
 
@@ -13205,12 +13229,12 @@ final class ContentStore
     {
         $sql = 'SELECT * FROM telemetry_rules'.($activeOnly ? ' WHERE active = 1' : '').' ORDER BY id';
 
-        return $this->db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+        return $this->query($sql)->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function recordTelemetryReading(string $source, string $metric, float $value, ?string $unit, ?array $payload): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO telemetry_readings (source, metric, value, unit, payload) VALUES (:s, :m, :v, :u, :p)'
         )->execute([
             's' => $source, 'm' => $metric, 'v' => $value, 'u' => $unit,
@@ -13234,7 +13258,7 @@ final class ContentStore
             $params['m'] = $metric;
         }
         $sql .= ' ORDER BY id DESC LIMIT '.max(1, min($limit, 1000));
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -13277,7 +13301,7 @@ final class ContentStore
         $expires = $retentionDays !== null && $retentionDays > 0
             ? gmdate('Y-m-d H:i:s', time() + $retentionDays * 86400)
             : null;
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO vault_items (owner_id, kind, label, fields, retention_days, expires_at)
              VALUES (:o, :k, :l, :f, :r, :e)'
         )->execute(['o' => $ownerId, 'k' => $kind, 'l' => $label, 'f' => $encryptedFields, 'r' => $retentionDays, 'e' => $expires]);
@@ -13287,7 +13311,7 @@ final class ContentStore
 
     public function setVaultRestrictedFields(int $id, array $fields): void
     {
-        $this->db->prepare('UPDATE vault_items SET restricted_fields = :f, updated_at = datetime(\'now\') WHERE id = :id')
+        $this->prepare('UPDATE vault_items SET restricted_fields = :f, updated_at = datetime(\'now\') WHERE id = :id')
             ->execute(['f' => json_encode(array_values($fields)), 'id' => $id]);
     }
 
@@ -13303,7 +13327,7 @@ final class ContentStore
     /** Attach searchable party names to a vault item (COI index). */
     public function addVaultParties(int $itemId, array $parties): void
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             'INSERT INTO vault_parties (vault_item_id, party_name, party_kind) VALUES (:i, :n, :k)'
         );
         foreach ($parties as $p) {
@@ -13327,7 +13351,7 @@ final class ContentStore
     public function vaultPartyConflicts(string $query, int $limit = 50): array
     {
         $like = '%'.strtolower($query).'%';
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "SELECT DISTINCT vp.vault_item_id, vp.party_name, vp.party_kind, vi.kind AS item_kind, vi.label, vi.owner_id
              FROM vault_parties vp JOIN vault_items vi ON vi.id = vp.vault_item_id
              WHERE vi.status = 'active' AND (lower(vp.party_name) LIKE :q OR lower(vp.party_kind) LIKE :q2)
@@ -13353,7 +13377,7 @@ final class ContentStore
             $params['k'] = $kind;
         }
         $sql .= ' ORDER BY id DESC LIMIT 500';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -13362,7 +13386,7 @@ final class ContentStore
     /** @return array<string, mixed>|null raw row incl. encrypted fields */
     public function findVaultItem(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM vault_items WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM vault_items WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -13371,19 +13395,19 @@ final class ContentStore
 
     public function updateVaultItemFields(int $id, string $encryptedFields): void
     {
-        $this->db->prepare("UPDATE vault_items SET fields = :f, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE vault_items SET fields = :f, updated_at = datetime('now') WHERE id = :id")
             ->execute(['f' => $encryptedFields, 'id' => $id]);
     }
 
     public function setVaultItemStatus(int $id, string $status): void
     {
-        $this->db->prepare('UPDATE vault_items SET status = :s, updated_at = datetime(\'now\') WHERE id = :id')
+        $this->prepare('UPDATE vault_items SET status = :s, updated_at = datetime(\'now\') WHERE id = :id')
             ->execute(['s' => $status, 'id' => $id]);
     }
 
     public function logVaultAccess(int $itemId, ?int $actorId, ?string $actorLabel, string $action): void
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO vault_access_log (item_id, actor_user_id, actor_label, action) VALUES (:i, :u, :l, :a)'
         )->execute(['i' => $itemId, 'u' => $actorId, 'l' => $actorLabel, 'a' => $action]);
     }
@@ -13391,7 +13415,7 @@ final class ContentStore
     /** @return list<array<string, mixed>> */
     public function vaultAccessLog(int $itemId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM vault_access_log WHERE item_id = :i ORDER BY id DESC LIMIT 500');
+        $stmt = $this->prepare('SELECT * FROM vault_access_log WHERE item_id = :i ORDER BY id DESC LIMIT 500');
         $stmt->execute(['i' => $itemId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -13400,7 +13424,7 @@ final class ContentStore
     /** Hard-delete expired vault items. Returns count purged. */
     public function purgeExpiredVaultItems(): int
     {
-        $stmt = $this->db->prepare(
+        $stmt = $this->prepare(
             "DELETE FROM vault_items WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < datetime('now')"
         );
         $stmt->execute();
@@ -13413,7 +13437,7 @@ final class ContentStore
     public function createShareLink(string $resourceType, string $resourceId, ?int $createdBy, ?string $expiresAt, ?int $maxUses): string
     {
         $token = bin2hex(random_bytes(24));
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO share_links (token, resource_type, resource_id, created_by, expires_at, max_uses)
              VALUES (:t, :rt, :rid, :cb, :e, :m)'
         )->execute(['t' => $token, 'rt' => $resourceType, 'rid' => $resourceId, 'cb' => $createdBy, 'e' => $expiresAt, 'm' => $maxUses]);
@@ -13424,7 +13448,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findShareLink(string $token): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM share_links WHERE token = :t');
+        $stmt = $this->prepare('SELECT * FROM share_links WHERE token = :t');
         $stmt->execute(['t' => $token]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -13444,7 +13468,7 @@ final class ContentStore
             if ($link['max_uses'] !== null && (int) $link['uses'] >= (int) $link['max_uses']) {
                 return null;
             }
-            $this->db->prepare('UPDATE share_links SET uses = uses + 1 WHERE id = :id')
+            $this->prepare('UPDATE share_links SET uses = uses + 1 WHERE id = :id')
                 ->execute(['id' => (int) $link['id']]);
             $link['uses'] = (int) $link['uses'] + 1;
 
@@ -13454,13 +13478,13 @@ final class ContentStore
 
     public function revokeShareLink(int $id): void
     {
-        $this->db->prepare('UPDATE share_links SET revoked = 1 WHERE id = :id')->execute(['id' => $id]);
+        $this->prepare('UPDATE share_links SET revoked = 1 WHERE id = :id')->execute(['id' => $id]);
     }
 
     /** @return list<array<string, mixed>> */
     public function shareLinksFor(string $resourceType, string $resourceId): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM share_links WHERE resource_type = :rt AND resource_id = :rid ORDER BY id DESC');
+        $stmt = $this->prepare('SELECT * FROM share_links WHERE resource_type = :rt AND resource_id = :rid ORDER BY id DESC');
         $stmt->execute(['rt' => $resourceType, 'rid' => $resourceId]);
 
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -13483,7 +13507,7 @@ final class ContentStore
             $sql .= " AND status = 'published'";
         }
         $sql .= ' ORDER BY id DESC LIMIT 500';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($params);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -13498,7 +13522,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findMediaAsset(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM media_assets WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM media_assets WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -13512,7 +13536,7 @@ final class ContentStore
 
     public function createMediaAsset(array $input, ?int $ownerId): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO media_assets (owner_id, title, kind, path, mime, size_bytes, duration_sec, meta)
              VALUES (:o, :t, :k, :p, :m, :s, :d, :meta)'
         )->execute([
@@ -13530,7 +13554,7 @@ final class ContentStore
     public function mediaMarkers(int $mediaId, bool $includeResolved = true): array
     {
         $sql = 'SELECT * FROM media_markers WHERE media_id = :m'.($includeResolved ? '' : ' AND resolved = 0').' ORDER BY timestamp_sec, id';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute(['m' => $mediaId]);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -13545,7 +13569,7 @@ final class ContentStore
 
     public function createMediaMarker(int $mediaId, ?int $userId, int $timestampSec, string $body): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO media_markers (media_id, user_id, timestamp_sec, body) VALUES (:m, :u, :t, :b)'
         )->execute(['m' => $mediaId, 'u' => $userId, 't' => $timestampSec, 'b' => $body]);
 
@@ -13555,7 +13579,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findMediaMarker(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM media_markers WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM media_markers WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -13564,7 +13588,7 @@ final class ContentStore
 
     public function setMediaMarkerResolved(int $id, bool $resolved): void
     {
-        $this->db->prepare("UPDATE media_markers SET resolved = :r, updated_at = datetime('now') WHERE id = :id")
+        $this->prepare("UPDATE media_markers SET resolved = :r, updated_at = datetime('now') WHERE id = :id")
             ->execute(['r' => $resolved ? 1 : 0, 'id' => $id]);
     }
 
@@ -13576,7 +13600,7 @@ final class ContentStore
     public function tenants(?string $status = null): array
     {
         $sql = 'SELECT * FROM tenants'.($status !== null ? ' WHERE status = :s' : '').' ORDER BY slug';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($status !== null ? ['s' => $status] : []);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -13590,7 +13614,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findTenant(string $slug): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM tenants WHERE slug = :s');
+        $stmt = $this->prepare('SELECT * FROM tenants WHERE slug = :s');
         $stmt->execute(['s' => $slug]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -13606,7 +13630,7 @@ final class ContentStore
     {
         $existing = $this->findTenant($slug);
         if ($existing !== null) {
-            $this->db->prepare(
+            $this->prepare(
                 "UPDATE tenants SET name=:n, base_domain=:b, overrides=:o, feature_flags=:f, updated_at=datetime('now') WHERE slug=:s"
             )->execute([
                 'n' => $name, 'b' => $baseDomain, 'o' => json_encode($overrides),
@@ -13615,7 +13639,7 @@ final class ContentStore
 
             return (int) $existing['id'];
         }
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO tenants (slug, name, base_domain, overrides, feature_flags, created_by) VALUES (:s, :n, :b, :o, :f, :cb)'
         )->execute([
             's' => $slug, 'n' => $name, 'b' => $baseDomain, 'o' => json_encode($overrides),
@@ -13627,7 +13651,7 @@ final class ContentStore
 
     public function setTenantStatus(string $slug, string $status): void
     {
-        $this->db->prepare("UPDATE tenants SET status = :s, updated_at = datetime('now') WHERE slug = :slug")
+        $this->prepare("UPDATE tenants SET status = :s, updated_at = datetime('now') WHERE slug = :slug")
             ->execute(['s' => $status, 'slug' => $slug]);
     }
 
@@ -13643,7 +13667,7 @@ final class ContentStore
             $sql .= " AND revoked = 0 AND (expires_at IS NULL OR expires_at > datetime('now'))";
         }
         $sql .= ' ORDER BY created_at DESC';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $params = ['s' => $subject];
         if ($type !== null) {
             $params['t'] = $type;
@@ -13662,7 +13686,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findCredential(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM credentials WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM credentials WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -13675,7 +13699,7 @@ final class ContentStore
 
     public function issueCredential(string $subject, string $type, string $issuer, array $payload, ?string $expiresAt, ?int $createdBy): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO credentials (subject, type, issuer, payload, expires_at, created_by) VALUES (:s, :t, :i, :p, :e, :cb)'
         )->execute([
             's' => $subject, 't' => $type, 'i' => $issuer,
@@ -13687,7 +13711,7 @@ final class ContentStore
 
     public function revokeCredential(int $id, string $reason, ?int $byUserId = null): void
     {
-        $this->db->prepare(
+        $this->prepare(
             "UPDATE credentials SET revoked = 1, revoked_reason = :r, updated_at = datetime('now') WHERE id = :id"
         )->execute(['r' => $reason, 'id' => $id]);
     }
@@ -13700,7 +13724,7 @@ final class ContentStore
     public function geoFeatures(?string $collection = null): array
     {
         $sql = 'SELECT * FROM geo_features'.($collection !== null ? ' WHERE collection = :c' : '').' ORDER BY id';
-        $stmt = $this->db->prepare($sql);
+        $stmt = $this->prepare($sql);
         $stmt->execute($collection !== null ? ['c' => $collection] : []);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as &$r) {
@@ -13714,7 +13738,7 @@ final class ContentStore
     /** @return array<string, mixed>|null */
     public function findGeoFeature(int $id): ?array
     {
-        $stmt = $this->db->prepare('SELECT * FROM geo_features WHERE id = :id');
+        $stmt = $this->prepare('SELECT * FROM geo_features WHERE id = :id');
         $stmt->execute(['id' => $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
@@ -13728,7 +13752,7 @@ final class ContentStore
 
     public function createGeoFeature(string $collection, string $kind, array $geojson, array $properties, ?int $createdBy): int
     {
-        $this->db->prepare(
+        $this->prepare(
             'INSERT INTO geo_features (collection, kind, geojson, properties, created_by) VALUES (:c, :k, :g, :p, :cb)'
         )->execute([
             'c' => $collection, 'k' => $kind, 'g' => json_encode($geojson),
@@ -13740,7 +13764,7 @@ final class ContentStore
 
     public function deleteGeoFeature(int $id): void
     {
-        $this->db->prepare('DELETE FROM geo_features WHERE id = :id')->execute(['id' => $id]);
+        $this->prepare('DELETE FROM geo_features WHERE id = :id')->execute(['id' => $id]);
     }
 
     /**
@@ -13766,7 +13790,7 @@ final class ContentStore
                 }
             }
         }
-        $this->db->prepare(
+        $this->prepare(
             'UPDATE geo_features SET geojson = :g, properties = :p, updated_at = datetime(\'now\') WHERE id = :id'
         )->execute([
             'g' => json_encode($geojson ?? $feature['geojson']),
