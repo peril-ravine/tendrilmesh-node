@@ -763,6 +763,7 @@ class CompiledApp {
       _2947: x0 => x0.localStorage,
       _2955: (x0,x1) => { x0.href = x1 },
       _2956: x0 => x0.origin,
+      _2961: x0 => x0.hostname,
       _2965: x0 => x0.pathname,
       _3049: x0 => x0.clipboard,
       _3054: x0 => x0.mediaDevices,
