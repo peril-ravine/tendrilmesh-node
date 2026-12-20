@@ -31,3 +31,4 @@ storage/gossip.sqlite
 storage/identity/
 storage/replication.sqlite
 storage/workloads.sqlite
+storage/resources.sqlite
