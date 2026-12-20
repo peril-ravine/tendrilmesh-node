@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace TendrilMesh\Node\Api;
 
+use GuzzleHttp\Client;
 use TendrilMesh\Node\Config\NodeConfig;
 use TendrilMesh\Node\Content\ContentStore;
 use TendrilMesh\Node\Realtime\ReverbBroadcaster;
@@ -65,6 +66,8 @@ final class SocialApi
 
     /** Request host — set per handle() call for site-def lookups. */
     private ?string $requestHost = null;
+
+    private ?Client $peerHttp = null;
 
     /**
      * @param  array{name: string, user_id: int|null, role: string, kind: string}|null  $actor
@@ -855,7 +858,7 @@ final class SocialApi
      */
     private function remoteBulletinPosts(array $opts = []): array
     {
-        if ($this->control === null || $this->config === null) {
+        if ($this->config === null) {
             return [];
         }
         $cacheKey = 'bulletin_federated_'.($this->config->displayName ?? 'node');
@@ -870,11 +873,8 @@ final class SocialApi
         $self = rtrim((string) $this->config->address, '/');
         $selfPort = (int) (parse_url($self, PHP_URL_PORT) ?: $this->config->port);
         $remote = [];
-        foreach (array_slice($this->control->fetchPeers(false), 0, 6) as $peer) {
-            $address = $peer['address'] ?? null;
-            if (! is_string($address) || $address === '') {
-                continue;
-            }
+        foreach (array_slice($this->federationPeers(), 0, 6) as $peer) {
+            $address = $peer['address'];
             // Skip self — exact address AND port (localhost/127.0.0.1
             // aliases would otherwise fetch our own feed).
             $peerPort = (int) (parse_url($address, PHP_URL_PORT) ?: 0);
@@ -882,11 +882,9 @@ final class SocialApi
                 || ($peerPort !== 0 && $peerPort === $selfPort)) {
                 continue;
             }
-            $origin = (string) ($peer['name'] ?? $peer['domain']
-                ?? $peer['display_name']
+            $origin = (string) ($peer['name']
                 ?? parse_url($address, PHP_URL_HOST) ?? 'peer');
-            $data = $this->control->fetchRemoteJson(
-                $address.'/api/social/bulletin/federated');
+            $data = $this->fetchPeerJson($address.'/api/social/bulletin/federated');
             foreach (is_array($data['posts'] ?? null) ? $data['posts'] : [] as $p) {
                 if (! is_array($p)) {
                     continue;
@@ -905,6 +903,80 @@ final class SocialApi
             json_encode(['ts' => time(), 'remote' => $remote]));
 
         return $this->filterRemoteBulletin($remote, $opts);
+    }
+
+    /**
+     * Federation peer candidates (O.5): mesh-known peers + configured
+     * seeds are the primary source — Control's peer list is unioned
+     * in when reachable but is never required. A node with no Control
+     * at all still federates over the mesh plane.
+     *
+     * @return array<int, array{address: string, name: ?string}>
+     */
+    private function federationPeers(): array
+    {
+        $out = [];
+        $seen = [];
+        $add = function (string $address, ?string $name = null) use (&$out, &$seen): void {
+            $address = rtrim(trim($address), '/');
+            if ($address === '' || isset($seen[$address])) {
+                return;
+            }
+            $seen[$address] = true;
+            $out[] = ['address' => $address, 'name' => $name];
+        };
+
+        foreach ($this->store->peers() as $peer) {
+            if ((int) ($peer['stale'] ?? 0) !== 0) {
+                continue;
+            }
+            $address = $peer['address'] ?? null;
+            if (is_string($address) && $address !== '') {
+                $add($address, isset($peer['peer_id']) ? (string) $peer['peer_id'] : null);
+            }
+        }
+        foreach ($this->config->meshSeeds ?? [] as $seed) {
+            $add((string) $seed);
+        }
+        if ($this->control !== null) {
+            foreach ($this->control->fetchPeers(false) as $peer) {
+                $address = $peer['address'] ?? null;
+                if (is_string($address) && $address !== '') {
+                    $name = $peer['name'] ?? $peer['domain'] ?? $peer['display_name'] ?? null;
+                    $add($address, is_string($name) ? $name : null);
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * GET a JSON document from a peer node. ControlClient doubles as
+     * the peer-HTTP helper in production; when it is absent (tests,
+     * stripped deployments) fetch directly so mesh-sourced federation
+     * never depends on the Control plane.
+     *
+     * @return array<string, mixed>
+     */
+    private function fetchPeerJson(string $url): array
+    {
+        if ($this->control !== null) {
+            return $this->control->fetchRemoteJson($url);
+        }
+        try {
+            $response = $this->peerHttp()->get($url, ['timeout' => 4]);
+            $body = json_decode((string) $response->getBody(), true);
+
+            return is_array($body) ? $body : [];
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    private function peerHttp(): Client
+    {
+        return $this->peerHttp ??= new Client;
     }
 
     /**
@@ -1411,6 +1483,10 @@ final class SocialApi
             $reason === '' ? null : mb_substr($reason, 0, 500));
         $this->store->logModeration((int) $post['id'], $userId, 'report_filed',
             null, null, $reason === '' ? null : mb_substr($reason, 0, 300));
+        $this->notifyAdmins('bulletin.report', [
+            'post_id' => (int) $post['id'],
+            'reason' => $reason === '' ? null : mb_substr($reason, 0, 300),
+        ]);
 
         return $this->ok(['reported' => true]);
     }
@@ -1439,8 +1515,31 @@ final class SocialApi
         }
         $this->store->logModeration((int) $post['id'], $userId, 'appeal',
             $effective, null, mb_substr($reason, 0, 500));
+        $this->notifyAdmins('bulletin.appeal', [
+            'post_id' => (int) $post['id'],
+            'reason' => mb_substr($reason, 0, 300),
+        ]);
 
         return $this->ok(['appealed' => true]);
+    }
+
+    /**
+     * Fan a moderation-queue event out to node admins (O.3 deferred:
+     * report/appeal notifications). Best-effort — a notification
+     * failure must never break the moderation action itself.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function notifyAdmins(string $type, array $data): void
+    {
+        try {
+            foreach ($this->store->adminUserIds() as $adminId) {
+                $this->store->createNotification($adminId, $type, $data);
+            }
+        } catch (\Throwable) {
+            // Notification fan-out is advisory; the queue row + audit
+            // log already carry the event.
+        }
     }
 
     /** GET /bulletin/hidden — authors the caller has blocked or muted. */
@@ -1566,6 +1665,20 @@ final class SocialApi
         $this->store->logModeration((int) ($report['post_id'] ?? 0), $userId,
             $action === 'resolve' ? 'report_resolved' : 'report_reopened',
             null, null, 'report_id='.$reportId);
+        // Close the loop for the author — their post was flagged and
+        // a moderator resolved the report (O.3 report notifications).
+        if ($action === 'resolve' && $reported !== null) {
+            $authorId = (int) ($reported['author_user_id'] ?? 0);
+            if ($authorId > 0) {
+                try {
+                    $this->store->createNotification($authorId, 'bulletin.report.resolved', [
+                        'post_id' => (int) $report['post_id'],
+                    ]);
+                } catch (\Throwable) {
+                    // advisory only
+                }
+            }
+        }
 
         return $this->ok(['report_id' => $reportId, 'action' => $action]);
     }

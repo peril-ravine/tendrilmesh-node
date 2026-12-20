@@ -70,7 +70,7 @@ final class OrgsApi
         if ($rest === '/mine' && $method === 'GET') {
             return $this->mine($actor);
         }
-        if (preg_match('#^/([^/]+)(?:/(members|join|leave|commons|me))?(?:/(\d+))?(?:/(approve|role|remove))?$#', $rest, $m) === 1) {
+        if (preg_match('#^/([^/]+)(?:/(members|join|leave|commons|me|channel))?(?:/(\d+))?(?:/(approve|role|remove))?$#', $rest, $m) === 1) {
             $slug = rawurldecode($m[1]);
             $sub = $m[2] ?? '';
             $uid = isset($m[3]) && $m[3] !== '' ? (int) $m[3] : null;
@@ -87,6 +87,7 @@ final class OrgsApi
                 $sub === 'leave' => $this->leave($method, $slug, $actor),
                 $sub === 'commons' => $this->commons($method, $slug, $input, $actor),
                 $sub === 'me' => $this->me($method, $slug, $input, $actor),
+                $sub === 'channel' => $this->channel($method, $slug, $actor),
                 default => $this->error('Not found', 404),
             };
         }
@@ -351,6 +352,10 @@ final class OrgsApi
     private function approveMember(int $oid, int $uid, ?array $actor): array
     {
         $this->store->setOrgMemberStatus($oid, $uid, 'active');
+        $org = $this->store->orgById($oid);
+        if ($org !== null) {
+            $this->syncOrgChannel($oid, (string) $org['slug']);
+        }
 
         return $this->ok(['member' => $this->store->orgMember($oid, $uid)]);
     }
@@ -383,6 +388,10 @@ final class OrgsApi
             return $this->error('The founder cannot be removed', 422);
         }
         $this->store->setOrgMemberStatus($oid, $uid, 'removed');
+        $org = $this->store->orgById($oid);
+        if ($org !== null) {
+            $this->syncOrgChannel($oid, (string) $org['slug']);
+        }
 
         return $this->ok(['removed' => true]);
     }
@@ -416,6 +425,7 @@ final class OrgsApi
         if ($status === 'pending') {
             $this->store->setOrgMemberStatus($oid, $userId, 'pending');
         }
+        $this->syncOrgChannel($oid, (string) $org['slug']);
         $this->broadcastOrg('org.member.joined', (string) $org['slug'],
             ['user_id' => $userId, 'status' => $status]);
 
@@ -446,6 +456,7 @@ final class OrgsApi
             return $this->error('The founder cannot leave — transfer or dissolve first', 422);
         }
         $this->store->setOrgMemberStatus((int) $org['id'], $userId, 'removed');
+        $this->syncOrgChannel((int) $org['id'], (string) $org['slug']);
         $this->broadcastOrg('org.member.left', (string) $org['slug'],
             ['user_id' => $userId]);
 
@@ -499,6 +510,93 @@ final class OrgsApi
     // ------------------------------------------------------------------
     // Digital Commons link (O.4 hook, minimal v1)
     // ------------------------------------------------------------------
+
+    /**
+     * Org channel (O.1): the org's roster-synced group conversation.
+     * GET returns it if opened; POST find-or-creates it and reconciles
+     * participants against the active roster. Active members only —
+     * pending applicants get access when their membership activates.
+     * Channels are never E2EE (roster changes would orphan wrapped
+     * keys); private-org confidentiality rides on roster visibility.
+     */
+    private function channel(string $method, string $slug, ?array $actor): array
+    {
+        $userId = $this->requireUserId($actor);
+        if ($userId === null) {
+            return $this->error('Unauthenticated', 401);
+        }
+        $org = $this->visibleOrg($slug, $actor);
+        if ($org === null) {
+            return $this->error('Organization not found', 404);
+        }
+        if ($this->membership($org, $actor) === null) {
+            return $this->error('Only active members may use the org channel', 403);
+        }
+        $oid = (int) $org['id'];
+
+        if ($method === 'GET') {
+            $channel = $this->store->orgChannelConversation($slug);
+
+            return $this->ok(['channel' => $channel === null ? null : [
+                'id' => (int) $channel['id'],
+                'subject' => $channel['subject'] ?? null,
+            ]]);
+        }
+        if ($method !== 'POST') {
+            return $this->methodNotAllowed();
+        }
+
+        $existing = $this->store->orgChannelConversation($slug);
+        $created = false;
+        if ($existing === null) {
+            $existing = $this->store->createConversation([
+                'subject' => '# '.(string) $org['name'],
+                'type' => 'org',
+                'created_by' => $userId,
+                'status' => 'active',
+                'e2ee' => false,
+                'org_slug' => $slug,
+            ]);
+            $created = true;
+        }
+        $this->syncOrgChannel($oid, $slug);
+        $cid = (int) $existing['id'];
+        if ($created) {
+            $this->broadcastOrg('org.channel.opened', $slug,
+                ['conversation_id' => $cid]);
+        }
+
+        return $this->ok([
+            'channel' => [
+                'id' => $cid,
+                'subject' => $existing['subject'] ?? null,
+            ],
+        ], $created ? 201 : 200);
+    }
+
+    /**
+     * Reconcile channel participants with the active roster — adds
+     * new members, removes departed ones. Idempotent; called after
+     * every membership mutation so the channel can never drift.
+     */
+    private function syncOrgChannel(int $orgId, string $slug): void
+    {
+        $channel = $this->store->orgChannelConversation($slug);
+        if ($channel === null) {
+            return;
+        }
+        $cid = (int) $channel['id'];
+        $wanted = array_map('intval',
+            array_column($this->store->orgMembers($orgId), 'user_id'));
+        $have = array_map('intval',
+            array_column($this->store->conversationParticipants($cid), 'user_id'));
+        foreach (array_diff($wanted, $have) as $uid) {
+            $this->store->addParticipant($cid, $uid);
+        }
+        foreach (array_diff($have, $wanted) as $uid) {
+            $this->store->removeParticipant($cid, $uid);
+        }
+    }
 
     private function commons(string $method, string $slug, array $input, ?array $actor): array
     {

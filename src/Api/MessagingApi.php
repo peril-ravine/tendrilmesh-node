@@ -35,7 +35,7 @@ final class MessagingApi
 {
     use ApiResponses;
 
-    private const CONVERSATION_TYPES = ['direct', 'support', 'group'];
+    private const CONVERSATION_TYPES = ['direct', 'support', 'group', 'org'];
 
     private const MESSAGE_TYPES = ['text', 'audio', 'video', 'system', 'image', 'poll'];
 
@@ -238,6 +238,12 @@ final class MessagingApi
         $type = (string) ($input['type'] ?? 'direct');
         if (! in_array($type, self::CONVERSATION_TYPES, true)) {
             return $this->error('type must be one of: '.implode(', ', self::CONVERSATION_TYPES), 422);
+        }
+        // Org channels are roster-synced and created exclusively via
+        // POST /api/orgs/{slug}/channel — a bare type=org row here
+        // would have no roster and no lifecycle owner.
+        if ($type === 'org') {
+            return $this->error('Org channels are created via /api/orgs/{slug}/channel', 422);
         }
 
         $participantIds = array_values(array_unique(array_map('intval', (array) ($input['participant_ids'] ?? []))));

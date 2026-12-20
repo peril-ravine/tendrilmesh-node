@@ -246,6 +246,11 @@ test('safety: mute hides posts, block hides harder, report + appeal + audit', fu
     expect($queue['open_count'])->toBe(1)
         ->and($queue['reports'][0]['post_id'])->toBe($pid);
 
+    // Report fans out a moderation notification to node admins (O.3).
+    $adminId = (int) $store->findUserByEmail('admin@bulletin.test')['id'];
+    $adminNotifs = $store->notificationsForUser($adminId);
+    expect(collect($adminNotifs)->pluck('type')->all())->toContain('bulletin.report');
+
     // Non-admin cannot see the queue
     expect($kernel->handle('GET', '/api/social/bulletin/admin/reports', '', 'bulletin.test', [], null, $bob)->status)->toBe(403);
 
@@ -263,6 +268,8 @@ test('safety: mute hides posts, block hides harder, report + appeal + audit', fu
     $appeals = bulBody($kernel->handle('GET', '/api/social/bulletin/admin/appeals', '', 'bulletin.test', [], null, $adminToken));
     expect($appeals['appeals'])->toHaveCount(1)
         ->and($appeals['appeals'][0]['post_id'])->toBe($pid);
+    expect(collect($store->notificationsForUser($adminId))->pluck('type')->all())
+        ->toContain('bulletin.appeal');
 
     // Second appeal rejected while one is open
     expect($kernel->handle('POST', "/api/social/bulletin/{$pid}/appeal",
@@ -273,6 +280,11 @@ test('safety: mute hides posts, block hides harder, report + appeal + audit', fu
     bulBody($kernel->handle('POST', "/api/social/bulletin/admin/reports/{$reportId}/resolve", '', 'bulletin.test', [], null, $adminToken));
     $actions2 = array_column($store->moderationLogForPost($pid), 'action');
     expect($actions2)->toContain('report_resolved');
+
+    // Resolution notifies the post author (O.3).
+    $aliceId = (int) $store->findUserByEmail('alice@bulletin.test')['id'];
+    expect(collect($store->notificationsForUser($aliceId))->pluck('type')->all())
+        ->toContain('bulletin.report.resolved');
 });
 
 test('retention purge removes old terminal posts only', function () {

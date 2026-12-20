@@ -193,3 +193,83 @@ test('commons link: officer provisions group, members read resources', function 
     $strangerView = orgsBody($kernel->handle('GET', '/api/orgs/tool-library/commons', '', 'orgs.dev', [], null, $stranger));
     expect($strangerView['group']['slug'])->toBe('tool-library');
 });
+
+test('org channel: roster-synced group conversation', function () {
+    [$kernel, $store] = orgsKernel();
+    $admin = orgsRegister($kernel, 'chanadmin@orgs.dev');
+    $adminToken = 'Bearer '.$admin['token'];
+    orgsCreateUser($kernel, $adminToken, 'founder@orgs.dev');
+    orgsCreateUser($kernel, $adminToken, 'member@orgs.dev');
+    orgsCreateUser($kernel, $adminToken, 'pending@orgs.dev');
+    orgsCreateUser($kernel, $adminToken, 'outsider@orgs.dev');
+    $founder = orgsToken($kernel, 'founder@orgs.dev');
+    $member = orgsToken($kernel, 'member@orgs.dev');
+    $pending = orgsToken($kernel, 'pending@orgs.dev');
+    $outsider = orgsToken($kernel, 'outsider@orgs.dev');
+
+    orgsBody($kernel->handle('POST', '/api/orgs',
+        json_encode(['name' => 'Rowing Club', 'visibility' => 'private', 'join_policy' => 'approval']),
+        'orgs.dev', [], null, $founder));
+    // Open-policy second org for the join-sync path.
+    orgsBody($kernel->handle('POST', '/api/orgs',
+        json_encode(['name' => 'Open Garden', 'visibility' => 'public', 'join_policy' => 'open']),
+        'orgs.dev', [], null, $founder));
+
+    // Unauthenticated + non-member rejected.
+    expect($kernel->handle('GET', '/api/orgs/rowing-club/channel', '', 'orgs.dev')->status)->toBe(401);
+    expect($kernel->handle('POST', '/api/orgs/rowing-club/channel', '', 'orgs.dev', [], null, $outsider)->status)->toBe(404);
+
+    // Founder opens the channel → 201, type=org, founder participant.
+    $open = orgsBody($kernel->handle('POST', '/api/orgs/rowing-club/channel', '', 'orgs.dev', [], null, $founder));
+    expect($open['channel']['id'])->toBeInt();
+    $cid = (int) $open['channel']['id'];
+    $convo = $store->findConversation($cid);
+    expect($convo['type'])->toBe('org')
+        ->and($convo['org_slug'])->toBe('rowing-club')
+        ->and((int) $convo['e2ee'])->toBe(0);
+
+    // Idempotent — second POST returns the same channel, 200.
+    $again = $kernel->handle('POST', '/api/orgs/rowing-club/channel', '', 'orgs.dev', [], null, $founder);
+    expect(orgsBody($again)['channel']['id'])->toBe($cid)
+        ->and($again->status)->toBe(200);
+
+    // Pending applicant is not a participant until approved.
+    orgsBody($kernel->handle('POST', '/api/orgs/rowing-club/join', '', 'orgs.dev', [], null, $pending));
+    $puid = orgsUserId($store, 'pending@orgs.dev');
+    expect($store->isParticipant($cid, $puid))->toBeFalse();
+
+    // Officer approves → roster sync adds them to the channel.
+    $oid = (int) orgsBody($kernel->handle('GET', '/api/orgs/rowing-club', '', 'orgs.dev', [], null, $founder))['org']['id'];
+    orgsBody($kernel->handle('POST', "/api/orgs/rowing-club/members/{$puid}/approve", '', 'orgs.dev', [], null, $founder));
+    expect($store->isParticipant($cid, $puid))->toBeTrue();
+
+    // Member leaves → roster sync removes them.
+    orgsBody($kernel->handle('POST', '/api/orgs/rowing-club/leave', '', 'orgs.dev', [], null, $pending));
+    expect($store->isParticipant($cid, $puid))->toBeFalse();
+
+    // Open-policy join auto-syncs into an existing channel.
+    orgsBody($kernel->handle('POST', '/api/orgs/open-garden/channel', '', 'orgs.dev', [], null, $founder));
+    orgsBody($kernel->handle('POST', '/api/orgs/open-garden/join', '', 'orgs.dev', [], null, $member));
+    $muid = orgsUserId($store, 'member@orgs.dev');
+    $openCid = (int) orgsBody($kernel->handle('GET', '/api/orgs/open-garden/channel', '', 'orgs.dev', [], null, $member))['channel']['id'];
+    expect($store->isParticipant($openCid, $muid))->toBeTrue();
+
+    // Channel messages flow through the normal conversation routes —
+    // founder posts, new member reads it.
+    $post = $kernel->handle('POST', "/api/conversations/{$cid}/messages",
+        json_encode(['body' => 'Practice at 6']), 'orgs.dev', [], null, $founder);
+    expect($post->status)->toBeLessThan(300);
+    $detail = orgsBody($kernel->handle('GET', "/api/conversations/{$cid}", '', 'orgs.dev', [], null, $founder));
+    expect($detail)->not->toBe([]);
+});
+
+test('org channel: type=org rejected on the generic conversation route', function () {
+    [$kernel] = orgsKernel();
+    $admin = orgsRegister($kernel, 'chanchan@orgs.dev');
+    $token = 'Bearer '.$admin['token'];
+
+    $resp = $kernel->handle('POST', '/api/conversations',
+        json_encode(['type' => 'org', 'org_slug' => 'x', 'participant_ids' => []]),
+        'orgs.dev', [], null, $token);
+    expect($resp->status)->toBe(422);
+});

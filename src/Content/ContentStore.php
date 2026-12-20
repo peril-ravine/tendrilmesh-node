@@ -31,7 +31,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 49;
+    private const SCHEMA_VERSION = 50;
 
     public function __construct(
         string $dbPath,
@@ -991,6 +991,17 @@ final class ContentStore
             )
         SQL);
         $this->exec('CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations (status, type)');
+        // O.1 org channels: a conversation bound to an org slug —
+        // roster membership syncs participants (OrgsApi owns the
+        // lifecycle; type='org' rows are never E2EE).
+        $convCols = array_column(
+            $this->dialect->tableColumns($this->db, 'conversations'),
+            'name'
+        );
+        if (! in_array('org_slug', $convCols, true)) {
+            $this->exec('ALTER TABLE conversations ADD COLUMN org_slug TEXT');
+        }
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_conversations_org ON conversations (org_slug)');
 
         // NOTE: named conversation_messages — `messages` is already the
         // contact-form inbox table.
@@ -5767,14 +5778,15 @@ final class ContentStore
     public function createConversation(array $input): array
     {
         $this->prepare(
-            'INSERT INTO conversations (subject, type, created_by, status, e2ee)
-             VALUES (:subject, :type, :created_by, :status, :e2ee)'
+            'INSERT INTO conversations (subject, type, created_by, status, e2ee, org_slug)
+             VALUES (:subject, :type, :created_by, :status, :e2ee, :org_slug)'
         )->execute([
             'subject' => $input['subject'] ?? null,
             'type' => (string) ($input['type'] ?? 'direct'),
             'created_by' => (int) ($input['created_by'] ?? 0),
             'status' => (string) ($input['status'] ?? 'active'),
             'e2ee' => ! empty($input['e2ee']) ? 1 : 0,
+            'org_slug' => $input['org_slug'] ?? null,
         ]);
         $id = (int) $this->db->lastInsertId();
 
@@ -6020,6 +6032,25 @@ final class ContentStore
             'INSERT INTO conversation_participants (conversation_id, user_id) VALUES (:cid, :uid)
              ON CONFLICT (conversation_id, user_id) DO NOTHING'
         )->execute(['cid' => $conversationId, 'uid' => $userId]);
+    }
+
+    public function removeParticipant(int $conversationId, int $userId): void
+    {
+        $this->prepare(
+            'DELETE FROM conversation_participants WHERE conversation_id = :cid AND user_id = :uid'
+        )->execute(['cid' => $conversationId, 'uid' => $userId]);
+    }
+
+    /** The org-bound channel conversation, if one exists (O.1). */
+    public function orgChannelConversation(string $slug): ?array
+    {
+        $stmt = $this->prepare(
+            "SELECT * FROM conversations WHERE org_slug = :s AND type = 'org' ORDER BY id LIMIT 1"
+        );
+        $stmt->execute(['s' => $slug]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
     }
 
     /** @param array<string, mixed> $input */
@@ -6283,6 +6314,14 @@ final class ContentStore
                  (SELECT MAX(created_at) FROM conversation_messages
                   WHERE conversation_id = :cid2), ''))"
         )->execute(['cid' => $conversationId, 'uid' => $userId, 'cid2' => $conversationId]);
+    }
+
+    /** Ids of admin/superAdmin users — moderation notification fan-out. */
+    public function adminUserIds(): array
+    {
+        return array_map('intval', $this->query(
+            "SELECT id FROM users WHERE role IN ('admin', 'superAdmin')"
+        )->fetchAll(PDO::FETCH_COLUMN) ?: []);
     }
 
     public function createNotification(int $userId, string $type, ?array $data = null): int
