@@ -695,6 +695,93 @@ switch ($command) {
         echo "revocation claim for {$keyId} queued to {$sent} peer(s)\n";
         exit(0);
 
+    case 'policy:list':
+    case 'policy:set':
+    case 'policy:rollback':
+    case 'policy:claim':
+        // W.8.0 signed policy rollout. policy:set/rollback are
+        // operator-local (sovereign, never gossiped); policy:claim
+        // broadcasts a signed publish_policy claim mesh-wide.
+        $policyName = null;
+        $policyValue = null;
+        $policyVersion = null;
+        $policyEffective = null;
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--name=')) {
+                $policyName = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--value=')) {
+                $policyValue = substr($arg, 8);
+            } elseif (str_starts_with($arg, '--version=')) {
+                $policyVersion = (int) substr($arg, 10);
+            } elseif (str_starts_with($arg, '--effective=')) {
+                $ts = strtotime(substr($arg, 11));
+                $policyEffective = $ts === false ? null : $ts;
+            }
+        }
+        if ($command === 'policy:list') {
+            $list = $app->gossip->policies();
+            if ($list === []) {
+                echo "no policies\n";
+                exit(0);
+            }
+            foreach ($list as $p) {
+                printf("%-24s v%-4d %-8s %-10s %s\n",
+                    $p['name'], $p['version'], $p['status'], $p['source'],
+                    $p['value']);
+            }
+            exit(0);
+        }
+        if ($policyName === null || $policyName === '') {
+            echo "Usage: bin/node {$command} --name=<policy> [--value=<json>] [--version=N] [--effective=<date>]\n";
+            exit(1);
+        }
+        if ($command === 'policy:set') {
+            $value = $policyValue !== null ? json_decode($policyValue, true) : [];
+            if (! is_array($value)) {
+                echo "--value must be a JSON object/array\n";
+                exit(1);
+            }
+            $outcome = $app->gossip->setLocalPolicy($policyName, $value);
+            echo "policy {$policyName}: {$outcome}\n";
+            exit(0);
+        }
+        if ($command === 'policy:rollback') {
+            $rolled = $app->gossip->rollbackPolicyLocal($policyName);
+            echo $rolled ? "rolled back {$policyName}\n" : "no history for {$policyName}\n";
+            exit($rolled ? 0 : 1);
+        }
+        // policy:claim — broadcast path.
+        $value = $policyValue !== null ? json_decode($policyValue, true) : [];
+        if (! is_array($value)) {
+            echo "--value must be a JSON object/array\n";
+            exit(1);
+        }
+        $currentVersion = 0;
+        foreach ($app->gossip->policies() as $p) {
+            if ($p['name'] === $policyName) {
+                $currentVersion = (int) $p['version'];
+            }
+        }
+        $version = $policyVersion ?? $currentVersion + 1;
+        $peerUrls = [];
+        foreach ($app->content->peers() as $peer) {
+            $address = $peer['address'] ?? null;
+            if ((int) ($peer['stale'] ?? 0) === 0 && is_string($address) && $address !== '') {
+                $peerUrls[] = rtrim($address, '/');
+            }
+        }
+        foreach ($app->config->meshSeeds as $seed) {
+            if (! in_array($seed, $peerUrls, true)) {
+                $peerUrls[] = $seed;
+            }
+        }
+        if ($peerUrls === []) {
+            echo "no known peers to notify — claim recorded locally only\n";
+        }
+        $sent = $app->gossip->sendPolicyClaim($policyName, $version, $value, $peerUrls, $policyEffective);
+        echo "policy claim for {$policyName} v{$version} queued to {$sent} peer(s)\n";
+        exit(0);
+
     default:
         echo "TendrilMesh Node CLI\n\nUsage: bin/node <command>\n\n";
         echo "  register        Announce this node to the control server\n";
@@ -720,6 +807,10 @@ switch ($command) {
         echo "  governance:claim-revocation Broadcast an authority claim\n";
         echo "  governance:claim-sanction   Broadcast a peer-sanction claim\n";
         echo "  governance:delegate        Mint a delegation grant (JSON out)\n";
+        echo "  policy:list       List versioned mesh policies\n";
+        echo "  policy:set        Set a local policy (operator, never gossiped)\n";
+        echo "  policy:rollback   Restore previous policy version locally\n";
+        echo "  policy:claim      Broadcast a signed publish_policy claim\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";

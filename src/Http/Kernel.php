@@ -1162,8 +1162,8 @@ final class Kernel
                 return Response::json(['error' => 'delegate and actions[] are required'], 422);
             }
             $actions = array_values(array_filter($actions, 'is_string'));
-            if ($actions === [] || array_diff($actions, ['revoke_key', 'sanction_peer']) !== []) {
-                return Response::json(['error' => 'actions must be revoke_key and/or sanction_peer'], 422);
+            if ($actions === [] || array_diff($actions, ['revoke_key', 'sanction_peer', 'publish_policy']) !== []) {
+                return Response::json(['error' => 'actions must be revoke_key, sanction_peer and/or publish_policy'], 422);
             }
             $ttl = is_array($input) ? max(1, (int) ($input['ttl_seconds'] ?? 86400)) : 86400;
             $delegation = $this->gossip?->issueDelegation($delegate, $actions, $ttl);
@@ -1172,6 +1172,98 @@ final class Kernel
             }
 
             return Response::json(['delegation' => $delegation]);
+        }
+
+        // ---- signed policy rollout (W.8.0, admin-only) ------------------------
+        // Wire claims are authority/delegation-honored; these routes
+        // are the operator's sovereign local view + control.
+
+        if ($method === 'GET' && $path === '/api/p2p/governance/policies') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $policies = array_map(static function (array $p): array {
+                $p['value'] = json_decode((string) $p['value'], true);
+
+                return $p;
+            }, $this->gossip?->policies() ?? []);
+
+            return Response::json(['policies' => $policies]);
+        }
+
+        if ($method === 'GET' && preg_match('#^/api/p2p/governance/policies/([a-zA-Z0-9_.\-]{1,128})/history$#', $path, $m) === 1) {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $history = array_map(static function (array $h): array {
+                $h['value'] = json_decode((string) $h['value'], true);
+
+                return $h;
+            }, $this->gossip?->policyHistory($m[1]) ?? []);
+
+            return Response::json(['history' => $history]);
+        }
+
+        // Operator-set local policy — bumps the local version,
+        // never gossiped (same sovereignty as operator revocations).
+        if ($method === 'POST' && $path === '/api/p2p/governance/policy-set') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $name = is_array($input) ? trim((string) ($input['name'] ?? '')) : '';
+            if ($name === '' || strlen($name) > 128 || ! is_array($input['value'] ?? null)) {
+                return Response::json(['error' => 'name and object value are required'], 422);
+            }
+            $outcome = $this->gossip?->setLocalPolicy($name, $input['value']) ?? 'unavailable';
+
+            return Response::json(['name' => $name, 'outcome' => $outcome]);
+        }
+
+        // Operator rollback — restores the previous archived version
+        // as a new local version.
+        if ($method === 'POST' && $path === '/api/p2p/governance/policy-rollback') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $name = is_array($input) ? trim((string) ($input['name'] ?? '')) : '';
+            if ($name === '') {
+                return Response::json(['error' => 'name is required'], 422);
+            }
+            $rolled = $this->gossip?->rollbackPolicyLocal($name) ?? false;
+
+            return Response::json(['rolled_back' => $rolled, 'name' => $name], $rolled ? 200 : 404);
+        }
+
+        // Broadcast a signed publish_policy claim mesh-wide.
+        if ($method === 'POST' && $path === '/api/p2p/governance/claim-policy') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $name = is_array($input) ? trim((string) ($input['name'] ?? '')) : '';
+            if ($name === '' || strlen($name) > 128 || ! is_array($input['value'] ?? null)) {
+                return Response::json(['error' => 'name and object value are required'], 422);
+            }
+            // Default version: one above local current — explicit
+            // version overrides for staged/coordinated rollouts.
+            $current = collect($this->gossip?->policies() ?? [])->firstWhere('name', $name);
+            $version = isset($input['version']) && is_numeric($input['version'])
+                ? max(1, (int) $input['version'])
+                : ((int) ($current['version'] ?? 0)) + 1;
+            $effectiveAt = isset($input['effective_at']) && is_numeric($input['effective_at'])
+                ? (int) $input['effective_at'] : null;
+            $sent = $this->gossip?->sendPolicyClaim(
+                $name, $version, $input['value'], $this->meshPeerUrls(), $effectiveAt
+            ) ?? 0;
+
+            return Response::json(['queued' => $sent, 'name' => $name, 'version' => $version]);
         }
 
         // W.7.5 remediation evidence: everything durably observed

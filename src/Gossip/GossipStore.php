@@ -232,6 +232,38 @@ final class GossipStore
             )
         SQL);
         $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gov_claims_issuer ON gossip_governance_claims (issuer, claimed_at)');
+        // W.8.0 signed policy rollout: versioned policy documents
+        // delivered as mesh.policy/1 governance claims. Current state
+        // in gossip_policies; every applied version is archived in
+        // gossip_policy_history so operator rollback can restore it.
+        // status: 'pending' (effective_at in future — staged
+        // rollout), 'active', 'conflict' (same version, different
+        // value — surfaced, never silently resolved).
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_policies (
+                name TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                value TEXT NOT NULL,
+                claim TEXT,
+                issuer TEXT,
+                source TEXT NOT NULL,
+                effective_at INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                applied_at INTEGER NOT NULL
+            )
+        SQL);
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_policy_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                value TEXT NOT NULL,
+                issuer TEXT,
+                source TEXT,
+                applied_at INTEGER NOT NULL
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_policy_history ON gossip_policy_history (name, version)');
     }
 
     // ---- dedup (replay protection) -------------------------------------
@@ -953,6 +985,134 @@ final class GossipStore
             'gossip_seen' => (int) $seen->fetchColumn(),
             'governance_claims' => $claims->fetchAll(PDO::FETCH_ASSOC) ?: [],
         ];
+    }
+
+    // ---- signed policy rollout (W.8.0) -------------------------------------
+
+    /**
+     * Apply a versioned policy claim. Version-monotonic: only a
+     * strictly newer version replaces the current one; an older
+     * version is 'stale', a same-version different-value is
+     * 'conflict' (surfaced, never auto-resolved), identical
+     * re-delivery is 'duplicate'.
+     *
+     * @return 'applied'|'pending'|'stale'|'conflict'|'duplicate'
+     */
+    public function applyPolicy(string $name, int $version, string $valueJson, ?string $claimJson, string $issuer, string $source, ?int $effectiveAt = null): string
+    {
+        $now = time();
+        $status = $effectiveAt !== null && $effectiveAt > $now ? 'pending' : 'active';
+        $outcome = 'applied';
+        $this->db->beginTransaction();
+        try {
+            $stmt = $this->db->prepare('SELECT version, value, status FROM gossip_policies WHERE name = ?');
+            $stmt->execute([$name]);
+            $current = $stmt->fetch(PDO::FETCH_ASSOC);
+
+            if ($current === false) {
+                $this->db->prepare(
+                    'INSERT INTO gossip_policies (name, version, value, claim, issuer, source, effective_at, status, applied_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                )->execute([$name, $version, $valueJson, $claimJson, $issuer, $source, $effectiveAt, $status, $now]);
+            } elseif ($version < (int) $current['version']) {
+                $outcome = 'stale';
+            } elseif ($version === (int) $current['version']) {
+                $outcome = $current['value'] === $valueJson ? 'duplicate' : 'conflict';
+            } else {
+                // Newer version wins — archive the displaced one.
+                $this->db->prepare(
+                    'INSERT INTO gossip_policy_history (name, version, value, issuer, source, applied_at)
+                     VALUES (?, ?, ?, ?, ?, ?)'
+                )->execute([$name, (int) $current['version'], $current['value'], $issuer, $source, $now]);
+                $this->db->prepare(
+                    'UPDATE gossip_policies SET version = ?, value = ?, claim = ?, issuer = ?, source = ?, effective_at = ?, status = ?, applied_at = ?
+                     WHERE name = ?'
+                )->execute([$version, $valueJson, $claimJson, $issuer, $source, $effectiveAt, $status, $now, $name]);
+            }
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
+        }
+
+        return $outcome === 'applied' && $status === 'pending' ? 'pending' : $outcome;
+    }
+
+    /** Operator-set local policy (no wire) — same monotonic rules. */
+    public function setLocalPolicy(string $name, string $valueJson, string $issuer = 'operator'): string
+    {
+        $stmt = $this->db->prepare('SELECT version FROM gossip_policies WHERE name = ?');
+        $stmt->execute([$name]);
+        $current = $stmt->fetchColumn();
+        $version = $current === false ? 1 : (int) $current + 1;
+
+        return $this->applyPolicy($name, $version, $valueJson, null, $issuer, 'operator');
+    }
+
+    /**
+     * Operator rollback: restore the most recent archived version as
+     * a NEW current version (version+1) — wire claims with lower
+     * versions correctly read as stale afterwards.
+     */
+    public function rollbackPolicy(string $name): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT version, value FROM gossip_policy_history
+             WHERE name = ? ORDER BY version DESC, id DESC LIMIT 1'
+        );
+        $stmt->execute([$name]);
+        $prev = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($prev === false) {
+            return false;
+        }
+        $this->setLocalPolicy($name, (string) $prev['value']);
+
+        return true;
+    }
+
+    /** Activate pending policies whose effective_at has arrived. */
+    public function activateDuePolicies(?int $now = null): int
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE gossip_policies SET status = 'active'
+             WHERE status = 'pending' AND effective_at IS NOT NULL AND effective_at <= ?"
+        );
+        $stmt->execute([$now ?? time()]);
+
+        return $stmt->rowCount();
+    }
+
+    /** @return array<int, array<string, mixed>> all policies incl. pending */
+    public function policies(): array
+    {
+        return $this->db->query(
+            'SELECT name, version, value, issuer, source, effective_at, status, applied_at
+             FROM gossip_policies ORDER BY name'
+        )->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    /** @return array<int, array<string, mixed>> archived versions, newest first */
+    public function policyHistory(string $name): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT version, value, issuer, source, applied_at
+             FROM gossip_policy_history WHERE name = ? ORDER BY version DESC, id DESC LIMIT 50'
+        );
+        $stmt->execute([$name]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    /** Current active policy value decoded, or null. */
+    public function policyValue(string $name): mixed
+    {
+        $stmt = $this->db->prepare(
+            "SELECT value FROM gossip_policies WHERE name = ? AND status = 'active'"
+        );
+        $stmt->execute([$name]);
+        $value = $stmt->fetchColumn();
+
+        return $value === false ? null : json_decode((string) $value, true);
     }
 
     // ---- quarantine --------------------------------------------------------

@@ -542,6 +542,97 @@ final class GossipClient
         return $this->store?->peerImpact($peer) ?? ['peer' => $peer];
     }
 
+    // ---- signed policy rollout (W.8.0) -------------------------------------
+
+    /** @return array<int, array<string, mixed>> */
+    public function policies(): array
+    {
+        return $this->store?->policies() ?? [];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function policyHistory(string $name): array
+    {
+        return $this->store?->policyHistory($name) ?? [];
+    }
+
+    /** Active policy value decoded, or null. */
+    public function policyValue(string $name): mixed
+    {
+        return $this->store?->policyValue($name);
+    }
+
+    /** Operator-set local policy — version bumps locally, never wire. */
+    public function setLocalPolicy(string $name, array $value): string
+    {
+        try {
+            $json = CanonicalJson::encode($value);
+        } catch (\Throwable) {
+            return 'invalid';
+        }
+
+        return $this->store?->setLocalPolicy($name, $json) ?? 'unavailable';
+    }
+
+    /** Operator rollback — restores the previous archived version. */
+    public function rollbackPolicyLocal(string $name): bool
+    {
+        return $this->store !== null && $this->store->rollbackPolicy($name);
+    }
+
+    /**
+     * Broadcast a mesh.policy/1 publish claim. Version is explicit —
+     * concurrent publishers at the same version surface as conflicts
+     * at receivers (by design, never silently resolved).
+     *
+     * @param  array<string, mixed>  $value
+     * @param  array<int, string>  $peerUrls
+     * @return int peers the claim was queued/delivered to
+     */
+    public function sendPolicyClaim(string $name, int $version, array $value, array $peerUrls, ?int $effectiveAt = null, ?PeerSigningKey $signingKey = null): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null || $peerUrls === []) {
+            return 0;
+        }
+        $identity = $this->identity();
+        if ($identity === null) {
+            return 0;
+        }
+        $signing = $signingKey ?? $identity->signingKey();
+
+        $gov = [
+            'schema' => 'mesh.governance/1',
+            'action' => 'publish_policy',
+            'policy' => $name,
+            'version' => $version,
+            'value' => $value,
+            'effective_at' => $effectiveAt,
+            'issuer' => $signing->keyId(),
+        ];
+        $timestamp = time();
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_CONFIG_UPDATE,
+            $this->config->publicKey,
+            ['governance' => $gov],
+            $timestamp,
+            GossipMessage::generateId(
+                GossipMessage::TYPE_CONFIG_UPDATE,
+                $this->config->publicKey,
+                $timestamp,
+                bin2hex(random_bytes(8))
+            ),
+            ''
+        );
+        $message['ttl'] = 2592000;
+        $message['peer_sig'] = GossipValidator::signPeer($signing, $message);
+        $message['signature'] = $this->validator->sign($message);
+        $this->markSeen((string) $message['message_id'], $this->config->publicKey);
+
+        $this->store->enqueue($message, $peerUrls);
+
+        return $this->drainOutbound();
+    }
+
     /**
      * Broadcast a peer-sanction claim on the governance carrier.
      * Authority-only by design — receivers honor it only when the
@@ -612,6 +703,8 @@ final class GossipClient
         if ($this->store === null) {
             return ['accepted' => false, 'reason' => 'governance_unavailable', 'applied' => false];
         }
+        // W.8.0: staged-rollout sweep rides governance traffic.
+        $this->store->activateDuePolicies();
 
         $check = $this->checkEnvelope($message);
         if (! $check['ok']) {
@@ -646,6 +739,28 @@ final class GossipClient
             if ($source !== null) {
                 $honor = ['kind' => 'revoke_key', 'source' => $source, 'key_id' => $gov['key_id']];
             }
+        } elseif ($govOk && $action === 'publish_policy'
+            && is_string($gov['policy'] ?? null) && $gov['policy'] !== ''
+            && strlen($gov['policy']) <= 128
+            && isset($gov['version']) && is_numeric($gov['version'])
+            && (int) $gov['version'] >= 1
+            && is_array($gov['value'] ?? null)) {
+            // W.8.0 signed policy rollout — authority or delegated.
+            $source = in_array($sigKeyId, $this->config->governanceAuthorities, true)
+                ? 'authority'
+                : $this->delegatedSource($gov, 'publish_policy', $sigKeyId);
+            // A key can't delegate-publish a policy naming itself as
+            // issuer-confusion; issuer binding is already enforced
+            // by $govOk (issuer == signing key).
+            if ($source !== null) {
+                $honor = [
+                    'kind' => 'publish_policy', 'source' => $source,
+                    'policy' => $gov['policy'], 'version' => (int) $gov['version'],
+                    'value' => $gov['value'],
+                    'effective_at' => isset($gov['effective_at']) && is_numeric($gov['effective_at'])
+                        ? (int) $gov['effective_at'] : null,
+                ];
+            }
         } elseif ($govOk && $action === 'sanction_peer'
             && is_string($gov['peer'] ?? null) && $gov['peer'] !== '') {
             // Peer sanctions need authority — direct or delegated;
@@ -667,18 +782,41 @@ final class GossipClient
                 $detail = 'rate_limited';
             } else {
                 $reason = isset($gov['reason']) && is_string($gov['reason']) ? $gov['reason'] : null;
-                if ($honor['kind'] === 'revoke_key') {
-                    $this->store->revokeKey($honor['key_id'], $sigKeyId, $reason, $honor['source'], $sigKeyId);
+                if ($honor['kind'] === 'publish_policy') {
+                    // W.8.0: versioned apply — stale/conflict/
+                    // duplicate are surfaced via detail, never
+                    // applied or relayed.
+                    $outcome = $this->store->applyPolicy(
+                        $honor['policy'],
+                        $honor['version'],
+                        CanonicalJson::encode($honor['value']),
+                        json_encode($gov) ?: null,
+                        $sigKeyId,
+                        $honor['source'],
+                        $honor['effective_at']
+                    );
+                    if ($outcome === 'applied' || $outcome === 'pending') {
+                        $this->store->logGovernanceClaim($sigKeyId, (string) $action);
+                        $applied = true;
+                        $detail = $honor['source'];
+                    } else {
+                        $detail = $outcome;
+                    }
                 } else {
-                    $this->store->sanctionPeer($honor['peer'], $reason, $honor['source'], $sigKeyId);
+                    if ($honor['kind'] === 'revoke_key') {
+                        $this->store->revokeKey($honor['key_id'], $sigKeyId, $reason, $honor['source'], $sigKeyId);
+                    } else {
+                        $this->store->sanctionPeer($honor['peer'], $reason, $honor['source'], $sigKeyId);
+                    }
+                    $this->store->logGovernanceClaim($sigKeyId, (string) $action);
+                    $applied = true;
+                    $detail = $honor['source'];
                 }
-                $this->store->logGovernanceClaim($sigKeyId, (string) $action);
-                $applied = true;
-                $detail = $honor['source'];
             }
         } elseif ($govOk && (
             ($action === 'revoke_key' && is_string($gov['key_id'] ?? null) && $gov['key_id'] !== '')
             || ($action === 'sanction_peer' && is_string($gov['peer'] ?? null) && $gov['peer'] !== '')
+            || ($action === 'publish_policy' && is_string($gov['policy'] ?? null) && $gov['policy'] !== '')
         )) {
             // Well-formed claim from an unauthorized issuer.
             $detail = 'unauthorized';
