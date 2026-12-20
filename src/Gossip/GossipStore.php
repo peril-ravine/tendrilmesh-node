@@ -181,6 +181,16 @@ final class GossipStore
         if (! in_array('box_key_id', $keyCols, true)) {
             $this->db->exec('ALTER TABLE gossip_peer_keys ADD COLUMN box_key_id TEXT');
         }
+        // W.2.1: application-ack timestamp — transport 'delivered' only
+        // means the recipient's inbox stored the message; app_acked_at
+        // records the local application actually consumed it.
+        $mailboxCols = array_column(
+            $this->db->query('PRAGMA table_info(mailbox_outbound)')->fetchAll(PDO::FETCH_ASSOC),
+            'name'
+        );
+        if (! in_array('app_acked_at', $mailboxCols, true)) {
+            $this->db->exec('ALTER TABLE mailbox_outbound ADD COLUMN app_acked_at INTEGER');
+        }
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -370,6 +380,39 @@ final class GossipStore
                 consecutive_failures = consecutive_failures + 1,
                 last_failure_at = :now2'
         )->execute(['dl' => $deadLetter ? 1 : 0, 'dl2' => $deadLetter ? 1 : 0, 'now' => $now, 'now2' => $now, 'id' => $id]);
+    }
+
+    /**
+     * W.3.0 relay selection: order candidate target URLs by observed
+     * delivery health — proven-healthy relays first (most delivered,
+     * zero consecutive failures), never-contacted targets next (new
+     * seeds must not starve), failing targets last. Pure ordering:
+     * callers still decide how many to use; nothing is excluded here.
+     *
+     * @param  array<int, string>  $urls
+     * @return array<int, string>
+     */
+    public function rankTargets(array $urls): array
+    {
+        $health = $this->targetHealth();
+        usort($urls, static function (string $a, string $b) use ($health): int {
+            $rank = static function (?array $h): array {
+                if ($h === null) {
+                    return [1, 0, 0]; // unknown — middle tier
+                }
+                if ((int) ($h['consecutive_failures'] ?? 0) > 0) {
+                    return [2, -(int) ($h['delivered'] ?? 0), (int) ($h['failed'] ?? 0)];
+                }
+
+                return [0, -(int) ($h['delivered'] ?? 0), (int) ($h['failed'] ?? 0)];
+            };
+            $ra = $rank($health[$a] ?? null);
+            $rb = $rank($health[$b] ?? null);
+
+            return $ra <=> $rb;
+        });
+
+        return $urls;
     }
 
     /**
@@ -609,13 +652,46 @@ final class GossipStore
         return $stmt->rowCount() > 0;
     }
 
-    /** @return array{outbound_queued: int, outbound_dead_letter: int, inbox_new: int} */
+    /** Fetch a still-new inbox message's decoded payload (pre-consume). */
+    public function inboxMessage(string $messageId): ?array
+    {
+        $stmt = $this->db->prepare(
+            "SELECT payload FROM mailbox_inbox WHERE message_id = ? AND state = 'new'"
+        );
+        $stmt->execute([$messageId]);
+        $payload = $stmt->fetchColumn();
+        if (! is_string($payload)) {
+            return null;
+        }
+        $decoded = json_decode($payload, true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * W.2.1 application ack: the recipient's app consumed the message —
+     * stamp the outbound row. Only applies to transport-delivered rows;
+     * acks for relayed handoffs still count (the final recipient acks
+     * the same message_id through whichever path delivered it).
+     */
+    public function markMailboxAppAcked(string $messageId): bool
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE mailbox_outbound SET app_acked_at = ? WHERE message_id = ? AND state = 'delivered' AND app_acked_at IS NULL"
+        );
+        $stmt->execute([time(), $messageId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @return array{outbound_queued: int, outbound_dead_letter: int, inbox_new: int, outbound_app_acked: int} */
     public function mailboxStats(): array
     {
         return [
             'outbound_queued' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'queued'")->fetchColumn(),
             'outbound_dead_letter' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_outbound WHERE state = 'dead-letter'")->fetchColumn(),
             'inbox_new' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
+            'outbound_app_acked' => (int) $this->db->query('SELECT COUNT(*) FROM mailbox_outbound WHERE app_acked_at IS NOT NULL')->fetchColumn(),
         ];
     }
 

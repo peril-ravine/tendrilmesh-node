@@ -4049,6 +4049,23 @@ final class ContentStore
     }
 
     /**
+     * W.3.0 transitive peer learning: record a secondhand address hint
+     * learned from a peer_discovery trusted_peers claim. A hint fills
+     * in an unknown address only — it never overwrites direct evidence,
+     * never touches last_seen/stale/reputation (a relay's claim is not
+     * proof of life; direct contact re-scores on first hello).
+     */
+    public function hintPeer(string $peerId, string $address): void
+    {
+        $this->db->prepare(
+            'INSERT INTO peers (peer_id, address, reputation_score)
+             VALUES (:peer_id, :address, 0)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                address = COALESCE(peers.address, excluded.address)'
+        )->execute(['peer_id' => $peerId, 'address' => $address]);
+    }
+
+    /**
      * W.3 stale-peer detection: flag peers whose last_seen evidence is
      * older than $olderThanSeconds. Stale peers are skipped for gossip
      * fan-out but remain routable for mailbox store-and-forward —

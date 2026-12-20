@@ -34,12 +34,19 @@ final class GossipClient
     /** @var array<string, int> messageId => expiry timestamp (fallback only) */
     private array $seen = [];
 
+    /**
+     * @param  (callable(string): array<int, string>)|null  $mailboxRelayResolver
+     *                                                                             W.2.0 multi-hop mail: given the sender's peer id, returns
+     *                                                                             candidate relay base URLs (fresh known peers). Null disables
+     *                                                                             relaying — not-for-us mail quarantines as before.
+     */
     public function __construct(
         private readonly NodeConfig $config,
         private readonly Client $http,
         private readonly LoggerInterface $logger,
         private readonly ?GossipStore $store = null,
         private readonly NodeIdentity|PeerIdentityRegistry|null $identity = null,
+        private readonly ?\Closure $mailboxRelayResolver = null,
     ) {
         $this->validator = new GossipValidator($config->signingKey);
     }
@@ -159,10 +166,32 @@ final class GossipClient
         }
 
         $to = $message['payload']['to'] ?? null;
-        if (! is_string($to) || ! $this->acceptsRecipient($to)) {
+        if (! is_string($to)) {
             $this->store->quarantine($message, 'mailbox_not_for_us');
 
             return ['accepted' => false, 'reason' => 'Not addressed to this node', 'peer_signature' => $check['peer_signature']];
+        }
+        if (! $this->acceptsRecipient($to)) {
+            // W.2.0 multi-hop: verified mail not addressed to us may
+            // still be forwardable — epidemic relay, hop-bounded, and
+            // never stored in an intermediate inbox (relay ≠ delivery).
+            if ($this->relayMailbox($message)) {
+                return ['accepted' => true, 'reason' => 'relayed', 'peer_signature' => $check['peer_signature'], 'relayed' => true];
+            }
+            $this->store->quarantine($message, 'mailbox_not_for_us');
+
+            return ['accepted' => false, 'reason' => 'Not addressed to this node', 'peer_signature' => $check['peer_signature']];
+        }
+
+        // W.2.1 application ack: a transport receipt for a message this
+        // node originated — updates the outbound row, never enters the
+        // application inbox, and is never itself acked.
+        $ackOf = $message['payload']['ack_of'] ?? null;
+        if (is_string($ackOf) && $ackOf !== '') {
+            $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+            $this->store->markMailboxAppAcked($ackOf);
+
+            return ['accepted' => true, 'reason' => 'ack', 'peer_signature' => $check['peer_signature']];
         }
 
         // Open sealed bodies before they reach the inbox — the durable
@@ -195,7 +224,7 @@ final class GossipClient
      * @param  array<int, string>  $targetUrls  resolved peer base URLs
      * @return int peers that accepted (durably stored in their inbox)
      */
-    public function sendMailbox(string $to, array $body, array $targetUrls): int
+    public function sendMailbox(string $to, array $body, array $targetUrls, ?string $ackOf = null): int
     {
         if (! $this->config->meshEnabled || $this->store === null || $targetUrls === []) {
             return 0;
@@ -223,10 +252,14 @@ final class GossipClient
             ];
         }
 
+        $payload = ['to' => $to, 'body' => $bodyPayload];
+        if ($ackOf !== null && $ackOf !== '') {
+            $payload['ack_of'] = $ackOf;
+        }
         $message = GossipMessage::create(
             GossipMessage::TYPE_MAILBOX,
             $this->config->publicKey,
-            ['to' => $to, 'body' => $bodyPayload],
+            $payload,
             $timestamp,
             $id,
             ''
@@ -236,6 +269,9 @@ final class GossipClient
             $message['peer_sig'] = GossipValidator::signPeer($identity->signingKey(), $message);
         }
         $message['signature'] = $this->validator->sign($message);
+        // Origin marks its own id seen: relay copies that loop back are
+        // rejected as duplicates instead of re-flooding the mesh.
+        $this->markSeen($id, $this->config->publicKey);
 
         $this->store->enqueueMailbox($message, $targetUrls);
 
@@ -244,7 +280,9 @@ final class GossipClient
 
     /**
      * Drain due mailbox outbound rows — direct POST to each peer's
-     * /api/p2p/mailbox. Returns count durably accepted by recipients.
+     * /api/p2p/mailbox. Returns count durably accepted: a `relayed`
+     * response means custody transferred to that peer's outbound
+     * queue, which satisfies this row's delivery obligation.
      */
     public function drainMailbox(int $limit = 25): int
     {
@@ -281,6 +319,34 @@ final class GossipClient
     }
 
     /**
+     * W.2.0 multi-hop relay: forward a verified not-for-us mailbox
+     * message onward through known peers. Hop-increment + HMAC re-sign
+     * via forwardedPayload; peer_sig stays the origin's. Bounded by
+     * MAX_HOPS and FAN_OUT, health-ranked targets, durable enqueue —
+     * the relay takes custody, it does not deliver.
+     */
+    private function relayMailbox(array $message): bool
+    {
+        $forwarded = $this->forwardedPayload($message);
+        if ($forwarded === null || $this->store === null || $this->mailboxRelayResolver === null) {
+            return false;
+        }
+        $excludePeer = isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : '';
+        $candidates = ($this->mailboxRelayResolver)($excludePeer);
+        $targets = array_slice($this->store->rankTargets($candidates), 0, GossipMessage::FAN_OUT);
+        if ($targets === []) {
+            return false;
+        }
+        if ($this->store->enqueueMailbox($forwarded, $targets) === 0) {
+            return false;
+        }
+        $this->markSeen((string) $message['message_id'], $excludePeer !== '' ? $excludePeer : null);
+        $this->drainMailbox();
+
+        return true;
+    }
+
+    /**
      * Pending inbox messages for the local application, and consume.
      *
      * @return array<int, array<string, mixed>>
@@ -293,6 +359,12 @@ final class GossipClient
     public function inboxConsume(string $messageId): bool
     {
         return $this->store?->inboxConsume($messageId) ?? false;
+    }
+
+    /** Fetch a still-new inbox message's decoded payload (pre-consume). */
+    public function inboxMessage(string $messageId): ?array
+    {
+        return $this->store?->inboxMessage($messageId);
     }
 
     /** @return array{outbound_queued: int, outbound_dead_letter: int, inbox_new: int} */
@@ -548,6 +620,12 @@ final class GossipClient
     public function meshHealth(): array
     {
         return $this->store?->meshHealth() ?? [];
+    }
+
+    /** W.3.0 relay selection: order targets by observed delivery health. */
+    public function rankPeerUrls(array $urls): array
+    {
+        return $this->store?->rankTargets($urls) ?? $urls;
     }
 
     /** @return array<int, array<string, mixed>> */

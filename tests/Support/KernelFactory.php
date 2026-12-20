@@ -96,7 +96,7 @@ final class KernelFactory
 
         $config = new NodeConfig(
             controlUrl: 'http://control.test',
-            publicKey: 'test-pubkey',
+            publicKey: $configOverrides['publicKey'] ?? 'test-pubkey',
             displayName: $tag.'-node',
             signingKey: 'shared-signing-key',
             address: 'http://'.$tag.'.test:3000',
@@ -142,7 +142,23 @@ final class KernelFactory
 
         $gossipClient = $gossip ?? new GossipClient(
             $config, new Client, $logger,
-            new GossipStore($storage.'/gossip.sqlite'), $identityRegistry
+            new GossipStore($storage.'/gossip.sqlite'), $identityRegistry,
+            // W.2.0 parity with Bootstrap: relay candidates = fresh peers.
+            function (string $excludePeerId) use ($store, $config): array {
+                $urls = [];
+                foreach ($store->peers() as $peer) {
+                    if (($peer['peer_id'] ?? null) === $excludePeerId
+                        || (int) ($peer['stale'] ?? 0) !== 0) {
+                        continue;
+                    }
+                    $address = $peer['address'] ?? null;
+                    if (is_string($address) && $address !== '' && $address !== $config->address) {
+                        $urls[] = rtrim($address, '/');
+                    }
+                }
+
+                return $urls;
+            }
         );
         // W.4 parity with Bootstrap: replicated-state store per kernel.
         $replication = new ReplicationStore(

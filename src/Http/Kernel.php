@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace TendrilMesh\Node\Http;
 
 use Psr\Log\LoggerInterface;
+use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Identity\CanonicalJson;
 use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Api\BookingApi;
@@ -331,6 +332,9 @@ final class Kernel
                     $peerUrls[] = $seed;
                 }
             }
+            // W.3.0 route preference: proven-healthy relays first —
+            // ordering only, the durable queue still covers all targets.
+            $peerUrls = $this->gossip->rankPeerUrls($peerUrls);
             if ($peerUrls === []) {
                 return;
             }
@@ -596,6 +600,30 @@ final class Kernel
                         is_numeric($score) ? (float) $score : 0.0,
                         is_array($caps) ? array_values(array_filter($caps, 'is_string')) : null
                     );
+
+                    // W.3.0 partition-heal convergence: trusted_peers
+                    // are secondhand address hints — upserted via
+                    // hintPeer (routing only, never freshness or
+                    // trust) so a healed partition merges peer views
+                    // without a relay being able to fake liveness.
+                    $hints = $message['payload']['trusted_peers'] ?? null;
+                    if (is_array($hints)) {
+                        $selfPeer = $this->currentIdentity()?->peerId();
+                        foreach (array_slice($hints, 0, 10) as $hint) {
+                            if (! is_array($hint)) {
+                                continue;
+                            }
+                            $hintId = $hint['peer_id'] ?? null;
+                            $hintAddr = $hint['address'] ?? null;
+                            if (! is_string($hintId) || $hintId === '' || strlen($hintId) > 128
+                                || ($selfPeer !== null && $hintId === $selfPeer)
+                                || ! is_string($hintAddr) || $hintAddr === '' || strlen($hintAddr) > 512
+                                || preg_match('#^https?://#', $hintAddr) !== 1) {
+                                continue;
+                            }
+                            $this->contentStore->hintPeer($hintId, rtrim($hintAddr, '/'));
+                        }
+                    }
                 }
             }
 
@@ -1560,7 +1588,16 @@ final class Kernel
                 return Response::json(['error' => 'message_id is required'], 422);
             }
 
-            return Response::json(['consumed' => $this->gossip->inboxConsume($messageId)]);
+            // W.2.1: capture sender before consume flips state to
+            // 'consumed' — the ack goes back to from_peer_id over any
+            // route we have to it (best-effort; ack loss is safe).
+            $pending = $this->gossip->inboxMessage($messageId);
+            $consumed = $this->gossip->inboxConsume($messageId);
+            if ($consumed) {
+                $this->sendMailboxAck($messageId, $pending);
+            }
+
+            return Response::json(['consumed' => $consumed]);
         }
 
         if ($method === 'POST' && $path === '/api/p2p/mailbox/send') {
@@ -1591,13 +1628,23 @@ final class Kernel
                     }
                 }
             }
+            $relayed = false;
             if ($targets === []) {
-                return Response::json(['error' => 'No route to peer — unknown peer_id and no address given'], 422);
+                // W.2.0: no direct route — fan out to fresh known peers
+                // as relays; the mesh forwards toward the recipient.
+                // Bodies are recipient-sealed when its box key is known,
+                // so relays carry ciphertext only.
+                $targets = array_slice($this->meshPeerUrls(), 0, GossipMessage::FAN_OUT);
+                $relayed = $targets !== [];
+            }
+            if ($targets === []) {
+                return Response::json(['error' => 'No route to peer — unknown peer_id, no address given, and no relay peers known'], 422);
             }
 
             return Response::json([
                 'delivered' => $this->gossip->sendMailbox($to, $body, $targets),
                 'targets' => $targets,
+                'relayed' => $relayed,
             ]);
         }
 
@@ -3136,7 +3183,40 @@ final class Kernel
             }
         }
 
-        return $urls;
+        return $this->gossip->rankPeerUrls($urls);
+    }
+
+    /**
+     * W.2.1 application ack: after the local app consumes an inbox
+     * message, return a transport receipt to the origin so its
+     * outbound row can record app_acked_at. Best-effort — the ack is
+     * itself a mailbox message (never acked, never inboxed).
+     *
+     * @param  array<string, mixed>|null  $message  pre-consume inbox payload
+     */
+    private function sendMailboxAck(string $messageId, ?array $message): void
+    {
+        $fromPeer = $message['from_peer_id'] ?? null;
+        if (! is_string($fromPeer) || $fromPeer === '' || $this->contentStore === null) {
+            return;
+        }
+        $targets = [];
+        foreach ($this->contentStore->peers() as $peer) {
+            if (($peer['peer_id'] ?? null) === $fromPeer
+                && (int) ($peer['stale'] ?? 0) === 0
+                && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
+                $targets[] = rtrim($peer['address'], '/');
+            }
+        }
+        if ($targets === []) {
+            // No direct route — let the ack ride the relay mesh like
+            // any other not-for-us-then-forwarded mail.
+            $targets = array_slice($this->meshPeerUrls(), 0, GossipMessage::FAN_OUT);
+        }
+        if ($targets === []) {
+            return;
+        }
+        $this->gossip->sendMailbox($fromPeer, ['kind' => 'mailbox.ack', 'message_id' => $messageId], $targets, $messageId);
     }
 
     private function stealthApiAllowed(string $path): bool

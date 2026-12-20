@@ -274,7 +274,27 @@ final class Bootstrap
             rtrim($this->config->storagePath, '/').'/blobs',
             $this->config->resourceCache
         );
-        $this->gossip = new GossipClient($this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry);
+        // W.2.0 multi-hop mail: relay candidates are this node's fresh
+        // known peers (resolved lazily — $this->content is assigned
+        // below, before any message can arrive).
+        $this->gossip = new GossipClient(
+            $this->config, $http, $this->logger, $this->gossipStore, $this->identityRegistry,
+            function (string $excludePeerId): array {
+                $urls = [];
+                foreach ($this->content->peers() as $peer) {
+                    if (($peer['peer_id'] ?? null) === $excludePeerId
+                        || (int) ($peer['stale'] ?? 0) !== 0) {
+                        continue;
+                    }
+                    $address = $peer['address'] ?? null;
+                    if (is_string($address) && $address !== '' && $address !== $this->config->address) {
+                        $urls[] = rtrim($address, '/');
+                    }
+                }
+
+                return $urls;
+            }
+        );
         $this->control = new ControlClient($this->config, $http, $this->logger, $this->identityRegistry);
         $this->sites = new SiteConfigStore($this->config);
         $encryptor = FieldEncryptor::fromEnv();
