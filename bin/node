@@ -547,20 +547,48 @@ switch ($command) {
     case 'governance:self-revoke':
     case 'governance:claim-revocation':
     case 'governance:claim-sanction':
-        // W.7.0/W.7.2 revocation + sanction substrate. Local commands
-        // are operator-sovereign (never gossiped); governance:*
-        // commands broadcast signed claims mesh-wide.
+    case 'governance:delegate':
+        // W.7.0/W.7.2/W.7.6 revocation + sanction + delegation
+        // substrate. Local commands are operator-sovereign (never
+        // gossiped); governance:* commands broadcast signed claims
+        // or mint delegation grants mesh-wide.
         $keyId = null;
         $peerLabel = null;
+        $delegateKey = null;
+        $actions = '';
+        $ttl = 86400;
         $reason = '';
         foreach (array_slice($argv, 2) as $arg) {
             if (str_starts_with($arg, '--key-id=')) {
                 $keyId = substr($arg, 8);
             } elseif (str_starts_with($arg, '--peer=')) {
                 $peerLabel = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--delegate=')) {
+                $delegateKey = substr($arg, 11);
+            } elseif (str_starts_with($arg, '--actions=')) {
+                $actions = substr($arg, 10);
+            } elseif (str_starts_with($arg, '--ttl=')) {
+                $ttl = (int) substr($arg, 6);
             } elseif (str_starts_with($arg, '--reason=')) {
                 $reason = substr($arg, 9);
             }
+        }
+        if ($command === 'governance:delegate') {
+            // W.7.6: mint a mesh.delegation/1 grant — honored only by
+            // peers that trust this node's key as a governance
+            // authority. Prints JSON to share with the delegate.
+            $actionList = array_values(array_filter(array_map('trim', explode(',', $actions))));
+            if ($delegateKey === null || $delegateKey === '' || $actionList === []) {
+                echo "Usage: bin/node governance:delegate --delegate=<pk:ed25519:...> --actions=revoke_key,sanction_peer [--ttl=<seconds>]\n";
+                exit(1);
+            }
+            $delegation = $app->gossip->issueDelegation($delegateKey, $actionList, $ttl);
+            if ($delegation === null) {
+                echo "delegation issuance unavailable (no peer identity)\n";
+                exit(1);
+            }
+            echo json_encode($delegation, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)."\n";
+            exit(0);
         }
         if ($command === 'peer:sanctions') {
             $list = $app->gossip->sanctions();
@@ -691,6 +719,7 @@ switch ($command) {
         echo "  governance:self-revoke      Retire own key mesh-wide\n";
         echo "  governance:claim-revocation Broadcast an authority claim\n";
         echo "  governance:claim-sanction   Broadcast a peer-sanction claim\n";
+        echo "  governance:delegate        Mint a delegation grant (JSON out)\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";

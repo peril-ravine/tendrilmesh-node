@@ -1073,7 +1073,9 @@ final class Kernel
             $sent = $this->gossip?->sendKeyRevocation(
                 $keyId,
                 is_array($input) ? (string) ($input['reason'] ?? '') : '',
-                $this->meshPeerUrls()
+                $this->meshPeerUrls(),
+                null,
+                is_array($input['delegation'] ?? null) ? $input['delegation'] : null
             ) ?? 0;
 
             return Response::json(['queued' => $sent, 'key_id' => $keyId]);
@@ -1136,10 +1138,40 @@ final class Kernel
             $sent = $this->gossip?->sendPeerSanction(
                 $peer,
                 is_array($input) ? (string) ($input['reason'] ?? '') : '',
-                $this->meshPeerUrls()
+                $this->meshPeerUrls(),
+                null,
+                is_array($input['delegation'] ?? null) ? $input['delegation'] : null
             ) ?? 0;
 
             return Response::json(['queued' => $sent, 'peer' => $peer]);
+        }
+
+        // W.7.6: mint a mesh.delegation/1 grant — authorizes the
+        // named delegate key to issue the listed governance actions
+        // until expiry. Shared with the delegate out-of-band; they
+        // embed it as payload.governance.delegation on their claims.
+        if ($method === 'POST' && $path === '/api/p2p/governance/delegate') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $delegate = is_array($input) ? trim((string) ($input['delegate'] ?? '')) : '';
+            $actions = is_array($input) ? ($input['actions'] ?? []) : [];
+            if ($delegate === '' || ! is_array($actions) || $actions === []) {
+                return Response::json(['error' => 'delegate and actions[] are required'], 422);
+            }
+            $actions = array_values(array_filter($actions, 'is_string'));
+            if ($actions === [] || array_diff($actions, ['revoke_key', 'sanction_peer']) !== []) {
+                return Response::json(['error' => 'actions must be revoke_key and/or sanction_peer'], 422);
+            }
+            $ttl = is_array($input) ? max(1, (int) ($input['ttl_seconds'] ?? 86400)) : 86400;
+            $delegation = $this->gossip?->issueDelegation($delegate, $actions, $ttl);
+            if ($delegation === null) {
+                return Response::json(['error' => 'Delegation issuance unavailable'], 503);
+            }
+
+            return Response::json(['delegation' => $delegation]);
         }
 
         // W.7.5 remediation evidence: everything durably observed

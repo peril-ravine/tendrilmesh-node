@@ -341,7 +341,7 @@ final class GossipClient
      * @param  array<int, string>  $peerUrls
      * @return int peers the claim was queued/delivered to
      */
-    public function sendKeyRevocation(string $targetKeyId, string $reason, array $peerUrls, ?PeerSigningKey $signingKey = null): int
+    public function sendKeyRevocation(string $targetKeyId, string $reason, array $peerUrls, ?PeerSigningKey $signingKey = null, ?array $delegation = null): int
     {
         if (! $this->config->meshEnabled || $this->store === null || $peerUrls === []) {
             return 0;
@@ -362,6 +362,7 @@ final class GossipClient
                 'key_id' => $targetKeyId,
                 'reason' => $reason,
                 'issuer' => $signing->keyId(),
+                'delegation' => $delegation,
             ]],
             $timestamp,
             GossipMessage::generateId(
@@ -426,6 +427,86 @@ final class GossipClient
         return null;
     }
 
+    /**
+     * W.7.6 delegation chains: a governance claim may carry an
+     * embedded mesh.delegation/1 grant — {claims, issuer, sig} where
+     * claims name the delegate (must be this claim's signing key),
+     * the allowed actions, and an expiry; issuer must be a
+     * configured governance authority other than the delegate.
+     * Verified self-contained from the key id's embedded public
+     * key, so it survives multi-hop relay unchanged. Returns
+     * 'delegated' or null.
+     */
+    private function delegatedSource(array $gov, string $action, string $sigKeyId): ?string
+    {
+        $delegation = $gov['delegation'] ?? null;
+        if (! is_array($delegation)) {
+            return null;
+        }
+        $claims = $delegation['claims'] ?? null;
+        $issuer = $delegation['issuer'] ?? null;
+        $sig = $delegation['sig'] ?? null;
+        if (! is_array($claims) || ! is_string($issuer) || $issuer === ''
+            || ! is_string($sig) || $sig === '') {
+            return null;
+        }
+        if ($issuer === $sigKeyId
+            || ! in_array($issuer, $this->config->governanceAuthorities, true)) {
+            return null;
+        }
+        if (($claims['schema'] ?? null) !== 'mesh.delegation/1'
+            || ($claims['delegate'] ?? null) !== $sigKeyId
+            || ! isset($claims['expires_at'])
+            || (int) $claims['expires_at'] <= time()
+            || ! is_array($claims['actions'] ?? null)
+            || ! in_array($action, $claims['actions'], true)) {
+            return null;
+        }
+        $publicKey = PeerSigningKey::publicKeyFromKeyId($issuer);
+        $signature = $publicKey === null ? null : PeerSigningKey::base64UrlDecode($sig);
+        if ($signature === null) {
+            return null;
+        }
+
+        return PeerSigningKey::verify(
+            CanonicalJson::encode($claims), $signature, $publicKey
+        ) ? 'delegated' : null;
+    }
+
+    /**
+     * W.7.6: mint a mesh.delegation/1 grant authorizing $delegateKeyId
+     * to issue the given governance actions until expiry. Shared
+     * with the delegate out-of-band; they embed it as
+     * payload.governance.delegation on their claims.
+     *
+     * @param  array<int, string>  $actions  e.g. ['revoke_key','sanction_peer']
+     * @return array{claims: array<string, mixed>, issuer: string, sig: string}|null
+     */
+    public function issueDelegation(string $delegateKeyId, array $actions, int $ttlSeconds = 86400, ?PeerSigningKey $signingKey = null): ?array
+    {
+        $identity = $this->identity();
+        if ($identity === null || $delegateKeyId === '' || $actions === [] || $ttlSeconds <= 0) {
+            return null;
+        }
+        $signing = $signingKey ?? $identity->signingKey();
+        $timestamp = time();
+        $claims = [
+            'schema' => 'mesh.delegation/1',
+            'delegate' => $delegateKeyId,
+            'actions' => array_values($actions),
+            'expires_at' => $timestamp + $ttlSeconds,
+            'issued_at' => $timestamp,
+        ];
+
+        return [
+            'claims' => $claims,
+            'issuer' => $signing->keyId(),
+            'sig' => PeerSigningKey::base64UrlEncode(
+                $signing->sign(CanonicalJson::encode($claims))
+            ),
+        ];
+    }
+
     // ---- peer sanctions (W.7.2) ---------------------------------------------
 
     /**
@@ -469,7 +550,7 @@ final class GossipClient
      * @param  array<int, string>  $peerUrls
      * @return int peers the claim was queued/delivered to
      */
-    public function sendPeerSanction(string $peer, string $reason, array $peerUrls, ?PeerSigningKey $signingKey = null): int
+    public function sendPeerSanction(string $peer, string $reason, array $peerUrls, ?PeerSigningKey $signingKey = null, ?array $delegation = null): int
     {
         if (! $this->config->meshEnabled || $this->store === null || $peerUrls === []) {
             return 0;
@@ -490,6 +571,7 @@ final class GossipClient
                 'peer' => $peer,
                 'reason' => $reason,
                 'issuer' => $signing->keyId(),
+                'delegation' => $delegation,
             ]],
             $timestamp,
             GossipMessage::generateId(
@@ -554,20 +636,27 @@ final class GossipClient
 
         // Decide honorability first — W.7.4 rate-limits honored
         // claims per issuer before either store write or relay.
-        $honor = null; // 'self'|'authority' + apply closure data
+        $honor = null; // 'self'|'authority'|'delegated' + apply data
         if ($govOk && $action === 'revoke_key'
             && is_string($gov['key_id'] ?? null) && $gov['key_id'] !== '') {
-            $source = $this->governanceSource($gov['key_id'], $sigKeyId);
+            // W.7.6: direct authority fails → try an embedded
+            // mesh.delegation/1 chain (claim-level signature).
+            $source = $this->governanceSource($gov['key_id'], $sigKeyId)
+                ?? $this->delegatedSource($gov, 'revoke_key', $sigKeyId);
             if ($source !== null) {
                 $honor = ['kind' => 'revoke_key', 'source' => $source, 'key_id' => $gov['key_id']];
             }
         } elseif ($govOk && $action === 'sanction_peer'
             && is_string($gov['peer'] ?? null) && $gov['peer'] !== '') {
-            // Peer sanctions are authority-only — there is no
-            // self-sanction (a peer blocking itself is meaningless)
-            // and relayed copies keep the original issuer binding.
-            if (in_array($sigKeyId, $this->config->governanceAuthorities, true)) {
-                $honor = ['kind' => 'sanction_peer', 'source' => 'authority', 'peer' => $gov['peer']];
+            // Peer sanctions need authority — direct or delegated;
+            // there is no self-sanction (a peer blocking itself is
+            // meaningless) and relayed copies keep the original
+            // issuer binding.
+            $source = in_array($sigKeyId, $this->config->governanceAuthorities, true)
+                ? 'authority'
+                : $this->delegatedSource($gov, 'sanction_peer', $sigKeyId);
+            if ($source !== null) {
+                $honor = ['kind' => 'sanction_peer', 'source' => $source, 'peer' => $gov['peer']];
             }
         }
 
