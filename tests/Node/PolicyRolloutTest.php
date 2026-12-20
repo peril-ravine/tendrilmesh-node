@@ -183,3 +183,87 @@ it('admin policy routes enforce auth and drive local + wire paths', function () 
     // claim-policy requires name+value.
     expect($kernel->handle('POST', '/api/p2p/governance/claim-policy', '{}', 'pol.test', [], null, $token)->status)->toBe(422);
 });
+
+it('minority partition: conflicting same-version claims diverge, higher version converges', function () {
+    $authority = govIdentity('polpart-auth');
+    // Two sides of a partition — separate stores, same authority set.
+    $sideA = govStore('polpart-a');
+    $sideB = govStore('polpart-b');
+    $clientA = govClient('polpart-a', $sideA, [$authority->peerId()]);
+    $clientB = govClient('polpart-b', $sideB, [$authority->peerId()]);
+
+    // During the partition each side sees a different v5.
+    $claimA = govPolicyClaim($authority, 'mesh.div', 5, ['side' => 'a']);
+    $claimB = govPolicyClaim($authority, 'mesh.div', 5, ['side' => 'b']);
+    expect($clientA->receiveGovernance($claimA)['applied'])->toBeTrue()
+        ->and($clientB->receiveGovernance($claimB)['applied'])->toBeTrue();
+    expect($sideA->policyValue('mesh.div'))->toBe(['side' => 'a'])
+        ->and($sideB->policyValue('mesh.div'))->toBe(['side' => 'b']);
+
+    // Partition heals: each side receives the other's conflicting v5.
+    // Same version, different canonical value → conflict surfaced,
+    // local value kept, claim NOT relayed onward (no amplification).
+    $rA = $clientA->receiveGovernance($claimB);
+    $rB = $clientB->receiveGovernance($claimA);
+    expect($rA['applied'])->toBeFalse()->and($rA['detail'])->toBe('conflict')
+        ->and($rB['applied'])->toBeFalse()->and($rB['detail'])->toBe('conflict');
+    expect($sideA->policyValue('mesh.div'))->toBe(['side' => 'a'])
+        ->and($sideB->policyValue('mesh.div'))->toBe(['side' => 'b']);
+
+    // Authority publishes v6 — higher version wins on both sides,
+    // converging the partition regardless of the v5 divergence.
+    $v6 = govPolicyClaim($authority, 'mesh.div', 6, ['side' => 'converged']);
+    expect($clientA->receiveGovernance($v6)['applied'])->toBeTrue()
+        ->and($clientB->receiveGovernance($v6)['applied'])->toBeTrue();
+    expect($sideA->policyValue('mesh.div'))->toBe(['side' => 'converged'])
+        ->and($sideB->policyValue('mesh.div'))->toBe(['side' => 'converged']);
+});
+
+it('rejoin: stale claims rejected, missed intermediate versions skipped cleanly', function () {
+    $authority = govIdentity('polrejoin-auth');
+    $store = govStore('polrejoin');
+    $client = govClient('polrejoin', $store, [$authority->peerId()]);
+
+    // Node was offline for v1..v3 — first claim it sees is v3.
+    // Monotonic apply doesn't require intermediates.
+    $v3 = govPolicyClaim($authority, 'mesh.catchup', 3, ['v' => 3]);
+    expect($client->receiveGovernance($v3)['applied'])->toBeTrue()
+        ->and($store->policyValue('mesh.catchup'))->toBe(['v' => 3]);
+
+    // Late-arriving v2 (relayed through a slow path) → stale.
+    $v2 = govPolicyClaim($authority, 'mesh.catchup', 2, ['v' => 2]);
+    $r = $client->receiveGovernance($v2);
+    expect($r['applied'])->toBeFalse()->and($r['detail'])->toBe('stale')
+        ->and($store->policyValue('mesh.catchup'))->toBe(['v' => 3]);
+
+    // Exact replay of v3 → duplicate, not re-applied or re-archived.
+    $dup = govPolicyClaim($authority, 'mesh.catchup', 3, ['v' => 3]);
+    $r2 = $client->receiveGovernance($dup);
+    expect($r2['applied'])->toBeFalse()->and($r2['detail'])->toBe('duplicate');
+    // Only v3 ever applied — nothing was replaced, so no archive rows.
+    expect($store->policyHistory('mesh.catchup'))->toHaveCount(0);
+});
+
+it('operator local policy outranks lower wire versions during partition', function () {
+    $authority = govIdentity('polop-auth');
+    $store = govStore('polop');
+    $client = govClient('polop', $store, [$authority->peerId()]);
+
+    // Operator pins a local policy at v10 while partitioned.
+    $store->setLocalPolicy('mesh.pinned', '{"operator":true}');
+    for ($i = 2; $i <= 10; $i++) {
+        $store->setLocalPolicy('mesh.pinned', '{"operator":true,"n":'.$i.'}');
+    }
+
+    // Authority's v4 claim arrives — below local v10 → stale,
+    // sovereign local value wins until a higher wire version lands.
+    $v4 = govPolicyClaim($authority, 'mesh.pinned', 4, ['wire' => true]);
+    $r = $client->receiveGovernance($v4);
+    expect($r['applied'])->toBeFalse()->and($r['detail'])->toBe('stale');
+    expect($store->policyValue('mesh.pinned')['operator'])->toBeTrue();
+
+    // Authority catches up past the local version → wire resumes control.
+    $v11 = govPolicyClaim($authority, 'mesh.pinned', 11, ['wire' => 'resumed']);
+    expect($client->receiveGovernance($v11)['applied'])->toBeTrue()
+        ->and($store->policyValue('mesh.pinned'))->toBe(['wire' => 'resumed']);
+});
