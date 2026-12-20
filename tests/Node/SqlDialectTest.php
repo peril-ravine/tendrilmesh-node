@@ -89,15 +89,39 @@ it('pgsql translation rewrites sqlite-isms', function () {
     expect($d->translate($nothing))->toBe($nothing);
 
     expect($d->translate("SELECT datetime('now', '-30 days')"))
-        ->toBe("SELECT NOW() - INTERVAL '30 days'");
+        ->toBe("SELECT to_char(((NOW() AT TIME ZONE 'UTC') - INTERVAL '30 days'), 'YYYY-MM-DD HH:MM:SS')");
+
+    // LIKE → ILIKE for case-insensitive parity with sqlite/mysql.
+    expect($d->translate("SELECT * FROM t WHERE name LIKE :q AND path NOT LIKE '/api/%'"))
+        ->toBe("SELECT * FROM t WHERE name ILIKE :q AND path NOT ILIKE '/api/%'");
 });
 
 it('nowPlus parses literal modifiers, rejects params', function () {
     $d = pgsqlDialect();
-    expect($d->nowPlus('-90 days'))->toBe("NOW() - INTERVAL '90 days'")
-        ->and($d->nowPlus('+7 days'))->toBe("NOW() + INTERVAL '7 days'")
+    expect($d->nowPlus('-90 days'))->toBe("to_char(((NOW() AT TIME ZONE 'UTC') - INTERVAL '90 days'), 'YYYY-MM-DD HH:MM:SS')")
+        ->and($d->nowPlus('+7 days'))->toBe("to_char(((NOW() AT TIME ZONE 'UTC') + INTERVAL '7 days'), 'YYYY-MM-DD HH:MM:SS')")
         ->and($d->nowPlus(':param'))->toBeNull()
         ->and($d->nowPlus('garbage'))->toBeNull();
+});
+
+it('nowExpr yields canonical UTC text per driver', function () {
+    expect(sqliteDialect()->nowExpr())->toBe("datetime('now')")
+        ->and(mysqlDialect()->nowExpr())->toBe('UTC_TIMESTAMP()')
+        ->and(pgsqlDialect()->nowExpr())->toBe("to_char((NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH:MM:SS')");
+});
+
+it('phpCutoff converts sqlite modifiers to canonical UTC strings', function () {
+    $d = sqliteDialect();
+
+    expect($d->phpCutoff('-1 hour'))->toMatch('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/')
+        ->and($d->phpCutoff('+7 days'))->not->toBeNull()
+        ->and($d->phpCutoff('-90 days'))->not->toBeNull()
+        ->and($d->phpCutoff(':param'))->toBeNull()
+        ->and($d->phpCutoff('garbage'))->toBeNull();
+
+    // Cutoff is ~N units in the past.
+    $hourAgo = strtotime($d->phpCutoff('-1 hour'));
+    expect(abs(time() - $hourAgo - 3600))->toBeLessThan(5);
 });
 
 it('DDL fragments differ per driver', function () {

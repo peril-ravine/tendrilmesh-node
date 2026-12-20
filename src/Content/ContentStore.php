@@ -2727,14 +2727,14 @@ final class ContentStore
     {
         $token = 'tr_'.bin2hex(random_bytes(24));
         $this->prepare(
-            "INSERT INTO api_tokens (name, token_hash, user_id, kind, expires_at)
-             VALUES (:name, :hash, :user_id, :kind, datetime('now', :ttl))"
+            'INSERT INTO api_tokens (name, token_hash, user_id, kind, expires_at)
+             VALUES (:name, :hash, :user_id, :kind, :expires)'
         )->execute([
             'name' => $name,
             'hash' => hash('sha256', $token),
             'user_id' => $userId,
             'kind' => $kind,
-            'ttl' => "+{$ttlSeconds} seconds",
+            'expires' => $this->dialect->phpCutoff("+{$ttlSeconds} seconds"),
         ]);
 
         return $token;
@@ -2810,8 +2810,7 @@ final class ContentStore
         $this->prepare(
             "INSERT INTO api_tokens
                 (name, token_hash, user_id, kind, capability, subject_type, subject_id, max_uses, expires_at)
-             VALUES (:name, :hash, :user_id, 'capability', :cap, :stype, :sid, :max_uses,
-                     CASE WHEN :ttl IS NULL THEN NULL ELSE datetime('now', :ttl2) END)"
+             VALUES (:name, :hash, :user_id, 'capability', :cap, :stype, :sid, :max_uses, :expires)"
         )->execute([
             'name' => $name,
             'hash' => hash('sha256', $token),
@@ -2820,8 +2819,9 @@ final class ContentStore
             'stype' => $subjectType,
             'sid' => $subjectId,
             'max_uses' => $maxUses,
-            'ttl' => $ttlSeconds === null ? null : "+{$ttlSeconds} seconds",
-            'ttl2' => $ttlSeconds === null ? null : "+{$ttlSeconds} seconds",
+            'expires' => $ttlSeconds === null
+                ? null
+                : $this->dialect->phpCutoff("+{$ttlSeconds} seconds"),
         ]);
 
         return $token;
@@ -3672,9 +3672,9 @@ final class ContentStore
              FROM request_log
              WHERE method = 'GET' AND status < 400
                AND path NOT LIKE '/api/%' AND path NOT LIKE '/wasm/%'
-               AND ts >= datetime('now', :since)"
+               AND ts >= :since"
         );
-        $stmt->execute(['since' => "-{$days} days"]);
+        $stmt->execute(['since' => $this->dialect->phpCutoff("-{$days} days")]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
 
         return [
@@ -3695,13 +3695,13 @@ final class ContentStore
                 WHERE method = 'GET' AND status < 400
                   AND path NOT LIKE '/api/%' AND path NOT LIKE '/wasm/%'
                   AND path != '/dashboard' AND path NOT LIKE '/dashboard/%'
-                  AND ts >= datetime('now', :since)
+                  AND ts >= :since
                 GROUP BY path ORDER BY views DESC";
         if ($limit > 0) {
             $sql .= ' LIMIT '.(int) $limit;
         }
         $stmt = $this->prepare($sql);
-        $stmt->execute(['since' => "-{$days} days"]);
+        $stmt->execute(['since' => $this->dialect->phpCutoff("-{$days} days")]);
 
         return array_map(
             fn (array $r): array => ['page_slug' => $r['page_slug'], 'views' => (int) $r['views']],
@@ -3719,10 +3719,10 @@ final class ContentStore
             "SELECT referrer, COUNT(*) AS count
              FROM request_log
              WHERE referrer IS NOT NULL AND referrer != ''
-               AND ts >= datetime('now', :since)
+               AND ts >= :since
              GROUP BY referrer ORDER BY count DESC"
         );
-        $stmt->execute(['since' => "-{$days} days"]);
+        $stmt->execute(['since' => $this->dialect->phpCutoff("-{$days} days")]);
 
         // Admin surfaces aren't visitor traffic — drop referrers whose
         // path is the dashboard before applying the display limit.
@@ -3770,12 +3770,12 @@ final class ContentStore
 
     public function requestCountSince(string $since, ?int $minStatus = 200): int
     {
-        $sql = 'SELECT COUNT(*) FROM request_log WHERE ts >= datetime(\'now\', :since)';
+        $sql = 'SELECT COUNT(*) FROM request_log WHERE ts >= :since';
         if ($minStatus !== null) {
             $sql .= ' AND status >= :min_status';
         }
         $stmt = $this->prepare($sql);
-        $stmt->bindValue('since', $since);
+        $stmt->bindValue('since', $this->dialect->phpCutoff($since) ?? $since);
         if ($minStatus !== null) {
             $stmt->bindValue('min_status', $minStatus, PDO::PARAM_INT);
         }
@@ -4004,9 +4004,9 @@ final class ContentStore
     /** Count requests matching method+path from an IP since a SQL interval. */
     public function countRequestsSince(string $method, string $path, ?string $ip, string $since): int
     {
-        $sql = "SELECT COUNT(*) FROM request_log
-                WHERE method = :method AND path = :path AND ts >= datetime('now', :since)";
-        $params = ['method' => $method, 'path' => $path, 'since' => $since];
+        $sql = 'SELECT COUNT(*) FROM request_log
+                WHERE method = :method AND path = :path AND ts >= :since';
+        $params = ['method' => $method, 'path' => $path, 'since' => $this->dialect->phpCutoff($since) ?? $since];
         if ($ip !== null) {
             $sql .= ' AND ip = :ip';
             $params['ip'] = $ip;
@@ -5062,10 +5062,10 @@ final class ContentStore
     {
         $days = max(1, min($days, 365));
         $stmt = $this->prepare(
-            "SELECT event_type, COUNT(*) AS n FROM analytics_events
-             WHERE created_at >= datetime('now', :since) GROUP BY event_type"
+            'SELECT event_type, COUNT(*) AS n FROM analytics_events
+             WHERE created_at >= :since GROUP BY event_type'
         );
-        $stmt->execute(['since' => "-{$days} days"]);
+        $stmt->execute(['since' => $this->dialect->phpCutoff("-{$days} days")]);
 
         $counts = [];
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
@@ -9465,10 +9465,10 @@ final class ContentStore
     public function countSocialPostsSince(int $authorId, string $since): int
     {
         $stmt = $this->prepare(
-            "SELECT COUNT(*) FROM social_posts
-             WHERE author_user_id = :u AND created_at >= datetime('now', :s)"
+            'SELECT COUNT(*) FROM social_posts
+             WHERE author_user_id = :u AND created_at >= :s'
         );
-        $stmt->execute(['u' => $authorId, 's' => $since]);
+        $stmt->execute(['u' => $authorId, 's' => $this->dialect->phpCutoff($since) ?? $since]);
 
         return (int) $stmt->fetchColumn();
     }
@@ -9609,10 +9609,10 @@ final class ContentStore
     public function countBulletinClaimsSince(int $userId, string $since): int
     {
         $stmt = $this->prepare(
-            "SELECT COUNT(*) FROM social_posts
-             WHERE claimed_by = :u AND claimed_at >= datetime('now', :s)"
+            'SELECT COUNT(*) FROM social_posts
+             WHERE claimed_by = :u AND claimed_at >= :s'
         );
-        $stmt->execute(['u' => $userId, 's' => $since]);
+        $stmt->execute(['u' => $userId, 's' => $this->dialect->phpCutoff($since) ?? $since]);
 
         return (int) $stmt->fetchColumn();
     }

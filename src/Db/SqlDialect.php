@@ -60,13 +60,19 @@ final class SqlDialect
         };
     }
 
-    /** Driver now-expression usable in queries and DDL defaults. */
+    /**
+     * Driver now-expression producing the canonical 'Y-m-d H:i:s' UTC
+     * *text* timestamp. ContentStore datetime columns are TEXT holding
+     * that format, so comparisons and DEFAULT clauses must yield text —
+     * a native timestamp type would break lexicographic ordering on
+     * pgsql and type coercion assumptions on mysql.
+     */
     public function nowExpr(): string
     {
         return match ($this->driver) {
             'sqlite' => "datetime('now')",
             'mysql' => 'UTC_TIMESTAMP()',
-            'pgsql' => 'NOW()',
+            'pgsql' => "to_char((NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH:MM:SS')",
             default => 'CURRENT_TIMESTAMP',
         };
     }
@@ -74,7 +80,7 @@ final class SqlDialect
     /**
      * now + interval for literal modifiers like '-90 days', '+7 days',
      * '-1 hour'. Returns null for param-bound modifiers — those call
-     * sites compute the cutoff in PHP instead (Y.2).
+     * sites compute the cutoff in PHP instead via phpCutoff() (Y.2).
      */
     public function nowPlus(string $modifier): ?string
     {
@@ -91,11 +97,33 @@ final class SqlDialect
                 $n < 0 ? '-' : '+', abs($n), strtoupper($this->mysqlUnit($unit))
             ),
             'pgsql' => sprintf(
-                "NOW() %s INTERVAL '%d %s'",
+                "to_char(((NOW() AT TIME ZONE 'UTC') %s INTERVAL '%d %s'), 'YYYY-MM-DD HH:MM:SS')",
                 $n < 0 ? '-' : '+', abs($n), strtolower($unit)
             ),
             default => null,
         };
+    }
+
+    /**
+     * PHP-side cutoff for `datetime('now', :param)` call sites —
+     * accepts sqlite modifier syntax ('-1 hour', '+7 days', '-90 days')
+     * and returns the canonical 'Y-m-d H:i:s' UTC string to bind
+     * directly. Returns null for unparseable modifiers so callers can
+     * fall back to the raw value (sqlite still understands it).
+     */
+    public function phpCutoff(string $modifier): ?string
+    {
+        try {
+            $dt = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+            $modified = $dt->modify($modifier);
+            if ($modified === false) {
+                return null;
+            }
+
+            return $modified->format('Y-m-d H:i:s');
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     /** Integer primary-key identity fragment for CREATE TABLE. */
@@ -223,6 +251,10 @@ final class SqlDialect
         $sql = str_replace('INTEGER PRIMARY KEY AUTOINCREMENT', $this->autoIncrement(), $sql);
         $sql = (string) preg_replace('/\bBLOB\b/', 'BYTEA', $sql);
         $sql = (string) preg_replace('/\bREAL\b/', 'DOUBLE PRECISION', $sql);
+        // LIKE is case-insensitive on sqlite (ASCII) and mysql (ci
+        // collations); pgsql LIKE is case-sensitive — ILIKE restores
+        // the canonical semantics. All LIKE sites use bound params.
+        $sql = (string) preg_replace('/(?<![A-Za-z0-9_])LIKE(?![A-Za-z0-9_])/i', 'ILIKE', $sql);
 
         return $sql;
     }
