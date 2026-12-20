@@ -407,6 +407,99 @@ final class GossipClient
     }
 
     /**
+     * Classify a revocation claim's authority: 'self' when the target
+     * is the signing key itself (proof of possession), 'authority'
+     * when the signer is a configured governance authority, else null.
+     * Relayed copies keep the original peer_sig, so multi-hop claims
+     * are honored wherever the issuer is trusted — never
+     * re-attributed to the forwarder.
+     */
+    private function governanceSource(string $targetKeyId, string $sigKeyId): ?string
+    {
+        if ($targetKeyId === $sigKeyId) {
+            return 'self';
+        }
+        if (in_array($sigKeyId, $this->config->governanceAuthorities, true)) {
+            return 'authority';
+        }
+
+        return null;
+    }
+
+    // ---- peer sanctions (W.7.2) ---------------------------------------------
+
+    /**
+     * Operator sanction — a sovereign local decision, same posture as
+     * operator revocation: enforced here, never wire-accepted, never
+     * auto-gossiped.
+     */
+    public function sanctionPeerLocal(string $peer, string $reason = ''): void
+    {
+        $this->store?->sanctionPeer($peer, $reason !== '' ? $reason : null, 'operator');
+    }
+
+    /** Operator correction path — lift a local sanction. */
+    public function unsanctionPeerLocal(string $peer): bool
+    {
+        return $this->store !== null && $this->store->unsanctionPeer($peer);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function sanctions(): array
+    {
+        return $this->store?->sanctions() ?? [];
+    }
+
+    /**
+     * Broadcast a peer-sanction claim on the governance carrier.
+     * Authority-only by design — receivers honor it only when the
+     * signing key is one of their configured governance authorities.
+     *
+     * @param  array<int, string>  $peerUrls
+     * @return int peers the claim was queued/delivered to
+     */
+    public function sendPeerSanction(string $peer, string $reason, array $peerUrls, ?PeerSigningKey $signingKey = null): int
+    {
+        if (! $this->config->meshEnabled || $this->store === null || $peerUrls === []) {
+            return 0;
+        }
+        $identity = $this->identity();
+        if ($identity === null) {
+            return 0;
+        }
+        $signing = $signingKey ?? $identity->signingKey();
+
+        $timestamp = time();
+        $message = GossipMessage::create(
+            GossipMessage::TYPE_CONFIG_UPDATE,
+            $this->config->publicKey,
+            ['governance' => [
+                'schema' => 'mesh.governance/1',
+                'action' => 'sanction_peer',
+                'peer' => $peer,
+                'reason' => $reason,
+                'issuer' => $signing->keyId(),
+            ]],
+            $timestamp,
+            GossipMessage::generateId(
+                GossipMessage::TYPE_CONFIG_UPDATE,
+                $this->config->publicKey,
+                $timestamp,
+                bin2hex(random_bytes(8))
+            ),
+            ''
+        );
+        $message['ttl'] = 2592000;
+        $message['peer_sig'] = GossipValidator::signPeer($signing, $message);
+        $message['signature'] = $this->validator->sign($message);
+        $this->markSeen((string) $message['message_id'], $this->config->publicKey);
+
+        $this->store->enqueue($message, $peerUrls);
+
+        return $this->drainOutbound();
+    }
+
+    /**
      * Receive a governance claim (config_update carrying
      * payload.governance). Envelope checks are identical to gossip —
      * a claim from a revoked key never lands. Honored claims
@@ -441,24 +534,17 @@ final class GossipClient
         $applied = false;
         $detail = 'ignored';
 
-        if (is_array($gov)
+        $govOk = is_array($gov)
             && ($gov['schema'] ?? null) === 'mesh.governance/1'
-            && ($gov['action'] ?? null) === 'revoke_key'
-            && is_string($gov['key_id'] ?? null) && $gov['key_id'] !== ''
-            && $sigKeyId !== ''
-            && ($gov['issuer'] ?? null) === $sigKeyId) {
+            && is_string($gov['issuer'] ?? null)
+            && $gov['issuer'] === $sigKeyId
+            && $sigKeyId !== '';
+        $action = is_array($gov) ? ($gov['action'] ?? null) : null;
+
+        if ($govOk && $action === 'revoke_key'
+            && is_string($gov['key_id'] ?? null) && $gov['key_id'] !== '') {
             $target = $gov['key_id'];
-            $source = null;
-            if ($target === $sigKeyId) {
-                // Self-revocation: the key proves possession by signing.
-                $source = 'self';
-            } elseif (in_array($sigKeyId, $this->config->governanceAuthorities, true)) {
-                // Authority claim: direct issuer only — a relayed copy
-                // keeps the original peer_sig, so multi-hop claims are
-                // honored wherever the issuer is trusted, never
-                // re-attributed to the forwarder.
-                $source = 'authority';
-            }
+            $source = $this->governanceSource($target, $sigKeyId);
             if ($source !== null) {
                 $this->store->revokeKey(
                     $target,
@@ -469,6 +555,23 @@ final class GossipClient
                 );
                 $applied = true;
                 $detail = $source;
+            } else {
+                $detail = 'unauthorized';
+            }
+        } elseif ($govOk && $action === 'sanction_peer'
+            && is_string($gov['peer'] ?? null) && $gov['peer'] !== '') {
+            // Peer sanctions are authority-only — there is no
+            // self-sanction (a peer blocking itself is meaningless)
+            // and relayed copies keep the original issuer binding.
+            if (in_array($sigKeyId, $this->config->governanceAuthorities, true)) {
+                $this->store->sanctionPeer(
+                    $gov['peer'],
+                    isset($gov['reason']) && is_string($gov['reason']) ? $gov['reason'] : null,
+                    'authority',
+                    $sigKeyId
+                );
+                $applied = true;
+                $detail = 'authority';
             } else {
                 $detail = 'unauthorized';
             }
@@ -1236,6 +1339,12 @@ final class GossipClient
             if ($this->config->requirePeerSig) {
                 return ['ok' => false, 'reason' => 'Missing peer signature', 'peer_signature' => 'absent'];
             }
+            // W.7.2: peer sanctions bind the from_peer_id label — they
+            // apply even to unsigned transition traffic.
+            if ($this->store !== null
+                && $this->store->isPeerSanctioned((string) ($message['from_peer_id'] ?? ''))) {
+                return ['ok' => false, 'reason' => 'Sanctioned peer', 'peer_signature' => 'sanctioned'];
+            }
 
             return ['ok' => true, 'reason' => null, 'peer_signature' => 'absent'];
         }
@@ -1276,6 +1385,16 @@ final class GossipClient
         // the revoked key leaves no new evidence behind.
         if ($this->store !== null && $this->store->isKeyRevoked((string) $sigKeyId)) {
             return ['ok' => false, 'reason' => 'Revoked peer key', 'peer_signature' => 'revoked'];
+        }
+        // W.7.2 peer sanctions: the from_peer_id label itself, plus
+        // any key previously recorded under a sanctioned label — a
+        // sanctioned peer can't evade by rotating keys or relabeling.
+        // Checked before evidence recording so sanctioned traffic
+        // leaves no new key evidence behind.
+        if ($this->store !== null
+            && ($this->store->isPeerSanctioned((string) ($message['from_peer_id'] ?? ''))
+                || $this->store->isKeyLabelSanctioned((string) $sigKeyId))) {
+            return ['ok' => false, 'reason' => 'Sanctioned peer', 'peer_signature' => 'sanctioned'];
         }
         $publicKey = PeerSigningKey::publicKeyFromKeyId((string) $sigKeyId);
         if ($publicKey !== null) {

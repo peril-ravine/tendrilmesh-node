@@ -1036,6 +1036,69 @@ final class Kernel
             return Response::json(['queued' => $sent, 'key_id' => $keyId]);
         }
 
+        // ---- peer sanctions (W.7.2, admin-only) ------------------------------
+        // Operator sanctions are sovereign and local — same posture as
+        // operator revocations. claim-sanction broadcasts a signed
+        // authority claim honored only by peers that trust this key.
+
+        if ($method === 'GET' && $path === '/api/p2p/governance/sanctions') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+
+            return Response::json(['sanctions' => $this->gossip?->sanctions() ?? []]);
+        }
+
+        if ($method === 'POST' && $path === '/api/p2p/governance/sanction') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $peer = is_array($input) ? trim((string) ($input['peer'] ?? '')) : '';
+            if ($peer === '') {
+                return Response::json(['error' => 'peer is required'], 422);
+            }
+            $this->gossip?->sanctionPeerLocal($peer, is_array($input) ? (string) ($input['reason'] ?? '') : '');
+
+            return Response::json(['sanctioned' => true, 'peer' => $peer]);
+        }
+
+        if ($method === 'POST' && $path === '/api/p2p/governance/unsanction') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $peer = is_array($input) ? trim((string) ($input['peer'] ?? '')) : '';
+            if ($peer === '') {
+                return Response::json(['error' => 'peer is required'], 422);
+            }
+            $lifted = $this->gossip?->unsanctionPeerLocal($peer) ?? false;
+
+            return Response::json(['unsanctioned' => $lifted, 'peer' => $peer], $lifted ? 200 : 404);
+        }
+
+        if ($method === 'POST' && $path === '/api/p2p/governance/claim-sanction') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $input = json_decode($rawBody, true);
+            $peer = is_array($input) ? trim((string) ($input['peer'] ?? '')) : '';
+            if ($peer === '') {
+                return Response::json(['error' => 'peer is required'], 422);
+            }
+            $sent = $this->gossip?->sendPeerSanction(
+                $peer,
+                is_array($input) ? (string) ($input['reason'] ?? '') : '',
+                $this->meshPeerUrls()
+            ) ?? 0;
+
+            return Response::json(['queued' => $sent, 'peer' => $peer]);
+        }
+
         // Admin: pull a resource replica from a peer — manifest +
         // hash-verified chunks land in the local store. Resumable:
         // re-running skips chunks already held.

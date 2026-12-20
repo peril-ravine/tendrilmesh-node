@@ -204,6 +204,20 @@ final class GossipStore
                 revoked_at INTEGER NOT NULL
             )
         SQL);
+        // W.7.2 peer sanctions: block a peer *label* (from_peer_id) —
+        // every key ever seen under it, present and future claims of
+        // the label. Key revocation stays per-key proof-of-possession;
+        // sanctions are policy and only arrive via authority claims or
+        // the sovereign operator.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_sanctions (
+                peer TEXT PRIMARY KEY,
+                reason TEXT,
+                source TEXT NOT NULL,
+                issuer TEXT,
+                sanctioned_at INTEGER NOT NULL
+            )
+        SQL);
     }
 
     // ---- dedup (replay protection) -------------------------------------
@@ -687,14 +701,18 @@ final class GossipStore
     {
         // Revoked signing keys take their box keys with them — a
         // revoked identity must not remain reachable for sealed mail.
+        // Sanctioned labels are equally dead: no sealed mail to a
+        // sanctioned peer, and keys recorded under one don't count.
         $stmt = $this->db->prepare(
             'SELECT k.box_key_id FROM gossip_peer_keys k
              LEFT JOIN gossip_revocations r ON r.key_id = k.key_id
+             LEFT JOIN gossip_sanctions ks ON ks.peer = k.from_peer
              WHERE (k.from_peer = ? OR k.key_id = ?) AND k.box_key_id IS NOT NULL
-               AND r.key_id IS NULL
+               AND r.key_id IS NULL AND ks.peer IS NULL
+               AND ? NOT IN (SELECT peer FROM gossip_sanctions)
              ORDER BY k.last_seen DESC LIMIT 1'
         );
-        $stmt->execute([$peer, $peer]);
+        $stmt->execute([$peer, $peer, $peer]);
         $value = $stmt->fetchColumn();
 
         return $value === false || $value === null ? null : (string) $value;
@@ -705,7 +723,8 @@ final class GossipStore
     {
         // A revoked key is dead evidence — callers (result
         // verification, capability checks) must see it as unknown.
-        if ($this->isKeyRevoked($keyId)) {
+        // So is a key recorded under a sanctioned peer label.
+        if ($this->isKeyRevoked($keyId) || $this->isKeyLabelSanctioned($keyId)) {
             return null;
         }
         $stmt = $this->db->prepare('SELECT key_id, public_key, from_peer FROM gossip_peer_keys WHERE key_id = ?');
@@ -758,6 +777,74 @@ final class GossipStore
         return $this->db->query(
             'SELECT key_id, peer_id, reason, source, issuer, revoked_at
              FROM gossip_revocations ORDER BY revoked_at DESC'
+        )->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    // ---- peer sanctions (W.7.2) --------------------------------------------
+
+    /**
+     * Sanction a peer label (from_peer_id). Same source precedence as
+     * revocations: 'operator' outranks wire sources and can't be
+     * downgraded; other duplicates keep the first record.
+     */
+    public function sanctionPeer(string $peer, ?string $reason, string $source, ?string $issuer = null): void
+    {
+        $this->db->prepare(
+            "INSERT INTO gossip_sanctions (peer, reason, source, issuer, sanctioned_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(peer) DO UPDATE SET
+                 source = CASE WHEN gossip_sanctions.source != 'operator' AND excluded.source = 'operator'
+                               THEN 'operator' ELSE gossip_sanctions.source END,
+                 reason = COALESCE(gossip_sanctions.reason, excluded.reason)"
+        )->execute([$peer, $reason, $source, $issuer, time()]);
+    }
+
+    /** Operator correction path — lift a sanction. */
+    public function unsanctionPeer(string $peer): bool
+    {
+        $stmt = $this->db->prepare('DELETE FROM gossip_sanctions WHERE peer = ?');
+        $stmt->execute([$peer]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function isPeerSanctioned(string $peer): bool
+    {
+        $stmt = $this->db->prepare('SELECT 1 FROM gossip_sanctions WHERE peer = ?');
+        $stmt->execute([$peer]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Is this signing key bound to a sanctioned label? A key recorded
+     * under a sanctioned from_peer stays blocked even if it later
+     * claims a different label — the label→key binding is sticky
+     * first-seen evidence.
+     */
+    public function isKeyLabelSanctioned(string $keyId): bool
+    {
+        // The label may also BE the key id (peer_id = key id
+        // convention), so check both directions.
+        if ($this->isPeerSanctioned($keyId)) {
+            return true;
+        }
+        $stmt = $this->db->prepare(
+            'SELECT 1 FROM gossip_peer_keys k
+             JOIN gossip_sanctions s ON s.peer = k.from_peer
+             WHERE k.key_id = ? LIMIT 1'
+        );
+        $stmt->execute([$keyId]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function sanctions(): array
+    {
+        return $this->db->query(
+            'SELECT peer, reason, source, issuer, sanctioned_at
+             FROM gossip_sanctions ORDER BY sanctioned_at DESC'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
 

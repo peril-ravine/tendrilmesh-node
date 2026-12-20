@@ -474,19 +474,74 @@ switch ($command) {
     case 'peer:revoke':
     case 'peer:unrevoke':
     case 'peer:revocations':
+    case 'peer:sanction':
+    case 'peer:unsanction':
+    case 'peer:sanctions':
     case 'governance:self-revoke':
     case 'governance:claim-revocation':
-        // W.7.0 revocation substrate. peer:revoke/unrevoke are
-        // operator-local (sovereign, never gossiped); the two
-        // governance:* commands broadcast signed claims mesh-wide.
+    case 'governance:claim-sanction':
+        // W.7.0/W.7.2 revocation + sanction substrate. Local commands
+        // are operator-sovereign (never gossiped); governance:*
+        // commands broadcast signed claims mesh-wide.
         $keyId = null;
+        $peerLabel = null;
         $reason = '';
         foreach (array_slice($argv, 2) as $arg) {
             if (str_starts_with($arg, '--key-id=')) {
                 $keyId = substr($arg, 8);
+            } elseif (str_starts_with($arg, '--peer=')) {
+                $peerLabel = substr($arg, 7);
             } elseif (str_starts_with($arg, '--reason=')) {
                 $reason = substr($arg, 9);
             }
+        }
+        if ($command === 'peer:sanctions') {
+            $list = $app->gossip->sanctions();
+            if ($list === []) {
+                echo "no sanctions\n";
+                exit(0);
+            }
+            foreach ($list as $s) {
+                printf("%s  %-8s  %-20s  %s  %s\n",
+                    $s['peer'], $s['source'], $s['issuer'] ?? '-',
+                    $s['reason'] ?? '', date('Y-m-d H:i:s', (int) $s['sanctioned_at']));
+            }
+            exit(0);
+        }
+        if (in_array($command, ['peer:sanction', 'peer:unsanction', 'governance:claim-sanction'], true)) {
+            if ($peerLabel === null || $peerLabel === '') {
+                echo "Usage: bin/node {$command} --peer=<label> [--reason=...]\n";
+                exit(1);
+            }
+            if ($command === 'peer:sanction') {
+                $app->gossip->sanctionPeerLocal($peerLabel, $reason);
+                echo "sanctioned {$peerLabel} locally (operator)\n";
+                exit(0);
+            }
+            if ($command === 'peer:unsanction') {
+                $lifted = $app->gossip->unsanctionPeerLocal($peerLabel);
+                echo $lifted ? "unsanctioned {$peerLabel}\n" : "no sanction for {$peerLabel}\n";
+                exit($lifted ? 0 : 1);
+            }
+            // Broadcast path — resolve peer URLs like the revocation claims.
+            $peerUrls = [];
+            foreach ($app->content->peers() as $peer) {
+                $address = $peer['address'] ?? null;
+                if ((int) ($peer['stale'] ?? 0) === 0 && is_string($address) && $address !== '') {
+                    $peerUrls[] = rtrim($address, '/');
+                }
+            }
+            foreach ($app->config->meshSeeds as $seed) {
+                if (! in_array($seed, $peerUrls, true)) {
+                    $peerUrls[] = $seed;
+                }
+            }
+            if ($peerUrls === []) {
+                echo "no known peers to notify — claim recorded locally only\n";
+            }
+            $sent = $app->gossip->sendPeerSanction($peerLabel, $reason, $peerUrls);
+            echo "sanction claim for {$peerLabel} queued to {$sent} peer(s)\n";
+            exit(0);
         }
         if ($command === 'peer:revocations') {
             $list = $app->gossip->revocations();
@@ -561,8 +616,12 @@ switch ($command) {
         echo "  peer:revoke       Locally revoke a peer key (operator)\n";
         echo "  peer:unrevoke     Lift a local revocation\n";
         echo "  peer:revocations  List the revocation registry\n";
+        echo "  peer:sanction     Locally sanction a peer label (operator)\n";
+        echo "  peer:unsanction   Lift a local sanction\n";
+        echo "  peer:sanctions    List the sanction registry\n";
         echo "  governance:self-revoke      Retire own key mesh-wide\n";
         echo "  governance:claim-revocation Broadcast an authority claim\n";
+        echo "  governance:claim-sanction   Broadcast a peer-sanction claim\n";
         echo "  content:import  Import storage/content/*.json into the content DB\n";
         echo "  backup          Snapshot DB + storage into storage/backups/\n";
         echo "  village:decay   Erode village reputation for inactivity\n";
