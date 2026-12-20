@@ -22,6 +22,8 @@ declare(strict_types=1);
  */
 
 use Dotenv\Dotenv;
+use TendrilMesh\Core\Identity\PeerAttestation;
+use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Core\Reputation\ReputationToken;
 use TendrilMesh\Node\Bootstrap;
 use TendrilMesh\Node\Replication\ReplicatedRecord;
@@ -693,6 +695,86 @@ switch ($command) {
         }
         $sent = $app->gossip->sendKeyRevocation($keyId, $reason, $peerUrls);
         echo "revocation claim for {$keyId} queued to {$sent} peer(s)\n";
+        exit(0);
+
+    case 'attest:issue':
+    case 'peer:attestations':
+        // W.1.1/W.1.2 trusted-issuer attestations. attest:issue mints
+        // a PeerAttestation for a subject peer — the issuer is any
+        // node holding a peer-identity.json (its signing key). The
+        // subject advertises the printed document via site-def
+        // "issuer_attestation" or TENDRILMESH_ISSUER_ATTESTATION;
+        // receivers honor it only if the issuer key is in their
+        // trusted_attesters. peer:attestations lists what this node
+        // has verified and recorded.
+        if ($command === 'peer:attestations') {
+            $atts = $app->gossip->attestations();
+            $recs = $app->gossip->recoveries();
+            if ($atts === [] && $recs === []) {
+                echo "no trusted attestations or recoveries recorded\n";
+                exit(0);
+            }
+            foreach ($atts as $a) {
+                printf("attest  %s  issuer=%s (%s)  exp=%s\n",
+                    $a['peer_id'], $a['issuer_key_id'], $a['issuer_kind'],
+                    date('Y-m-d H:i:s', (int) $a['exp']));
+            }
+            foreach ($recs as $r) {
+                printf("recover %s → %s  issuer=%s  exp=%s\n",
+                    $r['old_peer_id'], $r['new_peer_id'], $r['issuer_key_id'],
+                    date('Y-m-d H:i:s', (int) $r['exp']));
+            }
+            exit(0);
+        }
+
+        $issuerFile = null;
+        $peerId = null;
+        $nodeId = null;
+        $endpoint = null;
+        $capsList = 'tm.gossip/1';
+        $recoveryOf = null;
+        $ttl = PeerAttestation::DEFAULT_TTL;
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--issuer-key-file=')) {
+                $issuerFile = substr($arg, 19);
+            } elseif (str_starts_with($arg, '--peer=')) {
+                $peerId = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--node=')) {
+                $nodeId = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--endpoint=')) {
+                $endpoint = substr($arg, 11);
+            } elseif (str_starts_with($arg, '--caps=')) {
+                $capsList = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--recovery-of=')) {
+                $recoveryOf = substr($arg, 14);
+            } elseif (str_starts_with($arg, '--ttl=')) {
+                $ttl = (int) substr($arg, 6);
+            }
+        }
+        if ($issuerFile === null || $peerId === null || $peerId === '' || $endpoint === null || $endpoint === '') {
+            echo "Usage: bin/node attest:issue --issuer-key-file=<peer-identity.json> --peer=<pk:ed25519:...> --endpoint=<url> [--node=<id>] [--caps=a,b] [--recovery-of=<old pk:ed25519:...>] [--ttl=<seconds>]\n";
+            exit(1);
+        }
+        $keyJson = json_decode((string) @file_get_contents($issuerFile), true);
+        $sk = PeerSigningKey::base64UrlDecode((string) ($keyJson['signing_secret'] ?? ''));
+        if ($sk === null) {
+            echo "cannot read signing key from {$issuerFile}\n";
+            exit(1);
+        }
+        $issuerKey = PeerSigningKey::fromSecretKey($sk);
+        $claims = [
+            'peer_id' => $peerId,
+            'node_id' => $nodeId ?? $peerId,
+            'endpoint' => $endpoint,
+            'caps' => array_values(array_filter(array_map('trim', explode(',', $capsList)))),
+            'iat' => time(),
+            'exp' => time() + max(60, $ttl),
+            'issuer' => ['kind' => 'attester', 'key_id' => $issuerKey->keyId()],
+        ];
+        if ($recoveryOf !== null && $recoveryOf !== '') {
+            $claims['extra'] = ['recovery_of' => $recoveryOf];
+        }
+        echo json_encode(PeerAttestation::issue($issuerKey, $claims), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)."\n";
         exit(0);
 
     case 'policy:list':

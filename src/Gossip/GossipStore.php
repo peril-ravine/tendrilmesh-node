@@ -191,6 +191,35 @@ final class GossipStore
         if (! in_array('app_acked_at', $mailboxCols, true)) {
             $this->db->exec('ALTER TABLE mailbox_outbound ADD COLUMN app_acked_at INTEGER');
         }
+        // W.1.1 trusted-issuer attestations: verified third-party
+        // PeerAttestation documents, latest per peer_id. Self-issued
+        // attestations are NOT recorded here — they remain TOFU
+        // evidence on the wire only.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS peer_attestations (
+                peer_id TEXT PRIMARY KEY,
+                issuer_key_id TEXT NOT NULL,
+                issuer_kind TEXT NOT NULL,
+                claims TEXT NOT NULL,
+                iat INTEGER NOT NULL,
+                exp INTEGER NOT NULL,
+                recorded_at INTEGER NOT NULL
+            )
+        SQL);
+        // W.1.2 recovery succession: a trusted issuer attests that
+        // new_peer_id legitimately succeeds old_peer_id (key loss or
+        // compromise recovery — MeshRuntime §6). Lets senders resolve
+        // mail/route addressed to a retired peer_id.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS peer_recoveries (
+                new_peer_id TEXT PRIMARY KEY,
+                old_peer_id TEXT NOT NULL,
+                issuer_key_id TEXT NOT NULL,
+                exp INTEGER NOT NULL,
+                recorded_at INTEGER NOT NULL
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_peer_recoveries_old ON peer_recoveries (old_peer_id)');
         $this->db->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS gossip_quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1017,6 +1046,119 @@ final class GossipStore
         return $this->db->query(
             'SELECT peer, reason, source, issuer, sanctioned_at
              FROM gossip_sanctions ORDER BY sanctioned_at DESC'
+        )->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    // ---- trusted-issuer attestations + recovery (W.1.1/W.1.2) --------------
+
+    /**
+     * Record a verified trusted-issuer attestation (latest wins per
+     * peer_id — attestations are point-in-time statements, iat orders
+     * them). Callers must have already verified signature + issuer
+     * trust; this store trusts its input.
+     */
+    public function recordAttestation(array $attestation): void
+    {
+        $peerId = (string) ($attestation['peer_id'] ?? '');
+        $issuer = $attestation['issuer'] ?? [];
+        $issuerKeyId = is_array($issuer) ? (string) ($issuer['key_id'] ?? '') : '';
+        $issuerKind = is_array($issuer) ? (string) ($issuer['kind'] ?? '') : '';
+        if ($peerId === '' || $issuerKeyId === '') {
+            return;
+        }
+        $iat = (int) ($attestation['iat'] ?? 0);
+        // Never regress to an older attestation.
+        $stmt = $this->db->prepare(
+            'INSERT INTO peer_attestations (peer_id, issuer_key_id, issuer_kind, claims, iat, exp, recorded_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                issuer_key_id = excluded.issuer_key_id,
+                issuer_kind = excluded.issuer_kind,
+                claims = excluded.claims,
+                iat = excluded.iat,
+                exp = excluded.exp,
+                recorded_at = excluded.recorded_at
+             WHERE excluded.iat >= peer_attestations.iat'
+        );
+        $stmt->execute([
+            $peerId, $issuerKeyId, $issuerKind,
+            json_encode($attestation, JSON_UNESCAPED_SLASHES),
+            $iat, (int) ($attestation['exp'] ?? 0), time(),
+        ]);
+    }
+
+    /** @return array<int, array<string, mixed>> unexpired attestations */
+    public function attestations(): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT peer_id, issuer_key_id, issuer_kind, claims, iat, exp, recorded_at
+             FROM peer_attestations WHERE exp > ? ORDER BY recorded_at DESC'
+        );
+        $stmt->execute([time()]);
+
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $claims = json_decode((string) $row['claims'], true);
+            $row['claims'] = is_array($claims) ? $claims : [];
+            $out[] = $row;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Record a trusted-issuer recovery succession: new_peer_id
+     * legitimately succeeds old_peer_id. Latest attestation wins.
+     */
+    public function recordRecovery(string $newPeerId, string $oldPeerId, string $issuerKeyId, int $exp): void
+    {
+        if ($newPeerId === '' || $oldPeerId === '' || $newPeerId === $oldPeerId) {
+            return;
+        }
+        $this->db->prepare(
+            'INSERT INTO peer_recoveries (new_peer_id, old_peer_id, issuer_key_id, exp, recorded_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(new_peer_id) DO UPDATE SET
+                old_peer_id = excluded.old_peer_id,
+                issuer_key_id = excluded.issuer_key_id,
+                exp = excluded.exp,
+                recorded_at = excluded.recorded_at'
+        )->execute([$newPeerId, $oldPeerId, $issuerKeyId, $exp, time()]);
+    }
+
+    /**
+     * The unexpired successor for a retired/compromised peer_id, if a
+     * trusted issuer has attested one. Senders use this to resolve
+     * routes/mail addressed to the old id.
+     */
+    public function successorFor(string $oldPeerId): ?string
+    {
+        $stmt = $this->db->prepare(
+            'SELECT new_peer_id FROM peer_recoveries WHERE old_peer_id = ? AND exp > ?'
+        );
+        $stmt->execute([$oldPeerId, time()]);
+        $id = $stmt->fetchColumn();
+
+        return is_string($id) && $id !== '' ? $id : null;
+    }
+
+    /** Does an unexpired recovery attest that $oldPeerId → $newPeerId? */
+    public function hasRecovery(string $oldPeerId, string $newPeerId): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT 1 FROM peer_recoveries WHERE old_peer_id = ? AND new_peer_id = ? AND exp > ?'
+        );
+        $stmt->execute([$oldPeerId, $newPeerId, time()]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** @return array<int, array<string, mixed>> unexpired recoveries */
+    public function recoveries(): array
+    {
+        return $this->db->query(
+            'SELECT new_peer_id, old_peer_id, issuer_key_id, exp, recorded_at
+             FROM peer_recoveries WHERE exp > '.time().' ORDER BY recorded_at DESC'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
 

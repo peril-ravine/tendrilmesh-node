@@ -342,6 +342,14 @@ final class Kernel
             // storm on the next request.
             $this->contentStore->kvSet('p2p_last_heartbeat', (string) time());
 
+            // W.1.1: a configured issuer attestation is this node's own
+            // third-party endorsement — record it locally (idempotent
+            // upsert) so recovery succession applies to inbound mail
+            // addressed to a retired predecessor, then advertise it.
+            if ($this->config->issuerAttestation !== null) {
+                $this->gossip->recordPeerAttestation($this->config->issuerAttestation);
+            }
+
             $token = (string) ($this->contentStore->kvGet('p2p_reputation_token') ?? '');
             $trustedPeers = [];
             foreach ($this->contentStore->peers() as $p) {
@@ -354,7 +362,7 @@ final class Kernel
                     ];
                 }
             }
-            $this->gossip->announce($peerUrls, $knownPeerIds, $token, $this->tokenScore($token), $trustedPeers);
+            $this->gossip->announce($peerUrls, $knownPeerIds, $token, $this->tokenScore($token), $trustedPeers, $this->config->issuerAttestation);
         } catch (\Throwable) {
             // Heartbeats are best-effort — never break request handling.
         }
@@ -538,6 +546,21 @@ final class Kernel
             ]);
         }
 
+        // W.1.1/W.1.2 trusted-issuer attestation + recovery evidence —
+        // admin-only read of what this node has verified and recorded.
+        if ($method === 'GET' && $path === '/api/p2p/identity/attestations') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+
+            return Response::json([
+                'attestations' => $this->gossip->attestations(),
+                'recoveries' => $this->gossip->recoveries(),
+                'trusted_attesters' => $this->config->trustedAttesters,
+            ]);
+        }
+
         // W.9.0 mesh health: one admin-gated aggregate across every
         // mesh plane — identity, durable queues, peer evidence,
         // workloads, resources, replication, governance. Read-only.
@@ -624,6 +647,17 @@ final class Kernel
                             $this->contentStore->hintPeer($hintId, rtrim($hintAddr, '/'));
                         }
                     }
+                }
+
+                // W.1.1 trusted-issuer attestation: a third-party
+                // PeerAttestation document riding the gossip payload —
+                // verified self-contained and recorded only when the
+                // issuer is in this node's trusted_attesters. A
+                // recovery_of claim additionally records succession so
+                // mail addressed to a retired peer_id can resolve.
+                $issuerAtt = $message['payload']['issuer_attestation'] ?? null;
+                if (is_array($issuerAtt)) {
+                    $this->gossip->recordPeerAttestation($issuerAtt);
                 }
             }
 
@@ -1622,8 +1656,17 @@ final class Kernel
             if (is_string($address) && $address !== '') {
                 $targets[] = rtrim($address, '/');
             } else {
+                $lookupIds = [$to];
+                // W.1.2: a trusted recovery attestation may name a
+                // successor for this retired peer_id — resolve routes
+                // through it before giving up.
+                $successor = $this->gossip->successorFor($to);
+                if ($successor !== null) {
+                    $lookupIds[] = $successor;
+                }
                 foreach ($this->contentStore?->peers() ?? [] as $peer) {
-                    if (($peer['peer_id'] ?? null) === $to && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
+                    if (in_array($peer['peer_id'] ?? null, $lookupIds, true)
+                        && is_string($peer['address'] ?? null) && $peer['address'] !== '') {
                         $targets[] = rtrim($peer['address'], '/');
                     }
                 }
@@ -1704,7 +1747,8 @@ final class Kernel
                     }
                 }
                 $announced = $this->gossip->announce(
-                    $peerUrls, $knownPeerIds, $token, $this->tokenScore($token)
+                    $peerUrls, $knownPeerIds, $token, $this->tokenScore($token),
+                    [], $this->config->issuerAttestation
                 );
             }
 

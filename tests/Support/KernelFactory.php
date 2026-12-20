@@ -115,6 +115,8 @@ final class KernelFactory
             resourceCache: $configOverrides['resourceCache'] ?? [],
             governanceAuthorities: $configOverrides['governanceAuthorities'] ?? [],
             workloadGrants: $configOverrides['workloadGrants'] ?? [],
+            trustedAttesters: $configOverrides['trustedAttesters'] ?? [],
+            issuerAttestation: $configOverrides['issuerAttestation'] ?? null,
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);

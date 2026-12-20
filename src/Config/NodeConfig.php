@@ -107,6 +107,21 @@ final class NodeConfig
         // TENDRILMESH_WORKLOAD_GRANTS JSON wins; site-def
         // "workload_grants" merges when env is unset.
         public readonly array $workloadGrants = [],
+        // W.1.1 trusted attesters: peer signing key_ids whose
+        // PeerAttestation documents this node verifies and records
+        // mesh-wide (attestation claims + recovery_of succession).
+        // Self-issued attestations remain TOFU evidence as before.
+        // TENDRILMESH_TRUSTED_ATTESTERS (comma-separated) wins;
+        // site-def "trusted_attesters" merges when env is unset.
+        public readonly array $trustedAttesters = [],
+        // W.1.1 issuer attestation this node advertises in gossip
+        // payloads (payload.issuer_attestation) — a third-party
+        // attestation document obtained out-of-band from a trusted
+        // attester (e.g. via `bin/node attest:issue`). Stored as the
+        // decoded array; receivers verify it self-contained.
+        // TENDRILMESH_ISSUER_ATTESTATION (JSON) wins; site-def
+        // "issuer_attestation" object merges when env is unset.
+        public readonly ?array $issuerAttestation = null,
         // The village server — set by any site definition carrying
         // "village": true; advertised in hello metadata so Control can
         // scope village-only surfaces (e.g. social report review).
@@ -166,6 +181,8 @@ final class NodeConfig
         $resourceCache = self::resourceCache($storagePath);
         $governanceAuthorities = self::governanceAuthorities($storagePath);
         $workloadGrants = self::workloadGrants($storagePath);
+        $trustedAttesters = self::trustedAttesters($storagePath);
+        $issuerAttestation = self::issuerAttestation($storagePath);
 
         return new self(
             controlUrl: rtrim((string) $env('TENDRILMESH_CONTROL_URL', 'http://localhost:8000'), '/'),
@@ -195,6 +212,8 @@ final class NodeConfig
             resourceCache: $resourceCache,
             governanceAuthorities: $governanceAuthorities,
             workloadGrants: $workloadGrants,
+            trustedAttesters: $trustedAttesters,
+            issuerAttestation: $issuerAttestation,
             village: $village,
             proxySecret: ($proxy = $env('TENDRILMESH_VILLAGE_PROXY_SECRET')) ? (string) $proxy : null,
             corsOrigins: ($cors = $env('TENDRILMESH_CORS_ORIGINS'))
@@ -643,6 +662,69 @@ final class NodeConfig
         }
 
         return array_values(array_unique($keys));
+    }
+
+    /**
+     * W.1.1 trusted attesters: TENDRILMESH_TRUSTED_ATTESTERS as a
+     * comma-separated list of peer signing key_ids wins; otherwise
+     * "trusted_attesters" arrays across site definitions merge.
+     * Same resolution contract as governance_authorities.
+     *
+     * @return list<string>
+     */
+    private static function trustedAttesters(string $storagePath): array
+    {
+        $env = $_ENV['TENDRILMESH_TRUSTED_ATTESTERS'] ?? $_SERVER['TENDRILMESH_TRUSTED_ATTESTERS'] ?? getenv('TENDRILMESH_TRUSTED_ATTESTERS');
+        if (is_string($env) && $env !== '') {
+            return array_values(array_unique(array_filter(array_map(
+                static fn (string $s) => trim($s),
+                explode(',', $env)
+            ))));
+        }
+
+        $keys = [];
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $list = is_array($def) ? ($def['trusted_attesters'] ?? null) : null;
+            if (is_array($list)) {
+                foreach ($list as $keyId) {
+                    if (is_string($keyId) && trim($keyId) !== '') {
+                        $keys[] = trim($keyId);
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($keys));
+    }
+
+    /**
+     * W.1.1 issuer attestation advertised in gossip: env JSON wins;
+     * otherwise the first "issuer_attestation" object found across
+     * site definitions (a single document — no merge semantics).
+     *
+     * @return array<string, mixed>|null
+     */
+    private static function issuerAttestation(string $storagePath): ?array
+    {
+        $env = $_ENV['TENDRILMESH_ISSUER_ATTESTATION'] ?? $_SERVER['TENDRILMESH_ISSUER_ATTESTATION'] ?? getenv('TENDRILMESH_ISSUER_ATTESTATION');
+        if (is_string($env) && $env !== '') {
+            $decoded = json_decode($env, true);
+
+            return is_array($decoded) ? $decoded : null;
+        }
+
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $def = json_decode((string) @file_get_contents($file), true);
+            $att = is_array($def) ? ($def['issuer_attestation'] ?? null) : null;
+            if (is_array($att)) {
+                return $att;
+            }
+        }
+
+        return null;
     }
 
     /**

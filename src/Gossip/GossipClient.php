@@ -11,6 +11,7 @@ use Psr\Log\LoggerInterface;
 use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Gossip\GossipValidator;
 use TendrilMesh\Core\Identity\CanonicalJson;
+use TendrilMesh\Core\Identity\PeerAttestation;
 use TendrilMesh\Core\Identity\PeerBoxKey;
 use TendrilMesh\Core\Identity\PeerSigningKey;
 use TendrilMesh\Node\Config\NodeConfig;
@@ -61,7 +62,7 @@ final class GossipClient
      *                                  drives automatic trust
      * @return int peers successfully contacted
      */
-    public function announce(array $peerUrls, array $knownPeerIds, string $reputationToken, float $reputationScore = 0.0, array $trustedPeers = []): int
+    public function announce(array $peerUrls, array $knownPeerIds, string $reputationToken, float $reputationScore = 0.0, array $trustedPeers = [], ?array $issuerAttestation = null): int
     {
         if (! $this->config->meshEnabled) {
             return 0;
@@ -91,6 +92,11 @@ final class GossipClient
             $payload['attestation'] = $this->identity()?->attestation(
                 array_values(array_unique(array_merge(['tm.gossip/1'], $this->config->meshCapabilities)))
             );
+        }
+        // W.1.1: a trusted-issuer attestation obtained out-of-band —
+        // receivers verify it self-contained and record it mesh-wide.
+        if ($issuerAttestation !== null) {
+            $payload['issuer_attestation'] = $issuerAttestation;
         }
 
         $message = GossipMessage::create(
@@ -377,6 +383,65 @@ final class GossipClient
     public function peerKey(string $keyId): ?array
     {
         return $this->store?->peerKey($keyId);
+    }
+
+    /**
+     * W.1.1 trusted-issuer attestation intake: verify a PeerAttestation
+     * document and, when its issuer is in trusted_attesters, record it
+     * (plus any recovery_of succession) durably. Self-contained — the
+     * signature covers the claims, so relayed copies verify anywhere.
+     *
+     * @return string|null 'trusted' | 'untrusted' | 'invalid:…' | null (no store)
+     */
+    public function recordPeerAttestation(array $attestation): ?string
+    {
+        if ($this->store === null) {
+            return null;
+        }
+        $result = PeerAttestation::verify($attestation);
+        if (! $result['valid']) {
+            return 'invalid:'.$result['error'];
+        }
+        $issuer = $attestation['issuer'] ?? [];
+        $issuerKeyId = is_array($issuer) ? (string) ($issuer['key_id'] ?? '') : '';
+        if ($issuerKeyId === '' || ! in_array($issuerKeyId, $this->config->trustedAttesters, true)) {
+            return 'untrusted';
+        }
+        $this->store->recordAttestation($attestation);
+        // W.1.2: recovery_of (extra claim merged at top level) records
+        // that this attested peer_id succeeds the named retired key.
+        $recoveryOf = $attestation['recovery_of'] ?? null;
+        if (is_string($recoveryOf) && $recoveryOf !== '' && $recoveryOf !== ($attestation['peer_id'] ?? null)) {
+            $this->store->recordRecovery(
+                (string) $attestation['peer_id'], $recoveryOf, $issuerKeyId, (int) ($attestation['exp'] ?? 0)
+            );
+        }
+
+        return 'trusted';
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function attestations(): array
+    {
+        return $this->store?->attestations() ?? [];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function recoveries(): array
+    {
+        return $this->store?->recoveries() ?? [];
+    }
+
+    /** Unexpired successor peer_id for a retired/compromised id. */
+    public function successorFor(string $oldPeerId): ?string
+    {
+        return $this->store?->successorFor($oldPeerId);
+    }
+
+    /** Is $oldPeerId a recorded unexpired predecessor of $newPeerId? */
+    public function hasRecovery(string $oldPeerId, string $newPeerId): bool
+    {
+        return $this->store?->hasRecovery($oldPeerId, $newPeerId) ?? false;
     }
 
     // ---- governance / revocations (W.7.0) ---------------------------------
@@ -1825,6 +1890,12 @@ final class GossipClient
         if ($to === $this->config->publicKey
             || $to === $this->config->address
             || ($this->identity() !== null && $to === $this->identity()?->peerId())) {
+            return true;
+        }
+        // W.1.2 recovery: mail addressed to a retired peer_id this node
+        // has a trusted succession record for still reaches us.
+        $peerId = $this->identity()?->peerId();
+        if ($peerId !== null && $this->hasRecovery($to, $peerId)) {
             return true;
         }
 
