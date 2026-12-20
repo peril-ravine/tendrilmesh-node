@@ -145,7 +145,7 @@ switch ($command) {
         foreach (['replication.sqlite', 'gossip.sqlite'] as $f) {
             $src = "{$storage}/{$f}";
             if (is_file($src)) {
-                copy($src, "{$destDir}/{$f%.sqlite}-{$stamp}.sqlite");
+                copy($src, $destDir.'/'.substr($f, 0, -7)."-{$stamp}.sqlite");
             }
         }
 
@@ -293,9 +293,9 @@ switch ($command) {
             } elseif (str_starts_with($arg, '--name=')) {
                 $name = substr($arg, 7);
             } elseif (str_starts_with($arg, '--license=')) {
-                $license = substr($arg, 9);
+                $license = substr($arg, 10);
             } elseif (str_starts_with($arg, '--permission=')) {
-                $permission = substr($arg, 14);
+                $permission = substr($arg, 13);
             } elseif (str_starts_with($arg, '--expires=')) {
                 $ts = strtotime(substr($arg, 10));
                 $expires = $ts === false ? null : $ts;
@@ -560,7 +560,7 @@ switch ($command) {
         $reason = '';
         foreach (array_slice($argv, 2) as $arg) {
             if (str_starts_with($arg, '--key-id=')) {
-                $keyId = substr($arg, 8);
+                $keyId = substr($arg, 9);
             } elseif (str_starts_with($arg, '--peer=')) {
                 $peerLabel = substr($arg, 7);
             } elseif (str_starts_with($arg, '--delegate=')) {
@@ -714,7 +714,7 @@ switch ($command) {
             } elseif (str_starts_with($arg, '--version=')) {
                 $policyVersion = (int) substr($arg, 10);
             } elseif (str_starts_with($arg, '--effective=')) {
-                $ts = strtotime(substr($arg, 11));
+                $ts = strtotime(substr($arg, 12));
                 $policyEffective = $ts === false ? null : $ts;
             }
         }

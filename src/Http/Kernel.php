@@ -534,6 +534,36 @@ final class Kernel
             ]);
         }
 
+        // W.9.0 mesh health: one admin-gated aggregate across every
+        // mesh plane — identity, durable queues, peer evidence,
+        // workloads, resources, replication, governance. Read-only.
+        if ($method === 'GET' && $path === '/api/p2p/mesh/health') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            $identity = $this->currentIdentity();
+            $peers = $this->contentStore?->peers() ?? [];
+            $fresh = count(array_filter($peers, static fn (array $p): bool => (int) ($p['stale'] ?? 0) === 0));
+
+            return Response::json([
+                'mesh_enabled' => $this->config->meshEnabled,
+                'identity' => $identity === null ? null : [
+                    'peer_id' => $identity->peerId(),
+                    'node_id' => $identity->nodeId,
+                ],
+                'gossip' => $this->gossip->meshHealth(),
+                'peers' => [
+                    'total' => count($peers),
+                    'fresh' => $fresh,
+                    'stale' => count($peers) - $fresh,
+                ],
+                'workloads' => $this->workloads?->countsByStatus() ?? [],
+                'resources' => $this->resources?->statusCounts() ?? [],
+                'replication_conflicts' => $this->replication?->conflictCount() ?? 0,
+            ]);
+        }
+
         // Inbound gossip
         if ($method === 'POST' && $path === '/api/p2p/gossip') {
             $message = json_decode($rawBody, true);

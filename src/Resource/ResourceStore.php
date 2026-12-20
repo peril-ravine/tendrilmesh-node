@@ -251,6 +251,21 @@ final class ResourceStore
     }
 
     /** @return array<int, array<string, mixed>> published resource summaries */
+    /** W.9.0 health snapshot: resource counts grouped by status+role. */
+    public function statusCounts(): array
+    {
+        $rows = $this->db->query(
+            'SELECT status, role, COUNT(*) AS n FROM mesh_resources GROUP BY status, role'
+        )->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $out = ['by_status' => [], 'by_role' => []];
+        foreach ($rows as $row) {
+            $out['by_status'][$row['status']] = ($out['by_status'][$row['status']] ?? 0) + (int) $row['n'];
+            $out['by_role'][$row['role']] = ($out['by_role'][$row['role']] ?? 0) + (int) $row['n'];
+        }
+
+        return $out;
+    }
+
     public function listResources(int $limit = 100): array
     {
         $limit = max(1, min($limit, 500));

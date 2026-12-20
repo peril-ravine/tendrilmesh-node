@@ -544,6 +544,12 @@ final class GossipClient
 
     // ---- signed policy rollout (W.8.0) -------------------------------------
 
+    /** W.9.0 gossip-plane health aggregate for the mesh-health endpoint. */
+    public function meshHealth(): array
+    {
+        return $this->store?->meshHealth() ?? [];
+    }
+
     /** @return array<int, array<string, mixed>> */
     public function policies(): array
     {

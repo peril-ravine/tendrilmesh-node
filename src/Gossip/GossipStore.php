@@ -440,6 +440,56 @@ final class GossipStore
     }
 
     /**
+     * W.9.0 mesh-health snapshot: per-queue delivery state across all
+     * four durable outbound queues plus governance-plane counts.
+     * Read-only aggregate for operator observability.
+     *
+     * @return array<string, mixed>
+     */
+    public function meshHealth(): array
+    {
+        $queues = [];
+        foreach (['gossip_outbound', 'mailbox_outbound', 'state_outbound', 'workload_outbound'] as $table) {
+            $queues[$table] = $this->outboundStats($table);
+        }
+
+        return [
+            'queues' => $queues,
+            'mailbox_inbox_new' => (int) $this->db->query("SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'")->fetchColumn(),
+            'quarantined' => $this->quarantineCount(),
+            'peer_keys' => (int) $this->db->query('SELECT COUNT(*) FROM gossip_peer_keys')->fetchColumn(),
+            'revocations' => (int) $this->db->query('SELECT COUNT(*) FROM gossip_revocations')->fetchColumn(),
+            'sanctions' => (int) $this->db->query('SELECT COUNT(*) FROM gossip_sanctions')->fetchColumn(),
+            'policies' => (int) $this->db->query("SELECT COUNT(*) FROM gossip_policies WHERE status = 'active'")->fetchColumn(),
+            'target_health' => $this->targetHealth(),
+        ];
+    }
+
+    /**
+     * @return array{queued: int, due: int, delivered: int, dead_letter: int, oldest_queued_at: ?int}
+     */
+    private function outboundStats(string $table): array
+    {
+        $counts = $this->db->query(
+            "SELECT state, COUNT(*) AS n FROM {$table} GROUP BY state"
+        )->fetchAll(PDO::FETCH_KEY_PAIR) ?: [];
+        $due = (int) $this->db->query(
+            "SELECT COUNT(*) FROM {$table} WHERE state = 'queued' AND next_attempt_at <= ".time()
+        )->fetchColumn();
+        $oldest = $this->db->query(
+            "SELECT MIN(created_at) FROM {$table} WHERE state = 'queued'"
+        )->fetchColumn();
+
+        return [
+            'queued' => (int) ($counts['queued'] ?? 0),
+            'due' => $due,
+            'delivered' => (int) ($counts['delivered'] ?? 0),
+            'dead_letter' => (int) ($counts['dead-letter'] ?? 0),
+            'oldest_queued_at' => $oldest === false || $oldest === null ? null : (int) $oldest,
+        ];
+    }
+
+    /**
      * Bound retention on terminal rows — delivered history is kept for
      * audit but capped; dead-letter rows are kept for operator action.
      */

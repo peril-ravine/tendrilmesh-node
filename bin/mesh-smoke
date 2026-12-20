@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# W.9 exit-criterion live smoke: three independent TendrilMesh nodes
+# forming a mesh with NO central Control reachable, then exercising
+# discovery, durable gossip, capability work, and verified resource
+# transfer across real HTTP processes.
+#
+# Usage: bin/mesh-smoke [--keep]
+# Requires: php >= 8.3, composer deps installed, curl, jq optional
+# (falls back to php -r for JSON parsing).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KEEP=0
+[ "${1:-}" = "--keep" ] && KEEP=1
+
+WORK="$(mktemp -d /tmp/tendrilmesh-smoke.XXXXXX)"
+PORTS=(18101 18102 18103)
+NAMES=(alpha bravo charlie)
+PIDS=()
+
+cleanup() {
+    for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
+    # artisan serve spawns a php -S child — sweep by port to be sure.
+    for port in "${PORTS[@]}"; do
+        pkill -f "artisan serve --host=127.0.0.1 --port=$port" 2>/dev/null || true
+        pkill -f "php -S 127.0.0.1:$port" 2>/dev/null || true
+    done
+    sleep 1
+    [ "$KEEP" -eq 1 ] && echo "work dir kept: $WORK" || rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+json_get() { # json_get '<json>' 'dot.path' — php one-liner, no jq dep
+    php -r '$j=json_decode($argv[1],true); $k=$argv[2]; foreach(explode(".",$k) as $p){$j=$j[$p]??null;} echo is_scalar($j)?$j:json_encode($j);' "$1" "$2"
+}
+
+api() { # api <port> <method> <path> [body] [token]
+    local port=$1 method=$2 path=$3 body=${4:-} token=${5:-}
+    local args=(-s -X "$method" -H 'Content-Type: application/json')
+    [ -n "$token" ] && args+=(-H "Authorization: $token")
+    [ -n "$body" ] && args+=(--data "$body")
+    curl "${args[@]}" "http://127.0.0.1:${port}${path}"
+}
+
+node_env() { # node_env <index> — prints env assignments for node N
+    local i=$1 port=${PORTS[$i]} name=${NAMES[$i]}
+    local seeds=()
+    for j in 0 1 2; do
+        [ "$j" -ne "$i" ] && seeds+=("http://127.0.0.1:${PORTS[$j]}")
+    done
+    cat <<EOF
+TENDRILMESH_STORAGE_PATH=$WORK/node-$name
+TENDRILMESH_CONTENT_DB=$WORK/node-$name/content.sqlite
+TENDRILMESH_NODE_ADDRESS=http://127.0.0.1:$port
+TENDRILMESH_NODE_NAME=$name
+TENDRILMESH_NODE_PUBLIC_KEY=pk-smoke-$name
+TENDRILMESH_MESH_SEEDS=$(IFS=,; echo "${seeds[*]}")
+TENDRILMESH_CONTROL_URL=http://127.0.0.1:9
+TENDRILMESH_SIGNING_KEY=smoke-shared-hmac-key
+TENDRILMESH_SITE_DOMAIN=$name.smoke.test
+APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+APP_ENV=local
+APP_DEBUG=false
+SESSION_DRIVER=array
+CACHE_STORE=array
+QUEUE_CONNECTION=sync
+EOF
+}
+
+run_node() { # run_node <index> <command...>
+    local i=$1; shift
+    env $(node_env "$i" | xargs) "$@"
+}
+
+echo "== W.9 mesh smoke: 3 nodes, Control unreachable =="
+echo "work dir: $WORK"
+
+# --- boot ---------------------------------------------------------------
+for i in 0 1 2; do
+    (cd "$ROOT" && exec env $(node_env "$i" | xargs) php artisan serve --host=127.0.0.1 --port="${PORTS[$i]}" >"$WORK/serve-$i.log" 2>&1) &
+    PIDS+=($!)
+done
+
+echo "-- waiting for nodes"
+for i in 0 1 2; do
+    for _ in $(seq 1 60); do
+        curl -sf "http://127.0.0.1:${PORTS[$i]}/api/p2p/identity" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    curl -sf "http://127.0.0.1:${PORTS[$i]}/api/p2p/identity" >/dev/null \
+        || { echo "FAIL: node $i never came up — see $WORK/serve-$i.log"; exit 1; }
+done
+echo "   all 3 nodes serving"
+
+# Alpha is the governance authority for this smoke: bravo + charlie
+# must list alpha's signing key_id or publish_policy claims arrive
+# 'unauthorized'. Site-defs are re-read per request, so writing them
+# now (post-boot) still takes effect before any claim lands.
+ALPHA_IDENTITY=$(api "${PORTS[0]}" GET /api/p2p/identity)
+ALPHA_PEER=$(json_get "$ALPHA_IDENTITY" identity.peer_id)
+[ -n "$ALPHA_PEER" ] && [ "$ALPHA_PEER" != "null" ] || { echo "FAIL: alpha identity: $ALPHA_IDENTITY"; exit 1; }
+for i in 1 2; do
+    mkdir -p "$WORK/node-${NAMES[$i]}/site-definitions"
+    printf '{"governance_authorities":["%s"]}' "$ALPHA_PEER" \
+        > "$WORK/node-${NAMES[$i]}/site-definitions/governance.json"
+done
+echo "-- alpha ($ALPHA_PEER) configured as governance authority on bravo+charlie"
+
+# --- admin tokens --------------------------------------------------------
+TOKENS=()
+for i in 0 1 2; do
+    reg=""
+    for _ in $(seq 1 10); do
+        reg=$(api "${PORTS[$i]}" POST /api/auth/register \
+            "{\"name\":\"Smoke ${NAMES[$i]}\",\"email\":\"admin@${NAMES[$i]}.smoke.test\",\"password\":\"smoke-password-1\"}")
+        # Cold-boot race: artisan serve can accept the register but drop
+        # the response; the retry then sees 'already registered' → login.
+        if echo "$reg" | grep -q 'already registered'; then
+            reg=$(api "${PORTS[$i]}" POST /api/auth/login \
+                "{\"email\":\"admin@${NAMES[$i]}.smoke.test\",\"password\":\"smoke-password-1\"}")
+        fi
+        [ "$(json_get "$reg" token)" != "null" ] && break
+        sleep 1
+    done
+    TOKENS+=("Bearer $(json_get "$reg" token)")
+done
+[ "${TOKENS[0]#Bearer }" != "null" ] && [ -n "${TOKENS[0]#Bearer }" ] || { echo "FAIL: node0 register: $reg"; exit 1; }
+echo "-- admin sessions registered on all nodes"
+
+# --- gossip formation -----------------------------------------------------
+echo "-- gossip ticks (peer discovery, no Control)"
+for round in 1 2 3; do
+    for i in 0 1 2; do
+        (cd "$ROOT" && run_node "$i" php artisan gossip:tick >/dev/null 2>&1) || true
+    done
+    sleep 2
+done
+
+# Each node should know the other two by now.
+for i in 0 1 2; do
+    health=$(api "${PORTS[$i]}" GET /api/p2p/mesh/health "" "${TOKENS[$i]}")
+    total=$(json_get "$health" peers.total)
+    [ "${total:-0}" -ge 2 ] \
+        || { echo "FAIL: node ${NAMES[$i]} sees $total peers (want >=2): $health"; exit 1; }
+    echo "   ${NAMES[$i]}: peers.total=$total"
+done
+echo "PASS discovery: full mesh formed with Control at a dead address"
+
+# --- workload: mesh.ping auto-executes on bravo ---------------------------
+echo "-- workload offer alpha→bravo (mesh.ping, auto policy on bravo)"
+# bravo auto-approves mesh.ping via env policy — set per-node? approval
+# is per-node config; give bravo the auto policy through a site-def-free
+# env var is complex here — instead drive the operator decision path:
+# submit, then bravo decides 'accept' via admin API (still proves the
+# full offer→decide→execute→result loop over real HTTP).
+sub=$(api "${PORTS[0]}" POST /api/p2p/workloads/submit \
+    "{\"capability\":\"mesh.ping\",\"targets\":[\"http://127.0.0.1:${PORTS[1]}\"],\"payload\":{\"task\":\"smoke\"}}" \
+    "${TOKENS[0]}")
+echo "   submit: $sub"
+
+# tick workload queues on both ends
+for i in 0 1; do
+    (cd "$ROOT" && run_node "$i" php artisan gossip:tick >/dev/null 2>&1) || true
+done
+sleep 2
+
+bravo_offers=$(api "${PORTS[1]}" GET "/api/p2p/workloads?status=offered" "" "${TOKENS[1]}")
+offer_id=$(php -r '$j=json_decode($argv[1],true); echo $j["offers"][0]["id"]??"";' "$bravo_offers")
+[ -n "$offer_id" ] || { echo "FAIL: bravo has no offered workload: $bravo_offers"; exit 1; }
+echo "   bravo received offer $offer_id"
+
+dec=$(api "${PORTS[1]}" POST /api/p2p/workloads/decide \
+    "{\"id\":\"$offer_id\",\"decision\":\"accept\"}" "${TOKENS[1]}")
+[ "$(json_get "$dec" decided)" = "1" ] || { echo "FAIL: bravo decide: $dec"; exit 1; }
+echo "   bravo accepted + executed (mesh.ping)"
+
+# --- resource: alpha publishes, charlie pulls a verified replica ---------
+echo "-- resource transfer alpha→charlie"
+PAYLOAD="$WORK/payload.bin"
+head -c 300000 /dev/urandom > "$PAYLOAD"
+pub=$(cd "$ROOT" && run_node 0 php bin/node resource:publish --file="$PAYLOAD" --name=smoke.bin --license=CC0 --permission=public)
+rid=$(echo "$pub" | sed -n 's/^  id: *//p' | head -1)
+[ -n "$rid" ] || { echo "FAIL: publish output: $pub"; exit 1; }
+echo "   published $rid ($(wc -c < "$PAYLOAD") bytes)"
+
+pull=$(cd "$ROOT" && run_node 2 php bin/node resource:pull --peer="http://127.0.0.1:${PORTS[0]}" --id="$rid" 2>&1) || true
+echo "   pull: $pull"
+echo "$pull" | grep -q "status=complete" \
+    || { echo "FAIL: charlie pull: $pull"; exit 1; }
+echo "   charlie replica complete (verified chunks)"
+
+charlie_res=$(api "${PORTS[2]}" GET "/api/p2p/resources/$rid" "" "${TOKENS[2]}")
+[ "$(json_get "$charlie_res" manifest.id)" = "$rid" ] \
+    || { echo "FAIL: charlie resource manifest: $charlie_res"; exit 1; }
+charlie_list=$(api "${PORTS[2]}" GET "/api/p2p/resources" "" "${TOKENS[2]}")
+role=$(php -r '$j=json_decode($argv[1],true); foreach($j["resources"]??[] as $r){if($r["id"]===$argv[2]){echo $r["role"]??"";}}' "$charlie_list" "$rid")
+[ "$role" = "replica" ] \
+    || { echo "FAIL: charlie resource role: $charlie_list"; exit 1; }
+echo "   charlie serves it onward as replica"
+
+# --- governance spot-check: policy claim alpha→all ------------------------
+echo "-- signed policy claim alpha→mesh"
+pol=$(api "${PORTS[0]}" POST /api/p2p/governance/claim-policy \
+    "{\"name\":\"mesh.smoke\",\"value\":{\"smoke\":true}}" "${TOKENS[0]}")
+echo "   claim queued: $(json_get "$pol" queued) peer(s)"
+for i in 0 1 2; do
+    (cd "$ROOT" && run_node "$i" php artisan gossip:tick >/dev/null 2>&1) || true
+done
+sleep 2
+for i in 1 2; do
+    pols=$(api "${PORTS[$i]}" GET /api/p2p/governance/policies "" "${TOKENS[$i]}")
+    echo "$pols" | grep -q '"mesh.smoke"' \
+        || { echo "FAIL: ${NAMES[$i]} missing mesh.smoke policy: $pols"; exit 1; }
+    echo "   ${NAMES[$i]} applied mesh.smoke policy"
+done
+
+echo ""
+echo "SMOKE PASS — 3 nodes, Control unreachable, discovery+work+resources+policy all live"
