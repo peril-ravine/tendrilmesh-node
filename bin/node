@@ -342,7 +342,7 @@ switch ($command) {
             echo "Mesh participation is disabled — resource:fetch skipped.\n";
             exit(1);
         }
-        $peer = $id = $out = null;
+        $peer = $id = $out = $grantFile = null;
         foreach (array_slice($argv, 2) as $arg) {
             if (str_starts_with($arg, '--peer=')) {
                 $peer = rtrim(substr($arg, 7), '/');
@@ -350,14 +350,26 @@ switch ($command) {
                 $id = substr($arg, 5);
             } elseif (str_starts_with($arg, '--out=')) {
                 $out = substr($arg, 6);
+            } elseif (str_starts_with($arg, '--grant=')) {
+                $grantFile = substr($arg, 8);
             }
         }
         if ($peer === null || $peer === '' || $id === null || $id === '') {
-            echo "Usage: bin/node resource:fetch --peer=<base-url> --id=<resource-id> [--out=<file>]\n";
+            echo "Usage: bin/node resource:fetch --peer=<base-url> --id=<resource-id> [--out=<file>] [--grant=<json-file>]\n";
             exit(1);
         }
+        // W.7.3: non-public resources need a read grant from the
+        // origin — a JSON file holding {claims, issuer, sig}.
+        $grant = null;
+        if ($grantFile !== null && $grantFile !== '') {
+            $grant = json_decode((string) @file_get_contents($grantFile), true);
+            if (! is_array($grant)) {
+                echo "grant file unreadable or invalid JSON: {$grantFile}\n";
+                exit(1);
+            }
+        }
 
-        $probe = $app->gossip->requestResourceManifest($peer, $id);
+        $probe = $app->gossip->requestResourceManifest($peer, $id, $grant);
         if (! $probe['ok']) {
             echo "manifest request failed: {$probe['error']}\n";
             exit(1);
@@ -377,7 +389,7 @@ switch ($command) {
         $parts = [];
         for ($i = 0; $i < $chunkCount; $i++) {
             $want = $expected[$i];
-            $res = $app->gossip->requestResourceChunk($peer, $id, $i);
+            $res = $app->gossip->requestResourceChunk($peer, $id, $i, $grant);
             if (! $res['ok']) {
                 echo "chunk {$i} failed: {$res['error']}\n";
                 exit(1);
@@ -426,27 +438,82 @@ switch ($command) {
             echo "Mesh participation is disabled — resource:pull skipped.\n";
             exit(1);
         }
-        $peer = $id = null;
+        $peer = $id = $grantFile = null;
         foreach (array_slice($argv, 2) as $arg) {
             if (str_starts_with($arg, '--peer=')) {
                 $peer = rtrim(substr($arg, 7), '/');
             } elseif (str_starts_with($arg, '--id=')) {
                 $id = substr($arg, 5);
+            } elseif (str_starts_with($arg, '--grant=')) {
+                $grantFile = substr($arg, 8);
             }
         }
         if ($peer === null || $peer === '' || $id === null || $id === '') {
-            echo "Usage: bin/node resource:pull --peer=<base-url> --id=<resource-id>\n";
+            echo "Usage: bin/node resource:pull --peer=<base-url> --id=<resource-id> [--grant=<json-file>]\n";
             exit(1);
+        }
+        $grant = null;
+        if ($grantFile !== null && $grantFile !== '') {
+            $grant = json_decode((string) @file_get_contents($grantFile), true);
+            if (! is_array($grant)) {
+                echo "grant file unreadable or invalid JSON: {$grantFile}\n";
+                exit(1);
+            }
         }
 
         $fetcher = new \TendrilMesh\Node\Resource\ResourceFetcher($app->gossip, $app->resources);
-        $result = $fetcher->fetch($peer, $id);
+        $result = $fetcher->fetch($peer, $id, $grant);
         if (! ($result['ok'] ?? false)) {
             echo "pull failed: ".($result['error'] ?? 'unknown')."\n";
             exit(1);
         }
         echo "pulled {$result['resource_id']} — status={$result['status']}, ".
             "{$result['chunks_fetched']} chunk(s) fetched of {$result['chunks_total']}\n";
+        exit(0);
+
+    case 'resource:grant':
+        // W.7.3: issue a read grant for a non-public resource this
+        // node originated. Prints the grant JSON — share it with the
+        // requester out-of-band; they pass it via --grant=<file>.
+        $id = $peerKey = $out = null;
+        $ttl = 86400;
+        foreach (array_slice($argv, 2) as $arg) {
+            if (str_starts_with($arg, '--id=')) {
+                $id = substr($arg, 5);
+            } elseif (str_starts_with($arg, '--peer=')) {
+                $peerKey = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--ttl=')) {
+                $ttl = (int) substr($arg, 6);
+            } elseif (str_starts_with($arg, '--out=')) {
+                $out = substr($arg, 6);
+            }
+        }
+        if ($id === null || $id === '') {
+            echo "Usage: bin/node resource:grant --id=<resource-id> [--peer=<requester-key-id>] [--ttl=<seconds>] [--out=<file>]\n";
+            exit(1);
+        }
+        $manifest = $app->resources->manifest($id);
+        if ($manifest === null) {
+            echo "resource not found or unservable: {$id}\n";
+            exit(1);
+        }
+        $localPeerId = $app->identityRegistry->get()->peerId();
+        if (($manifest['origin']['peer_id'] ?? null) !== $localPeerId) {
+            echo "only the resource origin can issue read grants\n";
+            exit(1);
+        }
+        $grant = $app->gossip->issueResourceGrant($id, $peerKey !== '' ? $peerKey : null, $ttl);
+        if ($grant === null) {
+            echo "grant issuance unavailable (no peer identity)\n";
+            exit(1);
+        }
+        $json = json_encode($grant, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if ($out !== null && $out !== '') {
+            file_put_contents($out, $json);
+            echo "grant written to {$out}\n";
+        } else {
+            echo $json."\n";
+        }
         exit(0);
 
     case 'resource:remove':
@@ -612,6 +679,8 @@ switch ($command) {
         echo "  resource:publish  Publish a file as a mesh resource\n";
         echo "  resource:fetch    Fetch + verify a resource from a peer\n";
         echo "  resource:pull     Pull a verified replica into the local store\n";
+        echo "                  (--grant=<json-file> for non-public resources)\n";
+        echo "  resource:grant    Issue a read grant for an owned resource (W.7)\n";
         echo "  resource:remove   Remove a resource + GC unreferenced blobs\n";
         echo "  peer:revoke       Locally revoke a peer key (operator)\n";
         echo "  peer:unrevoke     Lift a local revocation\n";

@@ -1124,6 +1124,14 @@ final class GossipClient
             $request = ['kind' => 'chunk', 'resource_id' => $resourceId, 'index' => (int) $res['index']];
         }
 
+        if ($request !== null) {
+            // W.7.3: the requester's signing key + any presented
+            // mesh.capgrant/1 read grant — the serve gate decides.
+            $request['peer_key_id'] = isset($message['peer_sig']['key_id'])
+                ? (string) $message['peer_sig']['key_id'] : null;
+            $request['grant'] = $this->parseGrant($res['grant'] ?? null);
+        }
+
         if ($request === null) {
             $this->store->quarantine($message, 'resource_bad_payload');
 
@@ -1140,11 +1148,13 @@ final class GossipClient
      *
      * @return array{ok: bool, manifest?: array<string, mixed>, error?: string}
      */
-    public function requestResourceManifest(string $peerUrl, string $resourceId): array
+    public function requestResourceManifest(string $peerUrl, string $resourceId, ?array $grant = null): array
     {
         $res = $this->postResourceProbe($peerUrl, [
             'schema' => 'resource.manifest_request/1',
             'resource_id' => $resourceId,
+            // W.7.3: non-public resources require a read grant.
+            'grant' => $grant,
         ]);
         if (! $res['ok']) {
             return $res;
@@ -1162,12 +1172,13 @@ final class GossipClient
      *
      * @return array{ok: bool, chunk?: array{index: int, sha256: string, size: int, data: string}, error?: string}
      */
-    public function requestResourceChunk(string $peerUrl, string $resourceId, int $index): array
+    public function requestResourceChunk(string $peerUrl, string $resourceId, int $index, ?array $grant = null): array
     {
         $res = $this->postResourceProbe($peerUrl, [
             'schema' => 'resource.chunk_request/1',
             'resource_id' => $resourceId,
             'index' => $index,
+            'grant' => $grant,
         ]);
         if (! $res['ok']) {
             return $res;
@@ -1178,6 +1189,44 @@ final class GossipClient
         }
 
         return ['ok' => true, 'chunk' => $chunk];
+    }
+
+    /**
+     * W.7.3: issue a mesh.capgrant/1 read grant for a resource this
+     * node originated. The grant is bearer-shaped — scope.resource_id
+     * binds it to one resource, scope.peer optionally binds it to one
+     * requester key id; expires_at bounds its life. Only meaningful
+     * when this node is the resource origin: receivers verify
+     * issuer == manifest.origin.peer_id.
+     *
+     * @return array{claims: array<string, mixed>, issuer: string, sig: string}|null
+     */
+    public function issueResourceGrant(string $resourceId, ?string $peerKeyId = null, int $ttlSeconds = 86400): ?array
+    {
+        $identity = $this->identity();
+        if ($identity === null || $resourceId === '' || $ttlSeconds <= 0) {
+            return null;
+        }
+        $timestamp = time();
+        $scope = ['resource_id' => $resourceId];
+        if ($peerKeyId !== null && $peerKeyId !== '') {
+            $scope['peer'] = $peerKeyId;
+        }
+        $claims = [
+            'schema' => 'mesh.capgrant/1',
+            'capability' => 'resource.read',
+            'scope' => $scope,
+            'expires_at' => $timestamp + $ttlSeconds,
+            'issued_at' => $timestamp,
+        ];
+
+        return [
+            'claims' => $claims,
+            'issuer' => $identity->peerId(),
+            'sig' => PeerSigningKey::base64UrlEncode(
+                $identity->signingKey()->sign(CanonicalJson::encode($claims))
+            ),
+        ];
     }
 
     /**

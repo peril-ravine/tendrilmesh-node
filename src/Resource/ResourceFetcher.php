@@ -22,11 +22,14 @@ final class ResourceFetcher
     ) {}
 
     /**
+     * @param  array{claims: array<string, mixed>, issuer: string, sig: string}|null  $grant
+     *                                                                                        W.7.3 read grant for non-public resources — attached to
+     *                                                                                        every manifest/chunk probe.
      * @return array{ok: bool, resource_id?: string, status?: string, chunks_fetched?: int, chunks_total?: int, error?: string}
      */
-    public function fetch(string $peerUrl, string $resourceId): array
+    public function fetch(string $peerUrl, string $resourceId, ?array $grant = null): array
     {
-        $probe = $this->gossip->requestResourceManifest($peerUrl, $resourceId);
+        $probe = $this->gossip->requestResourceManifest($peerUrl, $resourceId, $grant);
         if (! $probe['ok']) {
             return ['ok' => false, 'error' => 'manifest:'.$probe['error']];
         }
@@ -49,7 +52,7 @@ final class ResourceFetcher
             if ($this->store->chunkState($id, $index) === 'have') {
                 continue;
             }
-            $res = $this->gossip->requestResourceChunk($peerUrl, $id, $index);
+            $res = $this->gossip->requestResourceChunk($peerUrl, $id, $index, $grant);
             if (! $res['ok']) {
                 return [
                     'ok' => false,

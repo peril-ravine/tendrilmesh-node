@@ -870,12 +870,17 @@ final class Kernel
                 return Response::json(['accepted' => false, 'reason' => 'resource_unavailable']);
             }
             $request = $result['request'];
+            // W.7.3 serve gate: the manifest carries permission +
+            // origin — non-public resources need a valid read grant
+            // before EITHER the manifest or its chunks are served.
+            $manifest = $this->resources->manifest($request['resource_id']);
+            if ($manifest === null) {
+                return Response::json(['accepted' => false, 'reason' => 'not_found']);
+            }
+            if (! $this->resourceServeAllowed($manifest, $request)) {
+                return Response::json(['accepted' => false, 'reason' => 'permission_denied']);
+            }
             if ($request['kind'] === 'manifest') {
-                $manifest = $this->resources->manifest($request['resource_id']);
-                if ($manifest === null) {
-                    return Response::json(['accepted' => false, 'reason' => 'not_found']);
-                }
-
                 return Response::json([
                     'accepted' => true,
                     'manifest' => $manifest,
@@ -945,6 +950,44 @@ final class Kernel
             $gc = $removed ? $this->resources->gcBlobs() : 0;
 
             return Response::json(['removed' => $removed, 'gc_blobs' => $gc], $removed ? 200 : 404);
+        }
+
+        // W.7.3: issue a read grant for a non-public resource. Only
+        // the origin can authorize reads — the grant's issuer must
+        // equal manifest.origin.peer_id, which is this node's peer
+        // key id. The grant JSON is shared with the requester
+        // out-of-band; they attach it to resource requests.
+        if ($method === 'POST' && $path === '/api/p2p/resources/grant') {
+            $denied = $this->requireMeshAdmin($authorization, $proxyActor);
+            if ($denied !== null) {
+                return $denied;
+            }
+            if ($this->resources === null || $this->gossip === null) {
+                return Response::json(['error' => 'Resource transfer not configured'], 503);
+            }
+            $input = json_decode($rawBody, true);
+            $resourceId = is_array($input) ? trim((string) ($input['resource_id'] ?? '')) : '';
+            if ($resourceId === '') {
+                return Response::json(['error' => 'resource_id is required'], 422);
+            }
+            $manifest = $this->resources->manifest($resourceId);
+            if ($manifest === null) {
+                return Response::json(['error' => 'Not found'], 404);
+            }
+            $localPeerId = $this->currentIdentity()?->peerId();
+            if (($manifest['origin']['peer_id'] ?? null) !== $localPeerId) {
+                return Response::json(['error' => 'Only the resource origin can issue read grants'], 403);
+            }
+            $grant = $this->gossip->issueResourceGrant(
+                $resourceId,
+                is_array($input) && is_string($input['peer'] ?? null) ? $input['peer'] : null,
+                is_array($input) ? max(1, (int) ($input['ttl_seconds'] ?? 86400)) : 86400
+            );
+            if ($grant === null) {
+                return Response::json(['error' => 'Grant issuance unavailable'], 503);
+            }
+
+            return Response::json(['grant' => $grant]);
         }
 
         // ---- governance / revocations (W.7.0, admin-only) -------------------
@@ -2777,6 +2820,80 @@ final class Kernel
 
         return PeerSigningKey::verify(
             CanonicalJson::encode($claims), $signature, (string) $key['public_key']
+        );
+    }
+
+    /**
+     * W.7.3 resource serve gate: 'public' manifests serve to any
+     * verified peer; every other permission level requires a valid
+     * mesh.capgrant/1 read grant issued by the resource origin.
+     *
+     * @param  array<string, mixed>  $manifest
+     * @param  array<string, mixed>  $request
+     */
+    private function resourceServeAllowed(array $manifest, array $request): bool
+    {
+        if (($manifest['permission'] ?? 'public') === 'public') {
+            return true;
+        }
+
+        return $this->verifyResourceGrant(
+            $request['grant'] ?? null,
+            (string) ($request['resource_id'] ?? ''),
+            (string) ($manifest['origin']['peer_id'] ?? ''),
+            isset($request['peer_key_id']) && is_string($request['peer_key_id'])
+                ? $request['peer_key_id'] : null
+        );
+    }
+
+    /**
+     * W.7.3 read-grant verification. Unlike workload grants there is
+     * no TOFU gap: the issuer is the manifest's origin peer key id,
+     * which embeds the public key, so verification is fully
+     * self-contained and works on replicas serving onward.
+     * Fail-closed — any defect denies the serve.
+     */
+    private function verifyResourceGrant(mixed $grant, string $resourceId, string $originPeerId, ?string $requesterKeyId): bool
+    {
+        if (! is_array($grant) || $resourceId === '' || $originPeerId === '') {
+            return false;
+        }
+        $claims = $grant['claims'] ?? null;
+        $issuer = $grant['issuer'] ?? null;
+        $sig = $grant['sig'] ?? null;
+        if (! is_array($claims) || ! is_string($issuer) || $issuer === ''
+            || ! is_string($sig) || $sig === '') {
+            return false;
+        }
+        // Authorization root: only the resource origin can grant
+        // reads — a replica or third party can't mint access.
+        if ($issuer !== $originPeerId) {
+            return false;
+        }
+        if (($claims['schema'] ?? null) !== 'mesh.capgrant/1'
+            || ($claims['capability'] ?? null) !== 'resource.read'
+            || ! isset($claims['expires_at'])
+            || (int) $claims['expires_at'] <= time()) {
+            return false;
+        }
+        $scope = $claims['scope'] ?? null;
+        if (! is_array($scope) || ($scope['resource_id'] ?? null) !== $resourceId) {
+            return false;
+        }
+        // Optional requester binding: a peer-scoped grant only
+        // serves the named peer signing key.
+        if (isset($scope['peer']) && is_string($scope['peer']) && $scope['peer'] !== ''
+            && $scope['peer'] !== $requesterKeyId) {
+            return false;
+        }
+        $publicKey = PeerSigningKey::publicKeyFromKeyId($issuer);
+        $signature = $publicKey === null ? null : PeerSigningKey::base64UrlDecode($sig);
+        if ($signature === null) {
+            return false;
+        }
+
+        return PeerSigningKey::verify(
+            CanonicalJson::encode($claims), $signature, $publicKey
         );
     }
 
