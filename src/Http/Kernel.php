@@ -2894,7 +2894,10 @@ final class Kernel
      */
     private function workloadApprovalPolicy(string $capability): string
     {
-        $map = $this->config->workloadApproval;
+        // W.8.2: an active mesh.workload_approval policy overrides the
+        // node's local config map — authority-signed rollout beats
+        // site config, read per-decision so rollouts need no restart.
+        $map = $this->meshPolicyMap('mesh.workload_approval') ?? $this->config->workloadApproval;
         $policy = $map[$capability] ?? $map['*'] ?? 'manual';
 
         return in_array($policy, ['auto', 'manual', 'deny'], true) ? $policy : 'manual';
@@ -2907,10 +2910,34 @@ final class Kernel
      */
     private function workloadGrantPolicy(string $capability): string
     {
-        $map = $this->config->workloadGrants;
+        $map = $this->meshPolicyMap('mesh.workload_grants') ?? $this->config->workloadGrants;
         $policy = $map[$capability] ?? $map['*'] ?? 'optional';
 
         return $policy === 'require' ? 'require' : 'optional';
+    }
+
+    /**
+     * W.8.2 policy consumption: the active value of a rolled-out mesh
+     * policy as a string map, or null when absent/malformed. Values
+     * are already signature-verified at apply time; per-decision
+     * reads mean staged activations take effect immediately.
+     *
+     * @return array<string, string>|null
+     */
+    private function meshPolicyMap(string $name): ?array
+    {
+        $value = $this->gossip?->policyValue($name);
+        if (! is_array($value)) {
+            return null;
+        }
+        $out = [];
+        foreach ($value as $key => $v) {
+            if (is_string($key) && is_string($v)) {
+                $out[$key] = $v;
+            }
+        }
+
+        return $out === [] ? null : $out;
     }
 
     /**

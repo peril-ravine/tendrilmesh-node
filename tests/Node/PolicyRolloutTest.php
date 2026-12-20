@@ -2,8 +2,17 @@
 
 declare(strict_types=1);
 
+use GuzzleHttp\Client;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Response;
+use Monolog\Handler\NullHandler;
+use Monolog\Logger;
 use TendrilMesh\Core\Gossip\GossipMessage;
 use TendrilMesh\Core\Gossip\GossipValidator;
+use TendrilMesh\Node\Gossip\GossipClient;
+use TendrilMesh\Node\Gossip\GossipStore;
 use TendrilMesh\Node\Identity\NodeIdentity;
 use TendrilMesh\Node\Tests\Support\KernelFactory;
 
@@ -266,4 +275,65 @@ it('operator local policy outranks lower wire versions during partition', functi
     $v11 = govPolicyClaim($authority, 'mesh.pinned', 11, ['wire' => 'resumed']);
     expect($client->receiveGovernance($v11)['applied'])->toBeTrue()
         ->and($store->policyValue('mesh.pinned'))->toBe(['wire' => 'resumed']);
+});
+
+/** Signed workload.offer wire message from a throwaway peer. */
+function polOfferWire(string $capability, string $tag, ?array $grant = null): array
+{
+    $storage = wlStorage('polwire-'.$tag);
+    $history = [];
+    $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"accepted":true}')]));
+    $stack->push(Middleware::history($history));
+    $client = new GossipClient(
+        wlConfig($tag, $storage), new Client(['handler' => $stack]), new Logger('t', [new NullHandler]),
+        new GossipStore($storage.'/gossip.sqlite')
+    );
+    $offer = ['capability' => $capability, 'deadline' => time() + 600, 'lease_seconds' => 30, 'payload' => ['task' => 't']];
+    if ($grant !== null) {
+        $offer['grant'] = $grant;
+    }
+    $client->sendWorkload($offer, ['http://polconsume.test:3000']);
+
+    return json_decode((string) $history[0]['request']->getBody(), true);
+}
+
+it('mesh.workload_approval policy overrides local config at decision time', function () {
+    [$kernel, , , , , $gossip] = KernelFactory::make('polconsume', null, [], [], null, null, [
+        'workloadApproval' => ['*' => 'manual'],
+    ]);
+
+    // Local config: manual for everything. Mesh policy flips one cap.
+    $gossip->setLocalPolicy('mesh.workload_approval', ['village.presence' => 'auto', '*' => 'manual']);
+
+    $rx = json_decode($kernel->handle('POST', '/api/p2p/workload',
+        json_encode(polOfferWire('village.presence', 'pol-a')), 'polconsume.test')->body, true);
+    expect($rx['accepted'])->toBeTrue()
+        ->and($rx['policy'] ?? null)->toBe('auto');
+
+    // Unlisted capability falls through to '*' → manual → stays offered.
+    $rx2 = json_decode($kernel->handle('POST', '/api/p2p/workload',
+        json_encode(polOfferWire('village.other', 'pol-b')), 'polconsume.test')->body, true);
+    expect($rx2['accepted'])->toBeTrue()
+        ->and($rx2)->not->toHaveKey('policy');
+});
+
+it('mesh.workload_grants policy tightens grant requirements mesh-wide', function () {
+    [$kernel, , , , , $gossip] = KernelFactory::make('polgrants', null, [], [], null, null, [
+        'workloadGrants' => ['*' => 'optional'],
+    ]);
+
+    // Local: grants optional. Mesh policy: require for all.
+    $gossip->setLocalPolicy('mesh.workload_grants', ['*' => 'require']);
+
+    // Grant-less offer → rejected grant_missing under mesh policy.
+    $rx = json_decode($kernel->handle('POST', '/api/p2p/workload',
+        json_encode(polOfferWire('village.presence', 'polg-a')), 'polgrants.test')->body, true);
+    expect($rx['accepted'])->toBeFalse()
+        ->and($rx['reason'] ?? null)->toBe('grant_missing');
+
+    // And it landed in the audit trail as a policy rejection.
+    $token = wlAdminToken($kernel, 'polgrants');
+    $list = json_decode($kernel->handle('GET', '/api/p2p/workloads', '', 'polgrants.test', [], null, $token)->body, true);
+    $row = collect($list['offers'] ?? [])->firstWhere('capability', 'village.presence');
+    expect($row['status'] ?? null)->toBe('rejected');
 });
