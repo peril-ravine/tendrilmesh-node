@@ -218,6 +218,20 @@ final class GossipStore
                 sanctioned_at INTEGER NOT NULL
             )
         SQL);
+        // W.7.4 governance-claim abuse control: honored claims relay
+        // epidemic-style, so a flooding authority key would amplify
+        // without bound. This append-only log rate-limits honored
+        // claims per issuer; message-id dedup only stops identical
+        // replays, not distinct-claim spam.
+        $this->db->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS gossip_governance_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                issuer TEXT NOT NULL,
+                action TEXT NOT NULL,
+                claimed_at INTEGER NOT NULL
+            )
+        SQL);
+        $this->db->exec('CREATE INDEX IF NOT EXISTS idx_gov_claims_issuer ON gossip_governance_claims (issuer, claimed_at)');
     }
 
     // ---- dedup (replay protection) -------------------------------------
@@ -846,6 +860,41 @@ final class GossipStore
             'SELECT peer, reason, source, issuer, sanctioned_at
              FROM gossip_sanctions ORDER BY sanctioned_at DESC'
         )->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    // ---- governance claim rate limiting (W.7.4) ----------------------------
+
+    /** Honored governance claims allowed per issuer per window. */
+    private const GOVERNANCE_CLAIM_LIMIT = 120;
+
+    private const GOVERNANCE_CLAIM_WINDOW = 3600;
+
+    /**
+     * May this issuer have another honored claim right now? Checked
+     * BEFORE applying — a flooded issuer's claims are accepted-but-
+     * ignored (detail 'rate_limited') and never relayed.
+     */
+    public function governanceRateOk(string $issuer): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT COUNT(*) FROM gossip_governance_claims
+             WHERE issuer = ? AND claimed_at > ?'
+        );
+        $stmt->execute([$issuer, time() - self::GOVERNANCE_CLAIM_WINDOW]);
+
+        return (int) $stmt->fetchColumn() < self::GOVERNANCE_CLAIM_LIMIT;
+    }
+
+    /** Record an honored claim against the issuer's rate budget. */
+    public function logGovernanceClaim(string $issuer, string $action): void
+    {
+        $this->db->prepare(
+            'INSERT INTO gossip_governance_claims (issuer, action, claimed_at) VALUES (?, ?, ?)'
+        )->execute([$issuer, $action, time()]);
+        // Bound the log — rows older than two windows are dead weight.
+        $this->db->exec(
+            'DELETE FROM gossip_governance_claims WHERE claimed_at < '.(time() - 2 * self::GOVERNANCE_CLAIM_WINDOW)
+        );
     }
 
     // ---- quarantine --------------------------------------------------------

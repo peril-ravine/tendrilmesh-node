@@ -541,22 +541,14 @@ final class GossipClient
             && $sigKeyId !== '';
         $action = is_array($gov) ? ($gov['action'] ?? null) : null;
 
+        // Decide honorability first — W.7.4 rate-limits honored
+        // claims per issuer before either store write or relay.
+        $honor = null; // 'self'|'authority' + apply closure data
         if ($govOk && $action === 'revoke_key'
             && is_string($gov['key_id'] ?? null) && $gov['key_id'] !== '') {
-            $target = $gov['key_id'];
-            $source = $this->governanceSource($target, $sigKeyId);
+            $source = $this->governanceSource($gov['key_id'], $sigKeyId);
             if ($source !== null) {
-                $this->store->revokeKey(
-                    $target,
-                    $sigKeyId,
-                    isset($gov['reason']) && is_string($gov['reason']) ? $gov['reason'] : null,
-                    $source,
-                    $sigKeyId
-                );
-                $applied = true;
-                $detail = $source;
-            } else {
-                $detail = 'unauthorized';
+                $honor = ['kind' => 'revoke_key', 'source' => $source, 'key_id' => $gov['key_id']];
             }
         } elseif ($govOk && $action === 'sanction_peer'
             && is_string($gov['peer'] ?? null) && $gov['peer'] !== '') {
@@ -564,17 +556,32 @@ final class GossipClient
             // self-sanction (a peer blocking itself is meaningless)
             // and relayed copies keep the original issuer binding.
             if (in_array($sigKeyId, $this->config->governanceAuthorities, true)) {
-                $this->store->sanctionPeer(
-                    $gov['peer'],
-                    isset($gov['reason']) && is_string($gov['reason']) ? $gov['reason'] : null,
-                    'authority',
-                    $sigKeyId
-                );
-                $applied = true;
-                $detail = 'authority';
-            } else {
-                $detail = 'unauthorized';
+                $honor = ['kind' => 'sanction_peer', 'source' => 'authority', 'peer' => $gov['peer']];
             }
+        }
+
+        if ($honor !== null) {
+            if (! $this->store->governanceRateOk($sigKeyId)) {
+                // W.7.4 abuse control: issuer over budget — accept the
+                // envelope but don't apply or amplify.
+                $detail = 'rate_limited';
+            } else {
+                $reason = isset($gov['reason']) && is_string($gov['reason']) ? $gov['reason'] : null;
+                if ($honor['kind'] === 'revoke_key') {
+                    $this->store->revokeKey($honor['key_id'], $sigKeyId, $reason, $honor['source'], $sigKeyId);
+                } else {
+                    $this->store->sanctionPeer($honor['peer'], $reason, $honor['source'], $sigKeyId);
+                }
+                $this->store->logGovernanceClaim($sigKeyId, (string) $action);
+                $applied = true;
+                $detail = $honor['source'];
+            }
+        } elseif ($govOk && (
+            ($action === 'revoke_key' && is_string($gov['key_id'] ?? null) && $gov['key_id'] !== '')
+            || ($action === 'sanction_peer' && is_string($gov['peer'] ?? null) && $gov['peer'] !== '')
+        )) {
+            // Well-formed claim from an unauthorized issuer.
+            $detail = 'unauthorized';
         }
 
         // Relay honored claims only — unauthorized claims must not
