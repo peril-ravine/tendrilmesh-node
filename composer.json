@@ -3,13 +3,18 @@
     "name": "bramblebushlabs/tendrilmesh-node",
     "type": "project",
     "description": "TendrilMesh node \u2014 Laravel-stack server that renders JSON-defined sites via Dart WASM, serves content APIs, and participates in the P2P trust/gossip mesh.",
+    "homepage": "https://github.com/peril-ravine/tendrilmesh-node",
+    "support": {
+        "issues": "https://github.com/peril-ravine/tendrilmesh-node/issues",
+        "source": "https://github.com/peril-ravine/tendrilmesh-node"
+    },
     "keywords": [
         "laravel",
         "framework"
     ],
     "license": "proprietary",
     "require": {
-        "php": "^8.3",
+        "php": "^8.5",
         "endroid/qr-code": "^6.2",
         "laravel/framework": "^13.17",
         "laravel/reverb": "^1.0",
