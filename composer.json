@@ -12,7 +12,7 @@
         "laravel",
         "framework"
     ],
-    "license": "proprietary",
+    "license": "MIT",
     "require": {
         "php": "^8.5",
         "endroid/qr-code": "^6.2",
