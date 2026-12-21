@@ -25,18 +25,28 @@ it('factory opens sqlite connections from path and memory DSN', function () {
 });
 
 it('specFor prefers per-store DSN, then shared DSN, then legacy path', function () {
+    clearDsnEnv();
     putenv('TENDRILMESH_DB_DSN=pgsql:host=shared;dbname=app');
+    $_ENV['TENDRILMESH_DB_DSN'] = $_SERVER['TENDRILMESH_DB_DSN'] = 'pgsql:host=shared;dbname=app';
     putenv('TENDRILMESH_DB_DSN_GOSSIP=mysql:host=g;dbname=g');
+    $_ENV['TENDRILMESH_DB_DSN_GOSSIP'] = $_SERVER['TENDRILMESH_DB_DSN_GOSSIP'] = 'mysql:host=g;dbname=g';
     try {
         expect(DbFactory::specFor('gossip', '/legacy/g.sqlite'))->toBe('mysql:host=g;dbname=g')
             ->and(DbFactory::specFor('content', '/legacy/c.sqlite'))->toBe('pgsql:host=shared;dbname=app');
-        putenv('TENDRILMESH_DB_DSN');
+        clearDsnEnv();
         expect(DbFactory::specFor('content', '/legacy/c.sqlite'))->toBe('/legacy/c.sqlite');
     } finally {
-        putenv('TENDRILMESH_DB_DSN');
-        putenv('TENDRILMESH_DB_DSN_GOSSIP');
+        clearDsnEnv();
     }
 });
+
+function clearDsnEnv(): void
+{
+    foreach (['TENDRILMESH_DB_DSN', 'TENDRILMESH_DB_DSN_GOSSIP'] as $key) {
+        putenv($key);
+        unset($_ENV[$key], $_SERVER[$key]);
+    }
+}
 
 it('sqlite translation is identity', function () {
     $d = sqliteDialect();
@@ -51,10 +61,11 @@ it('mysql translation rewrites sqlite-isms', function () {
     expect($d->translate("INSERT OR IGNORE INTO peers (peer_id) VALUES ('x')"))
         ->toBe("INSERT IGNORE INTO peers (peer_id) VALUES ('x')");
 
+    // `key`/`value` are MySQL reserved words — quoted as identifiers.
     expect($d->translate(
         'INSERT INTO kv (key, value) VALUES (:k, :v) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
     ))->toBe(
-        'INSERT INTO kv (key, value) VALUES (:k, :v) ON DUPLICATE KEY UPDATE value = VALUES(value)'
+        'INSERT INTO kv (`key`, `value`) VALUES (:k, :v) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)'
     );
 
     // Mixed literal + excluded assignments.
@@ -74,6 +85,27 @@ it('mysql translation rewrites sqlite-isms', function () {
 
     expect($d->translate("SELECT datetime('now', '-90 days')"))
         ->toBe('SELECT UTC_TIMESTAMP() - INTERVAL 90 DAY');
+});
+
+it('mysql translation handles OR REPLACE, keyed TEXT, and reserved columns', function () {
+    $d = mysqlDialect();
+
+    expect($d->translate('INSERT OR REPLACE INTO t (`id`, `key`) VALUES (?, ?)'))
+        ->toBe('INSERT INTO t (`id`, `key`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `id` = VALUES(`id`), `key` = VALUES(`key`)');
+
+    // Keyed TEXT → bounded VARCHAR; unkeyed TEXT → MEDIUMTEXT with
+    // expression-wrapped literal default.
+    expect($d->translate(
+        "CREATE TABLE t (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  slug TEXT NOT NULL UNIQUE,\n  payload TEXT NOT NULL DEFAULT '{}',\n  blob BLOB\n)"
+    ))->toBe(
+        "CREATE TABLE t (\n  id BIGINT AUTO_INCREMENT PRIMARY KEY,\n  slug VARCHAR(191) NOT NULL UNIQUE,\n  payload MEDIUMTEXT NOT NULL DEFAULT ('{}'),\n  blob MEDIUMBLOB\n)"
+    );
+
+    // Reserved columns quote; :placeholders and keywords stay bare.
+    expect($d->translate('SELECT * FROM t WHERE key = :key ORDER BY position'))
+        ->toBe('SELECT * FROM t WHERE `key` = :key ORDER BY `position`');
+    expect($d->translate('INSERT INTO kv (key, v) VALUES (:k, :v) ON CONFLICT(key) DO UPDATE SET v = excluded.v'))
+        ->toBe('INSERT INTO kv (`key`, v) VALUES (:k, :v) ON DUPLICATE KEY UPDATE v = VALUES(v)');
 });
 
 it('pgsql translation rewrites sqlite-isms', function () {

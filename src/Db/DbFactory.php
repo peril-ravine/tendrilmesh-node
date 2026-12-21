@@ -61,10 +61,19 @@ final class DbFactory
     {
         $dsn = self::dsn($spec);
 
+        // Credentials never appear in the DSN spec or repo — they come
+        // from env only (DatabasePortability.md D1). Server drivers need
+        // them; sqlite ignores the arguments entirely.
+        $env = static function (string $key): ?string {
+            $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
+
+            return is_string($value) && $value !== '' ? $value : null;
+        };
+
         // Pragma tuning (WAL, busy_timeout, user_version gating) stays
         // with each store until Y.1 moves it behind the dialect — the
         // factory only guarantees a connected, exception-throwing PDO.
-        return new PDO($dsn, null, null, $attributes + [
+        return new PDO($dsn, $env('TENDRILMESH_DB_USERNAME'), $env('TENDRILMESH_DB_PASSWORD'), $attributes + [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         ]);
     }

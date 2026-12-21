@@ -86,7 +86,7 @@ final class WorkloadStore
 
     private function exec(string $sql): int|false
     {
-        return $this->db->exec($this->dialect->translate($sql));
+        return $this->dialect->exec($this->db, $sql);
     }
 
     private function ensureSchema(): void
