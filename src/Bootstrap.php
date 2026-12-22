@@ -323,7 +323,8 @@ final class Bootstrap
         $this->timeline = new TimelineApi($this->content);
         $realtime = ReverbBroadcaster::fromEnv($http, $this->logger);
         $this->messaging = new MessagingApi($this->content, $realtime, $this->config);
-        $this->commerce = new CommerceApi($this->content);
+        $this->studio = new StudioApi($this->content);
+        $this->commerce = new CommerceApi($this->content, $this->studio);
         $this->mailer = Mailer::fromEnv($this->config->storagePath);
         $this->booking = new BookingApi($this->content, $this->sites, $this->config->signingKey, $this->mailer);
         $this->village = new VillageApi($this->content, $this->config, $realtime, $this->control, $this->sites);
@@ -344,7 +345,6 @@ final class Bootstrap
         $this->library = new LibraryApi($this->content, $this->config->storagePath);
         $this->qr = new QrApi($this->content);
         $this->pencraft = new PencraftApi($this->content);
-        $this->studio = new StudioApi($this->content);
         $this->domicile = new DomicileApi(
             $this->content, $this->sites,
             $this->dashboard, $this->messaging, $this->booking,

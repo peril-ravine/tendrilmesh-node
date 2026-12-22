@@ -83,6 +83,77 @@ test('merch checkout records pending sale and returns external link', function (
     expect(commerceCall($kernel, 'PUT', "/api/admin/merch-sales/{$saleId}", '{"status":"bogus"}', $token)->status)->toBe(422);
 });
 
+test('settled sales and donations mirror into the studio ledger', function () {
+    [$kernel, $store] = commerceKernel();
+    $token = commerceAdmin($kernel);
+
+    $store->upsert('merch', [
+        'title' => 'Ravine Tee',
+        'slug' => 'ravine-tee',
+        'price' => 28.00,
+    ]);
+    $store->upsert('merch', [
+        'title' => 'Digital EP',
+        'slug' => 'digital-ep',
+        'price' => 10.00,
+        'downloadUrl' => 'https://example.com/ep.zip',
+    ]);
+
+    // Physical sale → paid posts income + stock decrement
+    commerceCall($kernel, 'POST', '/api/commerce/checkout',
+        '{"slug":"ravine-tee","quantity":2,"customer":{"name":"Fan","email":"fan@example.com"}}', null);
+    $saleId = json_decode(commerceCall($kernel, 'GET', '/api/admin/merch-sales', null, $token)->body, true)['data'][0]['id'];
+    commerceCall($kernel, 'PUT', "/api/admin/merch-sales/{$saleId}", '{"status":"paid"}', $token);
+
+    $income = $store->find('studio_ledger', 'site-merch-sale-'.$saleId);
+    expect($income)->not->toBeNull()
+        ->and($income->kind)->toBe('income')
+        ->and($income->category)->toBe('merch')
+        ->and($income->amount_cents)->toBe(5600)
+        ->and($income->external_ref)->toBe('merch_sale:'.$saleId)
+        ->and($income->created_by_name)->toBe('Site');
+
+    $stock = $store->find('studio_ledger', 'site-merch-sale-'.$saleId.'-stock');
+    expect($stock)->not->toBeNull()
+        ->and($stock->kind)->toBe('inventory_out')
+        ->and($stock->qty)->toEqual(2)
+        ->and($stock->item)->toBe('ravine-tee');
+
+    // Re-marking paid is idempotent — still exactly two entries
+    commerceCall($kernel, 'PUT', "/api/admin/merch-sales/{$saleId}", '{"status":"paid"}', $token);
+    expect(count($store->all('studio_ledger')))->toBe(2);
+
+    // Digital sale → paid posts income only, no stock entry
+    commerceCall($kernel, 'POST', '/api/commerce/checkout',
+        '{"slug":"digital-ep","quantity":1,"customer":{"name":"Fan","email":"fan@example.com"}}', null);
+    $digitalId = json_decode(commerceCall($kernel, 'GET', '/api/admin/merch-sales', null, $token, ['merch_slug' => 'digital-ep'])->body, true)['data'][0]['id'];
+    commerceCall($kernel, 'PUT', "/api/admin/merch-sales/{$digitalId}", '{"status":"paid"}', $token);
+    expect($store->find('studio_ledger', 'site-merch-sale-'.$digitalId))->not->toBeNull()
+        ->and($store->find('studio_ledger', 'site-merch-sale-'.$digitalId.'-stock'))->toBeNull();
+
+    // Refund reverses both site entries
+    commerceCall($kernel, 'PUT', "/api/admin/merch-sales/{$saleId}", '{"status":"refunded"}', $token);
+    expect($store->find('studio_ledger', 'site-merch-sale-'.$saleId))->toBeNull()
+        ->and($store->find('studio_ledger', 'site-merch-sale-'.$saleId.'-stock'))->toBeNull();
+
+    // Donation → completed posts income under donations category
+    commerceCall($kernel, 'POST', '/api/donations', '{"amount":25,"donor":{"name":"Pat"}}', null);
+    $donationId = json_decode(commerceCall($kernel, 'GET', '/api/admin/donations', null, $token)->body, true)['data'][0]['id'];
+    commerceCall($kernel, 'PUT', "/api/admin/donations/{$donationId}", '{"status":"completed"}', $token);
+    $donation = $store->find('studio_ledger', 'site-donation-'.$donationId);
+    expect($donation)->not->toBeNull()
+        ->and($donation->kind)->toBe('income')
+        ->and($donation->category)->toBe('donations')
+        ->and($donation->amount_cents)->toBe(2500);
+
+    // Ledger summary picks up the surviving site income
+    // (ravine-tee was refunded; digital-ep $10 + donation $25 remain).
+    $summary = json_decode(commerceCall($kernel, 'GET', '/api/studio/ledger/summary', null, $token)->body, true);
+    expect($summary['income_cents'])->toBe(1000 + 2500)
+        ->and($summary['by_category']['merch'])->toBe(['income' => 1000, 'expense' => 0])
+        ->and($summary['by_category']['donations'])->toBe(['income' => 2500, 'expense' => 0]);
+});
+
 test('donations and payment settings', function () {
     [$kernel, $store] = commerceKernel();
     $token = commerceAdmin($kernel);

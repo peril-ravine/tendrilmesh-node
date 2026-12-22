@@ -208,7 +208,7 @@ final class KernelFactory
             new EventsApi($store),
             new MusicApi($store),
             new MessagingApi($store),
-            new CommerceApi($store),
+            new CommerceApi($store, new StudioApi($store)),
             new TimelineApi($store),
             null, // realtime
             new DiagnosticsApi($store, $config, $assets, $sites),

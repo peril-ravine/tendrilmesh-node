@@ -24,6 +24,7 @@ use TendrilMesh\Node\Api\SeriesApi;
 use TendrilMesh\Node\Api\SiteAdminApi;
 use TendrilMesh\Node\Api\SocialApi;
 use TendrilMesh\Node\Api\StorefrontApi;
+use TendrilMesh\Node\Api\StudioApi;
 use TendrilMesh\Node\Api\TenancyApi;
 use TendrilMesh\Node\Api\VaultApi;
 use TendrilMesh\Node\Api\VillageApi;
@@ -85,7 +86,7 @@ function tenancyKernel(): array
         new EventsApi($store),
         new MusicApi($store),
         new MessagingApi($store),
-        new CommerceApi($store),
+        new CommerceApi($store, new StudioApi($store)),
         null, // timeline
         null, // realtime
         new DiagnosticsApi($store, $config, new AssetServer($config), $sites),

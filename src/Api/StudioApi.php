@@ -28,6 +28,9 @@ use TendrilMesh\Node\Org\OrgTiers;
  *           (consume — qty only), inventory_adjust (stock correction).
  *           All members read everything; members edit/delete only
  *           their own entries, admins can moderate all.
+ *           Site commerce (merch sales, donations) mirrors settled
+ *           events in via recordSiteLedgerEntry — entries carry
+ *           created_by_name 'Site' and an external_ref marker.
  *   shipments — fulfillment batches (pick/pack/ship). A shipment holds
  *           order labels and a consumables list (e.g. 1 envelope +
  *           1 stamp per package); packing an order automatically posts
@@ -1704,6 +1707,55 @@ final class StudioApi
             'updated_at' => (string) ($item->updated_at ?? ''),
             'created_at' => (string) ($item->created_at ?? ''),
         ];
+    }
+
+    /**
+     * Post a site-commerce event (merch sale, donation) into the
+     * communal ledger. CommerceApi calls this when a sale or donation
+     * reaches a settled status. The external_ref doubles as the item
+     * slug, so re-posting the same ref updates in place rather than
+     * duplicating — and deleteSiteLedgerEntry can reverse it.
+     *
+     * @param array{kind?: string, category?: string, amount_cents?: int,
+     *     qty?: float|int|null, item?: string, unit?: string,
+     *     note?: string, entry_date?: string, external_ref: string} $entry
+     */
+    public function recordSiteLedgerEntry(array $entry): void
+    {
+        $ref = trim((string) ($entry['external_ref'] ?? ''));
+        if ($ref === '') {
+            return;
+        }
+        $this->store->upsert(self::LEDGER, [
+            'kind' => (string) ($entry['kind'] ?? 'income'),
+            'category' => mb_substr((string) ($entry['category'] ?? ''), 0, 50),
+            'amount_cents' => max(0, (int) ($entry['amount_cents'] ?? 0)),
+            'qty' => $entry['qty'] ?? null,
+            'item' => mb_substr((string) ($entry['item'] ?? ''), 0, 100),
+            'unit' => mb_substr((string) ($entry['unit'] ?? ''), 0, 20),
+            'note' => mb_substr((string) ($entry['note'] ?? ''), 0, 500),
+            'entry_date' => mb_substr((string) ($entry['entry_date'] ?? ''), 0, 10),
+            'flag' => '',
+            'subscriber' => '',
+            'external_ref' => $ref,
+            'created_by' => 0,
+            'created_by_name' => 'Site',
+            'status' => self::STATUS,
+        ], self::siteLedgerSlug($ref));
+    }
+
+    /** Reverse a site-posted ledger entry (e.g. sale refunded). */
+    public function deleteSiteLedgerEntry(string $externalRef): void
+    {
+        $slug = self::siteLedgerSlug($externalRef);
+        if ($this->store->find(self::LEDGER, $slug) !== null) {
+            $this->store->delete(self::LEDGER, $slug);
+        }
+    }
+
+    private static function siteLedgerSlug(string $externalRef): string
+    {
+        return 'site-'.preg_replace('/[^a-z0-9]+/', '-', strtolower($externalRef));
     }
 
     // ------------------------------------------------ subscribers (mailing list)

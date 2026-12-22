@@ -34,8 +34,15 @@ final class CommerceApi
 
     private const FULFILLMENT_STATUSES = ['unfulfilled', 'fulfilled', 'shipped'];
 
+    // 'completed' is the status the legacy importer writes for
+    // already-settled sales; live transitions only reach 'paid'.
+    private const SALE_SETTLED = ['paid', 'completed'];
+
+    private const DONATION_SETTLED = ['paid', 'completed'];
+
     public function __construct(
         private readonly ContentStore $store,
+        private readonly StudioApi $studio,
     ) {}
 
     // ------------------------------------------------------------------
@@ -256,7 +263,8 @@ final class CommerceApi
     /** @param array<string, mixed> $input */
     private function updateSale(int $id, array $input): array
     {
-        if ($this->store->findMerchSale($id) === null) {
+        $before = $this->store->findMerchSale($id);
+        if ($before === null) {
             return $this->error('Sale not found', 404);
         }
         if (isset($input['status']) && ! in_array($input['status'], self::SALE_STATUSES, true)) {
@@ -267,14 +275,81 @@ final class CommerceApi
             return $this->error('fulfillment_status must be one of: '.implode(', ', self::FULFILLMENT_STATUSES), 422);
         }
         $this->store->updateMerchSale($id, $input);
+        $after = $this->store->findMerchSale($id);
+        if ($after !== null) {
+            $this->syncSaleLedger($before, $after);
+        }
 
         return $this->ok(['ok' => true, 'sale' => $this->publicSale($this->store->findMerchSale($id))]);
+    }
+
+    /**
+     * Mirror a merch sale into the studio ledger when it crosses into
+     * or out of a settled status: income entry plus an inventory_out
+     * for physical stock (digital downloads carry downloadUrl and
+     * have no units to decrement). Reversals delete the site entries.
+     *
+     * @param  array<string, mixed>  $before
+     * @param  array<string, mixed>  $after
+     */
+    private function syncSaleLedger(array $before, array $after): void
+    {
+        $wasSettled = in_array((string) ($before['status'] ?? ''), self::SALE_SETTLED, true);
+        $isSettled = in_array((string) ($after['status'] ?? ''), self::SALE_SETTLED, true);
+        if ($wasSettled === $isSettled) {
+            return;
+        }
+
+        $ref = 'merch_sale:'.(int) $after['id'];
+        if (! $isSettled) {
+            $this->studio->deleteSiteLedgerEntry($ref);
+            $this->studio->deleteSiteLedgerEntry($ref.':stock');
+
+            return;
+        }
+
+        $id = (int) $after['id'];
+        $slug = (string) ($after['merch_slug'] ?? '');
+        $qty = max(1, (int) ($after['quantity'] ?? 1));
+        $amountCents = (int) round(((float) ($after['total'] ?? 0)) * 100);
+        $date = $this->commerceDate($after['sale_date'] ?? $after['created_at'] ?? null);
+        $platform = trim((string) ($after['platform'] ?? ''));
+
+        if ($amountCents > 0) {
+            $this->studio->recordSiteLedgerEntry([
+                'kind' => 'income',
+                'category' => 'merch',
+                'amount_cents' => $amountCents,
+                'note' => "Merch sale #{$id} — {$slug}"
+                    .($qty > 1 ? " ×{$qty}" : '')
+                    .($platform !== '' ? " ({$platform})" : ''),
+                'entry_date' => $date,
+                'external_ref' => $ref,
+            ]);
+        }
+
+        // Stock decrement only for physical items — resolve the merch
+        // record to check for a downloadUrl (digital goods).
+        $merch = $slug !== '' ? $this->store->find('merch', $slug) : null;
+        if ($merch !== null && ($merch->downloadUrl ?? '') === '') {
+            $this->studio->recordSiteLedgerEntry([
+                'kind' => 'inventory_out',
+                'category' => 'merch',
+                'qty' => $qty,
+                'item' => $slug,
+                'unit' => 'unit',
+                'note' => "Merch sale #{$id} stock",
+                'entry_date' => $date,
+                'external_ref' => $ref.':stock',
+            ]);
+        }
     }
 
     /** @param array<string, mixed> $input */
     private function updateDonation(int $id, array $input): array
     {
-        if ($this->store->findDonation($id) === null) {
+        $before = $this->store->findDonation($id);
+        if ($before === null) {
             return $this->error('Donation not found', 404);
         }
         // Convenience: {"acknowledge": true} marks acknowledged now.
@@ -283,8 +358,56 @@ final class CommerceApi
             $input['acknowledged_at'] = ! empty($input['acknowledge']) ? date('Y-m-d H:i:s') : null;
         }
         $this->store->updateDonation($id, $input);
+        $after = $this->store->findDonation($id);
+        if ($after !== null) {
+            $this->syncDonationLedger($before, $after);
+        }
 
         return $this->ok(['ok' => true, 'donation' => $this->publicDonation($this->store->findDonation($id))]);
+    }
+
+    /**
+     * Mirror a donation into the studio ledger on settled-status
+     * transitions. Donor identity stays out of the books — the note
+     * carries only the donation id.
+     *
+     * @param  array<string, mixed>  $before
+     * @param  array<string, mixed>  $after
+     */
+    private function syncDonationLedger(array $before, array $after): void
+    {
+        $wasSettled = in_array((string) ($before['status'] ?? ''), self::DONATION_SETTLED, true);
+        $isSettled = in_array((string) ($after['status'] ?? ''), self::DONATION_SETTLED, true);
+        if ($wasSettled === $isSettled) {
+            return;
+        }
+
+        $ref = 'donation:'.(int) $after['id'];
+        if (! $isSettled) {
+            $this->studio->deleteSiteLedgerEntry($ref);
+
+            return;
+        }
+
+        $amountCents = (int) round(((float) ($after['amount'] ?? 0)) * 100);
+        if ($amountCents <= 0) {
+            return;
+        }
+        $this->studio->recordSiteLedgerEntry([
+            'kind' => 'income',
+            'category' => 'donations',
+            'amount_cents' => $amountCents,
+            'note' => 'Site donation #'.(int) $after['id'],
+            'entry_date' => $this->commerceDate($after['donation_date'] ?? $after['created_at'] ?? null),
+            'external_ref' => $ref,
+        ]);
+    }
+
+    private function commerceDate(mixed $value): string
+    {
+        $value = trim((string) ($value ?? ''));
+
+        return $value === '' ? date('Y-m-d') : substr($value, 0, 10);
     }
 
     /** @param array<string, mixed> $input */
