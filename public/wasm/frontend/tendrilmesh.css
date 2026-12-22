@@ -6074,3 +6074,275 @@ a.node-card:hover {
   -webkit-line-clamp: 2;
   -webkit-box-orient: -webkit-box;
 }
+
+/* ================================================================
+   Domicile / member space (Workstream P)
+   Scoped to the domicile shell + gate templates so member-section
+   chrome never leaks into public pages or other apps. The member
+   sections emit tendrilmesh-member-* classes (see
+   packages/shared/.../sections/member_*.dart).
+   ================================================================ */
+
+.domicile-wrap .tendrilmesh-btn,
+.domicile-gate .tendrilmesh-btn {
+  font: inherit;
+  padding: 0.4rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid var(--border, #d0d0d0);
+  background: var(--surface, #ffffff);
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.domicile-wrap .tendrilmesh-btn:hover,
+.domicile-gate .tendrilmesh-btn:hover {
+  background: rgba(0, 0, 0, 0.05);
+  border-color: rgba(0, 0, 0, 0.35);
+}
+.domicile-wrap .tendrilmesh-btn:disabled,
+.domicile-gate .tendrilmesh-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.domicile-wrap .tendrilmesh-btn--ghost,
+.domicile-gate .tendrilmesh-btn--ghost {
+  background: transparent;
+  border-color: transparent;
+  opacity: 0.75;
+}
+.domicile-wrap .tendrilmesh-btn--ghost:hover,
+.domicile-gate .tendrilmesh-btn--ghost:hover {
+  background: rgba(0, 0, 0, 0.06);
+  opacity: 1;
+}
+
+/* Member cards — one titled surface per view section. */
+.domicile-wrap .tendrilmesh-member-card {
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--border, #e0e0e0);
+  border-radius: 12px;
+  padding: 1rem 1.15rem 1.15rem;
+  margin-bottom: 1.25rem;
+}
+.domicile-wrap .tendrilmesh-member-card-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  opacity: 0.65;
+  margin: 0 0 0.7rem;
+}
+.domicile-wrap .tendrilmesh-member-card-body > * + * {
+  margin-top: 0.55rem;
+}
+.domicile-wrap .tendrilmesh-member-card-body p {
+  font-size: 0.88rem;
+  opacity: 0.85;
+  margin: 0;
+}
+
+.domicile-wrap .tendrilmesh-member-hello {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin: 0 0 0.25rem;
+}
+
+/* Stat chips — the overview's at-a-glance numbers. */
+.domicile-wrap .tendrilmesh-member-chips {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 0.6rem;
+}
+.domicile-wrap .tendrilmesh-member-chip {
+  background: var(--background, #fafafa);
+  border: 1px solid var(--border, #e8e8e8);
+  border-radius: 10px;
+  padding: 0.7rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+.domicile-wrap .tendrilmesh-member-chip-value {
+  font-size: 1.4rem;
+  font-weight: 700;
+  line-height: 1.15;
+}
+.domicile-wrap .tendrilmesh-member-chip-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.6;
+}
+
+/* Lists — notifications, messages, orders, sessions, appointments. */
+.domicile-wrap .tendrilmesh-member-list {
+  display: flex;
+  flex-direction: column;
+}
+.domicile-wrap .tendrilmesh-member-row-item {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.65rem;
+  border-bottom: 1px solid var(--border, #ececec);
+}
+.domicile-wrap .tendrilmesh-member-row-item:last-child {
+  border-bottom: none;
+}
+.domicile-wrap .tendrilmesh-member-row-item:hover {
+  background: rgba(0, 0, 0, 0.03);
+}
+.domicile-wrap .tendrilmesh-member-row-item.is-unread {
+  background: color-mix(in srgb, var(--primary, #0066cc) 7%, transparent);
+  box-shadow: inset 3px 0 0 var(--primary, #0066cc);
+}
+.domicile-wrap .tendrilmesh-member-row-item.is-unread .tendrilmesh-member-row-value {
+  font-weight: 600;
+}
+.domicile-wrap .tendrilmesh-member-row-value {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.domicile-wrap .tendrilmesh-member-row-action {
+  font: inherit;
+  font-size: 0.75rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 7px;
+  border: 1px solid var(--border, #d0d0d0);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+.domicile-wrap .tendrilmesh-member-row-action:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.05);
+}
+.domicile-wrap .tendrilmesh-member-row-action--danger {
+  color: #b3261e;
+  border-color: #e5b8b4;
+}
+.domicile-wrap .tendrilmesh-member-row-action--danger:hover {
+  background: #fdf0ee;
+}
+.domicile-wrap .tendrilmesh-member-row-link {
+  color: var(--primary, #0066cc);
+  font-size: 0.82rem;
+  text-decoration: none;
+  align-self: flex-start;
+}
+.domicile-wrap .tendrilmesh-member-row-link:hover {
+  text-decoration: underline;
+}
+
+/* Label/value rows — profile fields, role line. */
+.domicile-wrap .tendrilmesh-member-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+}
+.domicile-wrap .tendrilmesh-member-row-label {
+  flex: 0 0 7rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  opacity: 0.65;
+}
+.domicile-wrap .tendrilmesh-member-row-value {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.88rem;
+}
+.domicile-wrap .tendrilmesh-member-role .tendrilmesh-member-row-value {
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: capitalize;
+  border: 1px solid var(--border, #d0d0d0);
+  border-radius: 999px;
+  padding: 0.1rem 0.6rem;
+  background: var(--background, #fafafa);
+}
+
+/* Empty states. */
+.domicile-wrap .tendrilmesh-member-empty {
+  font-size: 0.85rem;
+  opacity: 0.6;
+  font-style: italic;
+  margin: 0;
+  padding: 0.4rem 0;
+}
+
+/* Profile form fields. */
+.domicile-wrap .tendrilmesh-member-field {
+  display: block;
+  margin-bottom: 0.8rem;
+}
+.domicile-wrap .tendrilmesh-member-field-label {
+  display: block;
+  font-size: 0.78rem;
+  font-weight: 600;
+  opacity: 0.7;
+  margin-bottom: 0.3rem;
+}
+.domicile-wrap .tendrilmesh-member-field-hint {
+  display: block;
+  font-size: 0.74rem;
+  opacity: 0.55;
+  margin-top: 0.3rem;
+}
+.domicile-wrap .tendrilmesh-member-input {
+  width: 100%;
+  font: inherit;
+  font-size: 0.9rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border, #d0d0d0);
+  border-radius: 8px;
+  background: var(--background, #ffffff);
+  color: inherit;
+}
+.domicile-wrap .tendrilmesh-member-input:focus {
+  outline: 2px solid color-mix(in srgb, var(--primary, #0066cc) 35%, transparent);
+  outline-offset: 1px;
+  border-color: var(--primary, #0066cc);
+}
+.domicile-wrap .tendrilmesh-member-bio {
+  min-height: 5.5rem;
+  resize: vertical;
+}
+.domicile-wrap .tendrilmesh-member-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.4rem;
+}
+.domicile-wrap .tendrilmesh-member-status {
+  font-size: 0.8rem;
+  opacity: 0.7;
+}
+
+/* Village detail block — membership/petition state under the card. */
+.domicile-wrap .tendrilmesh-member-village-detail {
+  margin-top: 0.6rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 10px;
+  background: var(--background, #fafafa);
+  border: 1px solid var(--border, #ececec);
+  font-size: 0.85rem;
+}
+.domicile-wrap .tendrilmesh-member-village-detail p {
+  margin: 0 0 0.3rem;
+}
+.domicile-wrap .tendrilmesh-member-village-detail p:last-child {
+  margin-bottom: 0;
+}
+
+/* Member cards section (village member directory). */
+.domicile-wrap .members-title {
+  font-size: 0.95rem;
+  font-weight: 700;
+  margin: 0 0 0.5rem;
+}
