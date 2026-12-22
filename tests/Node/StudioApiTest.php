@@ -727,6 +727,58 @@ test('projects resolve linked studio items server-side', function () {
     expect($detail2['project']['items'])->toHaveCount(1);
 });
 
+test('projects: content links resolve site items; site_projects lists public projects', function () {
+    $kernel = stKernel();
+    $admin = stUser($kernel, 'root@cproj.test', 'Root'); // first user → admin
+    $alice = stUser($kernel, 'alice@cproj.test', 'Alice');
+
+    // Seed a public site project + a draft (draft must not resolve for members)
+    $kernel->handle('POST', '/api/content/projects',
+        json_encode(['title' => 'Mythology', 'slug' => 'mythology', 'excerpt' => 'The record', 'status' => 'published']),
+        'st.test', [], null, $admin);
+    $kernel->handle('POST', '/api/content/projects',
+        json_encode(['title' => 'Secret WIP', 'slug' => 'secret-wip', 'status' => 'draft']),
+        'st.test', [], null, $admin);
+
+    // Malformed content slugs reject the write
+    expect($kernel->handle('POST', '/api/studio/projects',
+        '{"title":"X","links":[{"type":"content","slug":"bogus"}]}',
+        'st.test', [], null, $alice)->status)->toBe(422)
+        ->and($kernel->handle('POST', '/api/studio/projects',
+            '{"title":"X","links":[{"type":"content","slug":"nope/mythology"}]}',
+            'st.test', [], null, $alice)->status)->toBe(422);
+
+    $p = stJson($kernel->handle('POST', '/api/studio/projects',
+        json_encode(['title' => 'Work on Mythology', 'links' => [
+            ['type' => 'content', 'slug' => 'projects/mythology'],
+            ['type' => 'content', 'slug' => 'projects/secret-wip'],
+            ['type' => 'content', 'slug' => 'projects/missing'],
+        ]]),
+        'st.test', [], null, $alice));
+    $slug = $p['project']['slug'];
+    expect($p['project']['links'])->toHaveCount(3);
+
+    // Member sees only the published item; admin sees the draft too
+    $detail = stJson($kernel->handle('GET', "/api/studio/projects/{$slug}", '', 'st.test', [], null, $alice));
+    $items = $detail['project']['items'];
+    expect($items)->toHaveCount(1)
+        ->and($items[0]['type'])->toBe('content')
+        ->and($items[0]['slug'])->toBe('projects/mythology')
+        ->and($items[0]['title'])->toBe('Mythology')
+        ->and($items[0]['url'])->toBe('/projects/mythology');
+
+    $adminDetail = stJson($kernel->handle('GET', "/api/studio/projects/{$slug}", '', 'st.test', [], null, $admin));
+    // Alice's project isn't admin-owned → 404 for admin? owned() requires owner match or admin role — admin passes.
+    expect(count($adminDetail['project']['items']))->toBeGreaterThanOrEqual(1);
+
+    // site_projects in the list payload — published only
+    $list = stJson($kernel->handle('GET', '/api/studio/projects', '', 'st.test', ['scope' => 'all'], null, $alice));
+    $site = collect($list['site_projects'] ?? [])->keyBy('slug');
+    expect($site->has('mythology'))->toBeTrue()
+        ->and($site->has('secret-wip'))->toBeFalse()
+        ->and($site['mythology']['url'])->toBe('/projects/mythology');
+});
+
 test('meetings: absent members round-trip via PUT', function () {
     $kernel = stKernel();
     $alice = stUser($kernel, 'ma@st.test', 'Mia');

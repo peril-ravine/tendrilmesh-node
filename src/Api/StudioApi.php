@@ -122,7 +122,16 @@ final class StudioApi
 
     private const PROJECT_STAGES = ['active', 'paused', 'done', 'archived'];
 
-    private const LINK_TYPES = ['task', 'note', 'meeting', 'event', 'doc'];
+    private const LINK_TYPES = ['task', 'note', 'meeting', 'event', 'doc', 'content'];
+
+    /**
+     * Content collections a studio link may point at — slug form is
+     * `collection/item-slug`. Public site content the office can group
+     * into a work project (Roadmap I: projects manage real site work).
+     */
+    private const CONTENT_LINK_COLLECTIONS = [
+        'projects', 'blog', 'songs', 'events', 'merch', 'gallery',
+    ];
 
     private const EVENT_STATUSES = ['planning', 'confirmed', 'done', 'cancelled'];
 
@@ -2844,8 +2853,11 @@ final class StudioApi
 
             [$page, $meta] = self::capList($items, $query);
 
-            return $this->ok($meta + ['items' => array_map(
-                static fn ($i) => self::projectOut($i), $page)]);
+            return $this->ok($meta + [
+                'items' => array_map(
+                    static fn ($i) => self::projectOut($i), $page),
+                'site_projects' => $this->siteProjects(),
+            ]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -2951,8 +2963,12 @@ final class StudioApi
                 }
                 $type = (string) ($l['type'] ?? '');
                 $slug = trim((string) ($l['slug'] ?? ''));
-                if (! in_array($type, self::LINK_TYPES, true) || $slug === '') {
-                    return ['error' => 'links must be {type: task|note|meeting|event|doc, slug}'];
+                $valid = in_array($type, self::LINK_TYPES, true) && $slug !== '';
+                if ($valid && $type === 'content') {
+                    $valid = $this->contentLinkSlug($slug) !== null;
+                }
+                if (! $valid) {
+                    return ['error' => 'links must be {type: task|note|meeting|event|doc|content, slug} (content slug: collection/item)'];
                 }
                 $key = "$type:$slug";
                 if (isset($seen[$key])) {
@@ -2995,6 +3011,17 @@ final class StudioApi
             $l = (array) $l; // stored links decode as stdClass
             $type = (string) ($l['type'] ?? '');
             $slug = (string) ($l['slug'] ?? '');
+
+            // Public site content: slug is `collection/item-slug`.
+            if ($type === 'content') {
+                $resolved = $this->resolveContentLink($slug, $actor);
+                if ($resolved !== null) {
+                    $out[] = $resolved;
+                }
+
+                continue;
+            }
+
             $collection = $collections[$type] ?? null;
             if ($collection === null || $slug === '') {
                 continue;
@@ -3013,6 +3040,91 @@ final class StudioApi
                 'slug' => $slug,
                 'title' => (string) ($item->title ?? $item->text ?? '(untitled)'),
                 'sub' => $this->linkSub($type, $item),
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Split a `collection/item-slug` content link. Returns null when
+     * the collection isn't linkable or the shape is wrong.
+     *
+     * @return array{0: string, 1: string}|null
+     */
+    private function contentLinkSlug(string $slug): ?array
+    {
+        $parts = explode('/', $slug, 2);
+        if (count($parts) !== 2
+            || ! in_array($parts[0], self::CONTENT_LINK_COLLECTIONS, true)
+            || ! preg_match('/^[a-z0-9][a-z0-9-]*$/', $parts[1])) {
+            return null;
+        }
+
+        return [$parts[0], $parts[1]];
+    }
+
+    /**
+     * Resolve a `collection/item-slug` link to a display row. Drafts
+     * and private-flagged items only resolve for admins — members see
+     * published content only.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function resolveContentLink(string $slug, array $actor): ?array
+    {
+        $pair = $this->contentLinkSlug($slug);
+        if ($pair === null) {
+            return null;
+        }
+        [$collection, $itemSlug] = $pair;
+
+        // fetchItem (not store->find) — it merges the authoritative
+        // status column into the payload, which the draft check needs.
+        $item = $this->fetchItem($collection, $itemSlug);
+        if ($item === null) {
+            return null;
+        }
+        $isPublic = filter_var($item->is_public ?? true, FILTER_VALIDATE_BOOLEAN)
+            && ($item->status ?? 'published') === 'published';
+        if (! $isPublic && ! $this->isAdmin($actor)) {
+            return null;
+        }
+
+        return [
+            'type' => 'content',
+            'slug' => $slug,
+            'title' => (string) ($item->title ?? '(untitled)'),
+            'sub' => $collection.' · '.(string) ($item->status ?? 'published'),
+            'url' => '/'.$collection.'/'.$itemSlug,
+        ];
+    }
+
+    /**
+     * The public `projects` collection as office-visible cards — the
+     * site's real projects alongside studio work containers.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function siteProjects(): array
+    {
+        $out = [];
+        foreach ($this->store->all('projects') as $p) {
+            $public = filter_var($p->is_public ?? true, FILTER_VALIDATE_BOOLEAN)
+                && ($p->status ?? 'published') === 'published';
+            if (! $public) {
+                continue;
+            }
+            $slug = (string) ($p->slug ?? '');
+            if ($slug === '') {
+                continue;
+            }
+            $out[] = [
+                'slug' => $slug,
+                'title' => (string) ($p->title ?? '(untitled)'),
+                'excerpt' => (string) ($p->excerpt ?? ''),
+                'projectType' => (string) ($p->projectType ?? ''),
+                'url' => '/projects/'.$slug,
             ];
         }
 
