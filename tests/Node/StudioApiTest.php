@@ -634,6 +634,45 @@ test('events: CRUD, scopes, lifecycle, permissions', function () {
         ->and(stJson($kernel->handle('DELETE', "/api/studio/events/{$slug}", '', 'st.test', [], null, $alice))['deleted'])->toBeTrue();
 });
 
+test('events: site_events lists public site events with normalized dates', function () {
+    $kernel = stKernel();
+    $admin = stUser($kernel, 'root@cev.test', 'Root'); // first user → admin
+    $alice = stUser($kernel, 'alice@cev.test', 'Alice');
+
+    // Public site events — one published, one draft, one is_public=false
+    $kernel->handle('POST', '/api/content/events',
+        json_encode([
+            'title' => 'Album release show',
+            'slug' => 'album-release',
+            'startAt' => '2026-12-05 19:30:00',
+            'venue' => 'The Grey Eagle',
+            'eventType' => 'concert',
+            'status' => 'published',
+        ]),
+        'st.test', [], null, $admin);
+    $kernel->handle('POST', '/api/content/events',
+        json_encode(['title' => 'Secret gig', 'slug' => 'secret-gig', 'status' => 'draft']),
+        'st.test', [], null, $admin);
+    $kernel->handle('POST', '/api/content/events',
+        json_encode(['title' => 'Members only', 'slug' => 'members-only',
+            'is_public' => false, 'status' => 'published']),
+        'st.test', [], null, $admin);
+
+    $list = stJson($kernel->handle('GET', '/api/studio/events', '', 'st.test', ['scope' => 'all'], null, $alice));
+    $site = collect($list['site_events'] ?? [])->keyBy('slug');
+    expect($site->has('album-release'))->toBeTrue()
+        ->and($site->has('secret-gig'))->toBeFalse()
+        ->and($site->has('members-only'))->toBeFalse();
+
+    $ev = $site['album-release'];
+    expect($ev['title'])->toBe('Album release show')
+        ->and($ev['eventDate'])->toBe('2026-12-05')
+        ->and($ev['startTime'])->toBe('19:30')
+        ->and($ev['venue'])->toBe('The Grey Eagle')
+        ->and($ev['eventType'])->toBe('concert')
+        ->and($ev['url'])->toBe('/events/album-release');
+});
+
 test('events never appear in the public content API', function () {
     $kernel = stKernel();
     $u = stUser($kernel, 'ex@st.test');

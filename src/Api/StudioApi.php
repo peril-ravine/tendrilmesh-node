@@ -2526,8 +2526,11 @@ final class StudioApi
 
             [$page, $meta] = self::capList($items, $query);
 
-            return $this->ok($meta + ['items' => array_map(
-                fn ($i) => $this->eventOut($i), $page)]);
+            return $this->ok($meta + [
+                'items' => array_map(
+                    fn ($i) => $this->eventOut($i), $page),
+                'site_events' => $this->siteEvents(),
+            ]);
         }
         if ($method !== 'POST') {
             return $this->error('Method not allowed', 405);
@@ -3179,6 +3182,54 @@ final class StudioApi
                 'url' => '/projects/'.$slug,
             ];
         }
+
+        return $out;
+    }
+
+    /**
+     * The public `events` collection as office-visible cards — the
+     * site's real listings alongside studio planning events.
+     * eventDate/startTime are normalized to the studio event form's
+     * YYYY-MM-DD / HH:MM so "Track" can prefill directly.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function siteEvents(): array
+    {
+        $out = [];
+        foreach ($this->store->all('events') as $e) {
+            $public = filter_var($e->is_public ?? true, FILTER_VALIDATE_BOOLEAN)
+                && ($e->status ?? 'published') === 'published';
+            if (! $public) {
+                continue;
+            }
+            $slug = (string) ($e->slug ?? '');
+            if ($slug === '') {
+                continue;
+            }
+            $startRaw = (string) ($e->startAt ?? $e->start_at ?? '');
+            $dateRaw = (string) ($e->date ?? '');
+            $ts = strtotime($startRaw !== '' ? $startRaw : $dateRaw);
+            $venue = $e->venue ?? null;
+            if (is_object($venue)) {
+                $venue = get_object_vars($venue);
+            }
+            $out[] = [
+                'slug' => $slug,
+                'title' => (string) ($e->title ?? $e->name ?? '(untitled)'),
+                'eventDate' => $ts === false ? '' : date('Y-m-d', $ts),
+                'startTime' => $ts !== false && $startRaw !== ''
+                    ? date('H:i', $ts) : '',
+                'venue' => is_array($venue)
+                    ? (string) ($venue['name'] ?? '') : (string) ($venue ?? ''),
+                'location' => (string) ($e->location ?? ''),
+                'eventType' => (string) ($e->eventType ?? ''),
+                'ticketUrl' => (string) ($e->ticketUrl ?? ''),
+                'url' => '/events/'.$slug,
+            ];
+        }
+        usort($out, static fn ($a, $b) => strcmp(
+            (string) $a['eventDate'], (string) $b['eventDate']));
 
         return $out;
     }
