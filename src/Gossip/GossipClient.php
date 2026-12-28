@@ -177,7 +177,11 @@ final class GossipClient
 
             return ['accepted' => false, 'reason' => 'Not addressed to this node', 'peer_signature' => $check['peer_signature']];
         }
-        if (! $this->acceptsRecipient($to)) {
+        // Xylem device peers: mail addressed to a sponsored device id
+        // is stored for pull delivery — the node is only a mailbox
+        // custodian, not the recipient.
+        $deviceAddressed = $this->store->isSponsoredDevice($to);
+        if (! $deviceAddressed && ! $this->acceptsRecipient($to)) {
             // W.2.0 multi-hop: verified mail not addressed to us may
             // still be forwardable — epidemic relay, hop-bounded, and
             // never stored in an intermediate inbox (relay ≠ delivery).
@@ -201,9 +205,11 @@ final class GossipClient
         }
 
         // Open sealed bodies before they reach the inbox — the durable
-        // store holds plaintext for the local application only.
+        // store holds plaintext for the local application only. Device-
+        // addressed mail stays sealed: the custodian node holds no key
+        // for it; the device opens it after pulling.
         $body = $message['payload']['body'] ?? null;
-        if (is_array($body) && ($body['encoding'] ?? null) === 'sealed') {
+        if (! $deviceAddressed && is_array($body) && ($body['encoding'] ?? null) === 'sealed') {
             $opened = $this->openSealedBody($body);
             if ($opened === null) {
                 $this->store->quarantine($message, 'mailbox_undecryptable');
@@ -382,6 +388,51 @@ final class GossipClient
     public function inboxMessage(string $messageId): ?array
     {
         return $this->store?->inboxMessage($messageId);
+    }
+
+    /**
+     * Xylem device peers (Workstream S): sponsor a device-held peer id
+     * for pull-based mail delivery. Only reachable when the node opted
+     * into devicePeers — callers must authenticate the device key first.
+     */
+    public function attachDevice(string $peerId, string $keyId): array
+    {
+        if ($this->store === null || ! $this->config->devicePeers) {
+            return ['ok' => false, 'reason' => 'device_peers_disabled'];
+        }
+        $this->store->sponsorDevice($peerId, $keyId);
+
+        return ['ok' => true, 'peer_id' => $peerId];
+    }
+
+    /**
+     * Pull pending inbox rows addressed to a sponsored device peer.
+     * With $consume the rows transition to 'consumed' — callers should
+     * send application acks for consumed messages like the admin
+     * consume endpoint does.
+     *
+     * @return array{ok: bool, reason: string|null, messages: array<int, array<string, mixed>>, consumed: int}
+     */
+    public function pullDeviceInbox(string $peerId, string $keyId, bool $consume = false, int $limit = 50): array
+    {
+        if ($this->store === null || ! $this->config->devicePeers) {
+            return ['ok' => false, 'reason' => 'device_peers_disabled', 'messages' => [], 'consumed' => 0];
+        }
+        // Pull is only for devices that attached first — an
+        // authenticated-but-unsponsored key gets nothing.
+        if (! $this->store->isSponsoredDevice($peerId)) {
+            return ['ok' => false, 'reason' => 'not_sponsored', 'messages' => [], 'consumed' => 0];
+        }
+        $this->store->sponsorDevice($peerId, $keyId);
+        $messages = $this->store->deviceInboxPending($peerId, $limit);
+        $consumed = 0;
+        if ($consume) {
+            $consumed = $this->store->inboxConsumeIds(
+                array_map(static fn (array $m): string => (string) $m['message_id'], $messages)
+            );
+        }
+
+        return ['ok' => true, 'reason' => null, 'messages' => $messages, 'consumed' => $consumed];
     }
 
     /** @return array{outbound_queued: int, outbound_dead_letter: int, inbox_new: int} */
@@ -1765,11 +1816,27 @@ final class GossipClient
      */
     private function checkEnvelope(array $message): array
     {
-        $result = $this->validator->validate(
-            $message,
-            reputationCheck: null, // node trusts control-server-issued tokens; full check optional
-            duplicateCheck: fn (string $id): bool => $this->isSeen($id),
-        );
+        // Xylem device peers (Workstream S) authenticate with peer_sig
+        // alone — no shared-HMAC `signature`. The device path is opt-in
+        // per node (config->devicePeers) and restricted to mailbox-class
+        // traffic; a device key may only claim its own key id as
+        // from_peer_id. Nodes keep the full validate() path unchanged.
+        $hasHmac = is_string($message['signature'] ?? null) && $message['signature'] !== '';
+        $devicePath = false;
+        if ($hasHmac || ! $this->config->devicePeers) {
+            $result = $this->validator->validate(
+                $message,
+                reputationCheck: null, // node trusts control-server-issued tokens; full check optional
+                duplicateCheck: fn (string $id): bool => $this->isSeen($id),
+            );
+        } else {
+            $result = $this->validator->validatePeerSigned(
+                $message,
+                reputationCheck: null,
+                duplicateCheck: fn (string $id): bool => $this->isSeen($id),
+            );
+            $devicePath = true;
+        }
 
         if (! $result['valid']) {
             // Poison-message handling: quarantine for operator review —
@@ -1782,15 +1849,23 @@ final class GossipClient
             return ['ok' => false, 'reason' => $result['error'], 'peer_signature' => 'absent'];
         }
 
+        if ($devicePath && $message['type'] !== GossipMessage::TYPE_MAILBOX) {
+            $this->store?->quarantine($message, 'device_non_mailbox');
+
+            return ['ok' => false, 'reason' => 'Device peers may only originate mailbox messages', 'peer_signature' => 'absent'];
+        }
+
         // W.1 dual-sign verification: peer_sig is optional during the
         // HMAC transition, but when present it MUST verify — a bad
         // ed25519 signature is tamper evidence, not a legacy message.
+        // On the device path peer_sig is the ONLY authentication, so it
+        // is mandatory.
         if (! isset($message['peer_sig'])) {
             // W.1 cutover: nodes that opted into require_peer_sig reject
             // unsigned-peer envelopes outright. Not quarantined — unsigned
             // traffic from not-yet-cutover peers is expected transition
             // noise, not poison.
-            if ($this->config->requirePeerSig) {
+            if ($this->config->requirePeerSig || $devicePath) {
                 return ['ok' => false, 'reason' => 'Missing peer signature', 'peer_signature' => 'absent'];
             }
             // W.7.2: peer sanctions bind the from_peer_id label — they
@@ -1812,6 +1887,14 @@ final class GossipClient
         // grace window the advertised signing_prev key is also valid —
         // but only while its self-asserted grace_until is in the future.
         $sigKeyId = $message['peer_sig']['key_id'] ?? null;
+        // Device peers sign as themselves: from_peer_id must be the
+        // signing key id — a device key cannot originate mail under
+        // another peer's label.
+        if ($devicePath && $message['from_peer_id'] !== $sigKeyId) {
+            $this->store?->quarantine($message, 'device_peer_id_mismatch');
+
+            return ['ok' => false, 'reason' => 'Device peer_id must equal signing key', 'peer_signature' => 'invalid'];
+        }
         $identityBlock = $message['payload']['identity'] ?? null;
         if (is_array($identityBlock)) {
             $advertised = array_values(array_filter([

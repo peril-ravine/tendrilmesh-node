@@ -117,6 +117,7 @@ final class KernelFactory
             workloadGrants: $configOverrides['workloadGrants'] ?? [],
             trustedAttesters: $configOverrides['trustedAttesters'] ?? [],
             issuerAttestation: $configOverrides['issuerAttestation'] ?? null,
+            devicePeers: $configOverrides['devicePeers'] ?? false,
         );
         $store = new ContentStore($dbPath);
         $logger = new Logger('test', [new NullHandler]);

@@ -676,6 +676,18 @@ final class Kernel
             return Response::json($this->gossip->receiveMailbox($message));
         }
 
+        // Xylem device peers (Workstream S): device-held keys can't run
+        // a listener or hold the shared HMAC key, so they authenticate
+        // with a peer_sig over a CanonicalJson doc instead. Attach
+        // sponsors a pull mailbox; inbox/pull drains it. Both are
+        // gated on the node's devicePeers opt-in.
+        if ($method === 'POST' && $path === '/api/p2p/device/attach') {
+            return $this->devicePeerAuth('attach', $rawBody);
+        }
+        if ($method === 'POST' && $path === '/api/p2p/mailbox/inbox/pull') {
+            return $this->devicePeerAuth('pull', $rawBody);
+        }
+
         // State-sync transport (W.4): verified envelope → merge engine.
         // Transport accepts the batch; per-record outcomes come from
         // the replication store's causality merge, never silent wins.
@@ -3274,6 +3286,79 @@ final class Kernel
             return;
         }
         $this->gossip->sendMailbox($fromPeer, ['kind' => 'mailbox.ack', 'message_id' => $messageId], $targets, $messageId);
+    }
+
+    /**
+     * Xylem device-peer auth (Workstream S). Device peers prove key
+     * possession with a `peer_sig` block over the CanonicalJson form of
+     * the request doc (peer_sig excluded) — the same self-certifying
+     * `pk:ed25519:` scheme gossip envelopes use, minus the shared HMAC
+     * devices never hold.
+     *
+     * @return array{ok: bool, reason?: string, peer_id?: string, messages?: array<int, array<string, mixed>>, consumed?: int}|Response
+     */
+    private function devicePeerAuth(string $action, string $rawBody): Response
+    {
+        if (! $this->config->devicePeers) {
+            return Response::json(['ok' => false, 'reason' => 'device_peers_disabled'], 403);
+        }
+        $doc = json_decode($rawBody, true);
+        if (! is_array($doc)) {
+            return Response::json(['error' => 'Invalid JSON'], 400);
+        }
+        $peerId = $doc['peer_id'] ?? null;
+        $peerSig = $doc['peer_sig'] ?? null;
+        $ts = $doc['ts'] ?? null;
+        if (! is_string($peerId) || $peerId === '' || strlen($peerId) > 128
+            || ! is_array($peerSig) || ! is_int($ts)) {
+            return Response::json(['ok' => false, 'reason' => 'bad_request'], 400);
+        }
+        // Clock sanity: auth docs are single-use proofs of possession,
+        // but a generous window tolerates device clock skew without
+        // letting a captured doc live forever.
+        if (abs(time() - $ts) > 3600) {
+            return Response::json(['ok' => false, 'reason' => 'stale_timestamp'], 401);
+        }
+        $signed = $doc;
+        unset($signed['peer_sig']);
+        try {
+            $bytes = CanonicalJson::encode($signed);
+        } catch (\Throwable) {
+            return Response::json(['ok' => false, 'reason' => 'bad_request'], 400);
+        }
+        $alg = $peerSig['alg'] ?? null;
+        $keyId = $peerSig['key_id'] ?? null;
+        $sigB64 = $peerSig['sig'] ?? null;
+        $publicKey = is_string($keyId) ? PeerSigningKey::publicKeyFromKeyId($keyId) : null;
+        $signature = is_string($sigB64) ? PeerSigningKey::base64UrlDecode($sigB64) : null;
+        if ($alg !== 'ed25519' || $publicKey === null || $signature === null
+            || ! PeerSigningKey::verify($bytes, $signature, $publicKey)) {
+            return Response::json(['ok' => false, 'reason' => 'invalid_signature'], 401);
+        }
+        // A device signs as itself — the claimed peer_id must be the
+        // signing key id, same rule as device-originated envelopes.
+        if ($peerId !== $keyId) {
+            return Response::json(['ok' => false, 'reason' => 'peer_id_mismatch'], 403);
+        }
+
+        if ($action === 'attach') {
+            return Response::json($this->gossip->attachDevice($peerId, (string) $keyId));
+        }
+
+        $consume = ($doc['consume'] ?? false) === true;
+        $result = $this->gossip->pullDeviceInbox($peerId, (string) $keyId, $consume);
+        if (($result['ok'] ?? false) && $consume) {
+            // Mirror the admin consume endpoint: the device taking
+            // custody counts as application consumption, so emit the
+            // transport ack back to each sender.
+            foreach ($result['messages'] as $message) {
+                if (is_array($message) && isset($message['message_id'])) {
+                    $this->sendMailboxAck((string) $message['message_id'], $message);
+                }
+            }
+        }
+
+        return Response::json($result);
     }
 
     private function stealthApiAllowed(string $path): bool

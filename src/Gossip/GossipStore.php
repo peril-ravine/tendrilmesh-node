@@ -341,6 +341,20 @@ final class GossipStore
             )
         SQL);
         $this->exec('CREATE INDEX IF NOT EXISTS idx_policy_history ON gossip_policy_history (name, version)');
+        // Xylem device peers (Workstream S): nodes that opted into
+        // devicePeers sponsor pull-based mailboxes for device-held
+        // peer ids. A sponsored device may not run a listener, so its
+        // inbox is drained via authenticated pull requests instead of
+        // the admin-only inbox endpoints.
+        $this->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS mesh_device_peers (
+                peer_id TEXT PRIMARY KEY,
+                key_id TEXT NOT NULL,
+                attached_at INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL
+            )
+        SQL);
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_device_peers_key ON mesh_device_peers (key_id)');
     }
 
     // ---- dedup (replay protection) -------------------------------------
@@ -761,6 +775,82 @@ final class GossipStore
         $decoded = json_decode($payload, true);
 
         return is_array($decoded) ? $decoded : null;
+    }
+
+    // ---- device peers (Xylem / Workstream S) ----------------------------
+
+    /**
+     * Sponsor (or refresh) a device peer's pull mailbox. Idempotent —
+     * attach and every pull re-stamp last_seen.
+     */
+    public function sponsorDevice(string $peerId, string $keyId): void
+    {
+        $now = time();
+        $stmt = $this->prepare(
+            'INSERT INTO mesh_device_peers (peer_id, key_id, attached_at, last_seen)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(peer_id) DO UPDATE SET key_id = excluded.key_id, last_seen = excluded.last_seen'
+        );
+        $stmt->execute([$peerId, $keyId, $now, $now]);
+    }
+
+    public function isSponsoredDevice(string $peerId): bool
+    {
+        $stmt = $this->prepare('SELECT 1 FROM mesh_device_peers WHERE peer_id = ?');
+        $stmt->execute([$peerId]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Pending 'new' inbox rows addressed to a sponsored device peer,
+     * oldest first. Same admission caps as the admin inbox apply at
+     * store time — this only reads.
+     *
+     * @return array<int, array<string, mixed>> decoded envelope messages
+     */
+    public function deviceInboxPending(string $peerId, int $limit = 50): array
+    {
+        $stmt = $this->prepare(
+            "SELECT payload FROM mailbox_inbox
+             WHERE state = 'new' AND to_field = ?
+             ORDER BY id LIMIT ?"
+        );
+        $stmt->bindValue(1, $peerId);
+        $stmt->bindValue(2, $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) ?: [] as $payload) {
+            $decoded = json_decode((string) $payload, true);
+            if (is_array($decoded)) {
+                $out[] = $decoded;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Consume a set of inbox message ids for a device pull. Only rows
+     * still 'new' transition — idempotent across retried pulls.
+     *
+     * @param  array<int, string>  $messageIds
+     */
+    public function inboxConsumeIds(array $messageIds): int
+    {
+        $ids = array_values(array_filter($messageIds, 'is_string'));
+        if ($ids === []) {
+            return 0;
+        }
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->prepare(
+            "UPDATE mailbox_inbox SET state = 'consumed', consumed_at = ?
+             WHERE state = 'new' AND message_id IN ({$placeholders})"
+        );
+        $stmt->execute([time(), ...$ids]);
+
+        return $stmt->rowCount();
     }
 
     /**

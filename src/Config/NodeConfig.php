@@ -43,6 +43,13 @@ final class NodeConfig
         // has converged on peer-signed traffic; the shared HMAC remains
         // as a compatibility signature until the final removal step.
         public readonly bool $requirePeerSig = false,
+        // Xylem device peers (Workstream S): accept peer_sig-only
+        // envelopes (no shared-HMAC signature) from device-held keys,
+        // and sponsor pull-based device mailboxes. Default off —
+        // enabling admits a new class of mesh traffic, so it is an
+        // explicit per-node opt-in via TENDRILMESH_DEVICE_PEERS or a
+        // site definition carrying "device_peers": true.
+        public readonly bool $devicePeers = false,
         // Bootstrap peers (W.3): well-known node base URLs the node
         // gossips discovery to even when it knows no peers and Control
         // is unreachable. TENDRILMESH_MESH_SEEDS (comma-separated) wins;
@@ -171,6 +178,8 @@ final class NodeConfig
         $meshEnabled = self::meshEnabled($storagePath);
         $requirePeerSig = self::envFlag('TENDRILMESH_REQUIRE_PEER_SIG')
             || self::requirePeerSigEnabled($storagePath);
+        $devicePeers = self::envFlag('TENDRILMESH_DEVICE_PEERS')
+            || self::devicePeersEnabled($storagePath);
         $village = self::villageEnabled($storagePath);
         $meshSeeds = self::meshSeeds($storagePath);
         $replicationPolicies = self::replicationPolicies($storagePath);
@@ -203,6 +212,7 @@ final class NodeConfig
             remoteAdmin: $remoteAdmin,
             meshEnabled: $meshEnabled,
             requirePeerSig: $requirePeerSig,
+            devicePeers: $devicePeers,
             meshSeeds: $meshSeeds,
             replicationPolicies: $replicationPolicies,
             meshCapabilities: $meshCapabilities,
@@ -802,6 +812,25 @@ final class NodeConfig
         foreach (glob($dir.'/*.json') ?: [] as $file) {
             $json = (string) @file_get_contents($file);
             if (preg_match('/"require_peer_sig"\s*:\s*true/', $json) === 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Xylem device-peer opt-in: any site definition in
+     * storage/site-definitions carrying `"device_peers": true` lets
+     * this node accept peer_sig-only envelopes and sponsor device
+     * mailboxes. Env TENDRILMESH_DEVICE_PEERS wins when set.
+     */
+    private static function devicePeersEnabled(string $storagePath): bool
+    {
+        $dir = rtrim($storagePath, '/').'/site-definitions';
+        foreach (glob($dir.'/*.json') ?: [] as $file) {
+            $json = (string) @file_get_contents($file);
+            if (preg_match('/"device_peers"\s*:\s*true/', $json) === 1) {
                 return true;
             }
         }
