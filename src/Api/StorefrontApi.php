@@ -280,6 +280,7 @@ final class StorefrontApi
         $this->realtime?->broadcast('store.order.created', ['store.orders.'.$this->channelDomain()], [
             'order_id' => $orderId, 'at' => gmdate('c'),
         ]);
+        $this->notifyAdmins('store.order.created', ['order_id' => $orderId]);
 
         return $this->ok(['order' => $this->store->findOrder($orderId)], 201);
     }

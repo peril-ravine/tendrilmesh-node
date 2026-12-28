@@ -41,6 +41,26 @@ trait ApiResponses
     }
 
     /**
+     * Fan an admin-attention event out to every admin/superAdmin user as
+     * an in-app notification. Best-effort — a notification failure must
+     * never break the triggering action. Requires the using class to
+     * expose `ContentStore $store` (every Api class does).
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function notifyAdmins(string $type, array $data): void
+    {
+        try {
+            foreach ($this->store->adminUserIds() as $adminId) {
+                $this->store->createNotification($adminId, $type, $data);
+            }
+        } catch (\Throwable) {
+            // Advisory fan-out; the underlying record already carries
+            // the event.
+        }
+    }
+
+    /**
      * Per-organization tier check — separate from the system role.
      * System admins/superAdmins pass as node operators; members need
      * users.org_tier >= $min (untagged members default to

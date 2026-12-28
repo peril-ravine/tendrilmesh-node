@@ -505,6 +505,12 @@ final class SiteAdminApi
             'body' => $body,
         ]);
 
+        $this->notifyAdmins('contact.message', [
+            'message_id' => $id,
+            'name' => $name,
+            'subject' => $input['subject'] ?? null,
+        ]);
+
         return $this->ok(['ok' => true, 'id' => $id], 201);
     }
 

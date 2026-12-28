@@ -211,3 +211,17 @@ test('fan groups CRUD, membership, and public visibility', function () {
     expect(communityCall($kernel, 'DELETE', "/api/admin/fan-groups/{$group['id']}", null, $admin)->status)->toBe(200);
     expect($store->findFanGroup($group['id']))->toBeNull();
 });
+
+test('pending comment notifies admins', function () {
+    [$kernel] = communityKernel();
+    $admin = communityAdminToken($kernel);
+
+    communityCall($kernel, 'POST', '/api/comments',
+        '{"collection":"blog","slug":"hello-world","author_name":"Reader","body":"Great post!"}',
+        null);
+
+    $notifications = communityCall($kernel, 'GET', '/api/notifications', null, $admin);
+    expect($notifications->status)->toBe(200);
+    $types = array_column(json_decode($notifications->body, true)['data'] ?? [], 'type');
+    expect($types)->toContain('comment.pending');
+});

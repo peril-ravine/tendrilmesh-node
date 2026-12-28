@@ -132,6 +132,15 @@ final class CommunityApi
             'status' => 'pending',
         ]);
 
+        // Pending comments need admin review — surface them in the
+        // dashboard notification drawer instead of waiting for a poll.
+        $this->notifyAdmins('comment.pending', [
+            'comment_id' => $id,
+            'collection' => $collection,
+            'slug' => $slug,
+            'author_name' => $name,
+        ]);
+
         return $this->ok(['ok' => true, 'id' => $id, 'status' => 'pending'], 201);
     }
 

@@ -1523,25 +1523,6 @@ final class SocialApi
         return $this->ok(['appealed' => true]);
     }
 
-    /**
-     * Fan a moderation-queue event out to node admins (O.3 deferred:
-     * report/appeal notifications). Best-effort — a notification
-     * failure must never break the moderation action itself.
-     *
-     * @param  array<string, mixed>  $data
-     */
-    private function notifyAdmins(string $type, array $data): void
-    {
-        try {
-            foreach ($this->store->adminUserIds() as $adminId) {
-                $this->store->createNotification($adminId, $type, $data);
-            }
-        } catch (\Throwable) {
-            // Notification fan-out is advisory; the queue row + audit
-            // log already carry the event.
-        }
-    }
-
     /** GET /bulletin/hidden — authors the caller has blocked or muted. */
     private function bulletinHidden(string $method, ?int $userId): ?array
     {
