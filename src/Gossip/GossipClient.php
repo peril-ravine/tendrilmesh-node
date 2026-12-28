@@ -213,7 +213,18 @@ final class GossipClient
             $message['payload']['body'] = $opened;
         }
 
-        $this->markSeen((string) $message['message_id'], isset($message['from_peer_id']) ? (string) $message['from_peer_id'] : null);
+        // W.2.2 admission caps: an authentic peer can still flood the
+        // inbox — bound per-sender and total pending rows. Checked
+        // before markSeen so retries succeed once backlog drains;
+        // over-quota mail is refused, never quarantined (not poison).
+        $fromPeer = isset($message['from_peer_id'])
+            ? (string) $message['from_peer_id'] : '';
+        $admission = $this->store->inboxAdmission($fromPeer);
+        if ($admission !== null) {
+            return ['accepted' => false, 'reason' => $admission, 'peer_signature' => $check['peer_signature']];
+        }
+
+        $this->markSeen((string) $message['message_id'], $fromPeer !== '' ? $fromPeer : null);
         $stored = $this->store->inboxStore($message);
 
         return [

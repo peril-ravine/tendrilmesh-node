@@ -39,8 +39,30 @@ final class GossipStore
     /** Quarantine retention — poison forensics, not an archive. */
     private const QUARANTINE_LIMIT = 500;
 
-    public function __construct(string $dbPath)
-    {
+    /** W.2.2 admission caps — bound queue/inbox growth under flood or
+     *  an authentic-but-abusive peer. "Pending" means state 'queued'
+     *  on outbound queues and 'new' on the inbox. */
+    private const OUTBOUND_TARGET_CAP = 500;
+
+    private const INBOX_SENDER_CAP = 200;
+
+    private const INBOX_TOTAL_CAP = 5000;
+
+    private readonly int $outboundTargetCap;
+
+    private readonly int $inboxSenderCap;
+
+    private readonly int $inboxTotalCap;
+
+    public function __construct(
+        string $dbPath,
+        ?int $outboundTargetCap = null,
+        ?int $inboxSenderCap = null,
+        ?int $inboxTotalCap = null,
+    ) {
+        $this->outboundTargetCap = $outboundTargetCap ?? self::OUTBOUND_TARGET_CAP;
+        $this->inboxSenderCap = $inboxSenderCap ?? self::INBOX_SENDER_CAP;
+        $this->inboxTotalCap = $inboxTotalCap ?? self::INBOX_TOTAL_CAP;
         // Y.1: path-or-DSN — TENDRILMESH_DB_DSN[_GOSSIP] selects a
         // server driver; bare paths keep the sqlite file contract.
         $spec = DbFactory::specFor('gossip', $dbPath);
@@ -643,6 +665,34 @@ final class GossipStore
     }
 
     /**
+     * W.2.2 inbound admission check — returns a rejection reason when
+     * storing another 'new' inbox row would exceed the per-sender or
+     * global pending caps, null when the message may be stored.
+     * Checked BEFORE markSeen so a rejected (but authentic) message
+     * can be retried once the sender's backlog drains.
+     */
+    public function inboxAdmission(string $fromPeerId): ?string
+    {
+        $total = (int) $this->query(
+            "SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new'"
+        )->fetchColumn();
+        if ($total >= $this->inboxTotalCap) {
+            return 'inbox_full';
+        }
+        if ($fromPeerId !== '') {
+            $stmt = $this->prepare(
+                "SELECT COUNT(*) FROM mailbox_inbox WHERE state = 'new' AND from_peer_id = ?"
+            );
+            $stmt->execute([$fromPeerId]);
+            if ((int) $stmt->fetchColumn() >= $this->inboxSenderCap) {
+                return 'sender_quota';
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Durably store an inbound mailbox message. Returns false on
      * duplicate message_id (idempotent delivery).
      *
@@ -824,8 +874,19 @@ final class GossipStore
                 (message_id, target_url, payload, created_at, next_attempt_at, max_attempts)
              VALUES (?, ?, ?, ?, ?, ?)"
         );
+        // W.2.2: per-target pending cap — a hot peer or a flooding
+        // local producer can't grow one target's backlog without
+        // bound. Over-cap targets are skipped, not evicted: the
+        // message still reaches every other target.
+        $pending = $this->prepare(
+            "SELECT COUNT(*) FROM {$table} WHERE target_url = ? AND state = 'queued'"
+        );
         $queued = 0;
         foreach (array_slice($targetUrls, 0, $urlCap) as $url) {
+            $pending->execute([$url]);
+            if ((int) $pending->fetchColumn() >= $this->outboundTargetCap) {
+                continue;
+            }
             $stmt->execute([$messageId, $url, $payload, $now, $now, $maxAttempts]);
             $queued += $stmt->rowCount();
         }

@@ -194,3 +194,104 @@ it('mailbox send/consume admin endpoints require authentication', function () {
     expect($send->status)->toBe(401)
         ->and($inbox->status)->toBe(401);
 });
+
+// ---- W.2.2 admission caps -----------------------------------------------
+
+function cappedMailboxClient(string $tag, GossipStore $store): GossipClient
+{
+    $config = new NodeConfig(
+        controlUrl: 'http://control.test',
+        publicKey: 'cap-pubkey',
+        displayName: 'cap-node',
+        signingKey: 'shared-signing-key',
+        address: "http://{$tag}.test:3000",
+        port: 3000,
+        region: 'us-east',
+        storagePath: sys_get_temp_dir()."/tendrilmesh-{$tag}-".getmypid(),
+        meshEnabled: true,
+    );
+
+    return new GossipClient(
+        $config,
+        new Client,
+        new Logger('test', [new NullHandler]),
+        $store
+    );
+}
+
+it('rejects inbound mail over the per-sender inbox cap', function () {
+    $storage = sys_get_temp_dir().'/tendrilmesh-mail-cap-'.getmypid();
+    $store = new GossipStore($storage.'/gossip.sqlite', null, 3, 100);
+    $client = cappedMailboxClient('mailcap', $store);
+
+    // Fill the sender's pending inbox to the cap.
+    for ($i = 0; $i < 3; $i++) {
+        $store->inboxStore(mailboxMessage('http://mailcap.test:3000', "fill-{$i}"));
+    }
+
+    $response = $client->receiveMailbox(
+        mailboxMessage('http://mailcap.test:3000', 'over-quota-1')
+    );
+
+    expect($response['accepted'])->toBeFalse()
+        ->and($response['reason'])->toBe('sender_quota')
+        ->and($store->mailboxStats()['inbox_new'])->toBe(3);
+});
+
+it('rejects inbound mail when the global inbox cap is reached', function () {
+    $storage = sys_get_temp_dir().'/tendrilmesh-mail-full-'.getmypid();
+    $store = new GossipStore($storage.'/gossip.sqlite', null, 100, 4);
+    $client = cappedMailboxClient('mailfull', $store);
+
+    for ($i = 0; $i < 4; $i++) {
+        $msg = mailboxMessage('http://mailfull.test:3000', "fill-{$i}");
+        $msg['from_peer_id'] = "peer-{$i}";
+        $msg['signature'] = (new GossipValidator('shared-signing-key'))->sign($msg);
+        $store->inboxStore($msg);
+    }
+
+    $response = $client->receiveMailbox(
+        mailboxMessage('http://mailfull.test:3000', 'over-full-1')
+    );
+
+    expect($response['accepted'])->toBeFalse()
+        ->and($response['reason'])->toBe('inbox_full');
+});
+
+it('a capped-out message is not seen-deduped — retry succeeds after drain', function () {
+    $storage = sys_get_temp_dir().'/tendrilmesh-mail-retry-'.getmypid();
+    $store = new GossipStore($storage.'/gossip.sqlite', null, 1, 100);
+    $client = cappedMailboxClient('mailretry', $store);
+
+    $store->inboxStore(mailboxMessage('http://mailretry.test:3000', 'fill-0'));
+    $message = mailboxMessage('http://mailretry.test:3000', 'retry-me');
+
+    expect($client->receiveMailbox($message)['reason'])->toBe('sender_quota');
+
+    // Application consumes the backlog — the same message id retries fine.
+    $pending = $store->inboxPending();
+    $store->inboxConsume($pending[0]['message_id']);
+
+    expect($client->receiveMailbox($message)['accepted'])->toBeTrue();
+});
+
+it('skips enqueueing to a target whose pending queue is at cap', function () {
+    $storage = sys_get_temp_dir().'/tendrilmesh-mail-ocap-'.getmypid();
+    $store = new GossipStore($storage.'/gossip.sqlite', 2, null, null);
+
+    for ($i = 0; $i < 2; $i++) {
+        $store->enqueueMailbox(
+            mailboxMessage('http://ocap.test:3000', "q-{$i}"),
+            ['http://hot.test:3000']
+        );
+    }
+
+    // Third message to the saturated target queues zero rows, while a
+    // different target still accepts.
+    $queued = $store->enqueueMailbox(
+        mailboxMessage('http://ocap.test:3000', 'q-over'),
+        ['http://hot.test:3000', 'http://cool.test:3000']
+    );
+
+    expect($queued)->toBe(1);
+});
