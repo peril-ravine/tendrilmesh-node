@@ -14,7 +14,7 @@ use TendrilMesh\Node\Content\ContentStore;
  * when missing or when the seed changes. Villages claim atlas cells
  * around this geography, so features line up across the whole mesh.
  */
-class WorldMap
+final class WorldMap
 {
     public const SEED = 20260214;
 
