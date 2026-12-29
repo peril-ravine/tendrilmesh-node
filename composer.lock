@@ -66,13 +66,13 @@
             "version": "dev-dev",
             "source": {
                 "type": "git",
-                "url": "git@github.com:peril-ravine/tendrilmesh-core.git",
-                "reference": "1180eb1cdc22397c67438edfa3e83bdc13fa3d89"
+                "url": "https://github.com/peril-ravine/tendrilmesh-core.git",
+                "reference": "84d3fd621e662dd44b9ea4321908cc7c7fb3cbc9"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/peril-ravine/tendrilmesh-core/zipball/1180eb1cdc22397c67438edfa3e83bdc13fa3d89",
-                "reference": "1180eb1cdc22397c67438edfa3e83bdc13fa3d89",
+                "url": "https://api.github.com/repos/peril-ravine/tendrilmesh-core/zipball/84d3fd621e662dd44b9ea4321908cc7c7fb3cbc9",
+                "reference": "84d3fd621e662dd44b9ea4321908cc7c7fb3cbc9",
                 "shasum": ""
             },
             "require": {
@@ -101,7 +101,7 @@
                 }
             },
             "license": [
-                "proprietary"
+                "MIT"
             ],
             "authors": [
                 {
@@ -109,11 +109,12 @@
                 }
             ],
             "description": "Framework-agnostic core logic for the TendrilMesh mesh: reputation, trust, gossip protocol, and permission matrices. Shared by tendrilmesh-control, tendrilmesh-node, and third-party mesh participants.",
+            "homepage": "https://github.com/peril-ravine/tendrilmesh-core",
             "support": {
-                "source": "https://github.com/peril-ravine/tendrilmesh-core/tree/dev",
-                "issues": "https://github.com/peril-ravine/tendrilmesh-core/issues"
+                "issues": "https://github.com/peril-ravine/tendrilmesh-core/issues",
+                "source": "https://github.com/peril-ravine/tendrilmesh-core"
             },
-            "time": "2026-12-15T20:58:10+00:00"
+            "time": "2026-12-28T20:01:39+00:00"
         },
         {
             "name": "brick/math",
