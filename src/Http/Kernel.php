@@ -203,6 +203,9 @@ final class Kernel
                     'status' => $response->status,
                 ]);
             }
+            if ($this->shouldBroadcastTelemetry($method, $path, $response->status)) {
+                $this->broadcastTelemetry($host);
+            }
         }
 
         // Keep the mesh warm: peers only refresh last_seen when they
@@ -603,13 +606,17 @@ final class Kernel
             // Not peer-upsert traffic, so it returns before that block.
             if (($message['type'] ?? null) === 'config_update'
                 && isset($message['payload']['governance'])) {
-                return Response::json(
-                    $this->gossip->receiveGovernance($message, $this->meshPeerUrls())
-                );
+                $result = $this->gossip->receiveGovernance($message, $this->meshPeerUrls());
+                if (($result['accepted'] ?? false) && $this->contentStore !== null) {
+                    $this->contentStore->recordMeshTelemetryEvent('received');
+                }
+
+                return Response::json($result);
             }
             $result = $this->gossip->receive($message);
 
             if ($result['accepted'] && $this->contentStore !== null) {
+                $this->contentStore->recordMeshTelemetryEvent('received');
                 $peerId = $message['from_peer_id'] ?? null;
                 if (is_string($peerId) && $peerId !== '') {
                     $location = $message['payload']['location'] ?? null;
@@ -673,7 +680,15 @@ final class Kernel
                 return Response::json(['error' => 'Invalid JSON'], 400);
             }
 
-            return Response::json($this->gossip->receiveMailbox($message));
+            $result = $this->gossip->receiveMailbox($message);
+            if (($result['accepted'] ?? false) && $this->contentStore !== null) {
+                $this->contentStore->recordMeshTelemetryEvent('received');
+                if (($result['relayed'] ?? false) === true) {
+                    $this->contentStore->recordMeshTelemetryEvent('passthrough');
+                }
+            }
+
+            return Response::json($result);
         }
 
         // Xylem device peers (Workstream S): device-held keys can't run
@@ -1963,7 +1978,19 @@ final class Kernel
 
         // Public telemetry stats for the LiveStats feed widget.
         if ($method === 'GET' && $path === '/api/stats' && $this->contentStore !== null) {
-            return Response::json($this->contentStore->statsSummary());
+            $stats = $this->contentStore->statsSummary($this->config->meshEnabled);
+            $connections = $this->realtime?->connectionCount();
+            $stats['connections'] = $connections;
+            $stats['reverb_connections'] = $connections;
+            if ($connections !== null && $connections > 0) {
+                $this->realtime?->broadcast(
+                    'telemetry.updated',
+                    ["site-updates.{$this->channelDomain($host)}"],
+                    $stats
+                );
+            }
+
+            return Response::json($stats);
         }
 
         // Digital commons file download (browser-opened URL; accepts
@@ -4067,6 +4094,37 @@ final class Kernel
 
         $domain = $this->channelDomain($host);
         $this->realtime->broadcast('content.updated', ["content-updates.{$domain}"], $data);
+    }
+
+    private function shouldBroadcastTelemetry(string $method, string $path, int $status): bool
+    {
+        if ($status >= 400) {
+            return false;
+        }
+        if ($method === 'GET'
+            && ! str_starts_with($path, '/api/')
+            && ! str_starts_with($path, '/wasm/')
+            && preg_match('/\.[a-z0-9]{2,8}$/i', $path) !== 1) {
+            return true;
+        }
+
+        return in_array($path, [
+            '/api/analytics/event',
+            '/api/p2p/gossip',
+            '/api/p2p/mailbox',
+        ], true);
+    }
+
+    private function broadcastTelemetry(string $host): void
+    {
+        if ($this->realtime === null || $this->contentStore === null) {
+            return;
+        }
+        $this->realtime->broadcast(
+            'telemetry.updated',
+            ["site-updates.{$this->channelDomain($host)}"],
+            $this->contentStore->statsSummary($this->config->meshEnabled)
+        );
     }
 
     /**

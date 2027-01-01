@@ -108,7 +108,7 @@ it('rejects device attach with a bad signature or mismatched peer_id', function 
 });
 
 it('accepts a peer_sig-only mailbox envelope from a device peer', function () {
-    [$kernel, , , , , $gossip] = KernelFactory::make('devmail', configOverrides: ['devicePeers' => true]);
+    [$kernel, $store, , , , $gossip] = KernelFactory::make('devmail', configOverrides: ['devicePeers' => true]);
     $key = PeerSigningKey::generate();
     $kernel->handle('POST', '/api/p2p/device/attach', json_encode(deviceAuthDoc($key)), 'devmail.test');
 
@@ -126,6 +126,7 @@ it('accepts a peer_sig-only mailbox envelope from a device peer', function () {
     $pending = $gossip->inboxPending();
     expect($pending)->toHaveCount(1)
         ->and($pending[0]['from_peer_id'])->toBe($key->keyId());
+    expect($store->statsSummary()['messages_received_last_hour'])->toBe(1);
 });
 
 it('rejects peer_sig-only envelopes when device peers are disabled', function () {

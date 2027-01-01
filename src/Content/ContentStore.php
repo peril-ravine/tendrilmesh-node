@@ -31,7 +31,7 @@ final class ContentStore
     private string $dbPath;
 
     /** Bump when ensureSchema() changes — see constructor. */
-    private const SCHEMA_VERSION = 50;
+    private const SCHEMA_VERSION = 51;
 
     public function __construct(
         string $dbPath,
@@ -525,6 +525,14 @@ final class ContentStore
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         SQL);
+        $this->exec(<<<'SQL'
+            CREATE TABLE IF NOT EXISTS mesh_telemetry_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                occurred_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        SQL);
+        $this->exec('CREATE INDEX IF NOT EXISTS idx_mesh_telemetry_time ON mesh_telemetry_events (occurred_at, event_type)');
 
         $this->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS fans (
@@ -3021,6 +3029,41 @@ final class ContentStore
     }
 
     /**
+     * Create or reset the designated site administrator from an operator command.
+     */
+    public function ensureAdminUser(string $name, string $email, string $passwordHash): int
+    {
+        $name = trim($name);
+        $email = strtolower(trim($email));
+        if ($name === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL) || $passwordHash === '') {
+            throw new \InvalidArgumentException('A name, valid email, and password hash are required.');
+        }
+
+        $stmt = $this->prepare('SELECT id FROM users WHERE LOWER(email) = :email LIMIT 1');
+        $stmt->execute(['email' => $email]);
+        $existingId = $stmt->fetchColumn();
+        if ($existingId === false) {
+            return $this->createUser($name, $email, $passwordHash, 'admin');
+        }
+
+        $userId = (int) $existingId;
+        $this->prepare(
+            "UPDATE users
+             SET name = :name, email = :email, password_hash = :password_hash,
+                 role = 'admin', updated_at = datetime('now')
+             WHERE id = :id"
+        )->execute([
+            'name' => $name,
+            'email' => $email,
+            'password_hash' => $passwordHash,
+            'id' => $userId,
+        ]);
+        $this->revokeUserAuthTokens($userId);
+
+        return $userId;
+    }
+
+    /**
      * Resolve a control-plane identity to a node-local user, creating a
      * passwordless shadow account on first sight. Proxy-authenticated
      * users never log in locally ('!proxy!' is not a valid hash), so
@@ -3805,20 +3848,58 @@ final class ContentStore
      *
      * @return array<int, array<string, mixed>>
      */
+    public function recordMeshTelemetryEvent(string $eventType): void
+    {
+        if (! in_array($eventType, ['received', 'passthrough'], true)) {
+            throw new \InvalidArgumentException('Unsupported mesh telemetry event type.');
+        }
 
-    // / Public telemetry summary for the LiveStats feed widget — mirrors
-    // / PerilRavine's /api/stats shape. active_connections approximates live
-    // / traffic as requests in the last 60 seconds.
-    public function statsSummary(): array
+        $this->prepare('INSERT INTO mesh_telemetry_events (event_type) VALUES (:event_type)')
+            ->execute(['event_type' => $eventType]);
+        $this->prepare('DELETE FROM mesh_telemetry_events WHERE occurred_at < :cutoff')
+            ->execute(['cutoff' => $this->dialect->phpCutoff('-1 day')]);
+    }
+
+    /** @return array{received: int, passthrough: int} */
+    public function meshTelemetryCountsLastHour(): array
+    {
+        $stmt = $this->prepare(
+            'SELECT event_type, COUNT(*) AS count
+             FROM mesh_telemetry_events
+             WHERE occurred_at >= :cutoff
+             GROUP BY event_type'
+        );
+        $stmt->execute(['cutoff' => $this->dialect->phpCutoff('-1 hour')]);
+        $counts = ['received' => 0, 'passthrough' => 0];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if (array_key_exists($row['event_type'], $counts)) {
+                $counts[$row['event_type']] = (int) $row['count'];
+            }
+        }
+
+        return $counts;
+    }
+
+    /** @return array<string, int|string> */
+    public function statsSummary(bool $meshEnabled = true): array
     {
         $totalHits = (int) $this->query('SELECT COUNT(*) FROM request_log')->fetchColumn();
-        $uniqueNodes = (int) $this->query(
+        $uniqueVisitors = (int) $this->query(
             "SELECT COUNT(DISTINCT ip) FROM request_log WHERE ip IS NOT NULL AND ip != ''"
         )->fetchColumn();
+        $attachedNodes = count($this->peers());
+        $meshEvents = $this->meshTelemetryCountsLastHour();
 
         return [
             'total_hits' => $totalHits,
-            'unique_nodes' => $uniqueNodes,
+            'unique_visitors' => $uniqueVisitors,
+            'unique_nodes' => $uniqueVisitors,
+            'attached_nodes' => $attachedNodes,
+            'relay_status' => ! $meshEnabled ? 'OFF' : ($attachedNodes > 0 ? 'READY' : 'STANDBY'),
+            'messages_received_last_hour' => $meshEvents['received'],
+            'passthrough_last_hour' => $meshEvents['passthrough'],
+            // Retained for older clients; it is recent HTTP traffic, not
+            // a Reverb connection count.
             'active_connections' => $this->requestCountSince('-60 seconds', 200),
         ];
     }

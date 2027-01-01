@@ -87,6 +87,28 @@ test('content store importFile loads collection payloads', function () {
         ->and($store->published('songs'))->toHaveCount(2);
 });
 
+test('public stats summarize visitors and hourly mesh telemetry', function () {
+    @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
+    $store = contentTestStore();
+    $store->logRequest('GET', '/', 200, 12, '192.0.2.10');
+    $store->logRequest('GET', '/about', 200, 10, '192.0.2.10');
+    $store->logRequest('GET', '/', 200, 8, '192.0.2.11');
+    $store->upsertPeer('peer-one', 'http://peer.test:3000', 0);
+    $store->recordMeshTelemetryEvent('received');
+    $store->recordMeshTelemetryEvent('passthrough');
+
+    $stats = $store->statsSummary();
+    $disabledStats = $store->statsSummary(false);
+
+    expect($stats['total_hits'])->toBe(3)
+        ->and($stats['unique_visitors'])->toBe(2)
+        ->and($stats['attached_nodes'])->toBe(1)
+        ->and($stats['relay_status'])->toBe('READY')
+        ->and($stats['messages_received_last_hour'])->toBe(1)
+        ->and($stats['passthrough_last_hour'])->toBe(1)
+        ->and($disabledStats['relay_status'])->toBe('OFF');
+});
+
 test('content merger injects items into the renderer content key', function () {
     @unlink(sys_get_temp_dir().'/tendrilmesh-node-content-test-'.getmypid().'.sqlite');
     $store = contentTestStore();

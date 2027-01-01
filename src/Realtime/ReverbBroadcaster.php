@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace TendrilMesh\Node\Realtime;
 
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\GuzzleException;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -60,9 +61,9 @@ final class ReverbBroadcaster
             'app_id' => (string) $env('REVERB_APP_ID', 'tendrilmesh'),
             'key' => $key,
             'secret' => $secret,
-            'host' => (string) $env('REVERB_HOST', 'localhost'),
-            'port' => (int) $env('REVERB_PORT', '8080'),
-            'scheme' => strtolower((string) $env('REVERB_SCHEME', 'http')) === 'https' ? 'https' : 'http',
+            'host' => self::serverHost((string) $env('REVERB_SERVER_HOST', $env('REVERB_HOST', '127.0.0.1'))),
+            'port' => (int) $env('REVERB_SERVER_PORT', $env('REVERB_PORT', '8080')),
+            'scheme' => strtolower((string) $env('REVERB_SERVER_SCHEME', 'http')) === 'https' ? 'https' : 'http',
         ];
 
         $endpoints = [];
@@ -131,6 +132,64 @@ final class ReverbBroadcaster
     }
 
     /**
+     * Number of connections on the configured primary Reverb server.
+     * Null means the server could not provide an authoritative count.
+     */
+    public function connectionCount(): ?int
+    {
+        $endpoint = $this->endpoints[0] ?? null;
+        if ($endpoint === null) {
+            return null;
+        }
+
+        $path = "/apps/{$endpoint['app_id']}/connections";
+        $params = [
+            'auth_key' => $endpoint['key'],
+            'auth_timestamp' => (string) time(),
+            'auth_version' => '1.0',
+        ];
+        ksort($params);
+        $query = http_build_query($params);
+        $signature = hash_hmac('sha256', "GET\n{$path}\n{$query}", $endpoint['secret']);
+        $query .= '&auth_signature='.$signature;
+
+        try {
+            $response = $this->http->request(
+                'GET',
+                "{$endpoint['scheme']}://{$endpoint['host']}:{$endpoint['port']}{$path}?{$query}",
+                ['timeout' => 0.5]
+            );
+        } catch (GuzzleException $e) {
+            $this->logger->warning('Reverb connection count unavailable', [
+                'endpoint' => "{$endpoint['scheme']}://{$endpoint['host']}:{$endpoint['port']}",
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+
+        try {
+            $body = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            $this->logger->warning('Reverb returned an invalid connection count response', [
+                'endpoint' => "{$endpoint['scheme']}://{$endpoint['host']}:{$endpoint['port']}",
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+        if (! is_array($body) || ! is_int($body['connections'] ?? null) || $body['connections'] < 0) {
+            $this->logger->warning('Reverb returned an invalid connection count response', [
+                'endpoint' => "{$endpoint['scheme']}://{$endpoint['host']}:{$endpoint['port']}",
+            ]);
+
+            return null;
+        }
+
+        return $body['connections'];
+    }
+
+    /**
      * Broadcast one event to each channel on every configured endpoint.
      *
      * @param  array<int, string>  $channels
@@ -189,5 +248,10 @@ final class ReverbBroadcaster
                 'error' => $e->getMessage(),
             ]);
         }
+    }
+
+    private static function serverHost(string $host): string
+    {
+        return in_array($host, ['0.0.0.0', '::'], true) ? '127.0.0.1' : $host;
     }
 }

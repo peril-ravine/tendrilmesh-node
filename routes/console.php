@@ -106,3 +106,51 @@ Artisan::command('booking:reminders', function () {
     $sent = $bootstrap->booking->sendDueReminders();
     $this->info("Sent {$sent} appointment reminder(s).");
 })->purpose('Email reminders for appointments starting within the reminder window');
+
+Artisan::command('node:admin:seed {email : Administrator email address} {--name= : Administrator display name}', function () {
+    if (! $this->input->isInteractive()) {
+        $this->error('Run this command interactively so the temporary password is not passed as an argument.');
+
+        return 1;
+    }
+
+    $email = strtolower(trim((string) $this->argument('email')));
+    $name = trim((string) $this->option('name'));
+    if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $this->error('A valid administrator email address is required.');
+
+        return 1;
+    }
+    if ($name === '') {
+        $name = trim((string) $this->ask('Administrator display name'));
+    }
+    if ($name === '') {
+        $this->error('A non-empty administrator name is required.');
+
+        return 1;
+    }
+
+    $password = (string) $this->secret('Temporary password (at least 8 characters)');
+    $confirmation = (string) $this->secret('Confirm temporary password');
+    if (strlen($password) < 8 || ! hash_equals($password, $confirmation)) {
+        $this->error('The temporary password must be at least 8 characters and both entries must match.');
+
+        return 1;
+    }
+    if (! $this->confirm("Create or reset the administrator account for {$email}?")) {
+        $this->comment('No account changes made.');
+
+        return 1;
+    }
+
+    $bootstrap = new Bootstrap;
+    $userId = $bootstrap->content->ensureAdminUser(
+        $name,
+        $email,
+        password_hash($password, PASSWORD_DEFAULT),
+    );
+    $this->info("Administrator account ready (user {$userId}).");
+    $this->warn('Change the temporary password immediately after signing in.');
+
+    return 0;
+})->purpose('Create or reset a site administrator with an interactively entered password');

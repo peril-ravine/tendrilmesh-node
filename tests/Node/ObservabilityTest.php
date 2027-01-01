@@ -216,7 +216,18 @@ test('public stats endpoint returns request log aggregates', function () {
     $data = json_decode($response->body, true);
 
     expect($response->status)->toBe(200)
-        ->and($data)->toHaveKeys(['total_hits', 'unique_nodes', 'active_connections'])
+        ->and($data)->toHaveKeys([
+            'total_hits',
+            'unique_visitors',
+            'unique_nodes',
+            'connections',
+            'attached_nodes',
+            'relay_status',
+            'messages_received_last_hour',
+            'passthrough_last_hour',
+            'active_connections',
+        ])
+        ->and($data['connections'])->toBeNull()
         ->and($data['total_hits'])->toBeGreaterThanOrEqual(1);
 });
 
