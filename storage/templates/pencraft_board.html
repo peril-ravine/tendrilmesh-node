@@ -1,0 +1,129 @@
+<div>
+  <details style="margin-bottom:14px;">
+    <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">+ New document</summary>
+    <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
+      <input type="text" name="title" placeholder="Title" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <select name="kind" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+        <option value="article">Article</option>
+        <option value="artwork">Artwork</option>
+        <option value="letter">Letter</option>
+        <option value="photo">Photo</option>
+        <option value="column">Column</option>
+        <option value="other">Other</option>
+      </select>
+      <input type="text" name="assigned_to" placeholder="Assign to (name/email, optional)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <textarea name="body" placeholder="Draft text…" rows="5" style="width:100%;margin-bottom:8px;box-sizing:border-box;"></textarea>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/pencraft/docs">Create draft</button>
+    </div>
+  </details>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
+    {{#each board.draft}}
+    <div style="padding:8px;border:1px solid rgba(128,128,128,0.2);border-radius:6px;">
+      <div style="font-size:0.82rem;font-weight:600;">{{title}}</div>
+      <div style="font-size:0.7rem;opacity:0.6;margin:2px 0 6px;">
+        {{kind}}{{#if word_count}} · {{word_count}}w{{/if}}{{#if by_name}} · {{by_name}}{{/if}}{{#if assigned_to}} → {{assigned_to}}{{/if}}
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;">
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/pencraft/docs/{{slug}}/submit">Submit</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="DELETE" data-confirm="Delete this draft?" data-post="/pencraft/docs/{{slug}}">✕</button>
+      </div>
+    </div>
+    {{/each}}
+
+    {{#each board.in_review}}
+    <div style="padding:8px;border:1px solid rgba(200,160,40,0.45);border-radius:6px;">
+      <div style="font-size:0.82rem;font-weight:600;">{{title}}</div>
+      <div style="font-size:0.7rem;opacity:0.6;margin:2px 0 6px;">
+        {{kind}}{{#if word_count}} · {{word_count}}w{{/if}}{{#if by_name}} · {{by_name}}{{/if}}
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;">
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/pencraft/docs/{{slug}}/approve">Approve</button>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="What needs to change?" data-prompt-field="note" data-post="/pencraft/docs/{{slug}}/request-changes">Changes</button>
+      </div>
+    </div>
+    {{/each}}
+
+    {{#each board.approved}}
+    <div style="padding:8px;border:1px solid rgba(60,160,80,0.45);border-radius:6px;">
+      <div style="font-size:0.82rem;font-weight:600;">{{title}}</div>
+      <div style="font-size:0.7rem;opacity:0.6;margin:2px 0 6px;">
+        {{kind}}{{#if reviewed_by}} · ✓ {{reviewed_by}}{{/if}}
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;">
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/pencraft/docs/{{slug}}/publish">Publish</button>
+      </div>
+    </div>
+    {{/each}}
+
+    {{#each board.published}}
+    <div style="padding:8px;border:1px solid rgba(128,128,128,0.2);border-radius:6px;opacity:0.85;">
+      <div style="font-size:0.82rem;font-weight:600;">{{title}}</div>
+      <div style="font-size:0.7rem;opacity:0.6;margin:2px 0 6px;">
+        {{kind}}{{#if word_count}} · {{word_count}}w{{/if}}{{#if reviewed_by}} · ✓ {{reviewed_by}}{{/if}}
+      </div>
+    </div>
+    {{/each}}
+  </div>
+  {{#if board.draft}}{{else}}{{#if board.in_review}}{{else}}{{#if board.approved}}{{else}}{{#if board.published}}{{else}}
+  <p style="opacity:0.6;">No documents yet — create the first draft above.</p>
+  {{/if}}{{/if}}{{/if}}{{/if}}
+
+  <h3 style="margin:18px 0 8px;font-size:0.9rem;">Issues</h3>
+  <details style="margin-bottom:10px;">
+    <summary class="tendrilmesh-btn tendrilmesh-btn-sm" style="display:inline-block;cursor:pointer;">+ New issue</summary>
+    <div data-form style="margin-top:8px;padding:10px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;">
+      <input type="text" name="title" placeholder="Issue title (e.g. Issue 12)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <input type="date" name="release_date" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <input type="text" name="edition" placeholder="Edition (e.g. colour, b&w)" style="width:100%;margin-bottom:6px;box-sizing:border-box;">
+      <textarea name="notes" placeholder="Notes for the printer / layout" rows="2" style="width:100%;margin-bottom:8px;box-sizing:border-box;"></textarea>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-post="/pencraft/issues">Create issue</button>
+    </div>
+  </details>
+
+  {{#each issues.issues}}
+  <div data-form style="padding:10px;border:1px solid rgba(128,128,128,0.2);border-radius:8px;margin-bottom:10px;">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;">
+      <strong style="font-size:0.85rem;">{{title}}</strong>
+      <span style="font-size:0.75rem;opacity:0.65;">
+        {{status}}{{#if release_date}} · {{release_date}}{{/if}}{{#if edition}} · {{edition}}{{/if}}
+      </span>
+    </div>
+    {{#if notes}}<div style="font-size:0.72rem;opacity:0.6;margin:3px 0;">{{notes}}</div>{{/if}}
+
+    <div style="font-size:0.72rem;opacity:0.6;margin:8px 0 4px;">
+      Contents — drag (or focus a row and Alt+&uarr;/&darr;) to set page order, then Save:
+    </div>
+    <div data-sortable data-sort-name="items" style="border:1px dashed rgba(128,128,128,0.3);border-radius:6px;min-height:34px;">
+      {{#each resolved}}
+      <div data-sort-item="{{slug}}" draggable="true" tabindex="0"
+        style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid rgba(128,128,128,0.12);font-size:0.8rem;">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          {{title}} <span style="opacity:0.55;">· {{kind}} · {{status}}</span>
+        </span>
+        <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm"
+          data-method="DELETE" data-confirm="Remove from this issue?" data-post="/pencraft/issues/{{issue_slug}}/items/{{slug}}">✕</button>
+      </div>
+      {{else}}
+      <div style="padding:8px;font-size:0.75rem;opacity:0.55;">No documents yet — add approved or published pieces below.</div>
+      {{/each}}
+    </div>
+
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+      <select data-change-post="/pencraft/issues/{{slug}}/items" data-change-field="doc"
+        style="flex:1;min-width:160px;padding:4px 6px;font-size:0.78rem;border-radius:6px;border:1px solid var(--border,rgba(128,128,128,0.3));background:transparent;color:inherit;">
+        <option value="">+ Add document…</option>
+        {{#each available}}<option value="{{slug}}">{{title}} ({{kind}})</option>{{/each}}
+      </select>
+      <select name="status" style="padding:4px 6px;font-size:0.78rem;">
+        <option value="planning"{{#ifeq status planning}} selected{{/ifeq}}>planning</option>
+        <option value="assembling"{{#ifeq status assembling}} selected{{/ifeq}}>assembling</option>
+        <option value="locked"{{#ifeq status locked}} selected{{/ifeq}}>locked</option>
+        <option value="released"{{#ifeq status released}} selected{{/ifeq}}>released</option>
+      </select>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-collect data-method="PUT" data-post="/pencraft/issues/{{slug}}">Save</button>
+      <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-method="DELETE" data-confirm="Delete this issue? Documents are kept." data-post="/pencraft/issues/{{slug}}">Delete</button>
+    </div>
+  </div>
+  {{else}}<p style="opacity:0.6;font-size:0.85rem;">No issues yet.</p>{{/each}}
+</div>

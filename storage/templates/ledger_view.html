@@ -1,0 +1,16 @@
+<div class="ledger-view">
+<h4 style="margin:0 0 8px;">Trial Balance</h4>
+{{#each tb.accounts}}
+<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid rgba(128,128,128,0.1);font-size:0.8rem;">
+  <span><strong>{{code}}</strong> {{name}} <em>({{type}})</em></span>
+  <span>{{balance_cents}}¢</span>
+</div>
+{{/each}}
+<p style="font-size:0.78rem;opacity:0.7;margin:6px 0 14px;">Debits {{tb.total_debits_cents}}¢ · Credits {{tb.total_credits_cents}}¢ · {{#ifeq tb.balanced true}}<span style="color:#4af626;">BALANCED</span>{{/ifeq}}{{#ifeq tb.balanced false}}<span style="color:#e05555;">OUT OF BALANCE</span>{{/ifeq}}</p>
+<h4 style="margin:0 0 8px;">Recent Entries</h4>
+{{#each entries.entries}}
+<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid rgba(128,128,128,0.15);font-size:0.8rem;">
+  <span>#{{id}} {{memo}} <em>({{ref_type}})</em></span><span>{{posted_at}}</span>
+</div>
+{{else}}<p style="opacity:0.6;font-size:0.82rem;">No entries.</p>{{/each}}
+</div>

@@ -1,0 +1,8 @@
+<div class="office-line-row office-line-row--boxed">
+  <span class="office-status-chip{{#ifeq status shipped}} office-status-chip--muted{{/ifeq}}">{{status}}</span>
+  <span class="office-order-label{{#ifeq status shipped}} office-order-label--shipped{{/ifeq}}">{{label}}</span>
+  {{#if packed_stamp}}<span class="office-stamp">packed by {{packed_by_name}}</span>{{/if}}
+  {{#if shipped_stamp}}<span class="office-stamp">shipped by {{shipped_by_name}}</span>{{/if}}
+  {{#each actions}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-action{{#if primary}} office-action--primary{{else}} office-action--ghost{{/if}}" data-order-action="{{to}}">{{label}}</button>{{/each}}
+  {{#if can_delete}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-icon-danger" data-order-del title="Remove order">✕</button>{{/if}}
+</div>

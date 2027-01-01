@@ -1,0 +1,92 @@
+<div style="font-size:0.85rem;">
+  <h4 class="village-subhead">Node admin — {{nodes.nodes.length}} node(s)</h4>
+  {{#each nodes.nodes}}
+  <div class="village-card" style="margin-bottom:12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <span>{{display_name}} — {{address}}</span>
+      <span class="village-chip">{{status}}</span>
+    </div>
+
+    <h5 class="village-subhead" style="margin-top:10px;">Traffic (24h)</h5>
+    <div class="village-stats">
+      <span class="village-chip">requests: {{traffic.requests}}</span>
+      <span class="village-chip">visitors: {{traffic.visitors}}</span>
+      <span class="village-chip">bandwidth: {{traffic.bandwidth}}</span>
+      <span class="village-chip">errors: {{traffic.errors}}</span>
+    </div>
+    {{#each traffic.pages}}
+    <div class="village-hint" style="margin-top:4px;">• {{label}} — {{count}}</div>
+    {{/each}}
+
+    <h5 class="village-subhead" style="margin-top:10px;">Node users</h5>
+    {{#if users_available}}
+      {{#each users}}
+      <div style="display:flex;gap:8px;align-items:center;padding:2px 0;">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{label}}</span>
+        <select class="form-select" style="width:auto;" data-method="PUT" data-change-field="role" data-change-post="{{proxy}}users/{{id}}/role">
+          {{#each role_options}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{value}}</option>{{/each}}
+        </select>
+      </div>
+      {{else}}
+      <p class="village-hint">No users.</p>
+      {{/each}}
+      {{#if users_overflow}}<p class="village-hint">…and {{users_overflow}} more</p>{{/if}}
+    {{else}}
+      <p class="village-hint">User admin unavailable on this node.</p>
+    {{/if}}
+
+    {{#if village}}
+    <h5 class="village-subhead" style="margin-top:10px;">Village</h5>
+    <div class="village-stats">
+      <span class="village-chip">village: {{village.name}}</span>
+      <span class="village-chip">hosted: {{#if village.hosted}}yes{{else}}no{{/if}}</span>
+      <span class="village-chip">members: {{village.member_count}}</span>
+      {{#if village.geo_label}}<span class="village-chip">geo: {{village.geo_label}}</span>{{/if}}
+    </div>
+    <div style="margin-top:6px;">
+      {{#each village.vitals}}
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span style="width:52px;" class="village-hint">{{key}}</span>
+        <div style="flex:1;background:#3a3f44;border-radius:3px;height:8px;overflow:hidden;">
+          <div style="height:8px;border-radius:3px;width:{{pct}}%;background:{{color}};"></div>
+        </div>
+      </div>
+      {{/each}}
+    </div>
+
+    {{#if village.members}}
+    <h5 class="village-subhead" style="margin-top:10px;">Village members ({{village.members.length}})</h5>
+    {{#each village.members}}
+    <div style="display:flex;gap:8px;align-items:center;padding:2px 0;">
+      <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{label}}</span>
+      <select class="form-select" style="width:auto;" data-method="POST" data-change-field="role" data-change-post="{{proxy}}village/role/{{user_id}}">
+        {{#each role_options}}<option value="{{value}}"{{#if selected}} selected{{/if}}>{{value}}</option>{{/each}}
+      </select>
+    </div>
+    {{/each}}
+    {{/if}}
+
+    {{#if village.petitions}}
+    <h5 class="village-subhead" style="margin-top:10px;">Pending petitions ({{village.petitions.length}})</h5>
+    {{#each village.petitions}}
+    <div style="display:flex;gap:6px;align-items:center;padding:2px 0;">
+      <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{label}}</span>
+      <button type="button" class="village-btn" data-post="{{proxy}}village/petitions/{{id}}/approve">✓</button>
+      <button type="button" class="village-btn" data-post="{{proxy}}village/petitions/{{id}}/deny">✗</button>
+    </div>
+    {{/each}}
+    {{/if}}
+
+    <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
+      {{#ifeq village.hosted true}}{{else}}<button type="button" class="village-btn" data-post="{{proxy}}village/host" data-body='{"hosted":true}'>Host village</button>{{/ifeq}}
+      {{#ifeq village.hosted true}}<button type="button" class="village-btn" data-post="{{proxy}}village/host" data-body='{"hosted":false}'>Unhost village</button>{{/ifeq}}
+      <button type="button" class="village-btn" data-prompt="Invite village member by email:" data-prompt-field="email" data-post="{{proxy}}village/invite">Invite</button>
+      <button type="button" class="village-btn" data-confirm="Reset the village geomap?" data-post="{{proxy}}village/reset" data-body='{"confirm":"reset-geomap"}'>Reset geomap</button>
+      <button type="button" class="village-btn" data-confirm="Reseed the village world?" data-post="{{proxy}}village/reseed" data-body='{"confirm":"reseed-world"}'>Reseed world</button>
+    </div>
+    {{/if}}
+  </div>
+  {{else}}
+  <p class="village-hint">No nodes have enabled remote administration.</p>
+  {{/each}}
+</div>

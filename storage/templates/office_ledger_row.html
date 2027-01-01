@@ -1,0 +1,12 @@
+<div class="office-line-row office-line-row--flat">
+  <span class="office-ledger-date">{{date}}</span>
+  <span class="office-ledger-kind">{{kind_label}}</span>
+  {{#if flag}}<span class="office-ledger-flag">{{flag}}</span>{{/if}}
+  <span class="office-ledger-desc">{{desc}}</span>
+  {{#if note}}<span class="office-ledger-note">· {{note}}</span>{{/if}}
+  {{#if amount}}<span class="office-ledger-amount{{#if neg}} office-ledger-amount--neg{{/if}}">{{amount}}</span>{{/if}}
+  <span class="office-ledger-bal">bal {{balance}}</span>
+  <span class="office-ledger-by">{{created_by}}</span>
+  {{#if can_moderate}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-icon-ghost" data-ledger-edit data-slug="{{slug}}" title="Edit entry">✎</button>
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-icon-danger" data-ledger-del data-slug="{{slug}}">✕</button>{{/if}}
+</div>

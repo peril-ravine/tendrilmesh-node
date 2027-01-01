@@ -1,0 +1,6 @@
+<div class="office-line-row office-line-row--boxed">
+  <span class="office-slot-when">{{when}}</span>
+  <span class="office-slot-counts">{{counts}}</span>
+  {{#each votes}}<button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-action{{#if active}} office-action--active{{else}} office-action--ghost{{/if}}" data-slot-vote="{{value}}">{{label}}</button>{{/each}}
+  <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-action office-action--pick" data-slot-pick title="Schedule the meeting for this time">Pick</button>
+</div>

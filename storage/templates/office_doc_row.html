@@ -1,0 +1,10 @@
+<button type="button" class="office-row-btn{{#if selected}} office-row-btn--active{{/if}}">
+  <div class="office-row-title">{{title}}</div>
+  <div class="office-row-meta">
+    <span class="office-row-dot" style="background:{{status_color}}"></span>
+    <span class="office-meta-kind">{{kind_label}}</span>
+    <span class="office-meta-sep">·</span>
+    <span class="office-meta-status" style="color:{{status_color}}">{{status_label}}</span>
+  </div>
+  {{#if tags}}<div class="office-row-tags">{{tags}}</div>{{/if}}
+</button>

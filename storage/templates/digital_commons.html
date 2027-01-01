@@ -1,0 +1,97 @@
+<div style="display:flex;flex-direction:column;height:100%;font-size:0.85rem;">
+  <div style="display:flex;gap:4px;padding:8px 16px 0;flex-wrap:wrap;">
+    <button type="button" class="tab-button active" data-tab="browse">Browse</button>
+    <button type="button" class="tab-button" data-tab="search">Search</button>
+    <button type="button" class="tab-button" data-tab="trending">Trending</button>
+    <button type="button" class="tab-button" data-tab="upload">Upload</button>
+  </div>
+  <div style="flex:1;overflow-y:auto;padding:16px;">
+
+    <div data-tab-pane="browse">
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;">
+        {{#each browse.data}}
+        <div class="content-item">
+          <div class="content-item-title">{{name}}</div>
+          <div class="content-item-meta">{{type}} · ★ {{rating}} · {{download_count}} downloads</div>
+          {{#if license}}<div class="content-item-meta">License: {{license}}</div>{{/if}}
+          <div class="content-item-meta">{{size_label}} · {{tags_label}} · {{created_label}}</div>
+          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
+          </div>
+        </div>
+        {{else}}
+        <p class="content-item-meta">No resources yet.</p>
+        {{/each}}
+      </div>
+    </div>
+
+    <div data-tab-pane="search" style="display:none;">
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+        <input data-set="sq" data-refresh placeholder="Search…" style="flex:1;min-width:140px;padding:6px 8px;font-size:0.85rem;">
+        <input data-set="stype" data-refresh placeholder="type (image, document…)" style="width:160px;padding:6px 8px;font-size:0.85rem;">
+        <input data-set="stags" data-refresh placeholder="tags (comma-sep)" style="width:160px;padding:6px 8px;font-size:0.85rem;">
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;">
+        {{#each search.results}}
+        <div class="content-item">
+          <div class="content-item-title">{{name}}</div>
+          <div class="content-item-meta">{{type}} · ★ {{rating}} · {{download_count}} downloads</div>
+          {{#if license}}<div class="content-item-meta">License: {{license}}</div>{{/if}}
+          <div class="content-item-meta">{{size_label}} · {{tags_label}} · {{created_label}}</div>
+          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
+          </div>
+        </div>
+        {{else}}
+        <p class="content-item-meta">No results.</p>
+        {{/each}}
+      </div>
+    </div>
+
+    <div data-tab-pane="trending" style="display:none;">
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;">
+        {{#each trending.trending}}
+        <div class="content-item">
+          <div class="content-item-title">{{name}}</div>
+          <div class="content-item-meta">{{type}} · ★ {{rating}} · {{download_count}} downloads</div>
+          {{#if license}}<div class="content-item-meta">License: {{license}}</div>{{/if}}
+          <div class="content-item-meta">{{size_label}} · {{tags_label}} · {{created_label}}</div>
+          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-download="/digital-commons/resources/{{id}}/download" data-download-as="{{name}}">⬇</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-prompt="Rate 1–5:" data-prompt-field="rating" data-post="/digital-commons/resources/{{id}}/rate">★</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-post="/digital-commons/resources/{{id}}/share">📡</button>
+            <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" style="color:#e07a7a;" data-method="DELETE" data-post="/digital-commons/resources/{{id}}" data-confirm="Delete &quot;{{name}}&quot;?">🗑️</button>
+          </div>
+        </div>
+        {{else}}
+        <p class="content-item-meta">Nothing trending in the last 7 days.</p>
+        {{/each}}
+      </div>
+    </div>
+
+    <div data-tab-pane="upload" style="display:none;">
+      <form data-form style="max-width:520px;display:flex;flex-direction:column;gap:10px;">
+        <label style="font-size:0.8rem;">Name<input name="name" class="form-input" placeholder="Resource name" required style="width:100%;"></label>
+        <label style="font-size:0.8rem;">Type<select name="type" class="form-select" style="width:100%;">
+          <option value="document">document</option><option value="image">image</option><option value="video">video</option>
+          <option value="audio">audio</option><option value="dataset">dataset</option><option value="code">code</option><option value="other">other</option>
+        </select></label>
+        <label style="font-size:0.8rem;">Description<textarea name="description" class="form-input" rows="3" style="width:100%;"></textarea></label>
+        <label style="font-size:0.8rem;">License<input name="license" class="form-input" placeholder="MIT, CC-BY…" style="width:100%;"></label>
+        <label style="font-size:0.8rem;">Tags<input name="tags" class="form-input" placeholder="comma-separated" style="width:100%;"></label>
+        <label style="font-size:0.8rem;">Visibility<select name="permission_level" class="form-select" style="width:100%;">
+          <option value="public">public</option><option value="private">private</option><option value="collaborative">collaborative</option>
+        </select></label>
+        <label style="font-size:0.8rem;">File<input name="file" type="file" class="form-input" style="width:100%;"></label>
+        <div><button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm" data-upload="/digital-commons/resources">Create resource + upload</button></div>
+      </form>
+    </div>
+
+  </div>
+</div>

@@ -1,0 +1,12 @@
+<div class="office-chat-msg">
+  <div class="office-chat-meta">
+    <span class="office-chat-sender{{#if mine}} office-chat-sender--mine{{/if}}">{{sender}}</span>
+    <span class="office-chat-time">{{time}}</span>
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-chat-act" data-msg-reply title="Reply">↩</button>
+    <button type="button" class="tendrilmesh-btn tendrilmesh-btn-sm office-chat-act" data-msg-react title="React">☺</button>
+  </div>
+  {{#if reply_quote}}<div class="office-chat-quote">{{reply_quote}}</div>{{/if}}
+  <div data-msg-extra></div>
+  {{#if body}}<div class="office-chat-bubble{{#if mine}} office-chat-bubble--mine{{/if}}">{{body}}</div>{{/if}}
+  {{#if has_reactions}}<div class="office-chat-reactions">{{#each reactions}}<button type="button" class="office-chat-reaction{{#if mine_rx}} office-chat-reaction--mine{{/if}}" data-react-emoji="{{emoji}}" title="Toggle reaction">{{label}}</button>{{/each}}</div>{{/if}}
+</div>
